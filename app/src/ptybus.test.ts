@@ -340,6 +340,60 @@ it("acknowledges a flood as it is written, so the native side never waits for th
   }
 });
 
+it("a flood in one terminal does not make a quiet one acknowledge at its pace", async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  vi.useFakeTimers();
+  try {
+    register(84, { data: (_d, ok) => ok(), exit: () => undefined });
+    register(85, { data: (_d, ok) => ok(), exit: () => undefined });
+    await vi.advanceTimersByTimeAsync(50);
+    invoked.length = 0;
+    for (let i = 0; i < 100; i++) {
+      data(84, "x".repeat(200));
+      data(85, "y".repeat(ACK_BYTES));
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    const calls = (id: number) => invoked.filter(([, args]) => (args as { id: number }).id === id).length;
+    expect(calls(84)).toBeLessThanOrEqual(12);
+    expect(calls(84)).toBeGreaterThanOrEqual(9);
+    expect(calls(85)).toBeGreaterThanOrEqual(99);
+    exit(84);
+    exit(85);
+  } finally {
+    vi.runOnlyPendingTimers();
+    vi.useRealTimers();
+  }
+});
+
+it("acknowledgements that keep failing for one terminal do not slow another down, before or after it is closed", async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  vi.useFakeTimers();
+  try {
+    register(86, { data: (_d, ok) => ok(), exit: () => undefined });
+    await vi.advanceTimersByTimeAsync(50);
+    data(86, "z".repeat(ACK_BYTES));
+    failing.acks = 12;
+    await vi.advanceTimersByTimeAsync(6000);
+    // It is backing off by seconds now; nothing it does fails any more, but nothing has gone through yet either.
+    failing.acks = 0;
+    for (const id of [87, 88]) {
+      register(id, { data: (_d, ok) => ok(), exit: () => undefined });
+      await vi.advanceTimersByTimeAsync(50);
+      invoked.length = 0;
+      data(id, "f".repeat(ACK_BYTES));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(invoked).toContainEqual(["pty_ack", { id, seq: ACK_BYTES }]);
+      // The second round: the failing one has been closed.
+      if (id === 87) unregister(86);
+    }
+    for (const id of [86, 87, 88]) exit(id);
+  } finally {
+    failing.acks = 0;
+    vi.runOnlyPendingTimers();
+    vi.useRealTimers();
+  }
+});
+
 it("acknowledges what was written while an acknowledgement was on its way, though nothing follows it", async () => {
   await new Promise((r) => setTimeout(r, 20));
   vi.useFakeTimers();

@@ -31,32 +31,41 @@ const acks = new Map<number, number>();
 /** The highest `seq` the native side has confirmed, per PTY attached here. */
 const confirmed = new Map<number, number>();
 const sending = new Set<number>();
+/** When each PTY's pending acknowledgement goes out (`performance.now()`): a busy one does not hurry the others. */
+const due = new Map<number, number>();
+/** Calls that failed in a row, per PTY: one that keeps failing does not slow the others down. */
+const failures = new Map<number, number>();
 let ackTimer: ReturnType<typeof setTimeout> | null = null;
 /** When `ackTimer` fires (`performance.now()`). */
 let ackAt = 0;
-let ackFailures = 0;
 
 /** `soon`: do not wait for more to acknowledge with it (flow control being turned on, output no terminal takes). */
 function ack(id: number, seq: number, soon = false): void {
   if ((acks.get(id) ?? -1) >= seq) return;
   acks.set(id, seq);
-  scheduleAcks(soon || seq - (confirmed.get(id) ?? 0) >= ACK_BYTES ? retryMs() : ACK_LAZY_MS);
+  scheduleAck(id, soon || seq - (confirmed.get(id) ?? 0) >= ACK_BYTES ? retryMs(id) : ACK_LAZY_MS);
 }
 
-/** `ACK_MS`, or longer after calls that failed. */
-function retryMs(): number {
-  return ackFailures ? Math.min(ACK_RETRY_MAX_MS, ACK_MS * 2 ** ackFailures) : ACK_MS;
+/** `ACK_MS`, or longer after calls for this PTY that failed. */
+function retryMs(id: number): number {
+  const failed = failures.get(id);
+  return failed ? Math.min(ACK_RETRY_MAX_MS, ACK_MS * 2 ** failed) : ACK_MS;
 }
 
-/** Sends what is pending in `ms`, or sooner if that is already due. */
-function scheduleAcks(ms: number): void {
-  const at = performance.now() + ms;
+/** Sends what is pending for this PTY in `ms`, or sooner if that is already due. */
+function scheduleAck(id: number, ms: number): void {
+  const at = Math.min(performance.now() + ms, due.get(id) ?? Infinity);
+  due.set(id, at);
+  wakeAt(at);
+}
+
+function wakeAt(at: number): void {
   if (ackTimer !== null) {
     if (ackAt <= at) return;
     clearTimeout(ackTimer);
   }
   ackAt = at;
-  ackTimer = setTimeout(flushAcks, ms);
+  ackTimer = setTimeout(flushAcks, Math.max(0, at - performance.now()));
 }
 
 /** Still worth retrying: a live panel shows it. A disposed panel's PTY is being killed, which releases its pump. */
@@ -66,29 +75,44 @@ function attachedHere(id: number): boolean {
 
 function flushAcks(): void {
   ackTimer = null;
-  for (const [id, seq] of acks) {
-    if (sending.has(id)) continue;
-    sending.add(id);
-    invoke("pty_ack", { id, seq }).then(
-      () => {
-        sending.delete(id);
-        ackFailures = 0;
-        if (attachedHere(id)) confirmed.set(id, seq);
-        const latest = acks.get(id);
-        if (latest === undefined || latest === seq) acks.delete(id);
-        else scheduleAcks(latest - seq >= ACK_BYTES ? ACK_MS : ACK_LAZY_MS);
-      },
-      () => {
-        sending.delete(id);
-        if (!attachedHere(id)) {
-          if (acks.get(id) === seq) acks.delete(id);
-          return;
-        }
-        ackFailures++;
-        scheduleAcks(retryMs());
-      },
-    );
+  // Timers may fire a little early: what is due within a millisecond goes now.
+  const now = performance.now() + 1;
+  let next = Infinity;
+  for (const [id, at] of due) {
+    if (at > now) next = Math.min(next, at);
+    else {
+      due.delete(id);
+      sendAck(id);
+    }
   }
+  if (next < Infinity) wakeAt(next);
+}
+
+function sendAck(id: number): void {
+  const seq = acks.get(id);
+  // One call at a time per PTY: its answer schedules whatever came meanwhile.
+  if (seq === undefined || sending.has(id)) return;
+  sending.add(id);
+  invoke("pty_ack", { id, seq }).then(
+    () => {
+      sending.delete(id);
+      failures.delete(id);
+      if (attachedHere(id)) confirmed.set(id, seq);
+      const latest = acks.get(id);
+      if (latest === undefined || latest === seq) acks.delete(id);
+      else scheduleAck(id, latest - seq >= ACK_BYTES ? ACK_MS : ACK_LAZY_MS);
+    },
+    () => {
+      sending.delete(id);
+      if (!attachedHere(id)) {
+        failures.delete(id);
+        if (acks.get(id) === seq) acks.delete(id);
+        return;
+      }
+      failures.set(id, (failures.get(id) ?? 0) + 1);
+      scheduleAck(id, retryMs(id));
+    },
+  );
 }
 // A detached client can still emit output before the native pump's final exit event.
 const handlers = new Map<number, PtyHandler | null>();
