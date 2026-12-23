@@ -239,8 +239,20 @@ export class TerminalPanel implements IContentRenderer {
     params.api.onDidActiveChange(({ isActive }) => {
       if (isActive) this.focusWhenShown(params.api);
     });
+    params.api.onDidVisibilityChange(({ isVisible }) => {
+      if (isVisible) this.drawFromNextFrame();
+    });
     // A panel born active (a task switch rebuilds the dock) never gets the change event; focus it here.
     if (params.api.isActive) this.focusWhenShown(params.api);
+  }
+
+  /** A terminal behind another tab is not drawn (`.dv-render-overlay` in style.css): xterm.js pauses, and by itself
+   *  resumes only after the first frame it is seen in, which would show what was there when the tab was left, cleared
+   *  or not. Dockview shows the tab in the next animation frame; resumed now, xterm.js repaints in that same frame.
+   *  This is xterm.js's own handler but not its API: were it gone, that one old frame would be back, nothing else. */
+  private drawFromNextFrame(): void {
+    type Core = { _renderService?: { _handleIntersectionChange?(entry: { isIntersecting: boolean }): void } };
+    (this.term as unknown as { _core?: Core })._core?._renderService?._handleIntersectionChange?.({ isIntersecting: true });
   }
 
   /** Dockview schedules its overlay visibility after activation; queue behind that layout frame, otherwise focusing
