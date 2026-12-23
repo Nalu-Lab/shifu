@@ -310,7 +310,7 @@ fn renaming_a_task_refuses_bad_input_and_writes_nothing() {
     let id = d.json(&["task", "create", "Games", "--project", "./Workspace"])["task_id"].as_str().unwrap().to_string();
     let before = fs::read(d.home.join("tasks.json")).unwrap();
     for args in [vec!["task", "rename", "t-nope", "X"], vec!["task", "rename", &id, ""], vec!["task", "rename", &id, "   "],
-                 vec!["task", "rename", &id, "a\nb"], vec!["task", "rename", &id, "a\u{1b}[31mb"], vec!["task", "rename", &id],
+                 vec!["task", "rename", &id, "a\nb"], vec!["task", "rename", &id, "a\u{1b}[31mb"], vec!["task", "rename", &id, "a\u{2028}b"], vec!["task", "rename", &id, "a\u{2029}b"], vec!["task", "rename", &id],
                  vec!["task", "rename", "Games", "X"]] {
         let out = d.cli(&args).output().unwrap();
         assert!(!out.status.success(), "{args:?} must be refused");

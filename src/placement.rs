@@ -122,7 +122,7 @@ fn create(cfg: &Config, file: &mut TaskFile, folder: &str, name: &str) -> Res<St
 /// `shifu task rename <ID> <name>`: the same change as renaming in the sidebar (`taskfile::rename_task`).
 fn rename(cfg: &Config, file: &mut TaskFile, id: &str, name: &str) -> Res<(String, Task)> {
     require_desktop(file)?;
-    if name.trim().is_empty() || name.chars().any(char::is_control) { return Err(usage().into()); }
+    if name.trim().is_empty() || name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) { return Err(usage().into()); }
     let task = file.tasks.iter().find(|t| t.id == id)
         .ok_or_else(|| crate::trf!("没有任务 {id:?}，请用 shifu tree 查看。", "No task {id:?}. Check shifu tree."))?;
     ensure_user_task(cfg, &task.project, task.setup)?;
