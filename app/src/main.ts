@@ -6,6 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 import "dockview/dist/styles/dockview.css";
 import "./style.css";
 import { showAppearancePopover } from "./appearance";
+import { loadKeepReadQuestions } from "./readquestions";
 import { sidebarSignoffs } from "./sidebarsignoffs";
 import { bindSidebarResize } from "./sidebarresize";
 import { checkForUpdates, startUpdateChecks, updateButton } from "./update";
@@ -188,6 +189,7 @@ async function main() {
   pauseAnimationsWhileAway();
   reportHidden((hidden) => void windowHiddenSet(hidden).catch(reportError));
   initWaitingOpened(loadWaitingSeen(localStorage));
+  loadKeepReadQuestions();
   initPinnedTasks(loadPinnedTasks(localStorage), (ids) => {
     try { localStorage.setItem(PINNED_TASKS_KEY, JSON.stringify(ids)); } catch (error) { reportError(error); }
   });

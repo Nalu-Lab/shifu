@@ -62,8 +62,8 @@ describe("guarded typed reply", () => {
   it("keeps replacement B unseen even with identical text and timestamp", () => {
     const task: Task = { id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a"] };
     const opened = recordWaitingOpened({}, agent);
-    expect(waitingList([task], [agent], opened)[0].seen).toBe(true);
-    expect(waitingList([task], [{ ...agent, wait_id: "B" }], opened)[0].seen).not.toBe(true);
+    expect(waitingList([task], [agent], opened)).toEqual([]);
+    expect(waitingList([task], [{ ...agent, wait_id: "B" }], opened).map((w) => !!w.seen)).toEqual([false]);
   });
 });
 

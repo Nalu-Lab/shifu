@@ -24,10 +24,10 @@ describe("which conversation counts as seen", () => {
     setAgents([turn]);
     setActiveAgent("a");
     vi.advanceTimersByTime(5000);
-    expect(getWaitingList()[0].seen).toBe(true);
+    expect(getWaitingList()).toEqual([]);
     setActiveAgent(null);
     setAgents([{ ...turn, wait_id: "B" }]);
-    expect(getWaitingList()[0].seen).not.toBe(true);
+    expect(getWaitingList().map((w) => !!w.seen)).toEqual([false]);
   });
 
   it("a panel passed through while another opens keeps its 在等你 row", () => {

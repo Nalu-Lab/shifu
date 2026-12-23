@@ -222,7 +222,7 @@ export function clip(text: string, max: number, keep: "start" | "end"): string {
 /** Reading a follow-up is not answering it. Keep its icon until the reported status changes.
  *  A missing readiness callback is a reason to inspect the terminal, not proof of idle or an approval. */
 export function displayKey(agent: AgentView, nowSecs = Math.floor(Date.now() / 1000)): ViewKey {
-  if (agent.status === "needs_reply" && asks(agent)) return "asked";
+  if (agent.status === "needs_reply" && (agent.ask?.id || asks(agent))) return "asked";
   return agent.status === "starting" && nowSecs - agent.status_since >= STARTUP_CHECK_SECS
     ? "unready" : viewKey(agent);
 }

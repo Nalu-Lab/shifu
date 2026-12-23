@@ -36,6 +36,11 @@ const seenListeners = new Set<(seen: Seen) => void>();
 const attentionListeners = new Set<(count: number) => void>();
 const waitingOpenedListeners = new Set<(seen: WaitingSeen) => void>();
 
+/** The switch in Appearance: a question that was read stays in Waiting for you, dimmed, until it is answered. */
+let keepReadQuestions = false;
+/** Whether the sidebar still needs the row of this conversation, though its question was read (sidebar.ts). */
+let rowInUse: (name: string) => boolean = () => false;
+
 /** The Dock badge counts exactly the rows of Waiting for you, seen ones included (#422), so the two never disagree.
  *  Told on every change of agents, tasks or openings, and only when the count moves. */
 function tellAttention(): void {
@@ -53,7 +58,7 @@ const emit = () => {
 let pendingCliTabs: Record<string, string> = {};
 export const getAgents = () => agents;
 export const getTasks = () => tasks;
-export const getWaitingList = () => waitingList(tasks, agents, waitingOpened);
+export const getWaitingList = () => waitingList(tasks, agents, waitingOpened, undefined, (name) => keepReadQuestions || rowInUse(name));
 /** The read-only sign-off rows of Waiting for you; not counted in the Dock badge (tasks.ts `signoffRows`). */
 export const getSignoffRows = () => signoffRows(tasks, awaitingSignoffs);
 export const getProjectOrder = () => projectOrder;
@@ -120,6 +125,21 @@ export function initSeen(initial: Seen): void {
 export function setAgents(next: readonly AgentView[]): void {
   rawAgents = next;
   refresh();
+}
+
+export const getKeepReadQuestions = () => keepReadQuestions;
+/** Applies at once: the list, the Dock badge and ⌘J all read `getWaitingList`. */
+export function setKeepReadQuestions(keep: boolean): void {
+  if (keep === keepReadQuestions) return;
+  keepReadQuestions = keep;
+  emit();
+}
+
+/** `inUse`: a row under a press, or being answered, does not leave because its question was read. The returned function
+ *  says that a use ended. */
+export function keepRowsInUse(inUse: (name: string) => boolean): () => void {
+  rowInUse = inUse;
+  return emit;
 }
 
 let agentsSeq = -1;

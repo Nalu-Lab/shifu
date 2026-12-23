@@ -13,7 +13,7 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, onError, reportError, subscribe } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, keepRowsInUse, onError, reportError, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -39,6 +39,7 @@ import {
   inDraggedOrder,
   isTeam,
   leadFirst,
+  rowKey,
   WAITING_GROUPS,
   type Waiting,
   type SignoffRow,
@@ -366,7 +367,7 @@ class Row {
    *  `lead`: it leads a task of several conversations. */
   update(agent: AgentView, highlight: boolean, now: number, label: string, lead = false): void {
     this.leadTag.hidden = !lead;
-    const status = displayKey(agent, now);
+    const status = rowKey(agent, now);
     this.dot.className = `dot s-${status}`;
     paintMark(this.mark, agent);
     this.element.classList.toggle("active", highlight);
@@ -391,7 +392,7 @@ class Row {
     this.stateRight.textContent = ageText(now - agent.status_since);
     const text = agent.last_message?.replace(/\s+/g, " ").trim() ?? "";
     this.message.textContent = text;
-    this.message.hidden = status === "asked" || !text || (!!this.taskHooks && !highlight);
+    this.message.hidden = displayKey(agent, now) === "asked" || !text || (!!this.taskHooks && !highlight);
   }
 }
 
@@ -465,6 +466,11 @@ class WaitingRow {
       down = without > 0 && there.height <= without + 0.5 && from >= there.left - 0.5 && to <= there.right + 0.5;
     }
     if (!down && this.meta.parentElement !== this.head) this.head.append(this.meta);
+  }
+
+  /** Its reply box holds the keyboard, a draft or an answer on its way. */
+  get inUse(): boolean {
+    return this.reply.inUse || this.ask.inUse;
   }
 
   /** The row left the list for good. */
@@ -998,6 +1004,8 @@ export class Sidebar {
   private nextErrorId = 0;
   private readonly noticeBox = el("div", "sidebar-error");
   private readonly waitingRows = new Map<string, WaitingRow>();
+  /** A pointer press that began on Waiting for you is still down. */
+  private waitingPressed = false;
   private readonly signoffViews = new Map<string, SignoffRowView>();
   private readonly signoffLabel = el("div", "wait-group", tr("等你签字", "Awaiting your sign-off"));
   /** Where and how the master signs, said once for all the sign-off rows. */
@@ -1100,6 +1108,7 @@ export class Sidebar {
     scroll.append(this.results, this.botSection, this.progressRow, this.waitingBox, this.projectBox);
     // Its rows answer in one tap: a press right after they moved under the pointer sends nothing (#457).
     watchRows(this.waitingBox, [this.results, this.botSection, this.progressRow, scroll]);
+    this.keepWaitingRowsInUse();
     this.reveal = new CurrentRowReveal(scroll, (id) => {
       const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
       // A role's or a resident bot's task has its row up in 我的 Bot.
@@ -1393,6 +1402,32 @@ export class Sidebar {
   setRoleDir(role: Role, dir: string): void {
     this.pinned[role].dir = dir;
     this.render();
+  }
+
+  /** A question read (after a moment in front) while its row is under a press, or being answered, leaves the list when
+   *  that ends, not under the person's hand. Rows leave for any other reason as they always did. */
+  private keepWaitingRowsInUse(): void {
+    const ended = keepRowsInUse((name) => {
+      const row = this.waitingRows.get(name);
+      return !!row && (this.waitingPressed || row.inUse);
+    });
+    // After the event's own handlers: a click follows its pointerup, and the focus is nowhere until focusout is over.
+    const look = () => setTimeout(() => {
+      if (getWaitingList().length !== this.waitingRows.size) ended();
+    });
+    window.addEventListener("pointerdown", (e) => {
+      this.waitingPressed = e.target instanceof Node && this.waitingBox.contains(e.target);
+    }, true);
+    for (const type of ["pointerup", "pointercancel", "dragend", "blur"] as const) {
+      window.addEventListener(type, (e) => {
+        // A blur inside the page passes here too; only the window's own ends a press.
+        if (!this.waitingPressed || (type === "blur" && e.target !== window)) return;
+        setTimeout(() => { this.waitingPressed = false; });
+        look();
+      }, true);
+    }
+    // Cancel and Esc remove the box and put the focus on its Reply… button.
+    for (const type of ["focusin", "focusout"] as const) this.waitingBox.addEventListener(type, look);
   }
 
   private renderPinned(currentId: string | null): void {

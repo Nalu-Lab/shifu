@@ -6,7 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { AskReply, MAX_OPTIONS, askIdentity, shownAsk, visibleOptions } from "./askreply";
 import type { AgentView } from "./format";
 import { setChinese } from "./i18n";
-import { waitingList, waitingSummary, type Task } from "./tasks";
+import { rowKey, taskStatus, waitingList, waitingSummary, type Task } from "./tasks";
 import { recordWaitingOpened } from "./waitingseen";
 import { buttonAnswerAt } from "./answered";
 import { resetPresses } from "./onetap";
@@ -83,17 +83,32 @@ describe("which questions get buttons", () => {
     expect(visibleOptions({ ...ask, options: [] })).toEqual({ shown: [], more: 0 });
   });
 
-  it("a row on an ask is a question on the Waiting list: its line is the question, and it stays once opened", () => {
+  it("a row on an ask is a question on the Waiting list: its line is the question, and it leaves once read", () => {
     const t: Task = { id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a"] };
     expect(waitingSummary(agent).status).toBe("asked");
     expect(waitingSummary({ ...agent, ask: { ...ask, question: "Merge\n  PR 12?" } }).line).toBe("Merge PR 12?");
-    // Opened: a finished turn that asks nothing leaves; one waiting on a question to the person stays, seen.
+    // Opened: it leaves, as a finished turn that asks nothing does; kept (Appearance), it stays, seen.
     const done = { ...agent, ask: null, last_message: "Done." };
     expect(waitingList([t], [done], recordWaitingOpened({}, done))).toEqual([]);
-    expect(waitingList([t], [agent], recordWaitingOpened({}, agent)).map((w) => [w.agent.name, w.seen])).toEqual([["a", true]]);
+    const opened = recordWaitingOpened({}, agent);
+    expect(waitingList([t], [agent], opened)).toEqual([]);
+    expect(waitingList([t], [agent], opened, undefined, () => true).map((w) => [w.agent.name, w.seen])).toEqual([["a", true]]);
+    // Another question, also one asked on the wait that was already opened, is not read.
+    expect(waitingList([t], [{ ...agent, ask: { ...ask, id: "other" } }], opened).map((w) => !!w.seen)).toEqual([false]);
+    expect(waitingList([t], [agent], recordWaitingOpened({}, done)).map((w) => !!w.seen)).toEqual([false]);
     // Put to sleep while it waits on the question: still listed, as a question.
     const asleep = { ...agent, status: "exited", exited: true, asleep: true } as AgentView;
     expect(waitingList([t], [asleep]).map((w) => w.agent.name)).toEqual(["a"]);
+    // Asleep, it has no wait id: read before or not is told by the question, not by an older turn that was opened.
+    const noWait = { ...asleep, wait_id: undefined };
+    expect(waitingList([t], [noWait], opened)).toEqual([]);
+    expect(waitingList([t], [noWait], recordWaitingOpened({}, { ...done, wait_id: "older" })).map((w) => !!w.seen)).toEqual([false]);
+    // Its own row still says that it waits, however it was read.
+    for (const a of [{ ...agent, mark: "parked" as const }, noWait]) {
+      expect(rowKey(a)).toBe("asked");
+      expect(taskStatus(t, [a])).toBe("asked");
+    }
+    expect(rowKey({ ...agent, mark: "parked", ask: null, last_message: "Done.", waiting_for: null })).toBe("parked");
   });
 });
 

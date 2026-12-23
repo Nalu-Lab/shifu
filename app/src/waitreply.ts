@@ -141,6 +141,11 @@ export class WaitReply {
     }
   }
 
+  /** A reply is being typed or is on its way: the row stays, though its question was read (sidebar.ts). */
+  get inUse(): boolean {
+    return this.identity !== null && (this.form !== null || this.button.disabled);
+  }
+
   private busy(on: boolean): void {
     this.button.disabled = on;
     for (const b of this.quickButtons) b.disabled = on;

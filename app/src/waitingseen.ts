@@ -26,9 +26,15 @@ export function waitingKeys(agent: AgentView): { state: string | null; questions
   return { state, questions };
 }
 
+/** The `shifu ask --you` question it shows, by its own id: one asked on a wait that was already opened is not read, and
+ *  a conversation put to sleep has no wait id left to know its question by. */
+const askKey = (agent: AgentView): string | null =>
+  agent.ask?.id && (agent.status === "needs_reply" || agent.asleep) ? `ask:${agent.ask.id}` : null;
+
 export function recordWaitingOpened(seen: WaitingSeen, agent: AgentView): WaitingSeen {
   const { state, questions } = waitingKeys(agent);
-  const keys = [...(state ? [state] : []), ...questions];
+  const ask = askKey(agent);
+  const keys = [...(state ? [state] : []), ...(ask ? [ask] : []), ...questions];
   if (keys.length === 0) return seen;
   const previous = seen[agent.name];
   const session = agent.session_id ?? null;
@@ -52,7 +58,8 @@ export function unseenWaitingAgent(agent: AgentView, seen: WaitingSeen): Waiting
   if (!entry || entry.session !== (agent.session_id ?? null)) return agent;
   const keys = waitingKeys(agent);
   const remaining = keys.questions.map((key, index) => ({ key, index })).filter(({ key }) => !entry.keys.includes(key));
-  const stateUnseen = keys.state !== null && !entry.keys.includes(keys.state);
+  const ask = askKey(agent);
+  const stateUnseen = (keys.state !== null && !entry.keys.includes(keys.state)) || (ask !== null && !entry.keys.includes(ask));
   if (!stateUnseen && remaining.length === 0) return null;
   if (remaining.length === keys.questions.length && stateUnseen) return agent;
   return {

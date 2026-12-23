@@ -160,6 +160,11 @@ export class AskReply {
     return !this.element.hidden && (this.identity !== null || this.settled !== null);
   }
 
+  /** An answer is being typed, or was given and its wait has not ended (as `WaitReply.inUse`). */
+  get inUse(): boolean {
+    return this.settled !== null || document.activeElement === this.input || !!this.input.value.trim();
+  }
+
   update(agent: AgentView | null | undefined): void {
     agent = agent ? getAgents().find((a) => a.name === agent!.name) ?? agent : null;
     this.agent = agent ?? null;
