@@ -229,6 +229,12 @@ fn turn_question(agent: &Agent, input: &HookInput, asked: Option<String>) -> Opt
 pub const TURN_EVENTS: [&str; 9] =
     ["UserPromptSubmit", "PreInvocation", "PreToolUse", "PostToolUse", "PermissionRequest", "PermissionResult", "Stop", "StopFailure", "Interrupt"];
 
+/// Whether `event` ends a turn of the conversation itself with words of its own: a finished turn's reply, or what went
+/// wrong in one that failed (Claude's `StopFailure`, #561). Kimi's failed turn has none, as an interrupted one.
+fn ends_in_words(event: &str, input: &HookInput) -> bool {
+    !input.from_sub_agent && (event == "Stop" || (event == "StopFailure" && input.last_message.is_some()))
+}
+
 /// 事件作用到 agent 上，返回新值。状态变了才更新 `status_since`。
 pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> Agent {
     // A sub-agent working in the background says nothing about whether the agent itself waits for you.
@@ -286,10 +292,7 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     if input.session_id.is_some() && !input.from_sub_agent {
         next.session_id = input.session_id.clone();
     }
-    // Claude's failed turn says what went wrong where a finished one has its reply (#561). Without that text (Kimi's)
-    // nothing here changes.
-    let failure = event == "StopFailure" && !input.from_sub_agent && input.last_message.is_some();
-    if (event == "Stop" || failure)
+    if (event == "Stop" || ends_in_words(event, input))
         && let Some(msg) = &input.last_message
     {
         next.last_message = Some(msg.chars().take(LAST_MESSAGE_CHARS).collect());
@@ -313,7 +316,7 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
             (Some(tool), Some(detail)) => Some(format!("{tool}：{detail}")),
             (tool, detail) => tool.map(str::to_string).or_else(|| detail.clone()),
         }
-    } else if (event == "Stop" && !input.from_sub_agent) || failure {
+    } else if ends_in_words(event, input) {
         input.last_message.as_deref().and_then(closing_line).or_else(|| input.asked_you.as_deref().and_then(asked_line))
     } else if status != agent.status {
         None
@@ -353,7 +356,7 @@ fn call_key(input: &HookInput) -> String {
 enum Prompt {
     /// A new prompt, unless it is the one already on (same kind, same fingerprint).
     New(WaitKind, String, Option<String>),
-    /// The end of a turn reported without its reply (Interrupt, StopFailure): the same wait when a turn's wait is
+    /// The end of a turn reported without a word (Interrupt, Kimi's StopFailure): the same wait when a turn's wait is
     /// already on, else a new finished turn.
     TurnEndAgain,
     Nothing,
@@ -371,7 +374,7 @@ fn prompt(next: &Agent, event: &str, input: &HookInput) -> Prompt {
             Prompt::New(WaitKind::QuestionTool, fingerprint(&call_key(input)), input.call_id.clone())
         }
         // The reply in full: the record keeps only its first 300 characters, and two replies can share those.
-        Status::NeedsReply if event == "Stop" && own => {
+        Status::NeedsReply if ends_in_words(event, input) => {
             let asks = next.waiting_for.as_deref().is_some_and(ends_on_question);
             let kind = if asks { WaitKind::TurnQuestion } else { WaitKind::TurnDone };
             let turn = input.turn_id.as_deref().unwrap_or_default().replace('\u{1f}', " ");
@@ -1012,6 +1015,13 @@ mod tests {
         // It goes on when it is told to, or when it does by itself.
         assert_eq!(step(&failed, "UserPromptSubmit", r#"{"session_id":"s"}"#).status, Status::Running);
         assert_eq!(step(&failed, "PreToolUse", r#"{"session_id":"s","tool_name":"Bash"}"#).status, Status::Running);
+        // Woken by a background job, with no prompt event, it can fail at once: that is news, not the wait the person
+        // may have read or let rest. The same failure told again is not.
+        let woken = step(&earlier, "StopFailure", STOP_FAILURE);
+        let id = |a: &Agent| a.wait.current.as_ref().unwrap().id.clone();
+        assert_eq!((woken.status, woken.waiting_for.as_deref()), (Status::NeedsReply, Some(why)));
+        assert_ne!(id(&woken), id(&earlier));
+        assert_eq!(id(&step(&woken, "StopFailure", STOP_FAILURE)), id(&woken));
         // A sub-agent's failure is not the conversation's.
         let sub = step(&working, "StopFailure", &STOP_FAILURE.replacen('{', r#"{"agent_id":"sub-1","#, 1));
         assert_eq!((sub.status, sub.last_message.as_deref()), (Status::Running, Some("Merged.")));
