@@ -11,6 +11,7 @@ import { getAgents, reportError, reportKept } from "./store";
 import { quoted, replyIdentity, validReply } from "./waitreply";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
 import { MOVED, bindPress, movedText, takePress } from "./onetap";
+import { setText } from "./settext";
 
 /** Option buttons shown; a question with more is answered in the free-text field or in its terminal. Claude's own
  *  question tool allows four. */
@@ -246,7 +247,7 @@ export class AskReply {
     }
     const { shown, more } = visibleOptions(ask);
     const all = Array.isArray(ask.options) ? ask.options : [];
-    this.question.textContent = ask.question;
+    setText(this.question, ask.question);
     this.question.title = [ask.question, ...(all.length ? [all.join(" / ")] : [])].join("\n");
     this.drawnAsk = ask.id;
     const key = JSON.stringify([identity !== null, shown, more]);
