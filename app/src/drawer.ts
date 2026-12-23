@@ -6,6 +6,7 @@
 import type { GroupPanelPartInitParameters } from "dockview";
 import { type AgentView, agentLabel, displayKey, needsYou, statusLine } from "./format";
 import { tr } from "./i18n";
+import { setText } from "./settext";
 import { TerminalPanel } from "./terminal";
 import { buttonAnswerAt } from "./answered";
 
@@ -83,6 +84,9 @@ export class AgentDrawer {
     close.type = "button";
     close.title = tr("关上（对话照常运行）", "Close (the conversation keeps running)");
     close.setAttribute("aria-label", tr("关上", "Close"));
+    // WebKit takes the keyboard out of the terminal when any button is pressed: kept there until the click, or `close`
+    // would not know to hand it back (#552).
+    close.addEventListener("mousedown", (e) => e.preventDefault());
     close.addEventListener("click", () => this.close());
     this.head.append(this.dot, this.name, this.state, asTab, close);
     this.element.append(this.head, this.top, this.body);
@@ -145,8 +149,8 @@ export class AgentDrawer {
     }
     const now = Math.floor(Date.now() / 1000);
     this.dot.className = `dot s-${displayKey(agent, now)}`;
-    this.name.textContent = agentLabel(agent);
-    this.state.textContent = statusLine(agent, now);
+    setText(this.name, agentLabel(agent));
+    setText(this.state, statusLine(agent, now));
     this.element.setAttribute("aria-label", agentLabel(agent));
     // Whatever it waits for now is what is being answered: a reply that came in after an approval, or after an
     // Answer line that was already out of date, keeps the drawer until it too is answered.
