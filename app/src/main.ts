@@ -1114,6 +1114,8 @@ async function main() {
       const at = document.activeElement;
       if (!drawer.showing && (at === null || at === document.body || drawer.element.contains(at))) workspace.focusActive();
     }),
+    hasDraft: () => drawerAsk.draftOf !== null,
+    dropDraft: () => drawerAsk.dropDraft(),
   });
   // Above the drawer's terminal: the `shifu ask --you` question it waits on, with its buttons (decision queue step 4).
   const drawerAsk = new AskReply(() => { if (drawer.showing) drawer.show(drawer.showing); });

@@ -1775,7 +1775,7 @@ scene("a report delivered while someone types in Other above the drawer keeps th
   expect(await answerCalls(page)).toHaveLength(0);
 });
 
-for (const how of ["Other", "an option"]) scene(`an answer by ${how} that did not go in does not close the drawer on what is typed next, whether the list or the poll says so first (#393)`, async (open) => {
+for (const how of ["Other", "an option"]) scene(`an answer by ${how} that did not go in does not close the drawer on what is typed next in its terminal, whether the list or the poll says so first (#393)`, async (open) => {
   for (const listFirst of [true, false]) {
     const label = listFirst ? "list first" : "poll first";
     const page = await open(askState({ waiting_for: "Which release should I build?" }));
@@ -1798,13 +1798,16 @@ for (const how of ["Other", "an option"]) scene(`an answer by ${how} that did no
     if (!listFirst) await cancelled();
     await question(true);
     await expect.poll(() => other.isDisabled(), label).toBe(false);
-    await other.fill("Wait for the fix in #12");
+    // Not in Other…, whose text keeps the drawer by itself.
+    await page.locator(".agent-drawer-body").click();
+    await typeInDrawer(page, "Wait");
     // It goes to work on something else: a report, or a message in its terminal.
     await emitAgents(page, working);
     await page.waitForTimeout(2000);
     if (listFirst) await cancelled();
     expect(await drawerShows(page), label).toBe("Review release PR");
-    expect(await other.inputValue(), label).toBe("Wait for the fix in #12");
+    await page.keyboard.type("k");
+    await expect.poll(() => lastKeyTo(page), label).toBe(2);
     expect(await answerCalls(page), label).toHaveLength(1);
   }
 });
@@ -1828,8 +1831,38 @@ scene("an unsent Other draft does not follow the drawer to another conversation 
   await inDrawer(page, "Smoke tests");
   await page.waitForTimeout(300);
   expect(await top.isVisible()).toBe(false);
-  // The field (hidden now, so found by its tag) holds nothing of the other conversation's draft.
+  // The field (hidden now, so found by its tag) holds nothing of the other conversation's draft: a notice has it.
   expect(await top.locator("input").inputValue()).toBe("");
+  expect(await notices(page)).toEqual(["Your draft “Half an answer” for “codex-r” was not sent."]);
+});
+
+scene("the Answer drawer does not close by itself over text left in Other when an option was chosen: it stays with the draft, and closes once that is emptied", async (open) => {
+  const page = await open(askState({ waiting_for: "Which release should I build?" }));
+  await page.locator(".team-ask-answer").click();
+  await inDrawer(page, "Review release PR");
+  const top = page.locator(".agent-drawer-top .ask-reply");
+  const other = top.getByRole("textbox", { name: "Other answer" });
+  await settle(page);
+  await other.fill("Wait for the fix in #12");
+  await top.getByRole("button", { name: "Stable", exact: true }).click();
+  await expect.poll(() => answerCalls(page)).toHaveLength(1);
+  await emitAgents(page, working);
+  // Well past the moment it closes after an answer (drawer.ts ANSWERED_CLOSE_MS).
+  await page.waitForTimeout(2500);
+  expect(await drawerShows(page)).toBe("Review release PR");
+  expect(await other.inputValue()).toBe("Wait for the fix in #12");
+  expect(await top.locator(".ask-status").textContent()).toBe("The conversation moved on. Your draft is kept and will not be sent.");
+  // Emptied, and typed in again before it closes: it stays.
+  await other.fill("");
+  await page.waitForTimeout(500);
+  await other.fill("After #12");
+  await page.waitForTimeout(1800);
+  expect(await drawerShows(page)).toBe("Review release PR");
+  // Left empty, it closes as usual. Nothing is said of text the person cleared.
+  await other.fill("");
+  await expect.poll(() => drawerShows(page), { timeout: 5000 }).toBe(null);
+  expect(await notices(page)).toEqual([]);
+  expect((await answerCalls(page)).map(({ text }) => text)).toEqual(["Stable"]);
 });
 
 // #457: a one-tap answer goes only to the conversation and the wait that were under the pointer when the press began.
@@ -2473,6 +2506,76 @@ for (const where of ["the sidebar's Other", "the drawer's Other"]) scene(`text s
     await page.locator(".side-search-input").fill("");
     await become(waits);
     expect([await box.inputValue(), await box.isDisabled()], label).toEqual(["", false]);
+  }
+});
+
+const draftQuoted = (text) => `Your draft “${text}” for “codex-r” was not sent.`;
+for (const where of ["the sidebar's Other", "the drawer's Other"]) scene(`text in ${where} is quoted in a notice, once, when a new question takes the field: never sent, refused before, or refused after`, async (open) => {
+  const text = "Build the beta first";
+  const refused = async ({ page, send }) => { await page.evaluate(`window.__state.answerError = "stale_wait"`); await send(text, "answer_ask:return"); };
+  const returns = (page) => page.evaluate(`window.__unhold("answer_ask:return")`);
+  for (const [label, run, said] of [
+    ["never sent", async ({ box, another }) => { await box.fill(text); await another(); }, draftQuoted(text)],
+    ["refused, then the question", async (on) => {
+      await refused(on);
+      await returns(on.page);
+      await expect.poll(() => drafts(on.page)).toEqual(["codex-r"]);
+      expect(await notices(on.page)).toEqual([]);
+      await on.another();
+    }, draftQuoted(text)],
+    ["the question, then refused", async (on) => {
+      await refused(on);
+      await on.another();
+      expect(await notices(on.page)).toEqual([]);
+      await returns(on.page);
+    }, `Your answer “${text}” to “codex-r” was not sent (stale_wait). Open the conversation to check.`],
+  ]) {
+    const on = await openField(open, typedFields[where]);
+    const { page, box, become, waits, calls } = on;
+    await run(on);
+    await expect.poll(() => notices(page), label).toEqual([said]);
+    // The new question has the field, empty; its own question again brings nothing back, and nothing more is said.
+    expect([await box.inputValue(), await box.isDisabled(), await drafts(page)], label).toEqual(["", false, []]);
+    await become(waits);
+    expect([await box.inputValue(), await notices(page), await calls()], label).toEqual(["", [said], label === "never sent" ? 0 : 1]);
+  }
+});
+
+/** What makes the drawer go, by the person's hand or not; only its × is a cancel. */
+const drawerGoes = {
+  "its ×": ({ page }) => page.locator(".agent-drawer-close").click(),
+  "Open as tab": ({ page }) => page.locator(".agent-drawer-tab").click(),
+  "another task on screen": ({ page }) => taskEl(page, "t-solo").locator(".row-task").click(),
+  "the tab under it chosen": ({ page }) => tab(page, "Release plan").click(),
+  "its conversation gone": ({ page }) => page.evaluate(`window.__state.agents = window.__state.agents.filter((a) => a.name !== "codex-r"); import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: Date.now(), agents: window.__state.agents }))`),
+};
+scene("text not sent in the drawer's Other is quoted in a notice when the drawer goes, but its × drops it without a word", async (open) => {
+  for (const [label, goes] of Object.entries(drawerGoes)) {
+    const on = await openField(open, typedFields["the drawer's Other"]);
+    await on.box.fill("Build the beta first");
+    await goes(on);
+    await expect.poll(() => drawerShows(on.page), label).toBe(null);
+    expect(await notices(on.page), label).toEqual(label === "its ×" ? [] : [draftQuoted("Build the beta first")]);
+    expect(await drafts(on.page), label).toEqual([]);
+  }
+});
+
+for (const [where, meanwhile] of Object.entries({
+  "the sidebar's Other": { "another question": byThen["another question in its place"], "a search on, and another question": byThen["a sidebar search on, and another question"] },
+  "the drawer's Other": { "another question": byThen["another question in its place"], "its ×": drawerGoes["its ×"], "another task on screen": drawerGoes["another task on screen"] },
+})) scene(`text sent from ${where} that goes in gives no notice, whatever took its field before the call returned`, async (open) => {
+  for (const [label, change] of Object.entries(meanwhile)) {
+    const on = await openField(open, typedFields[where]);
+    const { page, become, waits, send } = on;
+    await send("Build the beta first", "answer_ask:return");
+    await change(on);
+    await page.evaluate(`window.__state.answerStatus = "received"; window.__unhold("answer_ask:return")`);
+    // Taken: its outcome is asked for.
+    await expect.poll(() => page.evaluate(`window.__parked("ask_answer_status")`), label).toBe(1);
+    await page.evaluate(`window.__unhold("ask_answer_status")`);
+    await page.locator(".side-search-input").fill("");
+    await become(waits);
+    expect(await notices(page), label).toEqual([]);
   }
 });
 

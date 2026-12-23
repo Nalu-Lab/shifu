@@ -2,7 +2,8 @@
  *  window, not in a tab of its own. It holds the conversation's real terminal (the same panel a tab holds, so an
  *  approval or a question is answered on the agent's own screen), with "Open as tab" and "Close". One at a time.
  *  Opened to answer something, it closes by itself once the person's answer from here sends that conversation back
- *  to work; a message Shifu delivers to it meanwhile (a report, a `shifu tell`) moves nothing (#393). */
+ *  to work, unless it left text not sent above the terminal; a message Shifu delivers to it meanwhile (a report, a
+ *  `shifu tell`) moves nothing (#393). */
 import type { GroupPanelPartInitParameters } from "dockview";
 import { type AgentView, agentLabel, displayKey, needsYou, statusLine } from "./format";
 import { tr } from "./i18n";
@@ -22,6 +23,10 @@ export interface DrawerHooks {
   changed(): void;
   /** It closed while the person was typing in it: give the keyboard back to the window under it. */
   restoreFocus(): void;
+  /** "Other…" above the terminal holds text not sent (askreply.ts): the drawer does not close by itself over it. */
+  hasDraft(): boolean;
+  /** The person closed it with its ×, and drops that text with it. */
+  dropDraft(): void;
 }
 
 /** How long a drawer opened to answer stays after its conversation went back to work, so the answer is seen going
@@ -85,7 +90,12 @@ export class AgentDrawer {
     // WebKit takes the keyboard out of the terminal when any button is pressed: kept there until the click, or `close`
     // would not know to hand it back (#552).
     close.addEventListener("mousedown", (e) => e.preventDefault());
-    close.addEventListener("click", () => this.close());
+    close.addEventListener("click", () => {
+      this.hooks.dropDraft();
+      this.close();
+    });
+    // The text not sent is there, or gone: whether it closes by itself is looked at again.
+    this.top.addEventListener("input", () => this.render());
     this.head.append(this.dot, this.name, this.state, asTab, close);
     this.element.append(this.head, this.top, this.body);
   }
@@ -169,7 +179,7 @@ export class AgentDrawer {
     // A button answer can still turn out not to have gone in (cancelled as stale): looked at again until it closes.
     const byPerson = () => this.resumedByPerson === "terminal"
       || (this.resumedByPerson === "button" && this.buttonAnswered());
-    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && byPerson();
+    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && byPerson() && !this.hooks.hasDraft();
     if (this.answering && answered(agent) && this.closeTimer === undefined) {
       this.closeTimer = window.setTimeout(() => {
         this.closeTimer = undefined;
@@ -177,7 +187,7 @@ export class AgentDrawer {
         if (this.agent === name && this.answering && still && answered(still)) this.close();
       }, ANSWERED_CLOSE_MS);
     } else if (this.answering && !answered(agent) && this.closeTimer !== undefined) {
-      // It asks again (the next approval, or a reply): stay.
+      // It asks again (the next approval, or a reply), or something is typed in Other…: stay.
       window.clearTimeout(this.closeTimer);
       this.closeTimer = undefined;
     }
