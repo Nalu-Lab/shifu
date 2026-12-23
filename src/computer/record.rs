@@ -771,6 +771,28 @@ fn append(dir: &Path, entry: &Value, now: SystemTime) -> Result<(), String> {
         .map_err(|e| crate::trf!("写入 {} 失败：{e}", "Could not write {}: {e}", path.display()))
 }
 
+/// The person's answer to a request for apps, as one line of the day's record beside the actions, so the panel can
+/// show it after the card is gone and the clean-up takes it with the rest. `request` is what `grants::approve` or
+/// `grants::deny` gave back: only what really happened has one. `name`: what macOS calls an app, when it knows it.
+/// Only the fields listed here are written: never the launch token, its hash or the reason the agent gave.
+/// `answeredBy` is always `app` (you, in the app), the only place where a request can be answered.
+pub fn answered(dir: &Path, request: &Value, approved: bool, name: impl Fn(&str) -> Option<String>, now: SystemTime) -> Result<(), String> {
+    let apps: Vec<Value> = request["apps"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .map(|id| json!({"bundleId": id, "name": name(id).map(|n| clip(&n, 60)).filter(|n| !n.is_empty())})).collect();
+    append(&dir.join("actions"), &json!({
+        "v": 1,
+        "id": request["id"],
+        "at": iso_time(now),
+        "conversation": request["conversation"],
+        "kind": if approved { "approved" } else { "denied" },
+        "answeredBy": "app",
+        "apps": apps,
+        "foreground": request["foreground"] == true,
+        "menubar": request["menubar"] == true,
+        "durationSeconds": request["durationSeconds"],
+    }), now)
+}
+
 fn record_id(now: SystemTime) -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ms = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());

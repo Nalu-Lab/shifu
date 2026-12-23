@@ -2,8 +2,9 @@
 //! read from the relay's files, and the Stop switch, written back to them. Files are the interface; all of them live
 //! in the one computer home, `~/.shifu/computer` under the user's home folder as the system reports it (`home`):
 //!
-//! - `actions/<YYYY-MM-DD>.jsonl`: one line per action that changed the screen, appended by the relay. Read here as a
-//!   bounded tail of the two newest days; a half-written last line or a bad line is skipped, never fatal.
+//! - `actions/<YYYY-MM-DD>.jsonl`: one line per action that changed the screen, appended by the relay, and one per
+//!   answer the person gives to a request for apps, appended here (`answer`). Read here as a bounded tail of the two
+//!   newest days; a half-written last line or a bad line is skipped, never fatal.
 //! - `actions/shots/<name>`: the before/after screenshots those lines name. Served only by bare file name.
 //! - `control.json`: `{"v":1,"stopped","stoppedAt","stopGeneration","overlay"}`. Stop and Resume here, or
 //!   `shifu computer stop-all` / `resume`. Fields the app does not know are kept as they are.
@@ -36,6 +37,8 @@ mod record {
     pub struct Control { pub stopped: bool, pub generation: u64 }
     pub fn fixed_dir() -> Result<PathBuf, String> { Err(super::NO_RELAY.into()) }
     pub fn read_control(_dir: &Path) -> Result<Control, String> { Ok(Control { stopped: false, generation: 0 }) }
+    pub fn answered(_dir: &Path, _request: &serde_json::Value, _approved: bool, _name: impl Fn(&str) -> Option<String>,
+        _now: std::time::SystemTime) -> Result<(), String> { Err(super::NO_RELAY.into()) }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -46,7 +49,7 @@ mod grants {
     pub const REQUESTS: &str = "grant-requests";
     pub fn list_requests(_dir: &Path, _now: SystemTime) -> Vec<Value> { Vec::new() }
     pub fn approve(_dir: &Path, _id: &str, _now: SystemTime) -> Result<Value, String> { Err(super::NO_RELAY.into()) }
-    pub fn deny(_dir: &Path, _id: &str) -> Result<(), String> { Err(super::NO_RELAY.into()) }
+    pub fn deny(_dir: &Path, _id: &str, _now: SystemTime) -> Result<Option<Value>, String> { Err(super::NO_RELAY.into()) }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -103,6 +106,9 @@ pub struct Snapshot {
     /// switch itself was not written.)
     #[serde(rename = "revokeError", skip_serializing_if = "Option::is_none")]
     pub revoke_error: Option<String>,
+    /// Only in the answer to `computer_grant_answer`: the answer stands, but the record has no line of it.
+    #[serde(rename = "recordError", skip_serializing_if = "Option::is_none")]
+    pub record_error: Option<String>,
     /// Requests for apps waiting for the person (`shifu computer request`), oldest first, without token hashes.
     pub requests: Vec<Value>,
 }
@@ -170,7 +176,11 @@ fn tail(path: &Path, max: u64) -> (Vec<Value>, usize) {
     (out, skipped)
 }
 
-/// The newest `max` actions of the two newest days, oldest first.
+/// The person's own answer to a request for apps (`record::answered`), not an action of an agent's.
+fn is_answer(line: &Value) -> bool { matches!(line["kind"].as_str(), Some("approved" | "denied")) }
+
+/// The newest `max` actions of the two newest days, oldest first, with every answer of the person's in the lines
+/// read: an approval does not leave the panel because an agent then took many steps.
 pub fn read_actions(home: &Path, max: usize) -> (Vec<Value>, usize) {
     let (mut actions, mut skipped) = (Vec::new(), 0);
     for path in day_files(home).into_iter().rev() {
@@ -178,8 +188,12 @@ pub fn read_actions(home: &Path, max: usize) -> (Vec<Value>, usize) {
         actions.extend(lines);
         skipped += bad;
     }
-    let over = actions.len().saturating_sub(max);
-    actions.drain(..over);
+    let mut over = actions.iter().filter(|line| !is_answer(line)).count().saturating_sub(max);
+    actions.retain(|line| {
+        let keep = over == 0 || is_answer(line);
+        if !keep { over -= 1; }
+        keep
+    });
     (actions, skipped)
 }
 
@@ -431,7 +445,7 @@ pub fn snapshot(home: &Path, hotkey: Hotkey) -> Snapshot {
     let (control, control_error) = read_control(home);
     let mut requests = grants::list_requests(home, SystemTime::now());
     label_homes(&mut requests, &shifu::agent::shifu_home());
-    Snapshot { actions, skipped, control: Value::Object(control), control_error, hotkey, revoke_error: None, requests }
+    Snapshot { actions, skipped, control: Value::Object(control), control_error, hotkey, revoke_error: None, record_error: None, requests }
 }
 
 /// Marks each request whose conversation Shifu launched in a home other than this app's (`app_home`) with that
@@ -605,7 +619,7 @@ pub async fn computer_watch_get(app: AppHandle) -> Snapshot {
     tauri::async_runtime::spawn_blocking(move || snapshot(&home(), hotkey)).await.unwrap_or_else(|e| Snapshot {
         // Not read: counts as stopped, as an unreadable switch does.
         actions: Vec::new(), skipped: 0, control: Value::Object(stopped_control(Map::new())), control_error: Some(e.to_string()),
-        hotkey: Hotkey::default(), revoke_error: None, requests: Vec::new(),
+        hotkey: Hotkey::default(), revoke_error: None, record_error: None, requests: Vec::new(),
     })
 }
 
@@ -634,17 +648,38 @@ pub async fn computer_control_set(app: AppHandle, stopped: Option<bool>, overlay
 /// The person's answer to an agent's request for apps (PR D), from the panel's card: approve writes the grant (bound
 /// to the request's token hash and the current stop generation; refused while stopped), deny drops the request. This
 /// is the only way a grant is given: there is no command for it, and agents cannot reach Shifu's windows.
-pub fn answer(home: &Path, id: &str, approve: bool, now: SystemTime) -> Result<(), String> {
-    if approve { grants::approve(home, id, now).map(|_| ()) } else { grants::deny(home, id) }
+/// Once the answer has happened, it is a line of the day's record too (`record::answered`). `Ok(Some)`: it has, but
+/// that line could not be written. An approval that is refused, and a denial with nothing left to turn down, have none.
+pub fn answer(home: &Path, id: &str, approve: bool, now: SystemTime) -> Result<Option<String>, String> {
+    let answered = if approve { Some(grants::approve(home, id, now)?) } else { grants::deny(home, id, now)? };
+    let Some(request) = answered else { return Ok(None) };
+    Ok(record::answered(home, &request, approve, app_name, now).err().map(|e| shifu::trf!(
+        "你的答复已经生效，但没能写进记录：{}", "Your answer counts, but it could not be written to the record: {}", e)))
 }
+
+/// What macOS calls the app with this bundle ID, as Finder shows it; `None` when it is not installed.
+#[cfg(target_os = "macos")]
+fn app_name(bundle_id: &str) -> Option<String> {
+    use objc2_foundation::{NSFileManager, NSString};
+    objc2::rc::autoreleasepool(|_| {
+        let app = objc2_app_kit::NSWorkspace::sharedWorkspace().URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))?;
+        let name = NSFileManager::defaultManager().displayNameAtPath(&*app.path()?).to_string();
+        // With "Show all filename extensions" on, Finder's name for it ends in the extension.
+        Some(name.strip_suffix(".app").unwrap_or(&name).to_string()).filter(|n| !n.is_empty())
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn app_name(_bundle_id: &str) -> Option<String> { None }
 
 #[tauri::command]
 pub async fn computer_grant_answer(app: AppHandle, id: String, approve: bool) -> Result<Snapshot, String> {
     let hotkey = hotkey_of(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let home = home();
-        answer(&home, &id, approve, SystemTime::now())?;
-        let snapshot = snapshot(&home, hotkey);
+        let record_error = answer(&home, &id, approve, SystemTime::now())?;
+        let mut snapshot = snapshot(&home, hotkey);
+        snapshot.record_error = record_error;
         mark_menu(&app, snapshot.control.get("stopped").and_then(Value::as_bool).unwrap_or(false), snapshot.requests.len());
         Ok(snapshot)
     }).await.map_err(|e| e.to_string())?
@@ -719,6 +754,16 @@ mod tests {
         assert_eq!(ids(&lines), ["n48", "n49"]);
         let (lines, _) = tail(&path, each * 2 - 1);
         assert_eq!(ids(&lines), ["n49"]);
+    }
+
+    #[test]
+    fn many_steps_do_not_push_the_persons_answers_out() {
+        let home = Home::new("answers-kept");
+        let answer = |id: &str, kind: &str| line(id).replace("click", kind);
+        let steps = |name: &str| (0..5).map(|i| line(&format!("{name}{i}"))).collect::<String>();
+        home.write("actions/2026-12-07.jsonl", &format!("{}{}{}{}", answer("yes", "approved"), steps("a"), answer("no", "denied"), steps("b")));
+        assert_eq!(ids(&read_actions(&home.0, 3).0), ["yes", "no", "b2", "b3", "b4"]);
+        assert_eq!(read_actions(&home.0, 100).0.len(), 12);
     }
 
     #[test]
@@ -984,9 +1029,12 @@ mod tests {
             assert_eq!(refused["ok"], json!(false), "{refused}");
             assert_eq!(refused["error"]["code"], json!("computer_stopped"), "{refused}");
         }
-        // The panel reads the relay's record: the click, then the two refusals, for the same conversation.
-        let (actions, skipped) = read_actions(&home.0, 100);
+        // The panel reads the relay's record: the click, then the two refusals, for the same conversation, after the
+        // person's own approval.
+        let (mut actions, skipped) = read_actions(&home.0, 100);
         assert_eq!(skipped, 0);
+        assert_eq!((&actions[0]["kind"], &actions[0]["conversation"]), (&json!("approved"), &json!("claude-1")));
+        actions.remove(0);
         let seen: Vec<_> = actions.iter().map(|a| (a["ok"].clone(), a["error"]["code"].clone(), a["conversation"].clone())).collect();
         assert_eq!(seen, vec![
             (json!(true), Value::Null, json!("claude-1")),
@@ -1169,6 +1217,88 @@ mod tests {
         assert!(!grant_file("codex-r").exists());
         // An answered request is gone: answering again fails.
         assert!(answer(&home.0, &first, true, SystemTime::now()).is_err());
+    }
+
+    /// The day's record as it is on disk, whatever day it is.
+    fn written(home: &Path) -> String { day_files(home).iter().map(|p| fs::read_to_string(p).unwrap()).collect() }
+
+    #[test]
+    fn both_answers_are_lines_of_the_record_without_the_token_its_hash_or_the_reason() {
+        let home = Home::new("answered");
+        let first = ask(&home.0, "claude-r", &["com.apple.TextEdit", "dev.example.not-installed"]);
+        let second = ask(&home.0, "codex-r", &["com.apple.Notes"]);
+        let now = UNIX_EPOCH + Duration::from_millis(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64);
+        assert_eq!(answer(&home.0, &first, true, now).unwrap(), None);
+        assert_eq!(answer(&home.0, &second, false, now).unwrap(), None);
+        let (lines, skipped) = read_actions(&home.0, 10);
+        assert_eq!(skipped, 0);
+        let expected = |id: &str, kind: &str, who: &str, apps: Value| json!({"v":1,"id":id,"at":shifu::computer::record::iso_time(now),
+            "conversation":who,"kind":kind,"answeredBy":"app","apps":apps,"foreground":false,"menubar":false,"durationSeconds":7200});
+        assert_eq!(lines, [
+            expected(&first, "approved", "claude-r", json!([{"bundleId":"com.apple.TextEdit","name":app_name("com.apple.TextEdit")},
+                {"bundleId":"dev.example.not-installed","name":null}])),
+            expected(&second, "denied", "codex-r", json!([{"bundleId":"com.apple.Notes","name":app_name("com.apple.Notes")}])),
+        ]);
+        for name in ["claude-r", "codex-r"] {
+            let token = launch_token(name);
+            assert!(!written(&home.0).contains(&token), "the record holds the launch token");
+            assert!(!written(&home.0).contains(&shifu::computer::grants::sha256_hex(&token)), "the record holds the token's hash");
+        }
+        assert!(!written(&home.0).contains("check the build"), "the record holds the reason");
+    }
+
+    #[test]
+    fn only_an_answer_that_happened_is_in_the_record() {
+        let home = Home::new("not-answered");
+        // Stopped, then lapsed after a day, then replaced by a newer request of the same conversation.
+        let first = ask(&home.0, "claude-r", &["com.apple.TextEdit"]);
+        home.write("control.json", r#"{"v":1,"stopped":true,"stopGeneration":1}"#);
+        assert!(answer(&home.0, &first, true, SystemTime::now()).is_err());
+        home.write("control.json", r#"{"v":1,"stopped":false,"stopGeneration":1}"#);
+        let late = SystemTime::now() + Duration::from_secs(24 * 3600 + 60);
+        assert!(answer(&home.0, &first, true, late).is_err());
+        let second = ask(&home.0, "claude-r", &["com.apple.Notes"]);
+        assert!(answer(&home.0, &first, true, SystemTime::now()).is_err());
+        // A denial with nothing left to turn down is no denial: replaced, or too old for the panel to show.
+        assert_eq!(answer(&home.0, &first, false, SystemTime::now()).unwrap(), None);
+        assert_eq!(answer(&home.0, &second, false, late).unwrap(), None);
+        assert_eq!(written(&home.0), "");
+        // Answered twice, written once.
+        let third = ask(&home.0, "claude-r", &["com.apple.Notes"]);
+        answer(&home.0, &third, false, SystemTime::now()).unwrap();
+        answer(&home.0, &third, false, SystemTime::now()).unwrap();
+        assert!(answer(&home.0, &third, true, SystemTime::now()).is_err());
+        assert_eq!(ids(&read_actions(&home.0, 10).0), [third.as_str()]);
+    }
+
+    #[test]
+    fn an_answer_the_record_cannot_take_still_counts_and_is_told() {
+        let home = Home::new("unwritable-record");
+        // A file stands where the record's folder goes.
+        fs::remove_dir_all(home.0.join("actions")).unwrap();
+        fs::write(home.0.join("actions"), "in the way").unwrap();
+        let first = ask(&home.0, "claude-r", &["com.apple.TextEdit"]);
+        let second = ask(&home.0, "codex-r", &["com.apple.Notes"]);
+        for (id, approve) in [(&first, true), (&second, false)] {
+            let note = answer(&home.0, id, approve, SystemTime::now()).unwrap().expect("a note about the record");
+            assert!(note.contains("actions"), "{note}");
+        }
+        assert!(snapshot(&home.0, Hotkey::default()).requests.is_empty());
+        let tokens = [launch_token("claude-r")];
+        assert!(shifu::computer::grants::find(&home.0, &tokens, 0, SystemTime::now()).is_ok(), "the approval was undone");
+        // The page is told under the name it reads (computerfeed.ts), and only when there is something to tell.
+        let mut told = snapshot(&home.0, Hotkey::default());
+        assert!(serde_json::to_value(&told).unwrap().get("recordError").is_none());
+        told.record_error = Some("full".into());
+        assert_eq!(serde_json::to_value(&told).unwrap()["recordError"], json!("full"));
+    }
+
+    #[test]
+    fn an_app_is_called_what_finder_calls_it() {
+        // In the Mac's own language, so not compared with a word; never the bundle's file name or its ID.
+        let name = app_name("com.apple.TextEdit").expect("TextEdit comes with macOS");
+        assert!(!name.is_empty() && !name.ends_with(".app") && !name.contains('/') && name != "com.apple.TextEdit", "{name}");
+        assert_eq!(app_name("dev.example.not-installed"), None);
     }
 
     /// The default two homes, with a conversation of the same name in each: both cards together, each with the

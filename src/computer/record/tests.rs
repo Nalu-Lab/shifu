@@ -1273,3 +1273,56 @@ fn capabilities_report_the_menu_bar_only_to_a_caller_whose_grant_includes_it() {
     assert!(lines(&dir).is_empty(), "capability reads are not recorded");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A request for `apps` from conversation `claude-r`, and its launch token.
+fn asked(dir: &Path, apps: &[&str], foreground: bool, menubar: bool) -> (String, String) {
+    let token = grants::new_token().unwrap();
+    let ask = grants::Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground, menubar, duration: Duration::from_secs(3600), reason: "sort the holiday photos".into() };
+    let me = grants::Caller { name: "claude-r".into(), key: "claude-r".into() };
+    let asked = grants::request(dir, &me, &token, Some("t-1"), &ask, fixed_time()).unwrap();
+    (asked["result"]["requestId"].as_str().unwrap().to_string(), token)
+}
+
+fn finder_only(id: &str) -> Option<String> { (id == "com.apple.finder").then(|| "Finder".to_string()) }
+
+#[test]
+fn an_answer_is_one_line_of_the_days_record_without_the_token_its_hash_or_the_reason() {
+    let dir = temp("answered");
+    let (id, token) = asked(&dir, &["com.apple.finder", "com.example.unknown"], true, false);
+    let given = grants::approve(&dir, &id, fixed_time()).unwrap();
+    answered(&dir, &given, true, finder_only, fixed_time()).unwrap();
+    let (other, second) = asked(&dir, &[], false, true);
+    let turned_down = grants::deny(&dir, &other, fixed_time()).unwrap().expect("it was waiting");
+    answered(&dir, &turned_down, false, finder_only, fixed_time() + Duration::from_secs(1)).unwrap();
+    assert_eq!(lines(&dir), [
+        json!({"v":1,"id":id,"at":"2026-12-07T09:30:00.123Z","conversation":"claude-r","kind":"approved","answeredBy":"app",
+            "apps":[{"bundleId":"com.apple.finder","name":"Finder"},{"bundleId":"com.example.unknown","name":null}],
+            "foreground":true,"menubar":false,"durationSeconds":3600}),
+        json!({"v":1,"id":other,"at":"2026-12-07T09:30:01.123Z","conversation":"claude-r","kind":"denied","answeredBy":"app",
+            "apps":[],"foreground":false,"menubar":true,"durationSeconds":3600}),
+    ]);
+    let written = everything_written(&dir);
+    for secret in [&token, &second, &grants::sha256_hex(&token), &grants::sha256_hex(&second), "holiday"] {
+        assert!(!written.contains(secret), "the record holds {secret}");
+    }
+    // In the day's file, private like it, so the clean-up takes it with the actions of that day.
+    let file = dir.join("actions/2026-12-07.jsonl");
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    File::options().write(true).open(&file).unwrap().set_modified(fixed_time() - RETENTION - Duration::from_secs(60)).unwrap();
+    relay(&dir).prune();
+    assert!(!file.exists(), "an answer outlived the record's 14 days");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_answer_whose_line_cannot_be_written_says_so() {
+    let dir = temp("answered-unwritable");
+    fs::create_dir_all(&dir).unwrap();
+    // A file stands where the record's folder goes.
+    fs::write(dir.join("actions"), "in the way").unwrap();
+    let (id, _) = asked(&dir, &["com.apple.finder"], false, false);
+    let given = grants::approve(&dir, &id, fixed_time()).unwrap();
+    assert!(answered(&dir, &given, true, finder_only, fixed_time()).is_err());
+    assert_eq!(fs::read_to_string(dir.join("actions")).unwrap(), "in the way");
+    let _ = fs::remove_dir_all(&dir);
+}
