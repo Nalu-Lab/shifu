@@ -1,6 +1,6 @@
 // Run with SHIFU_TEST_CONNECTOR. `shifu end` (#548) ends a conversation outside the app: its record and its place in
-// the task go, and the watchers tell the window. The tab closes and the row goes, the tab that takes its place does
-// not take the keyboard, and it still does when the person ends the conversation here. Text typed for it is not lost.
+// the task go, and the watchers tell the window. The tab closes and the row goes, neither the tab in front nor the
+// keyboard moves, and both still do when the person ends the conversation here. Text typed for it is not lost.
 // The real main.ts in the browser, against a small backend.
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
@@ -25,13 +25,34 @@ const state = (mode) => ({
   file: { current: "t-1", tasks: [{ id: "t-1", project: "/w/mine", name: "Release", auto_name: false, created_at: 1, mode, agents: ["claude-lead", "claude-helper"] }] },
 });
 
-async function start(browser, server, mode) {
+/** The lead alone on the left and in front, `right` as the tabs of a split beside it, the first of them showing. */
+const split = (...right) => {
+  const leaf = (id, views) => ({ type: "leaf", size: 450, data: { id, views, activeView: views[0] } });
+  const sample = state("simple");
+  sample.agents.push(...right.filter((name) => name !== "claude-helper").map((name) => agent(name, "Second")));
+  sample.file.tasks[0].agents = ["claude-lead", ...right];
+  sample.layouts = { "t-1": JSON.stringify({
+    grid: { root: { type: "branch", data: [leaf("1", ["claude-lead"]), leaf("2", right)], size: 670 }, width: 900, height: 670, orientation: "HORIZONTAL" },
+    panels: Object.fromEntries(["claude-lead", ...right].map((id) => [id, { id, contentComponent: "terminal", tabComponent: "agent", params: { agent: id }, title: id, renderer: "always" }])),
+    activeGroup: "1",
+  }) };
+  return sample;
+};
+
+/** With a second task, "Other", of one conversation. */
+const withOther = (sample = state("simple")) => {
+  sample.agents.push(agent("claude-other", "Other"));
+  sample.file.tasks.push({ id: "t-2", project: "/w/mine", name: "Other", auto_name: false, created_at: 2, mode: "simple", agents: ["claude-other"] });
+  return sample;
+};
+
+async function start(browser, server, sample) {
   const page = await browser.newPage();
   await page.setViewportSize({ width: 1200, height: 700 });
   await page.route("**/end-command-fixture", route => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
   await page.goto(server.resolvedUrls.local[0] + "end-command-fixture");
   await page.evaluate(`(async () => {
-    const state = ${JSON.stringify(state(mode))};
+    const state = ${JSON.stringify({ layouts: {}, ...sample })};
     const copy = (v) => JSON.parse(JSON.stringify(v));
     let seq = 0;
     const listed = () => ({ seq: ++seq, agents: copy(state.agents) });
@@ -41,6 +62,8 @@ async function start(browser, server, mode) {
     };
     const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
     const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
+    // The CLI has written, and the watchers have not told of it yet.
+    window.__endUnheard = end;
     // What the watchers send once the CLI has written, in either order, the second after the first has been taken in.
     window.__endOutside = async (name, first) => {
       end(name);
@@ -63,6 +86,9 @@ async function start(browser, server, mode) {
     };
     window.__killed = [];
     window.__sent = [];
+    /** What was typed into each terminal, and the conversations whose terminals were attached: their ids count up. */
+    window.__typed = {};
+    const terminals = [];
     mockIPC(async (cmd, args) => {
       switch (cmd) {
         case "agents_list": return listed();
@@ -74,7 +100,17 @@ async function start(browser, server, mode) {
           return copy(state.file);
         }
         case "reply_to_wait": case "answer_ask": window.__sent.push(args); return null;
-        case "term_attach": return 1;
+        case "task_delete": {
+          await new Promise((go) => { window.__deleteNow = go; });
+          state.file.tasks.find((t) => t.id === args.id).agents.forEach(end);
+          state.file.tasks = state.file.tasks.filter((t) => t.id !== args.id);
+          await emit("agents", listed());
+          return copy(state.file);
+        }
+        case "layout_load": return state.layouts[args.taskId] ?? null;
+        case "layout_save": state.layouts[args.taskId] = args.json; return null;
+        case "term_attach": return terminals.push(args.name);
+        case "pty_write": { const to = terminals[args.id - 1]; window.__typed[to] = (window.__typed[to] ?? "") + args.data; return null; }
         case "roles_get": return { shown: [], present: [] };
         case "projects_scan": return { projects: [], protected_left: [], partial: false };
         case "permissions_get": return "own";
@@ -102,22 +138,27 @@ async function start(browser, server, mode) {
 const tabs = (page) => page.evaluate("[...document.querySelectorAll('.dv-tab')].map((t) => t.textContent)");
 const typing = (page) => page.evaluate("!!document.activeElement?.closest('.xterm')");
 const helperTab = (page) => page.locator(".dv-tab", { hasText: "Helper" });
+/** The tab shown in each group. */
+const shown = (page) => page.evaluate("[...document.querySelectorAll('.dv-tab.dv-active-tab')].map((t) => t.textContent)");
+/** The tab in front, and the conversation the window takes to be in front. */
+const front = (page) => page.evaluate("import('/src/store.ts').then((s) => [document.querySelector('.dv-active-group .dv-tab.dv-active-tab')?.textContent, s.getActiveAgent()])");
+const LEAD = ["Lead", "claude-lead"];
 
 /** The helper's tab in front beside the lead's, with the keyboard in its terminal. */
 async function helperInFront(page) {
   await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Lead", "Helper"]);
   await helperTab(page).click();
-  await expect.poll(() => page.evaluate("document.querySelector('.dv-tab.dv-active-tab')?.textContent")).toBe("Helper");
+  await expect.poll(() => front(page), { timeout: 5000 }).toEqual(["Helper", "claude-helper"]);
   await expect.poll(() => typing(page), { timeout: 5000 }).toBe(true);
 }
 
-function scene(name, body, mode = "simple") {
+function scene(name, body, sample = state("simple")) {
   it.skipIf(!connector)(name, async () => {
     const browser = await createRequire(import.meta.url)(connector).connect();
     const server = await appServer();
     try {
       await server.listen();
-      await body(await start(browser, server, mode));
+      await body(await start(browser, server, sample));
     } finally {
       await browser.close();
       await server.close();
@@ -132,7 +173,7 @@ for (const first of ["agents", "tasks"]) {
     await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Lead"]);
     await expect.poll(() => page.locator(".sidebar").textContent()).not.toContain("Helper");
     await page.waitForTimeout(700);
-    expect(await typing(page)).toBe(false);
+    expect([await front(page), await typing(page)]).toEqual([LEAD, false]);
   });
 
   scene(`ended by the CLI, ${first} first: its drawer goes, and the lead's terminal does not take the keyboard`, async (page) => {
@@ -142,8 +183,82 @@ for (const first of ["agents", "tasks"]) {
     await expect.poll(() => page.locator(".agent-drawer").isVisible(), { timeout: 5000 }).toBe(false);
     await page.waitForTimeout(700);
     expect(await typing(page)).toBe(false);
-  }, "team");
+  }, state("team"));
 }
+
+for (const [where, sample, left] of [
+  ["whose tab shows in a split that is not in front", split("claude-helper", "claude-second"), ["Lead", "Second"]],
+  ["whose tab is the only one of a split", split("claude-helper"), ["Lead"]],
+]) for (const field of where.includes("only") ? [false] : [false, true]) {
+  scene(`ended by the CLI, a conversation ${where}: the front stays, and every key typed meanwhile goes to ${field ? "the sidebar's field" : "the terminal"} that has the keyboard`, async (page) => {
+    await expect.poll(() => shown(page), { timeout: 5000 }).toEqual(["Lead", "Helper"]);
+    if (field) await page.locator(".side-search-input").click();
+    const text = "and the notes go out with the release";
+    const typed = page.keyboard.type(text, { delay: 30 });
+    typed.catch(() => {}); // It is awaited below; a check that fails first closes the page under it.
+    await page.waitForTimeout(300);
+    await page.evaluate("window.__endOutside('claude-helper')");
+    expect([await shown(page), await front(page)]).toEqual([left, LEAD]);
+    await expect.poll(() => page.locator(".term-panel:visible").count(), { timeout: 5000 }).toBe(left.length);
+    await typed;
+    await expect.poll(() => page.evaluate("[document.querySelector('.side-search-input').value, window.__typed]"), { timeout: 5000 }).toEqual(field ? [text, {}] : ["", { "claude-lead": text }]);
+    expect(await front(page)).toEqual(LEAD);
+  }, sample);
+}
+
+scene("ended by the CLI, a conversation alone in the split in front: the other split comes to the front, and does not take the keyboard", async (page) => {
+  await helperInFront(page);
+  await page.evaluate("window.__endOutside('claude-helper')");
+  expect([await tabs(page), await front(page), await typing(page)]).toEqual([["Lead"], LEAD, false]);
+}, split("claude-helper"));
+
+scene("ended by the CLI, and a command here reads the list before the watcher tells of it: the tab goes, and the notice of an End", async (page) => {
+  await helperInFront(page);
+  await helperTab(page).click({ button: "right" });
+  await page.getByText(/^End\b/).first().click();
+  await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(true);
+  await page.evaluate("window.__endUnheard('claude-helper')");
+  // A rename reads the list again. The watcher has nothing new to say after that.
+  await page.locator(".dv-tab", { hasText: "Lead" }).dblclick();
+  await page.keyboard.type("Lead of the release");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Lead"]);
+  expect(await page.locator(".end-notices").isVisible()).toBe(false);
+});
+
+/** The line of a task, or of its one conversation that stands in for it. */
+const taskRow = (page, id) => page.locator(`.sidebar .task[data-task-id="${id}"] .row-task:visible`);
+
+scene("a task chosen after the CLI ended the conversation in front of it: the tab in its place has the keyboard, as in any task chosen", async (page) => {
+  await helperInFront(page);
+  await taskRow(page, "t-2").click();
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Other"]);
+  await page.evaluate("window.__endOutside('claude-helper')");
+  await taskRow(page, "t-1").click();
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Lead"]);
+  await expect.poll(() => typing(page), { timeout: 5000 }).toBe(true);
+}, withOther());
+
+scene("a task chosen right after the CLI ended a conversation in a split that is not in front: its tab has the keyboard", async (page) => {
+  await expect.poll(() => shown(page), { timeout: 5000 }).toEqual(["Lead", "Helper"]);
+  await page.evaluate("void window.__endOutside('claude-helper')");
+  await expect.poll(() => shown(page), { timeout: 5000, interval: 10 }).toEqual(["Lead", "Second"]);
+  await taskRow(page, "t-2").click();
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Other"]);
+  await expect.poll(() => typing(page), { timeout: 5000 }).toBe(true);
+}, withOther(split("claude-helper", "claude-second")));
+
+scene("a task deleted here and chosen again before it is gone: the task shown next has the keyboard", async (page) => {
+  await taskRow(page, "t-2").click({ button: "right" });
+  await page.getByText(/^Delete Task/).click();
+  await page.getByText(/^End 1 agent and Delete Task/).click();
+  await expect.poll(() => page.evaluate("!!window.__deleteNow"), { timeout: 5000 }).toBe(true);
+  await taskRow(page, "t-2").click();
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Other"]);
+  await page.evaluate("window.__deleteNow()");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Lead", "Helper"]);
+  await expect.poll(() => typing(page), { timeout: 5000 }).toBe(true);
+}, withOther());
 
 scene("ending a conversation here still puts the keyboard in the next tab", async (page) => {
   await helperInFront(page);
@@ -199,5 +314,5 @@ for (const first of ["agents", "tasks"]) {
     await other.fill("");
     await other.blur();
     await expect.poll(() => page.locator(".wait-row").count()).toBe(0);
-  }, "team");
+  }, state("team"));
 }

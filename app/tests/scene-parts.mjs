@@ -24,8 +24,6 @@ export const parts = [
     "tests/large-drop.test.mjs": 2,
     "tests/composition-wrap.test.mjs": 2,
     "tests/update-card.test.mjs": 1,
-    // New with #548: six of its scenes took 25 s on CI, and the other two take 7 s on a Mac.
-    "tests/end-command.test.mjs": 33,
     // Not in CI's list before #501, so not measured there; about a second on a Mac.
     "tests/new-task-agent.test.mjs": 1,
   },
@@ -43,6 +41,8 @@ export const parts = [
     "tests/since-looked.test.mjs": 9,
     "tests/image-beside.test.mjs": 5,
     "tests/guide-recorded.test.mjs": 5,
+    // New with #548: eight of its scenes took 31 s on CI, and the other eight take 13 s on a Mac.
+    "tests/end-command.test.mjs": 45,
   },
 ];
 

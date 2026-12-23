@@ -117,6 +117,7 @@ import {
   getPickedFolders,
   initWaitingOpened,
   initPinnedTasks,
+  onAgentsReceived,
   onWaitingOpenedChange,
   getAgents,
   getCurrentId,
@@ -593,6 +594,11 @@ async function main() {
     const wasCurrent = getCurrentId() === id;
     const held = { focus: null as string | null, tabs: [] as string[] };
     deleting.set(id, held);
+    expected.forEach((name) => workspace.endingHere.add(name));
+    const settled = () => {
+      deleting.delete(id);
+      expected.forEach((name) => workspace.endingHere.delete(name));
+    };
     // From here its layout is not saved again, whatever happens on screen meanwhile: a save landing after the
     // backend removed the file would bring it back. Its panels go first when it is the task on screen.
     workspace.dropLayout(id);
@@ -607,7 +613,7 @@ async function main() {
       await taskDelete(id, expected);
     } catch (e) {
       reportError(e);
-      deleting.delete(id);
+      settled();
       workspace.keepLayout(id);
       // The task is still there. Its layout comes back only where the delete left a hole: it is still the selected
       // task and the dock is still empty. If the user picked another task meanwhile, that one stays (#317).
@@ -638,7 +644,7 @@ async function main() {
     } catch (e) {
       reportError(e);
     } finally {
-      deleting.delete(id);
+      settled();
     }
   };
 
@@ -1019,6 +1025,11 @@ async function main() {
       expireUndo();
     },
   });
+  // The tabs and End notices of conversations that are gone go with the list that says so.
+  onAgentsReceived(() => {
+    workspace.reconcile(true);
+    endNotices.forget((name) => !findAgent(name));
+  });
   const reportOnScreen = onScreenReporter((names) => void onScreenSet(names).catch(reportError));
   // Computer use (docs/design/computer-use.md, PR E): who acts on this Mac, the record, and Stop. Its chip sits in
   // the team bar, its panel over the right of the task area.
@@ -1288,8 +1299,6 @@ async function main() {
     snapshot => {
       // An event older than a list a command already brought is dropped.
       if (!receiveAgents(snapshot)) return;
-      workspace.reconcile();
-      endNotices.forget((name) => !findAgent(name));
       // Remote sessions join their existing task. A slow membership read must not hold up status changes.
       if (snapshot.agents.some(agent => !taskOfAgent(getTasks(), agent.name))) void syncTasks();
     },

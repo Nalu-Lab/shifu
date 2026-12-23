@@ -71,6 +71,11 @@ const HISTORY = 20;
 /** A just-opened panel's agent may not be in the list yet; give the list this long to catch up. */
 const GRACE_MS = 5000;
 
+/** How to close a tab and leave the group in front as it is: when the tab shown in another split is closed, dockview
+ *  otherwise makes that split the active one with the tab it shows next. `skipSetActiveGroup` is its own option, which
+ *  its API takes but does not declare. */
+const KEEP_FRONT: { removeEmptyGroup: boolean; skipSetActiveGroup: boolean } = { removeEmptyGroup: true, skipSetActiveGroup: true };
+
 const POSITION_TO_DIRECTION: Record<Position, Direction> = {
   center: "within",
   left: "left",
@@ -529,19 +534,20 @@ export class Workspace {
     return null;
   }
 
-  /** Conversations the person is ending in this window: the tab dockview shows next takes the keyboard, as always. */
+  /** Conversations the person is ending in this window (End, Delete Task): the tab dockview shows next takes the front
+   *  and the keyboard, as always. */
   readonly endingHere = new Set<string>();
 
-  /** Close panels whose agent is gone from the list. When the one in front was ended by something else (`shifu end`,
-   *  #548), the tab that takes its place does not take the keyboard. */
-  reconcile(): void {
-    const front = this.api.activePanel?.id;
-    if (front && !isFilePanel(front) && !findAgent(front) && !this.pending.has(front) && !this.endingHere.has(front)) holdTerminalFocus();
-    for (const panel of [...this.api.panels]) {
-      if (isFilePanel(panel.id)) continue;
-      if (findAgent(panel.id)) this.pending.delete(panel.id);
-      else if (!this.pending.has(panel.id)) panel.api.close();
-    }
+  /** Close panels whose agent is gone from the list. When something else ended one (`shifu end`, #548), the tab in
+   *  front and the keyboard stay where they are, whichever split its tab was in. If its tab was the one in front, the
+   *  next is shown in its place, and does not take the keyboard when a list that just arrived is the reason (`listed`);
+   *  in a task the person switches to it does, as always. */
+  reconcile(listed = false): void {
+    for (const { id } of this.api.panels) if (findAgent(id)) this.pending.delete(id);
+    const gone = this.api.panels.filter(({ id }) => !isFilePanel(id) && !findAgent(id) && !this.pending.has(id));
+    if (gone.every(({ id }) => this.endingHere.has(id))) return gone.forEach((panel) => panel.api.close());
+    if (listed && gone.some((panel) => panel === this.api.activePanel)) holdTerminalFocus();
+    for (const panel of gone) this.api.removePanel(panel, KEEP_FRONT);
   }
 
   /** Keep the source conversation visible when there is room. Reuse only groups
