@@ -5,9 +5,9 @@
 //
 // Each file is listed with the seconds it took on CI, the mean of six runs of 2026-12-18 (job "shifu web runtime",
 // runs 50335310083, 50334983722, 50332468520, 50325576838, 50318196281, 50317901818). The parts are balanced by those
-// seconds; team-bar alone is about as long as each of the others. Part 1 also runs web/'s own tests (about 25 s). A
-// new scene file goes in the part with the fewest seconds, with its time from the CI log ("✓ tests/<file> (n tests)
-// <ms>ms"); a part over BUDGET is split, and the matrix in checks.yml given one more part.
+// seconds; team-bar has a part of its own, and has grown since (#575). The last part also runs web/'s own tests (about
+// 25 s). A new scene file goes in the part with the fewest seconds, with its time from the CI log ("✓ tests/<file> (n
+// tests) <ms>ms"); a part over BUDGET is split, and the matrix in checks.yml given one more part.
 //
 //   node tests/scene-parts.mjs <part> <parts>   prints the files of part <part> (from 1), after checking that every
 //                                               scene file is in exactly one part and that there are <parts> parts.
@@ -19,12 +19,6 @@ export const parts = [
     "tests/sidebar-current-row.test.mjs": 76,
     "tests/computer-watch.test.mjs": 48,
     "tests/preview-sandbox.test.mjs": 31,
-    "tests/task-lead.test.mjs": 20,
-    "tests/sleep-idle.test.mjs": 15,
-    "tests/idle-animations.test.mjs": 11,
-    "tests/since-looked.test.mjs": 9,
-    "tests/image-beside.test.mjs": 5,
-    "tests/guide-recorded.test.mjs": 5,
     "tests/sidebar-count.test.mjs": 4,
     "tests/task-record.test.mjs": 3,
     "tests/large-drop.test.mjs": 2,
@@ -39,6 +33,14 @@ export const parts = [
   },
   {
     "tests/team-bar.test.mjs": 281,
+  },
+  {
+    "tests/task-lead.test.mjs": 20,
+    "tests/sleep-idle.test.mjs": 15,
+    "tests/idle-animations.test.mjs": 11,
+    "tests/since-looked.test.mjs": 9,
+    "tests/image-beside.test.mjs": 5,
+    "tests/guide-recorded.test.mjs": 5,
   },
 ];
 
