@@ -437,7 +437,7 @@ class WaitingRow {
   private readonly notNow = new NotNow(() => this.hasDraft || this.sending, () => this.onDraft());
 
   /** `onDraft`: text typed in it was sent or cancelled, or is a draft again, or its Not now times closed. */
-  constructor(actions: SidebarActions, private waiting: Waiting, private readonly onDraft: () => void) {
+  constructor(actions: SidebarActions, public waiting: Waiting, private readonly onDraft: () => void) {
     this.reply = new WaitReply(onDraft);
     this.ageRoom.setAttribute("aria-hidden", "true");
     this.age.append(this.ageNow, this.ageRoom);
@@ -489,11 +489,6 @@ class WaitingRow {
     return { agent: findAgent(agent.name) ?? { ...agent, exited: true }, task: taskOfAgent(getTasks(), agent.name) ?? task, seen: true, kept: true };
   }
 
-  /** The row as it is, for its question (`read`) read under the person's hand: not dimmed and not moved for that. */
-  held(read: Waiting): Waiting {
-    return { ...read, seen: this.waiting.seen };
-  }
-
   /** The keyboard is in one of its text fields. */
   private get typing(): boolean {
     const field = document.activeElement;
@@ -505,7 +500,7 @@ class WaitingRow {
     return !!this.waiting.kept && this.typing;
   }
 
-  /** The person is at it: its Not now times are open, or the keyboard is in one of its text fields. */
+  /** Its Not now times are open, or the keyboard is in one of its text fields. */
   get inHand(): boolean {
     return this.notNow.isOpen || this.typing;
   }
@@ -1445,18 +1440,16 @@ export class Sidebar {
 
   /** Tells `shownWaiting` of a press in Waiting for you, until it ends. */
   private watchPresses(): void {
-    this.waitingBox.addEventListener("pointerdown", () => { this.waitingPressed = true; }, true);
-    // Space presses a focused button as it comes up; Enter does as it goes down, so nothing can happen in between.
-    this.waitingBox.addEventListener("keydown", (e) => { if (e.key === " ") this.waitingPressed = true; }, true);
-    const ended = () => {
-      if (!this.waitingPressed) return;
-      this.waitingPressed = false;
-      // Looks once the click is over, which comes right after the pointer or the key is up.
-      this.draftMoved();
+    const press = (on: boolean) => (e: Event) => {
+      // Of the keys, only Space presses a button as it comes up; Enter does as it goes down.
+      if (this.waitingPressed === on || (e instanceof KeyboardEvent && e.key !== " ")) return;
+      this.waitingPressed = on;
+      // Looks after the click, which follows at once.
+      if (!on) this.draftMoved();
     };
-    for (const type of ["pointerup", "pointercancel"] as const) window.addEventListener(type, ended, true);
-    window.addEventListener("keyup", (e) => { if (e.key === " ") ended(); }, true);
-    window.addEventListener("blur", ended);
+    for (const type of ["pointerdown", "keydown"]) this.waitingBox.addEventListener(type, press(true), true);
+    for (const type of ["pointerup", "pointercancel", "keyup"]) window.addEventListener(type, press(false), true);
+    window.addEventListener("blur", press(false));
   }
 
   private renderPinned(currentId: string | null): void {
@@ -1491,9 +1484,9 @@ export class Sidebar {
   });
 
   /** The rows of Waiting for you: `getWaitingList`, and any row that left it while it holds text not sent, whatever
-   *  took it off. One whose question was only read does not go, nor change, under the person's hand: while a press that
-   *  began in the list has not ended, its Not now times are open, or the keyboard is in its text field. Such rows are not
-   *  waiting, so the badge, ⌘J and the daily nudge, which read the list, leave them out. */
+   *  took it off. A row whose question was only read does not leave, nor change, under the person's hand: while a press
+   *  that began in the list has not ended, its Not now times are open, or the keyboard is in its text field. Such rows
+   *  are not waiting, so the badge, ⌘J and the daily nudge, which read the list, leave them out. */
   private shownWaiting(): Waiting[] {
     const list = getWaitingList();
     const off = [...this.waitingRows].filter(([name]) => !list.some((w) => w.agent.name === name));
@@ -1501,7 +1494,7 @@ export class Sidebar {
     const unanswered = getWaitingList(true);
     const kept = off.flatMap(([name, row]) => {
       const read = this.waitingPressed || row.inHand ? unanswered.find((w) => w.agent.name === name) : undefined;
-      if (read) return row.held(read);
+      if (read) return { ...read, seen: row.waiting.seen };
       return row.hasDraft || row.sending || row.retyping ? row.kept() : [];
     });
     return kept.length ? inWaitingOrder([...list, ...kept]) : list;

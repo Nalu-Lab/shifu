@@ -505,6 +505,10 @@ scene("an update replaces nothing on screen, so a press it lands in keeps its ta
   await expect.poll(() => replacedByUpdate(page, "claude-s")).toEqual([]);
   // The one thing that changed is drawn all the same.
   expect(await age.textContent()).not.toBe(before);
+  // The question read in a tab of its own: the line under its terminal.
+  await asTab(page, "Review release PR");
+  await expect.poll(() => page.locator(".tab-ask").isVisible(), { timeout: 5000 }).toBe(true);
+  await expect.poll(() => replacedByUpdate(page, "codex-r")).toEqual([]);
   // A task with nothing open yet: its buttons stay too.
   await taskEl(page, "t-empty").locator(".task-row").click();
   await expect.poll(() => page.locator(".empty-buttons").isVisible()).toBe(true);
@@ -1047,63 +1051,78 @@ const askedInFront = async (open, overrides) => {
 };
 const SETTLED = 2200;
 
-scene("a question read while its reply is being typed or is on its way keeps its row until that ends", async (open) => {
-  const { page, row, look } = await askedInFront(open);
-  await row.locator(".wait-reply-open").click();
-  await look();
-  await page.waitForTimeout(SETTLED);
-  // Read by now, with nothing typed yet: the box and the keyboard are still there.
-  expect(await waitRows(page)).toEqual([["Review release PR", true]]);
-  await page.keyboard.type("Build the");
-  // The keyboard elsewhere, the draft stays.
-  await page.locator(".sidebar .new-task").focus();
-  await page.waitForTimeout(200);
-  const box = row.getByRole("textbox", { name: "Reply text" });
-  expect(await box.inputValue()).toBe("Build the");
-  await badgeMatches(page);
-  // Cancelled: now it leaves.
-  await box.press("Escape");
-  await expect.poll(() => waitRows(page)).toEqual([]);
-  await badgeMatches(page);
-  expect(await replyCalls(page)).toHaveLength(0);
-});
-
-scene("a question answered in Other… keeps its row, with what became of the answer, while it is read", async (open) => {
-  const { page, row, look } = await askedInFront(open, { turn_done: true, wait_kind: "turn_done", ask: asked });
-  await row.getByRole("textbox", { name: "Other answer" }).click();
-  await look();
-  await page.waitForTimeout(SETTLED);
-  await page.keyboard.type("Neither");
-  await page.keyboard.press("Enter");
-  await expect.poll(() => answers(page)).toEqual(["ask-you-8"]);
-  await page.waitForTimeout(300);
-  expect(await row.locator(".ask-status").textContent()).toMatch(/answer queued/i);
-  await emitAgents(page, working);
-  await expect.poll(() => waitRows(page)).toEqual([]);
+scene("a question read while its reply is typed keeps its row; the text goes to its own wait, and once it is sent or cancelled the row leaves", async (open) => {
+  for (const [name, over, calls] of [["Reply text", undefined, replyCalls], ["Other answer", { turn_done: true, wait_kind: "turn_done", ask: asked }, answerCalls]]) {
+    const { page, row, look } = await askedInFront(open, over);
+    const box = row.getByRole("textbox", { name });
+    const begin = async () => {
+      if (name === "Reply text") await row.locator(".wait-reply-open").click();
+      else await box.click();
+      await look();
+      await page.waitForTimeout(SETTLED);
+      // Read by now, with nothing typed yet: it waits no more, and the row is as it was, with the box and the keyboard.
+      await expect.poll(() => badge(page), name).toBe(0);
+      expect(await waitRows(page), name).toEqual([["Review release PR", false]]);
+      await page.keyboard.type("Build the");
+    };
+    await begin();
+    // The keyboard elsewhere, the text stays.
+    await page.locator(".sidebar .new-task").focus();
+    await emitAgents(page, "(a) => a");
+    await expect.poll(() => waitRows(page), name).toEqual([["Review release PR", true]]);
+    expect(await box.inputValue(), name).toBe("Build the");
+    expect(await badge(page), name).toBe(0);
+    await box.evaluate((e) => { e.focus(); e.setSelectionRange(e.value.length, e.value.length); });
+    await page.keyboard.type(" beta");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => calls(page), name).toHaveLength(1);
+    expect((await calls(page))[0]).toMatchObject({ name: "codex-r", waitId: "wait-B", text: "Build the beta" });
+    await expect.poll(() => waitRows(page), name).toEqual([]);
+    // The next one, cancelled (Other… has no Cancel: left empty).
+    await page.evaluate("window.dispatchEvent(new Event('blur'))");
+    await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-C", ask: a.ask && { ...a.ask, id: "ask-you-9" } } : a`);
+    await expect.poll(() => waitRows(page), name).toEqual([["Review release PR", false]]);
+    await settle(page);
+    await begin();
+    if (name === "Reply text") await box.press("Escape");
+    else {
+      await box.fill("");
+      await page.locator(".sidebar .new-task").focus();
+    }
+    await expect.poll(() => waitRows(page), name).toEqual([]);
+    expect(await calls(page), name).toHaveLength(1);
+  }
 });
 
 scene("a question read while its row is under a press stays there until the press ends", async (open) => {
   const { page, row, look } = await askedInFront(open, { turn_done: true });
+  // Under a question not looked at yet, which a read one goes below: it does not go there either.
+  await emitAgents(page, `(a) => a.name === "claude-r" ? { ...a, status: "needs_reply", status_since: 500, wait_id: "wait-X", last_message: "Which branch?" } : a`);
+  const both = [["Review release PR", false], ["Release plan", false]];
+  await expect.poll(() => waitRows(page)).toEqual(both);
+  await settle(page);
   await page.mouse.move(...centre(await row.getByRole("button", { name: "Continue", exact: true }).boundingBox()));
   await page.mouse.down();
   await look();
   await page.waitForTimeout(SETTLED);
-  expect(await listed(page)).toEqual(["Review release PR"]);
+  await expect.poll(() => badge(page)).toBe(1);
+  expect(await waitRows(page)).toEqual(both);
   await page.mouse.up();
   await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  await expect.poll(() => waitRows(page)).toEqual(both.slice(1));
   // Pressed elsewhere in the list and let go outside it: nothing is sent, and the row leaves.
   await page.evaluate("window.dispatchEvent(new Event('blur'))");
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-D" } : a`);
-  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
+  await expect.poll(() => waitRows(page)).toEqual(both);
   await settle(page);
   await page.mouse.move(...centre(await row.locator(".wait-task").boundingBox()));
   await page.mouse.down();
   await look();
   await page.waitForTimeout(SETTLED);
-  expect(await listed(page)).toEqual(["Review release PR"]);
+  expect(await waitRows(page)).toEqual(both);
   await page.mouse.move(700, 400);
   await page.mouse.up();
-  await expect.poll(() => waitRows(page)).toEqual([]);
+  await expect.poll(() => waitRows(page)).toEqual(both.slice(1));
   expect(await replyCalls(page)).toHaveLength(1);
 });
 
@@ -1550,46 +1569,46 @@ scene("a question that arrives behind a remote Mac is not read until it is colla
 
 scene("a question read while its Not now times are open keeps its row until they close", async (open) => {
   const { page, row, look } = await askedInFront(open);
-  await row.getByRole("button", { name: "Not now" }).click();
+  await row.getByRole("button", { name: "Not now" }).press("Enter");
   await look();
   await page.waitForTimeout(SETTLED);
+  await expect.poll(() => badge(page)).toBe(0);
+  expect(await waitRows(page)).toEqual([["Review release PR", false]]);
   expect(await row.getByRole("menu").isVisible()).toBe(true);
   await page.keyboard.press("Escape");
   await expect.poll(() => waitRows(page)).toEqual([]);
-  await badgeMatches(page);
 });
 
-scene("a question read while an answer to it fails keeps its row, saying so, in the list, the badge and ⌘J alike", async (open) => {
+scene("a question read under the press that answers it leaves with the press; an answer that fails is told in a notice, and Mark as Unread lists the question again", async (open) => {
   const { page, row, look } = await askedInFront(open, { turn_done: true, wait_kind: "turn_done", ask: asked });
   await page.evaluate("window.__hold('answer_ask'); window.__state.answerError = 'no luck'");
-  await row.getByRole("button", { name: "Stable", exact: true }).click();
+  await page.mouse.move(...centre(await row.getByRole("button", { name: "Stable", exact: true }).boundingBox()));
+  await page.mouse.down();
   await look();
   await page.waitForTimeout(SETTLED);
-  expect(await listed(page)).toEqual(["Review release PR"]);
-  await page.evaluate("window.__unhold('answer_ask')");
-  await expect.poll(() => row.locator(".ask-status").textContent()).toMatch(/was not sent/i);
-  await page.waitForTimeout(300);
-  const inStore = () => page.evaluate(`import("/src/store.ts").then((m) => m.getWaitingList().length)`);
-  expect(await waitRows(page)).toEqual([["Review release PR", true]]);
-  await badgeMatches(page);
-  expect(await inStore()).toBe(1);
-  // Answered again, it goes in, and the row leaves with its wait.
-  await page.evaluate("delete window.__state.answerError");
-  await row.getByRole("button", { name: "Beta", exact: true }).click();
-  await expect.poll(() => answers(page)).toEqual(["ask-you-8"]);
-  await emitAgents(page, working);
+  await page.mouse.up();
+  await expect.poll(() => answerCalls(page)).toHaveLength(1);
   await expect.poll(() => waitRows(page)).toEqual([]);
-  expect(await badge(page)).toBe(0);
-  expect(await inStore()).toBe(0);
-  // Opened and left before it was in front long enough to count as read: its menu brings it back.
+  await badgeMatches(page);
+  await page.evaluate("window.__unhold('answer_ask')");
+  await expect.poll(() => notices(page)).toEqual([expect.stringMatching(/^Your answer to “codex-r” was not sent \(no luck\)/)]);
+  expect(await waitRows(page)).toEqual([]);
+  const unread = async () => {
+    await tab(page, "Review release PR").click({ button: "right" });
+    await page.getByText("Mark as Unread").click();
+    await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
+    await badgeMatches(page);
+  };
+  await unread();
+  // Opened and left before it was in front long enough to count as read: it is offered too.
   await page.evaluate("window.dispatchEvent(new Event('blur'))");
-  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "needs_reply", status_since: 99, turn_done: true, wait_id: "wait-E", ask: ${JSON.stringify({ ...asked, id: "ask-you-9" })} } : a`);
-  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
   await row.locator(".wait-task").click();
   await expect.poll(() => waitRows(page)).toEqual([]);
-  await tab(page, "Review release PR").click({ button: "right" });
-  await page.getByText("Mark as Unread").click();
-  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
+  await unread();
+  await page.evaluate("delete window.__state.answerError");
+  await settle(page);
+  await row.getByRole("button", { name: "Beta", exact: true }).click();
+  await expect.poll(() => answers(page)).toEqual(["ask-you-8"]);
 });
 
 // Decision queue step 4 (Eddie, 2026-12-16): a turn that ended on a `shifu ask --you` question shows it with one button
