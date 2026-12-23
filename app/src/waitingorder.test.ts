@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { approvalSummary, clip, type AgentView } from "./format";
+import { approvalSummary, clip, waitSince, type AgentView } from "./format";
 import { type Task, WAITING_GROUPS, waitingGroup, waitingList, waitingSummary } from "./tasks";
 import { recordWaitingOpened } from "./waitingseen";
 
@@ -41,6 +41,18 @@ describe("在等你 order", () => {
     const codex = agent("a", { kind: "codex", status: "running", status_since: 1, pending_questions: ["先做哪个？"] });
     const readQuestion = { ...question("b", 5), mark: "parked" as const };
     expect(names([finished("c", 1), codex, readQuestion, approval("d", 100)])).toEqual(["d", "a", "b", "c"]);
+  });
+
+  it("a question to the person has its place and its age from when it was asked, whatever its conversation does since (#563)", () => {
+    const ask = { id: "ask-1", question: "合并？", options: [], at: 15 };
+    for (const now of [finished("a", 500), agent("a", { status: "running", status_since: 600 }), agent("a", { status: "idle", status_since: 700 })]) {
+      const asked = { ...now, ask };
+      expect([names([question("b", 10), asked, question("c", 20)]), waitSince(asked)]).toEqual([["b", "a", "c"], 15]);
+    }
+    // One that an approval covers is the approval, since that came up; one from a record without a time goes by the turn.
+    const covered = { ...approval("a", 500), ask };
+    expect([names([approval("b", 100), covered]), waitSince(covered)]).toEqual([["b", "a"], 500]);
+    expect(waitSince({ ...finished("a", 500), ask: { ...ask, at: undefined } })).toBe(500);
   });
 
   it("an opened approval with a new question waiting is grouped by the question", () => {

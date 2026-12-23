@@ -8,7 +8,7 @@ import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
 import { AGENT_MIME, appName, searchConversations, type BotId, type BotProfile, type ResidentBot } from "./api";
 import { findAgents, type Found, highlight, type Hit } from "./search";
-import { type AgentView, agentLabel, ageText, displayKey, heldSummary, heldText, rowSubline, statusHint, statusLabel, statusLine } from "./format";
+import { type AgentView, agentLabel, ageText, displayKey, heldSummary, heldText, rowSubline, shownAsk, statusHint, statusLabel, statusLine, waitSince } from "./format";
 import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
@@ -414,6 +414,8 @@ class WaitingRow {
   private readonly dot = el("span", "dot");
   private readonly task = el("span", "wait-task");
   private readonly kind = el("span", "row-mark-box");
+  /** Its question waits while it works. */
+  private readonly working = el("span", "wait-working", statusLabel("running"));
   private readonly age = el("span", "wait-age");
   private readonly ageNow = el("span", "wait-age-now");
   /** The widest age, unseen: on the action line the age keeps its width as it counts up, so nothing beside it moves
@@ -429,6 +431,8 @@ class WaitingRow {
   /** What decided the mark and the age's width and whether they can go before Not now, when they were last placed. */
   private placedFor = "";
   private readonly what = el("div", "wait-what");
+  /** What a turn ended with after its question was read: a line of its own, however long the question is. */
+  private readonly turn = el("div", "wait-turn");
 
   /** A `shifu ask --you` question's buttons (decision queue step 4); the row's line already says the question. */
   private readonly ask: AskReply;
@@ -441,13 +445,13 @@ class WaitingRow {
     this.reply = new WaitReply(onDraft);
     this.ageRoom.setAttribute("aria-hidden", "true");
     this.age.append(this.ageNow, this.ageRoom);
-    this.meta.append(this.kind, this.age);
+    this.meta.append(this.working, this.kind, this.age);
     this.head.append(this.dot, this.task, this.meta);
     this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false, onDraft);
     // One line of actions, in reading and Tab order: the answers, then Not now, then what a press said.
     this.end.append(this.notNow.element);
     this.actionLine.append(this.ask.element, this.reply.element, this.end, this.notNow.status);
-    this.element.append(this.head, this.what, this.actionLine);
+    this.element.append(this.head, this.what, this.turn, this.actionLine);
     this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
     waitingRowOf.set(this.element, this);
     waitingRowOf.set(this.actionLine, this);
@@ -514,7 +518,8 @@ class WaitingRow {
     paintMark(this.kind, waiting.agent);
     // A background question can arrive long after the agent entered its current state.
     this.age.hidden = status === "asked" && !!waiting.agent.pending_questions?.length;
-    setText(this.ageNow, ageText(now - waiting.agent.status_since));
+    setText(this.ageNow, ageText(now - waitSince(waiting.agent)));
+    this.working.hidden = waiting.agent.status !== "running" || !shownAsk(waiting.agent);
     const room = tr("00 分钟", "just now");
     setText(this.ageRoom, room);
     // Not now shown or gone, the age shown or hidden, another mark: placed again now, as the sizes `metaRoom` watches
@@ -524,8 +529,11 @@ class WaitingRow {
       this.placedFor = placedFor;
       this.placeMeta();
     }
-    setText(this.what, line);
-    this.what.hidden = !line;
+    const [what, turn = ""] = waiting.agent.ask_seen ? line.split("\n") : [line];
+    setText(this.what, what);
+    this.what.hidden = !what;
+    setText(this.turn, turn);
+    this.turn.hidden = !turn;
     this.element.title = [`${statusLabel(status)}  ${waiting.agent.name}`, full].filter(Boolean).join("\n");
   }
 }

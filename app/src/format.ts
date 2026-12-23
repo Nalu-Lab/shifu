@@ -46,9 +46,9 @@ export interface AgentView {
    *  the Dock badge and ⌘J and counts as read. The rest of the view still says a finished turn: sleep goes by it. */
   rested?: boolean;
   pane_id?: string;
-  /** A question it asked the person with `shifu ask --you` (step 3), as `shifu status` shows it; answered by button
-   *  from the Waiting list and the Answer drawer (askreply.ts). */
-  ask?: { id: string; question: string; options: string[] } | null;
+  /** The question it has open to the person (`shifu ask --you`, step 3), asked at `at` (Unix seconds). The backend alone
+   *  decides when there is one, whatever the conversation does; `shownAsk` says when the window shows it. */
+  ask?: { id: string; question: string; options: string[]; at?: number } | null;
   /** Claude's session id from the hooks; null before the first one. */
   session_id?: string | null;
   /** Its last report was a finished turn (`Agent::turn_done`); absent in records from before the marker. */
@@ -229,6 +229,20 @@ export function displayKey(agent: AgentView, nowSecs = Math.floor(Date.now() / 1
   return agent.status === "starting" && nowSecs - agent.status_since >= STARTUP_CHECK_SECS
     ? "unready" : viewKey(agent);
 }
+
+/** An approval or a menu of the conversation's own is up. The window shows only that then: a button of its question to
+ *  the person beside it would be taken for an answer to it. */
+export const menuUp = (agent: AgentView): boolean =>
+  agent.status === "needs_approval" || agent.wait_kind === "question_tool" || !!agent.pending_questions?.length;
+
+/** The question to the person that the window shows: the open one, also while its conversation works or sleeps. */
+export function shownAsk(agent: AgentView | null | undefined): NonNullable<AgentView["ask"]> | null {
+  if (!agent?.ask?.id || typeof agent.ask.question !== "string") return null;
+  return menuUp(agent) || (agent.exited && !agent.asleep) ? null : agent.ask;
+}
+
+/** Since when it waits on the person: since it asked, whatever it has done since, else since its state began. */
+export const waitSince = (agent: AgentView): number => shownAsk(agent)?.at || agent.status_since;
 
 export const statusLabel = (key: ViewKey): string => LABELS()[key];
 

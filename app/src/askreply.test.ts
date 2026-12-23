@@ -3,9 +3,9 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const live = vi.hoisted(() => ({ agents: [] as import("./format").AgentView[] }));
 vi.mock("./store", async (original) => ({ ...await original<typeof import("./store")>(), getAgents: () => live.agents }));
 import { invoke } from "@tauri-apps/api/core";
-import { AskReply, MAX_OPTIONS, askIdentity, shownAsk, visibleOptions } from "./askreply";
+import { AskReply, MAX_OPTIONS, askIdentity, visibleOptions } from "./askreply";
 import { onError } from "./store";
-import type { AgentView } from "./format";
+import { type AgentView, shownAsk } from "./format";
 import { setChinese } from "./i18n";
 import { rowKey, taskStatus, waitingList, waitingSummary, type Task } from "./tasks";
 import { recordWaitingOpened } from "./waitingseen";
@@ -55,26 +55,55 @@ const part = (panel: AskReply, cls: string) => (panel.element as unknown as Fake
 const status = (panel: AskReply) => part(panel, "ask-status").textContent;
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+/** At work: the backend then gives a row no pane and no wait. */
+const atWork = { status: "running", pane_id: undefined, wait_id: undefined, wait_kind: undefined, turn_done: undefined } as Partial<AgentView>;
+const asleep = { ...atWork, status: "exited", exited: true, asleep: true } as Partial<AgentView>;
+
 describe("which questions get buttons", () => {
-  it("a finished Claude or Codex turn on an ask, with its exact wait", () => {
-    expect(JSON.parse(askIdentity(agent)!)).toEqual(["a", "s", "%1", "A", "ask-you-1"]);
-    expect(askIdentity({ ...agent, kind: "claude", wait_kind: "turn_question" })).not.toBeNull();
-    expect(askIdentity({ ...agent, ask: { ...ask, id: "ask-you-2" } })).not.toBe(askIdentity(agent));
-    expect(askIdentity({ ...agent, wait_id: "B" })).not.toBe(askIdentity(agent));
+  it("one from Claude or Codex, by its conversation, session and id: the waits and turns it outlives are no part of it", () => {
+    expect(JSON.parse(askIdentity(agent)!)).toEqual(["a", "s", "ask-you-1"]);
+    for (const since of [{ kind: "claude" }, { wait_id: "B" }, { wait_id: undefined }, { pane_id: undefined }, { turn_done: false },
+      { wait_kind: "turn_question" }, atWork, { ...atWork, status: "idle" }] as Partial<AgentView>[]) {
+      expect(askIdentity({ ...agent, ...since }), JSON.stringify(since)).toBe(askIdentity(agent));
+    }
+    for (const other of [{ name: "b" }, { session_id: "s2" }, { ask: { ...ask, id: "ask-you-2" } }]) {
+      expect(askIdentity({ ...agent, ...other }), JSON.stringify(other)).not.toBe(askIdentity(agent));
+    }
   });
 
-  it("no buttons for other kinds, an asleep or interrupted conversation, native questions or old waits; the question still shows", () => {
-    for (const extra of [{ kind: "kimi" }, { kind: "antigravity" }, { asleep: true, status: "exited", exited: true },
-      { turn_done: false }, { wait_kind: "question_tool" }, { pending_questions: ["Q"] }, { wait_id: undefined },
-      { session_id: null }, { pane_id: undefined }] as Partial<AgentView>[]) {
-      const other = { ...agent, ...extra };
-      expect(askIdentity(other), JSON.stringify(extra)).toBeNull();
-      if (!extra.status) expect(shownAsk(other)).toEqual(ask);
+  it("no buttons for other kinds, an asleep conversation, or one without a session; the question still shows", () => {
+    for (const extra of [{ kind: "kimi" }, { kind: "antigravity" }, asleep, { session_id: null }] as Partial<AgentView>[]) {
+      expect([askIdentity({ ...agent, ...extra }), shownAsk({ ...agent, ...extra })], JSON.stringify(extra)).toEqual([null, ask]);
     }
-    expect(shownAsk({ ...agent, asleep: true, status: "exited", exited: true })).toEqual(ask);
-    expect(shownAsk({ ...agent, status: "running" })).toBeNull();
-    expect(shownAsk({ ...agent, ask: null })).toBeNull();
-    expect(askIdentity({ ...agent, ask: null })).toBeNull();
+  });
+
+  // The states of the asking conversation that the backend sends a question in, and those that cover or end it
+  // (docs/design/decision-queue.md, "When a question to the person ends").
+  it("in every state of its conversation there is one row: the question, or only the approval or menu that is up", () => {
+    const t: Task = { id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a"] };
+    const question = ["asked", "Merge PR 12?"];
+    const states: [string, Partial<AgentView>, string[][], boolean][] = [
+      ["waits, its turn over", {}, [question], true],
+      ["works on another turn", atWork, [question], true],
+      ["waits for an approval", { status: "needs_approval", wait_kind: "approval", waiting_for: "Bash：git push" }, [["needs_approval", "Run: git push"]], false],
+      ["on a menu of its own", { wait_kind: "question_tool", waiting_for: "Which branch?" }, [["asked", "Which branch?"]], false],
+      ["at work, a Codex question open", { ...atWork, wait_kind: "question_tool", pending_questions: ["Which branch?"], pending_question_ids: ["q"] }, [["asked", "Which branch?"]], false],
+      ["a later turn has ended", { wait_id: "B", waiting_for: "All green.", last_message: "All green." }, [question], true],
+      ["a later turn ended in front", { wait_id: "B", mark: "parked" }, [question], true],
+      ["a later turn was stopped", { wait_id: "B", turn_done: false }, [question], true],
+      ["reopened, starting", { ...atWork, status: "starting" }, [question], true],
+      ["reopened, idle", { ...atWork, status: "idle" }, [question], true],
+      ["asleep", asleep, [question], false],
+      ["ended", { ...asleep, asleep: false }, [], false],
+      ["at work, the question answered or taken back", { ...atWork, ask: null }, [], false],
+    ];
+    for (const [state, over, rows, answerable] of states) {
+      const now = { ...agent, ...over };
+      const listed = waitingList([t], [now]).map((w) => { const { status, line } = waitingSummary(w.agent); return [status, line]; });
+      expect([listed, askIdentity(now) !== null], state).toEqual([rows, answerable]);
+    }
+    // Its own row in the sidebar says that it asks, and its task that it works.
+    expect([rowKey({ ...agent, ...atWork }), taskStatus(t, [{ ...agent, ...atWork }])]).toEqual(["asked", "running"]);
   });
 
   it("shows at most four options and counts the rest", () => {
@@ -92,11 +121,8 @@ describe("which questions get buttons", () => {
     const done = { ...agent, ask: null, last_message: "Done." };
     expect(waitingList([t], [done], recordWaitingOpened({}, done))).toEqual([]);
     expect(waitingList([t], [agent], recordWaitingOpened({}, agent)).map((w) => [w.agent.name, w.seen])).toEqual([["a", true]]);
-    // Put to sleep while it waits on the question: still listed, as a question.
-    const asleep = { ...agent, status: "exited", exited: true, asleep: true } as AgentView;
-    expect(waitingList([t], [asleep]).map((w) => w.agent.name)).toEqual(["a"]);
     // Its own row says that it asks, however it was read: it is found there while such rows are hidden from the list.
-    for (const a of [{ ...agent, mark: "parked" as const }, asleep]) expect([rowKey(a), taskStatus(t, [a])]).toEqual(["asked", "asked"]);
+    for (const a of [{ ...agent, mark: "parked" as const }, { ...agent, ...asleep }]) expect([rowKey(a), taskStatus(t, [a])]).toEqual(["asked", "asked"]);
     expect(rowKey({ ...agent, mark: "parked", ask: null, last_message: "Done.", waiting_for: null })).toBe("parked");
   });
 });
@@ -167,7 +193,7 @@ describe("the panel", () => {
     expect(panel.element.hidden).toBe(true);
   });
 
-  it("ticks the option answered on its own question only: the turn's next question on the same wait is not ticked", async () => {
+  it("ticks the option answered on its own question only: the turn's next question on the same wait is offered, not ticked", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === "answer_ask" ? { phase: "queued", input: "answer-ask-you-1-1" } : "queued") as never);
     const panel = new AskReply(() => {});
     panel.update(agent);
@@ -179,7 +205,7 @@ describe("the panel", () => {
     live.agents = [{ ...agent, ask: { ...ask, id: "ask-you-2", question: "Tag it too?" } }];
     panel.update(live.agents[0]);
     expect(ticked()).toEqual([]);
-    expect(option(panel, "Yes, merge").disabled).toBe(true);
+    expect([option(panel, "Yes, merge").disabled, status(panel)]).toEqual([false, ""]);
 
     // Claimed, the question leaves the list while its answer is on its way: its options stay, ticked.
     live.agents = [agent];
@@ -208,26 +234,95 @@ describe("the panel", () => {
     expect(vi.mocked(invoke).mock.calls[0][1]).toMatchObject({ askId: "ask-you-1", waitId: "A", text: "Merge after the release" });
   });
 
-  it("a press whose wait or question changed before the click sends nothing, and the row says so", () => {
+  it("a press whose question changed before the click sends nothing, and the row says so", () => {
     const panel = new AskReply(() => {});
     panel.update(agent);
-    for (const next of [{ wait_id: "B" }, { ask: { ...ask, id: "ask-you-2" } }]) {
-      const yes = option(panel, "Yes, merge");
-      yes.press();
-      live.agents = [{ ...live.agents[0], ...next }];
-      panel.update(live.agents[0]);
-      yes.click();
-      expect(invoke).not.toHaveBeenCalled();
-      expect(status(panel)).toMatch(/wait changed\. nothing was sent/i);
-    }
+    const yes = option(panel, "Yes, merge");
+    yes.press();
+    live.agents = [{ ...agent, ask: { ...ask, id: "ask-you-2" } }];
+    panel.update(live.agents[0]);
+    yes.click();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(status(panel)).toMatch(/wait changed\. nothing was sent/i);
     // Typed for one question, sent on the next: nothing goes either.
     const form = part(panel, "ask-other");
     const [input] = form.children;
     input.value = "Later";
     input.fire("input");
-    live.agents = [{ ...live.agents[0], wait_id: "C" }];
+    live.agents = [{ ...agent, ask: { ...ask, id: "ask-you-3" } }];
     panel.update(live.agents[0]);
     expect(input.value).toBe("");
+  });
+
+  it("a press and an answer half typed outlive a turn that begins or ends, and go to the wait the row then shows, or to none (#563)", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === "answer_ask" ? { phase: "queued", input: "answer-1" } : "queued") as never);
+    const list = (panel: AskReply, over: Partial<AgentView>) => { live.agents = [{ ...agent, ...over }]; panel.update(live.agents[0]); };
+    const sent = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "answer_ask").map(([, args]) => args);
+    const answer = { name: "a", askId: "ask-you-1", sessionId: "s" };
+    const pressed = new AskReply(() => {});
+    pressed.update(agent);
+    option(pressed, "Yes, merge").press();
+    list(pressed, atWork);
+    option(pressed, "Yes, merge").click();
+    expect(sent()).toEqual([{ ...answer, paneId: "", waitId: "", text: "Yes, merge" }]);
+    await flush();
+    expect(status(pressed)).toBe("Answer queued");
+
+    vi.mocked(invoke).mockClear();
+    const typed = new AskReply(() => {});
+    list(typed, {});
+    const form = part(typed, "ask-other");
+    const [input, send] = form.children;
+    input.value = "After the release";
+    input.fire("input");
+    for (const over of [atWork, { wait_id: "B" }, atWork, { wait_id: "C" }] as Partial<AgentView>[]) {
+      list(typed, over);
+      expect([input.value, send.disabled, status(typed)]).toEqual(["After the release", false, ""]);
+    }
+    form.fire("submit");
+    expect(sent()).toEqual([{ ...answer, paneId: "%1", waitId: "C", text: "After the release" }]);
+  });
+
+  it("an approval or a menu takes the question and its options away; text in Other stays, unsent, and is its answer again after", () => {
+    const covers: Partial<AgentView>[] = [{ status: "needs_approval", wait_id: "P", wait_kind: "approval" }, { wait_id: "P", wait_kind: "question_tool" },
+      { ...atWork, wait_kind: "question_tool", pending_questions: ["Which branch?"] }];
+    for (const cover of covers) for (const text of ["", "After the release"]) {
+      const label = JSON.stringify([cover, text]);
+      const panel = new AskReply(() => {});
+      live.agents = [agent];
+      panel.update(agent);
+      const form = part(panel, "ask-other");
+      const [input, send] = form.children;
+      input.value = text;
+      input.fire("input");
+      live.agents = [{ ...agent, ...cover }];
+      panel.update(live.agents[0]);
+      expect([panel.element.hidden, input.value, send.disabled], label).toEqual([!text, text, true]);
+      // Beside the draft: no question, no options (style.css `.ask-covered`), and why it does not go now.
+      expect(panel.element.classList.contains("ask-covered"), label).toBe(true);
+      expect(part(panel, "ask-options").hidden, label).toBe(true);
+      if (text) expect(status(panel), label).toBe("It needs something else from you first. Your draft is kept.");
+      form.fire("submit");
+      option(panel, "Yes, merge").click();
+      expect(invoke, label).not.toHaveBeenCalled();
+      live.agents = [{ ...agent, ...atWork }];
+      panel.update(live.agents[0]);
+      expect([panel.element.hidden, panel.element.classList.contains("ask-covered"), input.value, send.disabled, status(panel)], label)
+        .toEqual([false, false, text, !text, ""]);
+    }
+  });
+
+  it("the next question of a conversation at work is offered, also when the first was not seen to leave", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === "answer_ask" ? { phase: "queued", input: "answer-1" } : "queued") as never);
+    const panel = new AskReply(() => {});
+    live.agents = [{ ...agent, ...atWork }];
+    panel.update(live.agents[0]);
+    option(panel, "Yes, merge").click();
+    // A search hides the list, so the panel is not drawn: the first leaves, and a later turn, with no wait id either, asks
+    // another before the answer's call returns.
+    live.agents = [{ ...agent, ...atWork, ask: { ...ask, id: "ask-you-2" } }];
+    await flush();
+    expect([option(panel, "Yes, merge").disabled, status(panel)]).toEqual([false, ""]);
   });
 
   it("already answered, or stale at the backend: nothing sent, said on the row, and the question stays", async () => {

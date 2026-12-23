@@ -3,7 +3,7 @@
  * macOS notification, and only when the window is not in front. `notified` holds `<name>|<status_since>` of
  * every such state already dealt with, so the same change never notifies twice.
  */
-import { type AgentView, agentLabel, needsYou } from "./format";
+import { type AgentView, agentLabel, needsYou, waitSince } from "./format";
 import { tr } from "./i18n";
 import type { Waiting } from "./tasks";
 
@@ -87,8 +87,8 @@ export function localDay(now: Date): string {
 /** The rows of Waiting for you whose wait began over a day before `nowSecs`, oldest first. `list` is the list as shown
  *  (tasks.ts `waitingList`): snoozed waits and answered ones are not in it, and sign-off rows are a list of their own. */
 export function oldWaits(list: readonly Waiting[], nowSecs: number): Waiting[] {
-  return list.filter((w) => nowSecs - w.agent.status_since > NUDGE_AGE_SECS)
-    .sort((a, b) => a.agent.status_since - b.agent.status_since || a.agent.name.localeCompare(b.agent.name));
+  return list.filter((w) => nowSecs - waitSince(w.agent) > NUDGE_AGE_SECS)
+    .sort((a, b) => waitSince(a.agent) - waitSince(b.agent) || a.agent.name.localeCompare(b.agent.name));
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -110,7 +110,7 @@ export function nudgeNotice(list: readonly Waiting[], nowSecs: number): Notice |
 /** Where a click on the nudge goes: the oldest row of the list as it is at the click (the summary's own may have been
  *  answered since); null when nothing waits. */
 export function nudgeTarget(list: readonly Waiting[]): Waiting | null {
-  return [...list].sort((a, b) => a.agent.status_since - b.agent.status_since || a.agent.name.localeCompare(b.agent.name))[0] ?? null;
+  return [...list].sort((a, b) => waitSince(a.agent) - waitSince(b.agent) || a.agent.name.localeCompare(b.agent.name))[0] ?? null;
 }
 
 export interface NudgeDeps {
