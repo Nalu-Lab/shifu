@@ -15,6 +15,9 @@ import { previewRefusal, type Grant, type PreviewKind } from "./untrusted";
 /** "Not now" (decision queue step 5): snoozes wait `waitId` of `name` until `until` (Unix seconds); refused with
  *  "stale_wait" when that is no longer its wait. */
 export const snoozeWait = (name: string, waitId: string, until: number) => invoke<void>("snooze_wait", { name, waitId, until });
+/** "Done, let it rest" (#542): ends wait `waitId` of `name`, a finished turn that asks nothing; refused with
+ *  "stale_wait" when that is no longer its wait. */
+export const restWait = (name: string, waitId: string) => invoke<void>("rest_wait", { name, waitId });
 /** Tasks awaiting the master's sign-off, listed read-only in Waiting for you. */
 export const signoffsAwaiting = () => invoke<AwaitingSignoff[]>("signoffs_awaiting");
 export const agentsList = async () => asAgentsSnapshot(await invoke<AgentsSnapshot | AgentView[]>("agents_list"));

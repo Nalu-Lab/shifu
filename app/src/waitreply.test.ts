@@ -3,7 +3,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const live = vi.hoisted(() => ({ agents: [] as import("./format").AgentView[] }));
 vi.mock("./store", async (original) => ({ ...await original<typeof import("./store")>(), getAgents: () => live.agents }));
 import { invoke } from "@tauri-apps/api/core";
-import { QUICK, WaitReply, quickReplies, readyToSend, replyIdentity, validReply } from "./waitreply";
+import { QUICK, WaitReply, draftHeld, quickReplies, readyToSend, replyIdentity, validReply } from "./waitreply";
 import type { AgentView } from "./format";
 import { tr } from "./i18n";
 import { recordWaitingOpened } from "./waitingseen";
@@ -47,6 +47,20 @@ describe("guarded typed reply", () => {
       expect(replyIdentity({ ...agent, ...extra })).toBeNull();
     }
     expect(replyIdentity({ ...agent, wait_id: "B" })).not.toBe(replyIdentity(agent));
+  });
+  it("a draft goes only to the wait it was typed for, and says why while it cannot", () => {
+    const typedFor = replyIdentity(agent)!;
+    const held = (over: Partial<AgentView>) => draftHeld("a", typedFor, [{ ...agent, ...over }]);
+    expect(held({})).toBeNull();
+    // Snoozed, come back, or read: the wait is still on.
+    for (const over of [{ snoozed_until: 9e9 }, { snoozed_until: 1 }, { mark: "parked" }] as Partial<AgentView>[]) expect(held(over)).toBeNull();
+    expect(held({ rested: true })).toMatch(/歇着|let rest/);
+    expect(held({ pending_questions: ["Q"] })).toMatch(/先答那个|Answer that first/);
+    expect(held({ ask: { id: "ask-you-1", question: "Q", options: [] } })).toMatch(/先答那个|Answer that first/);
+    for (const over of [{ exited: true }, { asleep: true }]) expect(held(over)).toMatch(/联系不上|cannot be reached/);
+    expect(draftHeld("a", typedFor, [])).toMatch(/联系不上|cannot be reached/);
+    for (const over of [{ status: "running" }, { wait_id: "B" }, { session_id: "s2" }, { pane_id: "%2" },
+      { wait_id: "B", pending_questions: ["Q"] }] as Partial<AgentView>[]) expect(held(over)).toMatch(/往下走|moved on/);
   });
   it("accepts only short single-line deliberate text, counting Unicode characters", () => {
     expect(validReply("  ")).toBe(false);
@@ -120,7 +134,7 @@ describe("one-tap answers (decision queue step 2)", () => {
   function row(shown: AgentView): Tapper {
     const view = Object.create(WaitReply.prototype) as Record<string, unknown>;
     Object.assign(view, { form: null, button: { disabled: false }, quickButtons: [], identity: replyIdentity(shown),
-      agent: shown, element: { isConnected: true }, feedback: { textContent: "" }, epoch: 1, staleTap: false });
+      agent: shown, element: { isConnected: true }, feedback: { textContent: "" }, epoch: 1, staleTap: false, outstanding: new Set() });
     return view as unknown as Tapper;
   }
 

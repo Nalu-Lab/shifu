@@ -8,6 +8,9 @@ The note gives ideas only. No code, names, branding or screens are taken from an
 left as an open question for Eddie (see [Open questions](#open-questions-for-eddie)), with a recommendation he can
 take or leave.
 
+> A second round on 2026-12-23 corrects seven points here, Tutti's notifications and phone app among them, and adds
+> Pi, Herdr, T3 Code and Paradev (formerly Superset): [learn-from-pi-tutti-orca.md](learn-from-pi-tutti-orca.md).
+
 ## What was measured
 
 ### Where the waiting is now

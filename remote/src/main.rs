@@ -1,3 +1,7 @@
+/// Test folders that clean up after themselves, shared with the CLI's tests.
+#[cfg(test)]
+#[path = "../../tests/common/test_dir.rs"]
+mod test_dir;
 mod control;
 mod lang;
 mod network;

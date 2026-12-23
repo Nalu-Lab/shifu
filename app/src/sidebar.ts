@@ -13,7 +13,7 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, onError, reportError, subscribe } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, findAgent, onError, reportError, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -47,6 +47,8 @@ import {
   signoffText,
   SIGNOFFS_SHOWN,
   type WaitingGroup,
+  inWaitingOrder,
+  taskOfAgent,
   waitingGroup,
   waitingSummary,
 } from "./tasks";
@@ -406,7 +408,7 @@ const metaRoom = typeof ResizeObserver === "undefined" ? null : new ResizeObserv
 
 /** "在等你": one agent that needs the user, in whatever task it is. */
 class WaitingRow {
-  private readonly reply = new WaitReply();
+  private readonly reply: WaitReply;
   readonly element = el("div", "wait-row");
   private readonly dot = el("span", "dot");
   private readonly task = el("span", "wait-task");
@@ -431,15 +433,16 @@ class WaitingRow {
   private readonly ask: AskReply;
   /** "Not now" (decision queue step 5): last on the row's action line, after the answer buttons and Reply…, so the
    *  title does not share its line with it. Opening its times does not move the rows. */
-  private readonly notNow = new NotNow(() =>
-    Array.from(this.element.querySelectorAll<HTMLInputElement>(".wait-reply-form input, .ask-reply input")).some((i) => i.value.trim() !== ""));
+  private readonly notNow = new NotNow(() => this.hasDraft || this.sending);
 
-  constructor(actions: SidebarActions, private waiting: Waiting) {
+  /** `onDraft`: text typed in it was sent or cancelled, or is a draft again. */
+  constructor(actions: SidebarActions, private waiting: Waiting, onDraft: () => void) {
+    this.reply = new WaitReply(onDraft);
     this.ageRoom.setAttribute("aria-hidden", "true");
     this.age.append(this.ageNow, this.ageRoom);
     this.meta.append(this.kind, this.age);
     this.head.append(this.dot, this.task, this.meta);
-    this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false);
+    this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false, onDraft);
     // One line of actions, in reading and Tab order: the answers, then Not now, then what a press said.
     this.end.append(this.notNow.element);
     this.actionLine.append(this.ask.element, this.reply.element, this.end, this.notNow.status);
@@ -468,6 +471,29 @@ class WaitingRow {
     if (!down && this.meta.parentElement !== this.head) this.head.append(this.meta);
   }
 
+  /** It holds a reply or an answer typed and not sent. */
+  get hasDraft(): boolean {
+    return this.reply.hasDraft || this.ask.draftOf !== null;
+  }
+
+  /** Text typed in it is on its way: no draft, but one again if its call fails. */
+  get sending(): boolean {
+    return this.reply.isSending || this.ask.isSending;
+  }
+
+  /** The row once its conversation left the list, for the text typed in it: as the conversation is now, or as last
+   *  seen, and not to be reached, when it is in no list at all. */
+  kept(): Waiting {
+    const { agent, task } = this.waiting;
+    return { agent: findAgent(agent.name) ?? { ...agent, exited: true }, task: taskOfAgent(getTasks(), agent.name) ?? task, seen: true, kept: true };
+  }
+
+  /** Already kept for its text, and the keyboard is still in it: emptied, to be typed in again. */
+  get retyping(): boolean {
+    const field = document.activeElement;
+    return !!this.waiting.kept && field instanceof HTMLInputElement && !field.disabled && this.element.contains(field);
+  }
+
   /** The row left the list for good. */
   dispose(): void {
     metaRoom?.unobserve(this.element);
@@ -480,7 +506,7 @@ class WaitingRow {
     this.reply.update(waiting.agent);
     this.notNow.update(waiting.agent);
     // A question asked with options is answered by its own buttons, not by a plain Reply that would not answer it.
-    this.reply.element.classList.toggle("covered", this.ask.answering);
+    this.reply.element.classList.toggle("covered", this.ask.answering && !this.reply.hasDraft && !this.reply.isSending);
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
     // Opened but not answered yet (#422): still listed, drawn quieter than the ones not looked at.
@@ -1101,6 +1127,8 @@ export class Sidebar {
     scroll.append(this.results, this.botSection, this.progressRow, this.waitingBox, this.projectBox);
     // Its rows answer in one tap: a press right after they moved under the pointer sends nothing (#457).
     watchRows(this.waitingBox, [this.results, this.botSection, this.progressRow, scroll]);
+    addDraftSource(() => [...this.waitingRows].filter(([, row]) => row.hasDraft).map(([name]) => name));
+    this.waitingBox.addEventListener("focusout", this.draftMoved);
     this.reveal = new CurrentRowReveal(scroll, (id) => {
       const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
       // A role's or a resident bot's task has its row up in 我的 Bot.
@@ -1119,7 +1147,7 @@ export class Sidebar {
 
     subscribe(() => this.render());
     this.render();
-    onError((m) => this.showError(m));
+    onError((m, keep) => this.showError(m, keep));
     // Wait times tick up without any event from the backend.
     whileShown(() => this.render(), REFRESH_AGE_MS);
   }
@@ -1421,9 +1449,27 @@ export class Sidebar {
     this.render();
   }
 
+  /** The conversations a reply typed in their row is on its way to (`WaitingRow.sending`). */
+  sendingTo(): string[] {
+    return [...this.waitingRows].filter(([, row]) => row.sending).map(([name]) => name);
+  }
+
+  /** A row kept only for its text goes when that was sent or cancelled, or left empty. */
+  private readonly draftMoved = () => void setTimeout(() => {
+    if (this.shownWaiting().length !== this.waitingRows.size) this.render();
+  });
+
+  /** The rows of Waiting for you: `getWaitingList`, and any row that left it while it holds text not sent, whatever
+   *  took it off. Such a row is not waiting, so the badge, ⌘J and the daily nudge, which read the list, leave it out. */
+  private shownWaiting(): Waiting[] {
+    const list = getWaitingList();
+    const kept = [...this.waitingRows].filter(([name, row]) => (row.hasDraft || row.sending || row.retyping) && !list.some((w) => w.agent.name === name));
+    return kept.length ? inWaitingOrder([...list, ...kept.map(([, row]) => row.kept())]) : list;
+  }
+
   private render(): void {
-    const waiting = getWaitingList();
-    this.headerCat.dataset.state = waiting.length ? "waiting"
+    const waiting = this.shownWaiting();
+    this.headerCat.dataset.state = getWaitingList().length ? "waiting"
       : getAgents().some((agent) => agent.status === "running") ? "working" : "idle";
     const searching = this.query.trim() !== "";
     this.results.hidden = !searching;
@@ -1453,7 +1499,7 @@ export class Sidebar {
     const ctx: Ctx = { now: nowSecs(), currentId: getCurrentId(), activeAgent: this.activeName, fresh: this.fresh };
     this.renderPinned(ctx.currentId);
     const gone = [...this.waitingRows.values()];
-    const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.listActions, waiting.find((w) => w.agent.name === name)!));
+    const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.listActions, waiting.find((w) => w.agent.name === name)!, this.draftMoved));
     for (const row of gone) if (!rows.includes(row)) row.dispose();
     waiting.forEach((w, i) => rows[i].update(w, ctx.now));
     const signoffs = this.signoffsAll ? allSignoffs : allSignoffs.slice(0, SIGNOFFS_SHOWN);
@@ -1476,7 +1522,10 @@ export class Sidebar {
       this.signoffMore.setAttribute("aria-expanded", String(this.signoffsAll));
       children.push(this.signoffMore);
     }
+    // A row that moves up the list is put in again, which takes the keyboard from the text being typed in it.
+    const typing = this.waitingBox.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
     syncChildren(this.waitingBox, children);
+    if (typing?.isConnected && document.activeElement !== typing) typing.focus({ preventScroll: true });
 
     const projects = this.shownProjects();
     const views = cached(this.projectViews, projects.map((p) => p.path), (path) =>
@@ -1520,11 +1569,12 @@ export class Sidebar {
     this.noticeBox.hidden = false;
   }
 
-  /** Each error is its own notice, gone after `ERROR_SHOW_MS` or its ×; a later one no longer hides it. */
-  private showError(message: string): void {
+  /** Each error is its own notice, gone after `ERROR_SHOW_MS` or its ×, one to `keep` only with its ×; a later one no
+   *  longer hides it. */
+  private showError(message: string, keep?: boolean): void {
     const id = ++this.nextErrorId;
-    this.errors = withNotice(this.errors, message, id);
-    window.setTimeout(() => this.dropError(id), ERROR_SHOW_MS);
+    this.errors = withNotice(this.errors, message, id, keep);
+    if (!keep) window.setTimeout(() => this.dropError(id), ERROR_SHOW_MS);
     this.renderErrors();
   }
 

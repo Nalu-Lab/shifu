@@ -111,6 +111,8 @@ import {
   getActiveAgent,
   getAgentOrder,
   getPendingCliTabs,
+  addDraftSource,
+  conversationsWithDrafts,
   getWaitingList,
   dismissWaitingFor,
   dropPickedFolder,
@@ -1112,9 +1114,12 @@ async function main() {
       const at = document.activeElement;
       if (!drawer.showing && (at === null || at === document.body || drawer.element.contains(at))) workspace.focusActive();
     }),
+    hasDraft: () => drawerAsk.draftOf !== null,
+    dropDraft: () => drawerAsk.dropDraft(),
   });
   // Above the drawer's terminal: the `shifu ask --you` question it waits on, with its buttons (decision queue step 4).
   const drawerAsk = new AskReply(() => { if (drawer.showing) drawer.show(drawer.showing); });
+  addDraftSource(() => drawerAsk.draftOf ? [drawerAsk.draftOf] : []);
   drawer.top.append(drawerAsk.element);
   // The drawer fills the area under the team bar: a line appearing there moves its buttons too.
   watchRows(drawer.top, [drawer.element]);
@@ -1130,18 +1135,20 @@ async function main() {
     const names = workspace.visibleAgents();
     return drawer.showing && !names.includes(drawer.showing) ? [...names, drawer.showing] : names;
   }
-  /** Where a reply is typed outside a terminal: the Waiting rows, and the question above the drawer's terminal. */
-  const replyFields = [sidebar.element, drawer.top];
-  /** The conversations with a reply that is only in this window, typed and not sent, or a box open for one: not put to
-   *  sleep, nor ended by `shifu end`. The only place that knows. What is typed in a terminal goes to its program at
-   *  once, except the text dictation or an input method is still composing. */
+  /** The conversations with a reply that is only in this window, which `shifu end` leaves open for it: a draft, or one
+   *  on its way (a draft again if its call fails). The only place that knows. What is typed in a terminal goes to its
+   *  program at once, except the text dictation or an input method is still composing. */
   function replying(): string[] {
-    const typed = replyFields.flatMap((place) => Array.from(place.querySelectorAll<HTMLElement>(".wait-reply-form[data-agent], .ask-other[data-agent]")));
+    const sending = [...sidebar.sendingTo(), ...(drawerAsk.isSending && drawer.showing ? [drawer.showing] : [])];
     const composed = Array.from(dockArea.querySelectorAll(".composition-view.active"), (view) => view.closest<HTMLElement>(".term-panel"));
-    return [...new Set([...typed, ...composed].flatMap((at) => at?.dataset.agent ?? []))];
+    return [...new Set([...conversationsWithDrafts(), ...sending, ...composed.flatMap((panel) => panel?.dataset.agent ?? [])])];
   }
   function withReplyEditors(visible: readonly string[]): string[] {
-    return [...new Set([...visible, ...replying()])];
+    const names = new Set(visible);
+    sidebar.element.querySelectorAll<HTMLElement>(".wait-reply-form[data-agent], .ask-other[data-agent]").forEach((form) => {
+      if (form.dataset.agent) names.add(form.dataset.agent);
+    });
+    return [...names];
   }
   function reportSleepProtection(): void {
     reportOnScreen(withReplyEditors(onScreenNow()));
@@ -1149,7 +1156,11 @@ async function main() {
   }
   // Search and hiding the sidebar leave drafts intact. Only removing the editor ends its protection.
   const replyEditors = new MutationObserver(reportSleepProtection);
-  for (const place of replyFields) replyEditors.observe(place, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-agent"] });
+  // Where replies are typed outside a terminal: the Waiting rows, and the question above the drawer's.
+  for (const place of [sidebar.element, drawer.top]) {
+    replyEditors.observe(place, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-agent"] });
+    place.addEventListener("input", reportSleepProtection);
+  }
   // Text that is composed reaches the program a moment after that ends.
   dockArea.addEventListener("compositionstart", reportSleepProtection);
   dockArea.addEventListener("compositionend", () => window.setTimeout(reportSleepProtection, 1000));

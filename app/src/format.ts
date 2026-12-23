@@ -44,6 +44,9 @@ export interface AgentView {
    *  Dock badge and ⌘J while it is ahead of the clock (snooze.ts `isSnoozed`). It stays for two days after its time,
    *  as when the wait came back (sleep counts from it, memory.ts), so always compare it with the clock. */
   snoozed_until?: number;
+  /** "Done, let it rest": the wait of its finished turn was ended (src/rest.rs), so it is left out of Waiting for you,
+   *  the Dock badge and ⌘J and counts as read. The rest of the view still says a finished turn: sleep goes by it. */
+  rested?: boolean;
   /** Sent only while a reply to it can be sent; absent says nothing about its pane. */
   pane_id?: string;
   /** A question it asked the person with `shifu ask --you` (step 3), as `shifu status` shows it; answered by button

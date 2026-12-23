@@ -213,14 +213,15 @@ scene("End here, and the next list has another conversation of that name: it is 
 
 /** The conversations the window last said have a reply here that was not sent. */
 const published = (page, names) => expect.poll(() => page.evaluate("window.__drafts.at(-1)?.names"), { timeout: 5000 }).toEqual(names);
-/** Sends the reply in `field` with Enter: it is still published while it is on its way, and no longer once taken. */
+/** Sends the reply in `field` with Enter: it stays published while it is on its way, and is not once taken. */
 async function sent(page, field) {
   await field.fill("a secret, sent");
   await published(page, ["claude-helper"]);
+  const said = await page.evaluate("window.__drafts.length");
   await field.press("Enter");
   await expect.poll(() => page.evaluate("window.__sending")).toBe("a secret, sent");
   await page.waitForTimeout(200);
-  await published(page, ["claude-helper"]);
+  expect(await page.evaluate("window.__drafts.length"), "nothing else was said").toBe(said);
   await page.evaluate("window.__take()");
   await published(page, []);
 }
@@ -234,13 +235,13 @@ scene("a reply typed in a Waiting row is published by its conversation's name un
   // Said as the window starts, so that a list from before it is replaced.
   await expect.poll(() => page.evaluate("window.__drafts")).toEqual([{ names: [] }]);
   const row = page.locator(".wait-row", { hasText: "Helper" });
-  // "Reply…", on a question in its text: from the moment the box is open.
+  // "Reply…", on a question in its text.
   const reply = row.getByRole("textbox", { name: "Reply text" });
   await page.evaluate("window.__asks('claude-helper')");
   for (const cancel of ["Escape", "Cancel"]) {
     await row.getByRole("button", { name: "Reply…" }).click();
-    await published(page, ["claude-helper"]);
     await reply.fill("half a secret");
+    await published(page, ["claude-helper"]);
     if (cancel === "Escape") await reply.press("Escape");
     else await row.getByRole("button", { name: "Cancel", exact: true }).click();
     await published(page, []);
@@ -255,11 +256,14 @@ scene("a reply typed in a Waiting row is published by its conversation's name un
   await other.fill("");
   await published(page, []);
   await sent(page, other);
-  // The row leaves the list, and what was typed in it goes with it.
+  // The question goes away: the row stays for the text, and so does the name, until that is erased.
   await page.evaluate("window.__asks('claude-helper', true)");
   await other.fill("half a secret");
   await published(page, ["claude-helper"]);
   await page.evaluate("window.__works('claude-helper')");
+  await expect.poll(() => row.locator(".ask-status").textContent()).toMatch(/draft is kept/i);
+  await published(page, ["claude-helper"]);
+  await other.fill("");
   await published(page, []);
   await onlyNames(page);
 });
