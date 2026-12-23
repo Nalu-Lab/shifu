@@ -160,3 +160,74 @@ it.skipIf(!connector)("shows the check at once and fills the same card when a sl
     expect(await entry.getAttribute("title")).toBe("检查更新…");
   });
 }, 30000);
+
+it.skipIf(!connector)("a failed check keeps the release another check found, whichever answers first", async () => {
+  // Checks wait until the test answers them: `window.answer("launch" | "manual", value, failed)`.
+  await updatePage(`(() => {
+    window.checks = [];
+    const waiting = {};
+    window.answer = (which, value, failed) => failed ? waiting[which].reject(value) : waiting[which].resolve(value);
+    return (cmd, args) => {
+      if (cmd === "computer_helper_sync") return null;
+      if (cmd === "update_check") {
+        const which = args.manual ? "manual" : "launch";
+        window.checks.push(which);
+        return new Promise((resolve, reject) => waiting[which] = { resolve, reject });
+      }
+    };
+  })()`, async (page) => {
+    const card = page.locator("#update-card");
+    const title = card.locator(".update-title");
+    const install = card.getByRole("button", { name: "更新并重启" });
+    const retry = card.getByRole("button", { name: "再试一次" });
+    const found = (version) => ({ status: "available", current: "1.0", version });
+    const answer = async (which, value, failed = false) => {
+      await page.evaluate(async ([w, v, f]) => {
+        window.answer(w, v, f);
+        await new Promise(done => setTimeout(done, 50));
+      }, [which, value, failed]);
+    };
+    const launch = () => page.evaluate(() => {
+      const later = window.setTimeout;
+      window.setTimeout = (run) => run();
+      try {
+        window.startUpdateChecks(() => {});
+      } finally {
+        window.setTimeout = later;
+      }
+    });
+    const menu = () => page.evaluate(() => window.menu());
+
+    // The launch check answers first: the card waits for the manual one, whose failure leaves the release offered.
+    await launch();
+    await menu();
+    expect(await page.evaluate(() => window.checks)).toEqual(["launch", "manual"]);
+    await answer("launch", found("1.1"));
+    expect(await card.textContent()).toContain("正在检查更新…");
+    await answer("manual", "检查更新失败：offline", true);
+    expect(await title.textContent()).toBe("Shifu 1.1 可以更新了");
+    expect(await install.count()).toBe(1);
+
+    // A manual check that says there is nothing newer is believed: the next failure offers Try Again, no old release.
+    await menu();
+    await answer("manual", { status: "latest", current: "1.0" });
+    await card.getByRole("button", { name: "好" }).click();
+    await launch();
+    await menu();
+    await answer("manual", "检查更新失败：offline", true);
+    expect(await card.textContent()).toContain("检查更新失败：offline");
+    expect(await retry.count()).toBe(1);
+
+    // The manual check failed first: a launch check with nothing new leaves the error, one with a release replaces it.
+    await answer("launch", { status: "latest", current: "1.0" });
+    expect(await retry.count()).toBe(1);
+    await card.getByRole("button", { name: "好" }).click();
+    await launch();
+    await menu();
+    await answer("manual", "检查更新失败：offline", true);
+    expect(await retry.count()).toBe(1);
+    await answer("launch", found("1.2"));
+    expect(await title.textContent()).toBe("Shifu 1.2 可以更新了");
+    expect(await install.count()).toBe(1);
+  });
+}, 30000);
