@@ -251,7 +251,7 @@ mod tests {
     fn an_open_question_to_the_person_refuses_the_press_and_ends_the_rest() {
         let home = Home::new("ask");
         let agent = waiting("claude-a", WaitKind::TurnDone);
-        let asked = crate::ask_you::record(&home.0, &agent, "Demo", vec!["Yes".into()], "Merge it").unwrap();
+        let asked = crate::ask_you::record(&home.0, &agent, "Demo", vec!["Yes".into()], "Merge it", true).unwrap();
         crate::inbox::turn_ended(&home.0, &agent).unwrap();
         assert_eq!(set(&home.0, &agent, WAITS, &id(&agent), 1000).unwrap_err(), "stale_wait");
         assert!(!home.0.join(DIR).exists());

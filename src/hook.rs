@@ -561,14 +561,15 @@ fn handle(kind: &str, event: &str) -> Res<()> {
 /// question they were asked (`ask_you::still_open`, #563). Not when the agent's own program wrote it, nor when it is a
 /// message Shifu queued for another conversation or itself (`inbox::from_elsewhere`). What cannot be told is the person's.
 fn by_person(home: &std::path::Path, agent: &Agent, input: &HookInput) -> bool {
+    let claude = agent.kind == agent::Kind::Claude;
     // Claude Code says where a prompt comes from: `system` is the notice of a background task that finished, or going on
     // by itself after a compaction; the others are wakeups the agent set up.
-    if matches!(input.source.as_deref(), Some("system" | "loop_wakeup" | "schedule_wakeup" | "poll_event")) {
+    if claude && matches!(input.source.as_deref(), Some("system" | "loop_wakeup" | "schedule_wakeup" | "poll_event")) {
         return false;
     }
     let Some(prompt) = input.prompt.as_deref() else { return true };
-    // A build that does not say it: such a notice is a prompt of its own that begins with this tag.
-    if input.source.is_none() && prompt.trim_start().starts_with("<task-notification>") {
+    // A build of it that does not say it: such a notice is a prompt of its own that begins with this tag.
+    if claude && input.source.is_none() && prompt.trim_start().starts_with("<task-notification>") {
         return false;
     }
     !crate::inbox::from_elsewhere(home, agent, prompt)
@@ -1336,6 +1337,11 @@ mod tests {
             json!({"prompt": "yes", "source": "another"}), json!({}), json!({"prompt": "what is <task-notification>?"}),
             json!({"prompt": "<task-notification> is what I pasted", "source": "user"})] {
             assert!(theirs(hook.clone()), "{hook}");
+        }
+        // Both are Claude Code's own signs: anywhere else, somebody wrote them.
+        let codex = Agent { kind: Kind::Codex, ..a.clone() };
+        for hook in [json!({"prompt": "<task-notification>\nwhat is this?"}), json!({"prompt": "go on", "source": "system"})] {
+            assert!(by_person(&home, &codex, &parse_input(&hook.to_string())), "{hook}");
         }
 
         // Messages Shifu typed in: by what their queue record says.

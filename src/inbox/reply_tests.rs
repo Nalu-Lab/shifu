@@ -215,6 +215,8 @@ enum Meanwhile {
     /// The person writes there.
     Person,
     Approval,
+    /// A question tool's menu comes up, and the box still looks empty.
+    Menu,
     Ended,
     /// Its transcript goes on, and its record does not say so.
     Transcript,
@@ -229,7 +231,7 @@ type Round = (bool, &'static str, Meanwhile, Phase, (usize, usize));
 const WAITS: bool = true;
 const WORKS: bool = false;
 
-const ROUNDS: [Round; 20] = [
+const ROUNDS: [Round; 25] = [
     (WAITS, "queued", Meanwhile::Turn, Phase::Written, (1, 1)),
     (WAITS, "looked", Meanwhile::Turn, Phase::Written, (1, 1)),
     (WAITS, "set", Meanwhile::Turn, Phase::Written, (1, 1)),
@@ -248,6 +250,12 @@ const ROUNDS: [Round; 20] = [
     (WAITS, "looked", Meanwhile::Approval, Phase::Queued, (0, 0)),
     (WAITS, "set", Meanwhile::Approval, Phase::Cancelled, (0, 0)),
     (WORKS, "set", Meanwhile::Approval, Phase::Cancelled, (0, 0)),
+    // Nor into a question tool's menu, whatever the screen shows, and no Enter once the answer is pasted.
+    (WAITS, "queued", Meanwhile::Menu, Phase::Queued, (0, 0)),
+    (WORKS, "queued", Meanwhile::Menu, Phase::Queued, (0, 0)),
+    (WORKS, "looked", Meanwhile::Menu, Phase::Queued, (0, 0)),
+    (WORKS, "set", Meanwhile::Menu, Phase::Cancelled, (0, 0)),
+    (WORKS, "pasted", Meanwhile::Menu, Phase::Unknown, (1, 0)),
     // Ended: given back too, for when it is reopened.
     (WAITS, "queued", Meanwhile::Ended, Phase::Cancelled, (0, 0)),
     // What cancels any reply cancels this one: a menu of Codex's own may be on, and a pane number can be another's.
@@ -297,7 +305,7 @@ fn answer_on_its_way(home: &Path, round: &Round) {
     a.wait.person = 1;
     store(home, &a);
     turn_started(home, &a).unwrap();
-    let ask = crate::ask_you::record(home, &a, "Demo", vec![], "Merge?").unwrap();
+    let ask = crate::ask_you::record(home, &a, "Demo", vec![], "Merge?", true).unwrap();
     turn_ended(home, &a).unwrap();
     let (id, text) = (format!("answer-{ask}-1"), format!("Answer to {ask}: Yes"));
     if waits {
@@ -315,6 +323,7 @@ fn answer_on_its_way(home: &Path, round: &Round) {
             works(&mut a, false);
             a.status = if meanwhile == Meanwhile::Approval { Status::NeedsApproval } else { Status::Exited };
         }
+        Meanwhile::Menu => at_menu(&mut a),
         Meanwhile::Transcript => fs::write(home.join("log.jsonl"), "{\"name\":\"request_user_input\"}\n").unwrap(),
         Meanwhile::Unowned => fs::write(home.join("unowned"), "").unwrap(),
     }
@@ -332,13 +341,30 @@ fn answer_on_its_way(home: &Path, round: &Round) {
     // Answered, or given back to be answered again.
     assert_eq!(crate::ask_you::stands(home, &ask, &a), Some(meanwhile != Meanwhile::Person), "{round:?}");
     if row.phase != Phase::Queued { return; }
-    // Held at the approval as any message is, and in once it is over.
+    // Held at the approval as any message is, or at the menu, and in once that is over.
     assert_eq!(row.wait_id, None, "{round:?}");
     pump_one(home, &[a.clone()], &Tmux::from_env()).unwrap();
     let held = receipt(home, "demo", &id).unwrap();
-    assert_eq!((held.phase, held.queue_wait, lines("pasted")), (Phase::Queued, Some(QueueWait::Approval), 0), "{round:?}");
+    let why = if meanwhile == Meanwhile::Menu { QueueWait::Target } else { QueueWait::Approval };
+    assert_eq!((held.phase, held.queue_wait, lines("pasted")), (Phase::Queued, Some(why), 0), "{round:?}");
     works(&mut a, false);
     store(home, &a);
     for _ in 0..2 { pump_one(home, &[a.clone()], &Tmux::from_env()).unwrap(); }
     assert_eq!((receipt(home, "demo", &id).unwrap().phase, lines("pasted"), lines("entered")), (Phase::Written, 1, 1), "{round:?}");
+}
+
+/// A question tool of the agent's own puts its menu up.
+fn at_menu(a: &mut Agent) {
+    a.status = Status::NeedsReply;
+    a.waiting_for = Some("Which one?".into());
+    a.wait.current = Some(crate::agent::Wait { id: "M".into(), kind: WaitKind::QuestionTool, key: "menu".into(), event: "PreToolUse".into(), call: None });
+}
+
+#[test]
+fn only_an_answer_waits_for_a_menu_by_the_record_any_other_message_goes_by_the_screen() {
+    let (home, mut a) = fixture("menu");
+    at_menu(&mut a);
+    let takes = |id: &str| takes_typing(&enqueue(&home, &a, id, "Yes", None, None).unwrap(), &a, a.status);
+    assert_eq!((takes("answer-ask-you-1-2-3"), takes("tell-1-2")), (false, true));
+    fs::remove_dir_all(home).unwrap();
 }

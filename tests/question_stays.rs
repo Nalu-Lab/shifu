@@ -189,6 +189,11 @@ fn a_question_stays_through_every_turn_the_person_did_not_begin_and_its_answer_g
     assert_eq!((&input.phase, &input.wait_id), (&Phase::Queued, &None));
     assert_eq!(home.row()["ask"], Value::Null);
     assert_eq!(home.press_yes(&id).unwrap_err(), "already_answered");
+    // Not while a menu of the agent's own question tool is up, though the box looks empty: a menu takes digits.
+    let menu = json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": "Which branch?"}]}});
+    home.hook("PreToolUse", menu.clone());
+    assert_eq!((home.row()["wait_kind"].as_str(), home.deliver()), (Some("question_tool"), before.clone()));
+    home.hook("PostToolUse", menu);
     let answer = format!("Answer to {id}: Yes");
     assert_eq!(home.deliver(), format!("{before}{answer}\n<Enter>\n"));
     home.stop("Now for your answer.");
@@ -264,13 +269,14 @@ fn a_newer_question_replaces_the_older_one_and_its_asker_is_told() {
     assert!(!said.contains("It replaces"), "{said}");
     home.stop("I asked you whether to ship it.");
     // Asked under its name but not from its pane (a conversation of another home can have the same name): nothing is taken
-    // back. The older question is behind the newer one, and there again once that is answered.
+    // back, and the next turn ends the question, whoever begins it. The older one was only behind it.
     fs::write(home.root.join("elsewhere"), "").unwrap();
     home.prompt(json!({"prompt": "<task-notification>\n<task-id>b3</task-id>", "source": "system"}));
     let (fourth, said) = home.ask("Tag it?");
     assert!(!said.contains("It replaces"), "{said}");
     home.stop("I asked you about the tag.");
-    assert_eq!(home.row()["ask"]["id"], json!(fourth));
-    home.press_yes(&fourth).unwrap();
+    home.prompt(json!({"prompt": "<task-notification>\n<task-id>b4</task-id>", "source": "system"}));
+    home.stop("Noted.");
+    assert_eq!(home.press_yes(&fourth).unwrap_err(), "stale_wait");
     assert_eq!(home.row()["ask"]["id"], json!(third));
 }

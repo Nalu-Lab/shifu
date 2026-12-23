@@ -6,7 +6,8 @@
 //! A question stays until the person answers it, they write something in that conversation themselves, its asker takes
 //! it back, or the same conversation asks a newer one (#563). What else begins a turn meanwhile (a background task that
 //! finished, another conversation's message, a compaction) does not matter: `Ask::person` counts the person's own
-//! prompts only (`hook::by_person`), and `still_open` compares it.
+//! prompts only (`hook::by_person`), and `still_open` compares it. That takes the asker's pane to say who asks
+//! (`cmd_ask`); without it, any other turn ends the question, as before.
 //!
 //! So the answer goes in the way the conversation allows by then: bound to the wait on screen (`inbox::enqueue_reply`,
 //! the guard of #448); as an ordinary queued message when there is no such wait, or it is over before the answer goes
@@ -138,8 +139,9 @@ fn check(options: &[String], question: &str) -> Res<()> {
     Ok(())
 }
 
-/// Records `asker`'s question to the person and returns its id. Nothing is sent anywhere.
-pub(crate) fn record(home: &Path, asker: &Agent, asker_title: &str, options: Vec<String>, question: &str) -> Res<String> {
+/// Records `asker`'s question to the person and returns its id. Nothing is sent anywhere. `proven`: its pane says that it
+/// is `asker` who asks. Only then does the question outlive the turns the person did not begin (`Ask::person`).
+pub(crate) fn record(home: &Path, asker: &Agent, asker_title: &str, options: Vec<String>, question: &str, proven: bool) -> Res<String> {
     check(&options, question)?;
     let id = crate::bridge::new_id(PREFIX.trim_end_matches('-'));
     let dir = asks_dir_in(home)?;
@@ -150,7 +152,7 @@ pub(crate) fn record(home: &Path, asker: &Agent, asker_title: &str, options: Vec
         target_title: crate::lang::tr("你", "you").into(), question: question.to_string(), pid: std::process::id(),
         you: true, options, turns: inbox::turns_ended(home, &asker.name, session.as_deref()), started,
         // Only where the hooks report the prompts that begin a turn: elsewhere nothing the person writes would close it.
-        person: started.filter(|&n| n > 0).map(|_| asker.wait.person),
+        person: started.filter(|&n| proven && n > 0).map(|_| asker.wait.person),
         session, at: now_secs(),
     };
     crate::app_session::write_atomic(&dir.join(format!("{id}.json")), &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
@@ -171,18 +173,18 @@ pub(crate) fn cmd_ask(args: &[String]) -> Res<()> {
         crate::lang::tr("shifu ask --you 是 Shifu 对话里的 Agent 问你本人用的；这里不是 Shifu 对话",
             "shifu ask --you is for an agent in a Shifu conversation to ask the person; this is not a Shifu conversation")
     })?;
-    let agent = agent::load(&asker.name)?.ok_or("conversation disappeared")?;
     let home = shifu_home();
-    let id = record(&home, &agent, &asker.title, options, &question)?;
+    // Who asks is told by the pane it runs in, as for `--withdraw`, and not by its `SHIFU_ID`: a conversation of another
+    // home can have the same name, and the answer goes to the one here. Not told so, it asks all the same, as before
+    // #563: any other turn ends its question, and it replaces none.
+    let proven = crate::sign::withdrawer(&home).ok().filter(|(caller, _)| *caller == asker.name);
+    let agent = agent::load(&asker.name)?.ok_or("conversation disappeared")?;
+    let id = record(&home, &agent, &asker.title, options, &question, proven.is_some())?;
     println!("{}", crate::trf!(
         "已问本人（编号 {id}）。现在结束这一轮，别等；答复会作为新消息进来：Answer to {id}: <答复>",
         "Asked the person (id {id}). End your turn now, without waiting; the answer comes in as a new message: Answer to {id}: <answer>"
     ));
-    // Told by the pane it runs in, as for `--withdraw`. From anywhere else the older question is only behind this one.
-    let replaced = match crate::sign::withdrawer(&home) {
-        Ok((caller, shell_started)) if caller == agent.name => replace_older(&home, &agent, shell_started, &id),
-        _ => Vec::new(),
-    };
+    let replaced = proven.map_or_else(Vec::new, |(_, shell_started)| replace_older(&home, &agent, shell_started, &id));
     if !replaced.is_empty() {
         println!("{}", crate::trf!(
             "它换掉了你之前问的、还没有答复的 {}：本人不会再看到那个问题。还需要那个答复的话，把两个合成一个问题再问一次。",

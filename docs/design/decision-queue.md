@@ -102,15 +102,21 @@ older one back. It also ends with its session. Nothing else ends it: a backgroun
 conversation's message or a compaction begins a turn, and the question stays. At first any new turn ended it, and 8 of
 18 unanswered questions in five days were lost that way.
 
+- **Who asked** is told by the pane the command runs in, as for `--withdraw`, not by its `SHIFU_ID`: the app's home and
+  the terminal workbench's can each have a conversation of one name, and an answer goes to the one in the question's
+  home. Where no pane says who asked (a script outside every pane, a sandbox that keeps the agent from running `ps`),
+  any other turn ends the question, as before.
 - **Who began a turn** is told by the prompt hook (`hook::by_person`): not Eddie when the agent's own program wrote the
   prompt (Claude Code's `source`, or its `<task-notification>`), or when Shifu typed in a message he did not write
   (its queue record). When it cannot be told, it was him.
 - **Shown** from the end of the turn that asked, also while the agent works on something else or waits for an approval,
   which comes first; and asleep, but not once the conversation has ended.
 - **The answer** goes to the wait on screen, under the rule above. When there is none, or it is over before the answer
-  is in, the answer goes in as an ordinary message, held at an approval and while the input box is in use. It says
-  which question it answers (`Answer to <id>: …`), so it cannot be taken for an answer to something else. It is
-  cancelled when Eddie writes there before it is in: the agent would read it after what he wrote since.
+  is in, the answer goes in as an ordinary message, held at an approval, at the menu of the agent's own question tool
+  (by its record, whatever the screen shows: a menu takes digits, and the answer's id is full of them) and while the
+  input box is in use. It says which question it answers (`Answer to <id>: …`), so it cannot be taken for an answer to
+  something else. It is cancelled when Eddie writes there before it is in: the agent would read it after what he wrote
+  since.
 - **Place and age** of a row that shows the question go by when it was asked (`ask.at`), not by when the agent's last
   turn ended: a question five days old says so, though its agent finished something a minute ago.
 

@@ -841,8 +841,7 @@ fn reply_guard(home: &Path, input: &Input, tmux: &Tmux) -> Res<Option<crate::age
     }
     let guard = crate::agent::lock()?;
     let on_its_wait = input.wait_id.is_some() && !reply_changed(home, input);
-    let typable = |status| matches!(status, Status::Running | Status::Idle | Status::NeedsReply);
-    if !on_its_wait && !goes_in_alone(home, input, typable) { return Err("stale_wait".into()); }
+    if !on_its_wait && !goes_in_alone(home, input, |now| takes_typing(input, now, now.status)) { return Err("stale_wait".into()); }
     Ok(Some(guard))
 }
 
@@ -853,20 +852,29 @@ fn question_stands(home: &Path, input: &Input) -> Option<bool> {
     crate::ask_you::stands(home, question, &current_conversation(home, &input.agent).ok()?)
 }
 
-/// Whether `input` goes in without a wait: it answers a question that still stands, in a conversation whose status
-/// `takes` it, and the wait it was queued for, if any, is over there. It names its question, so it is not taken for the
+/// Whether `input` goes in without a wait: it answers a question that still stands, in a conversation that `takes` it as
+/// it is now, and the wait it was queued for, if any, is over there. It names its question, so it is not taken for the
 /// answer to anything else. A wait that is still on, with a Codex transcript that changed, is as for any reply
 /// (`reply_changed`).
-fn goes_in_alone(home: &Path, input: &Input, takes: impl FnOnce(Status) -> bool) -> bool {
+fn goes_in_alone(home: &Path, input: &Input, takes: impl FnOnce(&Agent) -> bool) -> bool {
     question_stands(home, input) == Some(true) && current_conversation(home, &input.agent).is_ok_and(|now| {
-        matches(input, &now) && takes(now.status) && input.wait_id.as_deref().is_none_or(|wait| !active_reply(&now, wait))
+        matches(input, &now) && takes(&now) && input.wait_id.as_deref().is_none_or(|wait| !active_reply(&now, wait))
     })
+}
+
+/// Whether `input` may be typed into `agent`, whose status shows as `status`. Not the answer to a question asked with
+/// `shifu ask --you` while a question tool's menu is up by the record, whatever the screen shows (#563): the menu may be
+/// about to be drawn, and it takes digits, which the answer's id is full of.
+fn takes_typing(input: &Input, agent: &Agent, status: Status) -> bool {
+    let menu = agent.wait_shown(status).0 == crate::status::WaitKind::QuestionTool;
+    let answer = crate::ask_you::question_of(&input.id, input.sent_as).is_some();
+    matches!(status, Status::Running | Status::Idle | Status::NeedsReply) && !(menu && answer)
 }
 
 /// The wait a reply was queued for is over, and nothing of it was typed yet: it is cancelled. Only an answer that goes
 /// in without that wait (`goes_in_alone`) goes on, as an ordinary message, held as any is. Whether it goes on.
 fn outlives_wait(home: &Path, dest: &Path, input: &mut Input) -> Res<bool> {
-    if !goes_in_alone(home, input, |status| status != Status::Exited) {
+    if !goes_in_alone(home, input, |now| now.status != Status::Exited) {
         cancel_stale(dest, input)?;
         return Ok(false);
     }
@@ -900,7 +908,7 @@ fn current_target(input: &Input, tmux: &Tmux) -> Res<bool> {
         return Ok(agent.kind == Kind::Codex && matches!(status, Status::Starting | Status::Idle)
             && pane_pid(tmux, &input.pane)? == pid);
     }
-    Ok(matches!(status, Status::Running | Status::Idle | Status::NeedsReply))
+    Ok(takes_typing(input, &agent, status))
 }
 
 fn fifo_key(input: &Input) -> (u64, &str) {

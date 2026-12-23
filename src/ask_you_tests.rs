@@ -38,6 +38,11 @@ fn ends_turn(home: &Path, a: &mut Agent, wait: &str) {
     inbox::turn_ended(home, a).unwrap();
 }
 
+/// A question whose asker's pane said who asks (`cmd_ask`).
+fn record(home: &Path, a: &Agent, title: &str, options: Vec<String>, question: &str) -> Res<String> {
+    super::record(home, a, title, options, question, true)
+}
+
 fn asked(home: &Path, a: &Agent) -> String {
     record(home, a, "Demo", vec!["Yes, merge".into(), "Not yet".into()], "Merge PR 12?").unwrap()
 }
@@ -939,6 +944,14 @@ fn a_question_from_before_the_person_s_prompts_were_counted_is_read_as_it_was() 
     let id = asked(&home, &a);
     let kept: Ask = load(&home.join("asks"), &id).unwrap();
     assert_eq!((kept.turns, kept.started, kept.person), (Some(0), Some(0), None));
+    std::fs::remove_dir_all(&home).unwrap();
+
+    // And so is one whose asker's pane did not say who asks: it may be another home's conversation of the same name.
+    let home = fresh_home("unproven");
+    let a = counted(&home);
+    let id = super::record(&home, &a, "Demo", vec![], "Merge PR 12?", false).unwrap();
+    let kept: Ask = load(&home.join("asks"), &id).unwrap();
+    assert_eq!((kept.turns, kept.started, kept.person), (Some(0), Some(1), None));
     std::fs::remove_dir_all(&home).unwrap();
 }
 
