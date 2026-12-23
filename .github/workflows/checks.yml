@@ -88,6 +88,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
+            remote
             remote/crypto
             app/src-tauri
       # The remote channel imports a WASM crypto module built from remote/crypto.
@@ -106,8 +107,12 @@ jobs:
       # macOS-only code is behind `cfg(target_os = "macos")` with a fallback elsewhere, so that code itself is not
       # compiled here. Tauri's Linux build needs WebKitGTK's headers. Checked, not built: nothing is linked.
       # A step of this job, not a job of its own: the four required checks stay four.
-      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev
+      # tmux is for the remote gateway's tests below.
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev tmux
       - run: cargo check --locked --all-targets --manifest-path src-tauri/Cargo.toml
+      # The remote gateway's own tests (remote/, a crate apart from the CLI's). Nothing ran them before (#564).
+      - run: cargo test --locked --manifest-path remote/Cargo.toml
+        working-directory: .
 
   # The shifu web runtime's own tests, and the desktop scene files: each scene starts Vite in app/ and drives a headless
   # Chromium. One after another they took 12-15 minutes, so they run in parts, each on a runner of its own (no Vite
