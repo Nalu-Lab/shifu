@@ -471,6 +471,14 @@ fn only_the_askers_own_pane_withdraws_its_question_not_a_namesake_of_the_other_h
     assert!(!workbench.join("asks").exists(), "nothing was written in the workbench's home");
 }
 
+/// Whether this Mac keeps the environment of its own binaries to itself: with System Integrity Protection on, as Macs
+/// come. GitHub's have it off, and there the pane's root tells whose the pane is, as on Linux.
+fn macos_hides_environments() -> bool {
+    cfg!(target_os = "macos")
+        && !Command::new("/usr/bin/csrutil").arg("status").output()
+            .is_ok_and(|said| String::from_utf8_lossy(&said.stdout).contains("status: disabled"))
+}
+
 /// The same two homes, with every pane's root a shell, as in a Shifu terminal conversation (#537): macOS shows no
 /// environment for its own binaries (`/bin/zsh`, `/bin/sh`), so there the pane's root does not say whose the pane is,
 /// and the one record of the home that names the pane does. The asker withdraws from its own shell pane; the other
@@ -532,7 +540,7 @@ fn a_terminal_conversation_withdraws_its_question_from_its_own_shell_pane_and_no
         "another conversation of the home: {neighbour}");
     assert!(!withdrawn.exists());
     let mut step = 1;
-    if cfg!(target_os = "macos") {
+    if macos_hides_environments() {
         // What this test is about: the shell at the root of the pane shows macOS no environment, `SHIFU_ID` included.
         let root = tmux.run(&["display-message", "-p", "-t", desk_pane, "#{pane_pid}"]);
         let shown = Command::new("/bin/ps").args(["-E", "-ww", "-o", "command=", "-p", &root]).output().unwrap();
