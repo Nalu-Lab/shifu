@@ -1,2 +1,0 @@
-- 在「我的 Bot」的对话里用 `shifu move --task <ID>` 就能把当前标签移到普通任务，原对话继续运行，Bot 入口和其他对话保留。（还没装）
-- Run `shifu move --task <ID>` in a My Bots conversation to move its live tab to a regular task. The bot stays pinned and its other conversations stay put.

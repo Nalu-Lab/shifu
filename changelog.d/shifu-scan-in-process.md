@@ -1,2 +1,0 @@
-- 窗口开着时 Shifu 更省 CPU：右下角内存一栏每 5 秒的统计不再每次启动 `ps`、`pgrep` 和三次 `tmux`，而是在 App 里直接读系统的进程表，只问一次 tmux。刷新的频率和显示的数字都和以前一样。只需要更新 App。
-- Shifu uses less CPU while its window is shown. The memory line's count every 5 seconds no longer starts `ps`, `pgrep` and three `tmux` commands each time: the app reads the system's process table itself and asks tmux once. It refreshes as often as before and shows the same figures. Needs only the app updated.
