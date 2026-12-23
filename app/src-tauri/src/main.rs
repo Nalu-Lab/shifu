@@ -345,10 +345,9 @@ async fn agent_new(app: AppHandle, kind: String, cwd: String) -> Result<String, 
     off_main(move || session::create_offered_agent(&app.state::<Config>(), &kind, &cwd, None, None)).await?
 }
 
-/// Ends the agent and takes it off its task. The rest says which conversation the person chose (`session::Identity`).
+/// Ends the agent and takes it off its task, while it is still the one `chosen`: fields of the view the page showed.
 #[tauri::command]
-async fn agent_kill(app: AppHandle, name: String, created_at: u64, session_id: Option<String>, pane_id: Option<String>) -> Result<TaskFile, String> {
-    let chosen = shifu::app_session::Identity { created_at, session_id, pane_id };
+async fn agent_kill(app: AppHandle, name: String, chosen: shifu::app_session::Identity) -> Result<TaskFile, String> {
     off_main(move || app.state::<Tasks>().kill_agent(&app.state::<Config>(), &name, &chosen)).await?
 }
 

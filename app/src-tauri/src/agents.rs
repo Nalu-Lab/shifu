@@ -34,7 +34,7 @@ pub struct AgentView {
     pub label: Option<String>,
     pub status: Status,
     pub status_since: u64,
-    /// When it was launched: with the session and pane, tells it from a later one of its name (`agent_kill`).
+    /// When it was launched: with the session, tells it from a later one of its name (`agent_kill`).
     pub created_at: u64,
     pub last_message: Option<String>,
     /// One line on what it waits for (see `Agent::waiting_for`).
@@ -60,6 +60,7 @@ pub struct AgentView {
     /// Claude's session id as the hooks recorded it; Jev's log names turns by it. `None` before the first hook.
     pub session_id: Option<String>,
     /// The pane shown when a reply was composed. A resume may reuse the session on a different pane.
+    /// Only while a reply can be sent (`inbox::active_reply`): absent says nothing about its pane.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pane_id: Option<String>,
     /// Its last report was a finished turn (`Agent::turn_done`); only such a conversation is offered for closing.
@@ -1225,6 +1226,81 @@ mod tests {
         watch.panes.age();
         poll(&mut watch, &mut inbox);
         assert_eq!(commands().len(), 6);
+    }
+
+    /// #548: End in the app, from the list the page is sent to the conversation's end, for whatever it is doing. The
+    /// page sends fields of the view it showed back as they came (api.ts `agentKill`), so the identity is read from
+    /// that view's own JSON here too. In a child test process with a home and a tmux server issued to it.
+    #[test]
+    fn end_takes_the_conversation_the_page_was_shown_whatever_it_is_doing() {
+        const CHILD: &str = "SHIFU_END_VIEW_TEST";
+        const TEST: &str = "agents::tests::end_takes_the_conversation_the_page_was_shown_whatever_it_is_doing";
+        if std::env::var_os(CHILD).is_none() {
+            let tmux = shifu::tmux::find_tmux_bin();
+            let (home, server) = {
+                let name = format!("shifu-end-view-{}", std::process::id());
+                let server = crate::test_dir::TmuxServer::new(tmux.clone(), name.clone());
+                (crate::test_dir::issue(&name, &server).unwrap(), server)
+            };
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = server.env(&mut command)
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("SHIFU_HOME", &*home)
+                .env("SHIFU_SOCKET", server.name())
+                .env("SHIFU_TMUX", &tmux)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        // SAFETY: getppid has no preconditions.
+        let (socket, home) = crate::test_dir::issued(unsafe { libc::getppid() }).unwrap_or_else(|why| panic!("refusing to run: {why}"));
+        let tmux = |args: &[&str]| {
+            let out = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &socket, "-f", "/dev/null"]).args(args).output().unwrap();
+            assert!(out.status.success(), "tmux {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        // Another session, so that the server goes on once the conversations are gone.
+        let kept = tmux(&["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "keep", "sleep 600"]);
+        let pane = |name: &str| tmux(&["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", &shifu::app_session::session_name(name), "sleep 600"]);
+        let save = |record: Agent| agent::save(&Agent { session_id: Some(format!("s-{}", record.name)), ..record }).unwrap();
+        for (name, status) in [("claude-approval", Status::NeedsApproval), ("claude-idle", Status::Idle), ("claude-working", Status::Running)] {
+            save(agent(name, status, Some(&pane(name))));
+        }
+        let mut waiting = agent("claude-waiting", Status::NeedsReply, Some(&pane("claude-waiting")));
+        waiting.wait = waiting.wait.begin(shifu::status::WaitKind::TurnQuestion, "Stop", "k".into(), None);
+        save(Agent { turn_done: true, ..waiting });
+        // One asleep keeps the pane it was in, which is gone; so does the other, which is woken after End was chosen.
+        for (name, gone) in [("claude-asleep", "%900"), ("claude-woken", "%901")] {
+            save(Agent { asleep: true, ..agent(name, Status::Exited, Some(gone)) });
+        }
+        let cfg = crate::config::Config { home, socket: socket.clone(), shifu_bin: "shifu".into(), user_statusline: None };
+        let names = || agent::list().0.into_iter().map(|a| a.name).collect::<Vec<_>>();
+        let task = serde_json::json!({ "id": "t-1", "project": "/work", "name": "Task", "created_at": 1, "agents": names() });
+        shifu::taskfile::write(&cfg, &serde_json::from_value(serde_json::json!({ "tasks": [task] })).unwrap()).unwrap();
+
+        let sent = snapshot(&SnapshotClock::default(), &Branches::default(), &PendingQuestions::default(), &HeldMessages::default());
+        let sent = serde_json::to_value(sent).unwrap();
+        let shown = sent["agents"].as_array().unwrap();
+        // The page is told a pane only where a reply can be sent, so nothing about End may ask for it
+        // (tests/end-command.test.mjs sends its views the same way).
+        let with_pane: Vec<_> = shown.iter().filter(|view| view.get("pane_id").is_some()).map(|view| &view["name"]).collect();
+        assert_eq!(with_pane, ["claude-waiting"]);
+        let woken = agent::load("claude-woken").unwrap().unwrap().relaunching(Status::Starting, false);
+        agent::save(&Agent { asleep: false, pane_id: Some(pane("claude-woken")), ..woken }).unwrap();
+
+        let mut refused = Vec::new();
+        for view in shown {
+            let name = view["name"].as_str().unwrap();
+            let chosen: shifu::app_session::Identity = serde_json::from_value(view.clone()).unwrap();
+            match crate::tasks::Tasks::default().kill_agent(&cfg, name, &chosen) {
+                Ok(file) => assert_eq!(file.tasks[0].agents, names(), "{name}: its record and its place in the task go together"),
+                Err(why) => refused.push(why),
+            }
+        }
+        assert_eq!((shown.len(), refused), (6, vec![]));
+        assert_eq!((names(), tmux(&["list-panes", "-a", "-F", "#{pane_id}"])), (vec![], kept), "only their panes are closed");
     }
 
     fn agent(name: &str, status: Status, pane: Option<&str>) -> Agent {

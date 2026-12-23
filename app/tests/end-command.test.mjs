@@ -20,10 +20,11 @@ const appServer = () => createServer({
   }],
 });
 
-const agentView = (name, title, id = 1) => ({ created_at: id, session_id: `s-${id}`, pane_id: `%${id}`, name, kind: "claude", cwd: "/w/mine", dir_name: "w", branch: null, title, status: "idle",
+/** A conversation's record. The window is sent a view of it, which does not say everything (`view` below). */
+const agentRecord = (name, title, id = 1) => ({ created_at: id, session_id: `s-${id}`, pane_id: `%${id}`, name, kind: "claude", cwd: "/w/mine", dir_name: "w", branch: null, title, status: "idle",
   status_since: 1, last_message: null, exited: false });
 const state = (mode) => ({
-  agents: [agentView("claude-lead", "Lead"), agentView("claude-helper", "Helper")],
+  agents: [agentRecord("claude-lead", "Lead"), agentRecord("claude-helper", "Helper")],
   file: { current: "t-1", tasks: [{ id: "t-1", project: "/w/mine", name: "Release", auto_name: false, created_at: 1, mode, agents: ["claude-lead", "claude-helper"] }] },
 });
 
@@ -36,7 +37,9 @@ async function start(browser, server, mode) {
     const state = ${JSON.stringify(state(mode))};
     const copy = (v) => JSON.parse(JSON.stringify(v));
     let seq = 0;
-    const listed = () => ({ seq: ++seq, agents: copy(state.agents) });
+    // As the backend sends it (agents.rs \`build_view\`): with its pane only while a reply to it can be sent.
+    const view = ({ pane_id, ...rest }) => (rest.status === "needs_reply" && rest.wait_id && rest.waiting_for ? { ...rest, pane_id } : rest);
+    const listed = () => ({ seq: ++seq, agents: copy(state.agents.map(view)) });
     const end = (name) => {
       state.agents = state.agents.filter((a) => a.name !== name);
       for (const t of state.file.tasks) t.agents = t.agents.filter((a) => a !== name);
@@ -74,7 +77,15 @@ async function start(browser, server, mode) {
       switch (cmd) {
         case "agents_list": return listed();
         case "tasks_load": return copy(state.file);
-        case "agent_kill": window.__killed.push(args); end(args.name); await emit("agents", listed()); return copy(state.file);
+        case "agent_kill": {
+          window.__killed.push(args);
+          // The backend's rule (\`Identity::is\`, src/app_session.rs).
+          const now = state.agents.find((a) => a.name === args.name), { created_at, session_id } = args.chosen;
+          if (now?.created_at !== created_at || (session_id && session_id !== now.session_id)) throw args.name + " is no longer the conversation you chose End for; it was left open";
+          end(args.name);
+          await emit("agents", listed());
+          return copy(state.file);
+        }
         case "drafts_set": window.__drafts.push(args); return null;
         case "reply_to_wait": return taken(args, "queued");
         case "answer_ask": return taken(args, { phase: "queued", input: "answer-1" });
@@ -157,7 +168,24 @@ scene("ending a conversation here still puts the keyboard in the next tab", asyn
   await expect.poll(() => tabs(page), { timeout: 12000 }).toEqual(["Lead"]);
   await expect.poll(() => typing(page), { timeout: 5000 }).toBe(true);
   // The backend is told which conversation was chosen, not only its name.
-  expect(await page.evaluate("window.__killed")).toEqual([{ name: "claude-helper", createdAt: 1, sessionId: "s-1", paneId: "%1" }]);
+  expect(await page.evaluate("window.__killed")).toEqual([{ name: "claude-helper", chosen: { created_at: 1, session_id: "s-1" } }]);
+});
+
+scene("End here, and within the Undo time one starts to wait on a reply and one no longer does: both are ended", async (page) => {
+  await helperInFront(page);
+  await page.evaluate("window.__asks('claude-helper')");
+  await page.locator(".wait-row", { hasText: "Helper" }).waitFor();
+  for (const title of ["Helper", "Lead"]) {
+    await page.locator(".dv-tab", { hasText: title }).click({ button: "right" });
+    await page.getByText(/^End\b/).first().click();
+  }
+  await expect.poll(() => page.locator(".end-notices .undo-close").count()).toBe(2);
+  await page.evaluate("window.__works('claude-helper')");
+  await page.evaluate("window.__asks('claude-lead')");
+  await page.locator(".wait-row", { hasText: "Lead" }).waitFor();
+  expect(await page.locator(".end-notices .undo-close").count()).toBe(2);
+  await expect.poll(() => tabs(page), { timeout: 12000 }).toEqual([]);
+  expect((await page.evaluate("window.__killed")).map((k) => k.name).sort()).toEqual(["claude-helper", "claude-lead"]);
 });
 
 scene("End here, then ended by the CLI within the Undo time: a new conversation of that name is not ended", async (page) => {
@@ -167,7 +195,7 @@ scene("End here, then ended by the CLI within the Undo time: a new conversation 
   await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(true);
   await page.evaluate("window.__endOutside('claude-helper')");
   await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(false);
-  await page.evaluate(`window.__startOutside(${JSON.stringify(agentView("claude-helper", "Another", 2))})`);
+  await page.evaluate(`window.__startOutside(${JSON.stringify(agentRecord("claude-helper", "Another", 2))})`);
   await page.waitForTimeout(5500);
   expect(await page.evaluate("window.__killed")).toEqual([]);
 });
@@ -177,7 +205,7 @@ scene("End here, and the next list has another conversation of that name: it is 
   await helperTab(page).click({ button: "right" });
   await page.getByText(/^End\b/).first().click();
   await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(true);
-  await page.evaluate(`window.__replaceOutside(${JSON.stringify(agentView("claude-helper", "Another", 2))})`);
+  await page.evaluate(`window.__replaceOutside(${JSON.stringify(agentRecord("claude-helper", "Another", 2))})`);
   await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(false);
   await page.waitForTimeout(5500);
   expect(await page.evaluate("window.__killed")).toEqual([]);
@@ -237,7 +265,7 @@ scene("a reply typed in a Waiting row is published by its conversation's name un
 });
 
 scene("a reply typed above the drawer's terminal is published until it is erased, sent, or the drawer closes or moves on", async (page) => {
-  await page.evaluate(`window.__startOutside(${JSON.stringify(agentView("claude-other", "Second", 3))})`);
+  await page.evaluate(`window.__startOutside(${JSON.stringify(agentRecord("claude-other", "Second", 3))})`);
   await page.evaluate("window.__asks('claude-helper', true)");
   await page.evaluate("window.__asks('claude-other', true)");
   const show = async (title) => {

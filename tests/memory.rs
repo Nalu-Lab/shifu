@@ -1014,12 +1014,10 @@ fn end_leaves_another_conversation_of_the_same_name_open() {
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     server(&socket);
     let (now, pid) = conversation(&socket, &home, "claude-again", Status::Running, Some("new"));
-    let chosen = app_session::Identity { created_at: now.created_at, session_id: now.session_id.clone(), pane_id: now.pane_id.clone() };
+    let chosen = app_session::Identity { created_at: now.created_at, session_id: now.session_id.clone() };
     for other in [
         app_session::Identity { created_at: now.created_at + 1, ..chosen.clone() },
         app_session::Identity { session_id: Some("old".into()), ..chosen.clone() },
-        app_session::Identity { pane_id: Some("%999".into()), ..chosen.clone() },
-        app_session::Identity { pane_id: None, ..chosen.clone() },
     ] {
         assert!(app_session::kill_chosen_agent(&now.name, &other).is_err(), "{other:?}");
         assert!(alive(pid), "{other:?}");

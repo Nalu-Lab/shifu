@@ -2,12 +2,11 @@ import type { AgentView } from "./format";
 import { reportError } from "./store";
 import { tr } from "./i18n";
 
-/** Each requested end has its own five-second grace period; hovering never extends it. */
 /** Whether `now` is the conversation `then` was, as the backend tells it (`Identity`, src/app_session.rs). */
 export const sameConversation = (then: AgentView, now: AgentView): boolean =>
-  then.created_at === now.created_at && (then.pane_id ?? null) === (now.pane_id ?? null)
-  && (!then.session_id || then.session_id === now.session_id);
+  then.created_at === now.created_at && (!then.session_id || then.session_id === now.session_id);
 
+/** Each requested end has its own five-second grace period; hovering never extends it. */
 export class EndNotices {
   readonly element = document.createElement("div");
   private readonly pending = new Map<string, { agent: AgentView; remove: () => void }>();

@@ -25,7 +25,7 @@ export interface AgentView {
   label?: string | null;
   status: Status;
   status_since: number;
-  /** When it was launched: with the session and pane, tells it from a later one of its name. */
+  /** When it was launched: with the session, tells it from a later one of its name. */
   created_at?: number;
   last_message: string | null;
   /** One line on what it waits for: the question asked, the command to approve, or the reply's closing line.
@@ -44,6 +44,7 @@ export interface AgentView {
    *  Dock badge and ⌘J while it is ahead of the clock (snooze.ts `isSnoozed`). It stays for two days after its time,
    *  as when the wait came back (sleep counts from it, memory.ts), so always compare it with the clock. */
   snoozed_until?: number;
+  /** Sent only while a reply to it can be sent; absent says nothing about its pane. */
   pane_id?: string;
   /** A question it asked the person with `shifu ask --you` (step 3), as `shifu status` shows it; answered by button
    *  from the Waiting list and the Answer drawer (askreply.ts). */

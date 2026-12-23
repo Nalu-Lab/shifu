@@ -40,7 +40,7 @@ export const agentNew = (kind: string, cwd: string) => starting<string>(kind, "a
 export const draftsSet = (names: readonly string[]) => invoke<void>("drafts_set", { names });
 /** Takes `agent` off its task and ends it, the conversation as it was when End was chosen; the backend refuses once its name is another's. */
 export const agentKill = (agent: AgentView) =>
-  invoke<TaskFile>("agent_kill", { name: agent.name, createdAt: agent.created_at, sessionId: agent.session_id, paneId: agent.pane_id });
+  invoke<TaskFile>("agent_kill", { name: agent.name, chosen: { created_at: agent.created_at, session_id: agent.session_id } });
 /** null before the first start of this version. */
 /** Blank goes back to the conversation topic. */
 export const agentRename = (name: string, label: string) => invoke<void>("agent_rename", { name, label });

@@ -719,20 +719,20 @@ pub fn kill_agent(name: &str) -> Res<()> {
 }
 
 /// The conversation a person chose to end, as the page showed it: a name alone can be another conversation's by the
-/// time End's Undo seconds are over (#548).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// time End's Undo seconds are over (#548). A name is given out again only once its record is gone (`agent::reserve`),
+/// so the launch and the session tell the two apart. Not the pane: a restart may change it, and the page is told one
+/// only while a reply can be sent (`AgentView::pane_id` in the app).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Identity {
-    /// When it was launched (`Agent::created_at`).
+    /// When it was launched (`Agent::created_at`); a restart keeps it.
     pub created_at: u64,
     pub session_id: Option<String>,
-    pub pane_id: Option<String>,
 }
 
 impl Identity {
     /// Whether `record` is still that conversation. One that had no session id yet may have got its first since.
     pub fn is(&self, record: &Agent) -> bool {
-        self.created_at == record.created_at && self.pane_id == record.pane_id
-            && (self.session_id.is_none() || self.session_id == record.session_id)
+        self.created_at == record.created_at && (self.session_id.is_none() || self.session_id == record.session_id)
     }
 }
 
