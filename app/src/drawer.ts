@@ -133,7 +133,7 @@ export class AgentDrawer {
     // The panel is dockview's; here it stands alone: always shown and active, in no group.
     panel.init({
       params: { agent: name },
-      api: { id: name, group: undefined, isVisible: true, isActive: true, onDidGroupChange: noop, onDidActiveChange: noop },
+      api: { id: name, group: undefined, isVisible: true, isActive: true, onDidGroupChange: noop, onDidActiveChange: noop, onDidVisibilityChange: noop },
     } as unknown as GroupPanelPartInitParameters);
     this.render();
     this.hooks.opened(name);

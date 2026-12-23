@@ -179,6 +179,10 @@ async function start(browser, server, state) {
   return page;
 }
 
+/** Tab to the next control. WebKit on macOS passes over buttons unless Option is held, or Keyboard navigation is on in
+ *  System Settings. */
+const pressTab = (page) => page.keyboard.press(page.context().browser().browserType().name() === "webkit" ? "Alt+Tab" : "Tab");
+
 /** Runs `body` in the shared browser; `open(state)` starts the app on a new page with that backend state. */
 function scene(name, body) {
   it.skipIf(!connector)(name, async () => {
@@ -1850,7 +1854,7 @@ scene("Done, let it rest ends a finished turn's wait: the row leaves the list an
   const items = row.locator(".wait-snooze-menu [role=menuitem]");
   expect((await items.allTextContents()).at(-1)).toBe(REST);
   expect((await row.boundingBox()).height).toBe(height);
-  for (let i = await items.count(); i > 0; i--) await page.keyboard.press("Tab");
+  for (let i = await items.count(); i > 0; i--) await pressTab(page);
   expect(await page.evaluate("document.activeElement?.textContent")).toBe(REST);
   await shot(page, "rest-menu");
   const at = await top();
@@ -2415,7 +2419,8 @@ scene("a scroll that leaves Not now under the pointer does not refuse the next p
   const gap = (await lowerYes.boundingBox()).y - (await upperYes.boundingBox()).y;
   await again.mouse.move(ux, uy);
   const from = await again.evaluate(`document.querySelector(".side-scroll").scrollTop`);
-  expect(await scrollBy(again, gap)).toBeCloseTo(from + gap, 0);
+  // WebKit scrolls by whole pixels.
+  expect(Math.abs(await scrollBy(again, gap) - from - gap)).toBeLessThanOrEqual(1);
   expect(await again.evaluate(`document.elementFromPoint(${ux}, ${uy})?.closest(".wait-row")?.querySelector(".wait-task")?.textContent`)).toBe("Login bug");
   await again.mouse.click(ux, uy);
   await expect.poll(() => waitRow(again, "Login bug").locator(".wait-reply-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
@@ -2700,7 +2705,7 @@ for (const width of [248, 180]) {
     });
     let at = await where();
     for (let i = 0; i < 12 && !(at.row === "Login bug" && at.button); i++) {
-      await page.keyboard.press("Tab");
+      await pressTab(page);
       at = await where();
       if (!at.inNotNow) {
         expect(at.open, `focus on ${at.text}`).toBe(false);
@@ -3010,7 +3015,7 @@ scene("a Waiting row's title has its first line; Not now ends the action line, a
   expect(await row.locator(".wait-task").evaluate((t) => t.scrollWidth <= t.clientWidth)).toBe(true);
   await shot(page, "waiting-title-line");
   await row.getByRole("button", { name: "Reply…", exact: true }).focus();
-  await page.keyboard.press("Tab");
+  await pressTab(page);
   expect(await page.evaluate("document.activeElement?.textContent")).toBe("Not now");
   await settle(page);
   await page.keyboard.press("Enter");
