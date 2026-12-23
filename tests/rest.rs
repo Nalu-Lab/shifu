@@ -97,14 +97,17 @@ fn a_finished_turn_let_rest_is_idle_in_status_until_its_next_wait() {
     let panes = shifu::tmux::parse_panes("%1 0 @1 0\n%2 0 @2 0\n");
     home.stop("claude-one", "Merged.");
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    home.stop("claude-two", "Ship the docs?");
+    home.stop("claude-two", "Docs shipped.");
     let rows = home.rows();
     let wait = |rows: &[serde_json::Value], name: &str| row(rows, name)["wait_id"].as_str().unwrap().to_string();
-    let (done, question) = (wait(&rows, "claude-one"), wait(&rows, "claude-two"));
+    let done = wait(&rows, "claude-one");
     assert_eq!((row(&rows, "claude-one")["wait_kind"].as_str(), row(&rows, "claude-one").get("rested")), (Some("turn_done"), None));
 
-    // A question does not rest, nor does a wait named for another conversation.
-    assert_eq!(shifu::rest::let_rest("claude-two", &question, &panes).unwrap_err(), "stale_wait");
+    // Two finished turns: `jump` goes to the older one.
+    let jumped = || fs::read_to_string(home.root.join("jumped")).unwrap();
+    assert_eq!(home.run(&["jump"]), "");
+    assert_eq!(jumped(), "@1\n");
+    // A wait named for another conversation does not rest.
     assert_eq!(shifu::rest::let_rest("claude-two", &done, &panes).unwrap_err(), "stale_wait");
     assert!(!home.root.join("rested").exists());
 
@@ -120,9 +123,13 @@ fn a_finished_turn_let_rest_is_idle_in_status_until_its_next_wait() {
     assert!(line_after(&text, "Needs reply (1)").ends_with("[claude-two]"), "{text}");
     assert!(line_after(&text, "Idle (1)").ends_with("[claude-one]"), "{text}");
     assert!(text.contains("Done, let it rest: its finished turn no longer waits for you"), "{text}");
-    // `jump` passes over it, though it finished first.
+    // `jump` passes over it now, though it finished first.
     assert_eq!(home.run(&["jump"]), "");
-    assert_eq!(fs::read_to_string(home.root.join("jumped")).unwrap(), "@2\n");
+    assert_eq!(jumped(), "@1\n@2\n");
+    // A question does not rest.
+    home.stop("claude-two", "Ship the docs?");
+    let question = wait(&home.rows(), "claude-two");
+    assert_eq!(shifu::rest::let_rest("claude-two", &question, &panes).unwrap_err(), "stale_wait");
 
     // Its next turn ends: a new wait, shown as usual. The row drawn before it can no longer let it rest.
     home.stop("claude-one", "Tagged.");

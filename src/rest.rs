@@ -9,9 +9,10 @@
 //! Sleep, closing and messages go by the record, so they treat the conversation as any other finished one.
 
 use crate::agent::{Agent, PaneInfo, Res};
-use crate::ask_you::OpenAsks;
+use crate::ask_you::{OpenAsks, Pending};
 use crate::snooze::{current_wait, own_dir, valid_wait_id};
 use crate::status::{Status, WaitKind};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,22 @@ const DIR: &str = "rested";
 /// A file younger than this is never pruned: the list it is checked against may have been read before its wait began
 /// (another Shifu window on the same home). One left behind for a while hides nothing.
 const PRUNE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// What `rested/<wait id>.json` holds. The agent and the time are for reading by hand; the wait id says it is ours.
+#[derive(Serialize, Deserialize)]
+struct Rest {
+    agent: String,
+    wait_id: String,
+    at: u64,
+}
+
+/// Whether `path` is a file `set` wrote for `wait_id`. Any other file of that name neither hides a wait nor is removed.
+fn ours(path: &Path, wait_id: &str) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_file())
+        && crate::app_session::read_bounded_record(path, 4096, "rest too large").ok()
+            .and_then(|bytes| serde_json::from_slice::<Rest>(&bytes).ok())
+            .is_some_and(|rest| rest.wait_id == wait_id)
+}
 
 fn file(home: &Path, wait_id: &str) -> PathBuf {
     home.join(DIR).join(format!("{wait_id}.json"))
@@ -42,7 +59,7 @@ fn done_wait(agent: &Agent, status: Status) -> Option<String> {
 /// its to the person.
 pub fn marked(home: &Path, agent: &Agent, status: Status) -> bool {
     done_wait(agent, status).is_some_and(|id| {
-        real_dir(home) && file(home, &id).symlink_metadata().is_ok_and(|m| m.is_file())
+        real_dir(home) && ours(&file(home, &id), &id)
     })
 }
 
@@ -60,8 +77,12 @@ impl<'a> Rests<'a> {
 
     /// Whether `agent`, showing `status`, rests: its finished turn was let rest and it asks the person nothing.
     pub fn has(&self, agent: &Agent, status: Status) -> bool {
-        marked(self.home, agent, status)
-            && self.asks.get_or_init(|| OpenAsks::load(self.home)).of(agent, status).is_none()
+        marked(self.home, agent, status) && self.ask(agent, status).is_none()
+    }
+
+    /// The question `agent` waits on the person for, from the same one reading of the open questions.
+    pub(crate) fn ask(&self, agent: &Agent, status: Status) -> Option<Pending> {
+        self.asks.get_or_init(|| OpenAsks::load(self.home)).of(agent, status)
     }
 }
 
@@ -72,8 +93,8 @@ fn set(home: &Path, agent: &Agent, status: Status, wait_id: &str, now: u64) -> R
         return Err("stale_wait".into());
     }
     own_dir(home, DIR)?;
-    // Only the file's name counts; what is in it is for reading by hand.
-    let text = serde_json::json!({ "agent": agent.name, "wait_id": wait_id, "at": now }).to_string();
+    let rest = Rest { agent: agent.name.clone(), wait_id: wait_id.to_string(), at: now };
+    let text = serde_json::to_string(&rest).map_err(|e| e.to_string())?;
     crate::app_session::write_atomic(&file(home, wait_id), &text)
 }
 
@@ -89,7 +110,7 @@ pub fn let_rest(name: &str, wait_id: &str, panes: &HashMap<String, PaneInfo>) ->
 
 /// Removes the files, over `PRUNE_AFTER` old, whose wait no conversation of `agents` is in any more; returns how many
 /// went. `agents` must be
-/// every record there is. Only files named after a wait id in `rested/` are ever removed.
+/// every record there is. Only files `set` wrote (`ours`) are ever removed.
 pub fn prune(home: &Path, agents: &[Agent]) -> usize {
     if !real_dir(home) { return 0; }
     let Ok(entries) = std::fs::read_dir(home.join(DIR)) else { return 0 };
@@ -101,6 +122,7 @@ pub fn prune(home: &Path, agents: &[Agent]) -> usize {
             id.is_some_and(|id| valid_wait_id(id) && !live.contains(id))
                 && entry.metadata().is_ok_and(|m| m.is_file()
                     && m.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age > PRUNE_AFTER))
+                && id.is_some_and(|id| ours(&entry.path(), id))
                 && std::fs::remove_file(entry.path()).is_ok()
         })
         .count()
@@ -217,11 +239,26 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_is_not_ours_hides_nothing() {
+        let home = Home::new("foreign");
+        let agent = waiting("claude-a", WaitKind::TurnDone);
+        std::fs::create_dir(home.0.join(DIR)).unwrap();
+        std::fs::write(file(&home.0, &id(&agent)), "unrelated").unwrap();
+        assert!(!rested(&home.0, &agent, WAITS));
+    }
+
+    #[test]
     fn prune_removes_only_the_files_of_waits_that_are_over() {
         let home = Home::new("prune");
         let (a, mut b) = (waiting("claude-a", WaitKind::TurnDone), waiting("claude-b", WaitKind::TurnDone));
         for x in [&a, &b] { set(&home.0, x, WAITS, &id(x), 1000).unwrap(); }
         std::fs::write(home.0.join(DIR).join("notes.txt"), "keep").unwrap();
+        // Named like one of ours, old, for no wait there is: not JSON, someone else's JSON, or another wait's.
+        let other = serde_json::to_string(&Rest { agent: "x".into(), wait_id: "w-ab-1".into(), at: 1 }).unwrap();
+        for (wait, text) in [("w-ab-7", "unrelated"), ("w-ab-8", "{}"), ("w-ab-9", &other)] {
+            std::fs::write(file(&home.0, wait), text).unwrap();
+            age(&home.0, wait);
+        }
         let b_wait = id(&b);
         b.wait = b.wait.ended();
         let agents = [a.clone(), b];
@@ -229,7 +266,7 @@ mod tests {
         assert_eq!(prune(&home.0, &agents), 0);
         for wait in [&id(&a), &b_wait] { age(&home.0, wait); }
         assert_eq!(prune(&home.0, &agents), 1);
-        let mut left = vec!["notes.txt".to_string(), format!("{}.json", id(&a))];
+        let mut left = vec!["notes.txt".to_string(), "w-ab-7.json".into(), "w-ab-8.json".into(), "w-ab-9.json".into(), format!("{}.json", id(&a))];
         left.sort();
         assert_eq!(home.files(), left);
         assert!(rested(&home.0, &a, WAITS));
@@ -242,7 +279,7 @@ mod tests {
         let agent = waiting("claude-a", WaitKind::TurnDone);
         assert!(set(&home.0, &agent, WAITS, &id(&agent), 1000).is_err());
         let there = elsewhere.0.join(format!("{}.json", id(&agent)));
-        std::fs::write(&there, "x").unwrap();
+        std::fs::write(&there, serde_json::to_string(&Rest { agent: "claude-a".into(), wait_id: id(&agent), at: 1 }).unwrap()).unwrap();
         age(&home.0, &id(&agent));
         assert!(!rested(&home.0, &agent, WAITS));
         assert_eq!(prune(&home.0, &[]), 0);

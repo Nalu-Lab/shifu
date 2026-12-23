@@ -53,7 +53,15 @@ const emit = () => {
 let pendingCliTabs: Record<string, string> = {};
 export const getAgents = () => agents;
 export const getTasks = () => tasks;
-export const getWaitingList = () => waitingList(tasks, agents, waitingOpened);
+/** Whether the row of this conversation holds a reply being typed (sidebar.ts). */
+let draftIn: (name: string) => boolean = () => false;
+export const getWaitingList = () => waitingList(tasks, agents, waitingOpened, undefined, (name) => draftIn(name));
+/** `hasDraft`: a row whose wait was snoozed or let rest, here or in another window, stays while a reply is typed in it.
+ *  The returned function says that a draft may have ended. */
+export function keepDraftRows(hasDraft: (name: string) => boolean): () => void {
+  draftIn = hasDraft;
+  return emit;
+}
 /** The read-only sign-off rows of Waiting for you; not counted in the Dock badge (tasks.ts `signoffRows`). */
 export const getSignoffRows = () => signoffRows(tasks, awaitingSignoffs);
 export const getProjectOrder = () => projectOrder;

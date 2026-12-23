@@ -13,7 +13,7 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, onError, reportError, subscribe } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, keepDraftRows, onError, reportError, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -465,6 +465,11 @@ class WaitingRow {
       down = without > 0 && there.height <= without + 0.5 && from >= there.left - 0.5 && to <= there.right + 0.5;
     }
     if (!down && this.meta.parentElement !== this.head) this.head.append(this.meta);
+  }
+
+  /** A reply or an answer is being typed in it. */
+  get hasDraft(): boolean {
+    return this.reply.hasDraft || this.ask.hasDraft;
   }
 
   /** The row left the list for good. */
@@ -1100,6 +1105,11 @@ export class Sidebar {
     scroll.append(this.results, this.botSection, this.progressRow, this.waitingBox, this.projectBox);
     // Its rows answer in one tap: a press right after they moved under the pointer sends nothing (#457).
     watchRows(this.waitingBox, [this.results, this.botSection, this.progressRow, scroll]);
+    const draftEnded = keepDraftRows((name) => !!this.waitingRows.get(name)?.hasDraft);
+    // Cancel and Esc put the focus on Reply…; the focus is nowhere until focusout is over.
+    for (const type of ["focusin", "focusout"] as const) this.waitingBox.addEventListener(type, () => setTimeout(() => {
+      if (getWaitingList().length !== this.waitingRows.size) draftEnded();
+    }));
     this.reveal = new CurrentRowReveal(scroll, (id) => {
       const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
       // A role's or a resident bot's task has its row up in 我的 Bot.

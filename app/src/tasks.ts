@@ -317,22 +317,29 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
  *  was opened, so rows do not jump about between polls. An approval or a question that was opened, or a question
  *  that stayed in front long enough to count as read (`mark` "parked"), stays as a seen row until it is answered;
  *  a finished reply that asks nothing leaves once opened. A wait put aside with "Not now" is left out until its time
- *  (`nowSecs`; snooze.ts), and one let rest ("Done, let it rest") for good. The Dock badge counts this list (store.ts). */
+ *  (`nowSecs`; snooze.ts), and one let rest ("Done, let it rest") for good; `hasDraft` says which of those two rows
+ *  still hold a reply being typed, and stay until it is sent or discarded. The Dock badge counts this list (store.ts). */
 export function waitingList(tasks: readonly Task[], agents: readonly AgentView[], opened: WaitingSeen = {},
-  nowSecs = Date.now() / 1000): Waiting[] {
+  nowSecs = Date.now() / 1000, hasDraft: (name: string) => boolean = () => false): Waiting[] {
   const out: Waiting[] = [];
   for (const agent of agents) {
     const task = taskOfAgent(tasks, agent.name);
-    if (!task || (!needsYou(agent) && waitingPresentation(agent).status !== "asked")) continue;
+    const ended = isSnoozed(agent, nowSecs) || !!agent.rested;
+    const drafting = ended && hasDraft(agent.name);
+    if (!task || (!drafting && !needsYou(agent) && waitingPresentation(agent).status !== "asked")) continue;
     const unseen = unseenWaitingAgent(agent, opened);
-    if (isSnoozed(agent, nowSecs) || agent.rested) {
+    if (drafting) {
+      out.push(unseen ? { agent: unseen, task } : { agent, task, seen: true });
+      continue;
+    }
+    if (ended) {
       // Only the wait snoozed or let rest is left out: Codex questions read from the transcript, which have ids of their own,
       // are still listed, as questions.
-      const shown = unseen ?? agent;
-      const questions = agent.kind === "codex" && !agent.exited ? shown.pending_questions ?? [] : [];
-      if (!questions.length) continue;
-      const only: WaitingAgent = { ...shown, waiting_state_seen: true };
-      out.push(unseen ? { agent: only, task } : { agent: only, task, seen: true });
+      if (agent.kind !== "codex" || agent.exited || !agent.pending_questions?.length) continue;
+      // With no new question among them, those opened before are listed as any seen question is.
+      const fresh = unseen?.pending_questions?.length ? unseen : null;
+      const only: WaitingAgent = { ...(fresh ?? agent), waiting_state_seen: true };
+      out.push(fresh ? { agent: only, task } : { agent: only, task, seen: true });
       continue;
     }
     const unanswered = waitingGroup(agent) !== "new";

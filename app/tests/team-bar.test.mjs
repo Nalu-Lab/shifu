@@ -53,7 +53,8 @@ async function start(browser, server, state) {
     window.__parked = (cmd) => held[cmd]?.length ?? 0;
     window.__unhold = (cmd) => { const waiting = held[cmd] ?? []; delete held[cmd]; waiting.forEach((go) => go()); };
     let seq = 0;
-    const listed = () => ({ seq: ++seq, agents: copy(state.agents) });
+    // Newer than any list emitAgents sent before (numbered by the clock), or the app drops it as overtaken.
+    const listed = () => ({ seq: seq = Math.max(seq + 1, Date.now()), agents: copy(state.agents) });
     const work = (cmd, args) => {
       switch (cmd) {
         case "agents_list": return listed();
@@ -71,7 +72,7 @@ async function start(browser, server, state) {
         case "reply_to_wait": {
           if (state.replyError) throw state.replyError;
           const agent = state.agents.find((a) => a.name === args.name);
-          if (!agent || agent.wait_id !== args.waitId || agent.session_id !== args.sessionId || agent.pane_id !== args.paneId) throw "stale_wait";
+          if (!agent || agent.wait_id !== args.waitId || agent.session_id !== args.sessionId || agent.pane_id !== args.paneId || agent.rested) throw "stale_wait";
           if (state.replies?.[args.waitId]) throw "already_answered";
           if (state.replyStatus !== "cancelled") (state.replies ??= {})[args.waitId] = args;
           return state.replyStatus ?? "queued";
@@ -1747,6 +1748,70 @@ scene("Done, let it rest is not offered on a question, an approval or a shifu as
   await page.evaluate(`window.__unhold("rest_wait")`);
   await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toBe("The wait changed. It was not let rest.");
   expect(await page.evaluate("window.__state.agents.some((a) => a.rested)")).toBe(false);
+});
+
+scene("a reply being typed outlives its wait being let rest or snoozed, here or in another window: kept, not sent to a rested turn, gone once cancelled", async (open) => {
+  const text = "Build the beta first";
+  const box = (row) => row.getByRole("textbox", { name: "Reply text" });
+  const status = (row) => row.locator(".wait-reply-status").textContent();
+  const refused = async (page, row) => {
+    await expect.poll(() => status(row)).toMatch(/let rest\. your draft is kept/i);
+    await box(row).press("End");
+    await box(row).pressSequentially("!");
+    await box(row).press("Enter");
+    await expect.poll(() => status(row)).toMatch(/let rest\. your draft is kept/i);
+    expect(await box(row).inputValue()).toBe(text + "!");
+    expect(await replyCalls(page)).toHaveLength(0);
+    // The draft holds the row, and the badge counts the rows shown; cancelled, both let go.
+    await expect.poll(() => badge(page)).toBe(2);
+    await settle(page);
+    await row.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+    await expect.poll(() => badge(page)).toBe(1);
+  };
+  // Let rest in another window while the reply is typed here.
+  const page = await openFinished(open);
+  const row = waitRow(page, "Review release PR");
+  await row.getByRole("button", { name: "Reply…", exact: true }).click();
+  await box(row).fill(text);
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, rested: true } : a`);
+  await refused(page, row);
+
+  // The reply is started here while this window's own rest is on its way.
+  const own = await openFinished(open);
+  const ownRow = waitRow(own, "Review release PR");
+  await settle(own);
+  await ownRow.getByRole("button", { name: "Not now", exact: true }).click();
+  await settle(own);
+  await own.evaluate(`window.__hold("rest_wait")`);
+  await ownRow.getByRole("menuitem", { name: REST }).click();
+  await expect.poll(() => own.evaluate(`window.__parked("rest_wait")`)).toBe(1);
+  await ownRow.getByRole("button", { name: "Reply…", exact: true }).click();
+  await box(ownRow).fill(text);
+  await own.evaluate(`window.__unhold("rest_wait")`);
+  await refused(own, ownRow);
+
+  // The rest is in the home, but this window has not heard: the backend refuses, and the text stays.
+  const late = await openFinished(open);
+  const lateRow = waitRow(late, "Review release PR");
+  await lateRow.getByRole("button", { name: "Reply…", exact: true }).click();
+  await box(lateRow).fill(text);
+  await late.evaluate(`window.__state.agents.find((a) => a.name === "codex-r").rested = true`);
+  await box(lateRow).press("Enter");
+  await expect.poll(() => status(lateRow)).toMatch(/the waiting turn changed/i);
+  expect(await box(lateRow).inputValue()).toBe(text);
+
+  // Snoozed in another window: the wait is still on, so the reply can go to it.
+  const snoozed = await openFinished(open);
+  const snoozedRow = waitRow(snoozed, "Review release PR");
+  await snoozedRow.getByRole("button", { name: "Reply…", exact: true }).click();
+  await box(snoozedRow).fill(text);
+  await emitAgents(snoozed, `(a) => a.name === "codex-r" ? { ...a, snoozed_until: ${nowSecs() + 3600} } : a`);
+  await snoozed.waitForTimeout(100);
+  expect(await box(snoozedRow).inputValue()).toBe(text);
+  await box(snoozedRow).press("Enter");
+  await expect.poll(() => replyCalls(snoozed)).toHaveLength(1);
+  expect((await replyCalls(snoozed))[0]).toMatchObject({ name: "codex-r", waitId: "wait-A", text });
 });
 
 scene("a task awaiting the master's sign-off is listed read-only: Open shows the task, signing is in one's own terminal", async (open) => {

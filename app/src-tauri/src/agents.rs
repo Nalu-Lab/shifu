@@ -206,6 +206,11 @@ fn apply_rests(views: &mut [AgentView], agents: &[Agent], complete: bool, home: 
     if complete && !agents.is_empty() { shifu::rest::prune(home, agents); }
 }
 
+/// Whether wait `wait_id` of `record` was let rest: a reply typed for it before is not sent, and says so.
+fn let_rest(home: &Path, record: &Agent, wait_id: &str) -> bool {
+    record.wait_shown(record.status).1.as_deref() == Some(wait_id) && shifu::rest::Rests::of(home).has(record, record.status)
+}
+
 /// Fills `ask` on the views of conversations that wait on the person (a finished turn, or asleep since); `open`
 /// reads the asks folder, and only when one of them does.
 fn attach_asks(views: &mut [AgentView], agents: &[Agent], open: impl FnOnce() -> shifu::ask_you::OpenAsks) {
@@ -226,6 +231,7 @@ pub fn queue_reply(home: &Path, record: &Agent, session_id: &str, pane_id: &str,
     {
         return Err("invalid_reply".into());
     }
+    if let_rest(home, record, wait_id) { return Err("stale_wait".into()); }
     // A Codex question tool may only be visible in the transcript. Do not rely on the sidebar's cached copy.
     // A retry for an earlier wait can only get its existing receipt, even if a new question is pending.
     let codex_log = if record.kind == agent::Kind::Codex && record.session_id.as_deref() == Some(session_id)
@@ -1490,7 +1496,11 @@ mod tests {
         let (mut a, b) = (finished("a", "%1"), finished("b", "%2"));
         let wait = |x: &Agent| x.wait.current.as_ref().unwrap().id.clone();
         std::fs::create_dir(home.join("rested")).unwrap();
-        std::fs::write(home.join("rested").join(format!("{}.json", wait(&a))), "{}").unwrap();
+        std::fs::write(home.join("rested").join(format!("{}.json", wait(&a))),
+            serde_json::json!({ "agent": "a", "wait_id": wait(&a), "at": 1 }).to_string()).unwrap();
+        // A reply typed for it before is not sent.
+        assert_eq!(queue_reply(&home, &a, "s", "%1", &wait(&a), "r1", "Yes").unwrap_err(), "stale_wait");
+        assert!(!home.join("inbox").exists());
         // Snoozed too, from a list drawn before: the rest wins, or the snooze would keep it from sleep.
         shifu::snooze::set(&home, &a, &wait(&a), 5000, 1000).unwrap();
         let live = panes(&[("%1", false), ("%2", false)]);

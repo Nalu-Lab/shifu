@@ -45,6 +45,7 @@ export function readyToSend(text: string, prefill?: string): boolean {
   return /[\p{L}\p{N}]/u.test(text.trim().replace(REFUSAL_START, ""));
 }
 
+const letRest = () => tr("这一轮已经让它歇着了。草稿留着，不会发出去", "This turn was let rest. Your draft is kept and will not be sent.");
 const changed = () => tr("等待内容已变化，没有发送", "The wait changed. Nothing was sent.");
 
 export function validReply(text: string): boolean {
@@ -116,7 +117,10 @@ export class WaitReply {
     const identity = replyIdentity(agent);
     // An Esc keeps the wait id but ends the finished turn: its buttons go at once.
     this.quick.hidden = !quickReplies(agent);
-    if (identity === this.identity) return;
+    if (identity === this.identity) {
+      if (agent.rested && this.form && !this.button.disabled) this.feedback.textContent = letRest();
+      return;
+    }
     this.epoch++;
     this.identity = identity;
     this.form?.remove();
@@ -139,6 +143,11 @@ export class WaitReply {
       this.busy(true);
       this.feedback.textContent = tr("无法保存发送状态，请打开对话回复", "Cannot save send status. Open the conversation to reply.");
     }
+  }
+
+  /** A reply is being typed: its editor has the keyboard or text. */
+  get hasDraft(): boolean {
+    return !!this.form && (this.form.contains(document.activeElement) || !!this.form.querySelector("input")?.value.trim());
   }
 
   private busy(on: boolean): void {
@@ -235,6 +244,11 @@ export class WaitReply {
       if (!this.current()) {
         close();
         this.element.hidden = true;
+        return;
+      }
+      // The person ended this wait, here or in another window: the backend refuses it too.
+      if (getAgents().some((a) => a.name === agent.name && a.rested)) {
+        this.feedback.textContent = letRest();
         return;
       }
       this.deliver(agent, identity, epoch, input.value.trim(), { input, send, cancel, close });

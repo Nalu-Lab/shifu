@@ -6,7 +6,8 @@ import { canRest } from "./notnow";
 import { currentlyNeeding, oldWaits, staleNotices } from "./notify";
 import type { Task } from "./tasks";
 import { waitingList } from "./tasks";
-import { attentionCount, findAgent, getAgents, getWaitingList, initSeen, initWaitingOpened, setActiveAgent, setAgents, setTaskFile } from "./store";
+import { recordWaitingOpened } from "./waitingseen";
+import { attentionCount, findAgent, getAgents, getWaitingList, initSeen, initWaitingOpened, keepDraftRows, setActiveAgent, setAgents, setTaskFile } from "./store";
 
 const agent = (name: string, overrides: Partial<AgentView> = {}): AgentView => ({
   name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title: name, status: "needs_reply", status_since: 100,
@@ -54,6 +55,29 @@ describe("Done, let it rest", () => {
   it("hides only that wait: a question Codex asks meanwhile is listed", () => {
     const codex = agent("c", { kind: "codex", rested: true, pending_questions: ["Which branch?"], pending_question_ids: ["q-1"] });
     expect(waitingList([task], [codex]).map((w) => [w.agent.name, w.agent.pending_questions])).toEqual([["c", ["Which branch?"]]]);
+  });
+
+  it("a Codex question opened before the later turn was let rest is still listed, as a seen one", () => {
+    const working = agent("c", { kind: "codex", status: "running", wait_id: undefined, wait_kind: "question_tool", pending_questions: ["Which branch?"], pending_question_ids: ["q-1"] });
+    const opened = recordWaitingOpened({}, working);
+    const rested = agent("c", { kind: "codex", rested: true, pending_questions: ["Which branch?"], pending_question_ids: ["q-1"] });
+    expect(waitingList([task], [rested], opened).map((w) => [w.agent.name, w.agent.pending_questions, w.seen])).toEqual([["c", ["Which branch?"], true]]);
+    // Snoozed takes the same way.
+    expect(waitingList([task], [{ ...rested, rested: undefined, snoozed_until: 2000 }], opened, 1000).map((w) => w.seen)).toEqual([true]);
+  });
+
+  it("a row with a reply being typed stays, let rest or snoozed, and leaves when the draft ends", () => {
+    let draft = true;
+    const ended = keepDraftRows((name) => draft && name === "a");
+    setAgents([agent("a", { rested: true }), agent("b", { rested: true })]);
+    expect(getWaitingList().map((w) => w.agent.name)).toEqual(["a"]);
+    expect(attentionCount()).toBe(1);
+    setAgents([agent("a", { snoozed_until: Date.now() / 1000 + 3600 })]);
+    expect(getWaitingList().map((w) => w.agent.name)).toEqual(["a"]);
+    draft = false;
+    ended();
+    expect(getWaitingList()).toEqual([]);
+    keepDraftRows(() => false);
   });
 
   it("sleeps as any finished conversation does, with the same exceptions", () => {

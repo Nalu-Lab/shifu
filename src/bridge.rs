@@ -291,7 +291,6 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
     let tmux = Tmux::from_env();
     let snapshot = tmux.pane_snapshot(&agents);
     let home = shifu_home();
-    let open = if include_queue { crate::ask_you::open_asks(&home) } else { Vec::new() };
     let snoozes = crate::snooze::Snoozes::load(&home);
     let rests = crate::rest::Rests::of(&home);
     let now = now_secs();
@@ -316,12 +315,14 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
             let pane_pid = a.pane_id.as_ref().and_then(|p| snapshot.pids.get(p)).copied();
             // Let rest, it is shown as waiting on nobody. Its record still says it finished a turn, and that is what
             // sleep, closing and messages go by.
-            let rested = rests.has(&a, status);
+            let marked = crate::rest::marked(&home, &a, status);
+            let ask = (include_queue || marked).then(|| rests.ask(&a, status)).flatten();
+            let rested = marked && ask.is_none();
             let shown = if rested { Status::Idle } else { status };
             let (wait_kind, wait_id) = a.wait_shown(shown);
             let snoozed_until = snoozes.of(&a, shown, now);
             let queue = if include_queue { crate::inbox::queued(&home, &a, pane_pid) } else { Ok(None) };
-            let ask = crate::ask_you::current(&home, &open, &a, status);
+            let ask = ask.filter(|_| include_queue);
             Row {
                 queue_unreadable: queue.is_err(),
                 queued: queue.unwrap_or_default(),
