@@ -349,9 +349,10 @@ export class AskReply {
     this.update(this.agent);
   }
 
-  /** A non-empty free-text answer keeps its conversation from being put to sleep (main.ts `withReplyEditors`). */
+  /** A non-empty free-text answer, also one kept after its question went away, keeps its conversation from being put
+   *  to sleep and from `shifu end` (main.ts `replying`). */
   private markDraft(): void {
-    const name = this.input.value.trim() && this.identity ? this.agent?.name : undefined;
+    const name = this.input.value.trim() ? this.agent?.name : undefined;
     if (name) this.form.dataset.agent = name;
     else delete this.form.dataset.agent;
   }

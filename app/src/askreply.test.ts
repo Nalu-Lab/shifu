@@ -299,6 +299,25 @@ describe("the panel", () => {
     expect(form.dataset.agent).toBeUndefined();
   });
 
+  it("an Other answer kept after its question went away still marks its conversation as it is typed on (#548)", () => {
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    const form = part(panel, "ask-other");
+    const [input] = form.children;
+    (document as unknown as { activeElement: unknown }).activeElement = input;
+    input.value = "Merge after";
+    input.fire("input");
+    live.agents = [{ ...agent, status: "running", wait_id: undefined, ask: null }];
+    panel.update(live.agents[0]);
+    expect(form.dataset.agent).toBe("a");
+    input.value = "Merge after the fix";
+    input.fire("input");
+    expect(form.dataset.agent).toBe("a");
+    input.value = "";
+    input.fire("input");
+    expect(form.dataset.agent).toBeUndefined();
+  });
+
   it("the Other field loses the keyboard when the question changes, so typing on cannot answer the next one", () => {
     const panel = new AskReply(() => {});
     panel.update(agent);

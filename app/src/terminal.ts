@@ -232,6 +232,7 @@ export class TerminalPanel implements IContentRenderer {
 
   init(params: GroupPanelPartInitParameters): void {
     this.name = params.params?.agent ?? params.api.id;
+    this.element.dataset.agent = this.name;
     this.group = params.api.group;
     this.dockVisible = () => params.api.isVisible;
     params.api.onDidGroupChange(() => (this.group = params.api.group));

@@ -1130,13 +1130,15 @@ async function main() {
     const names = workspace.visibleAgents();
     return drawer.showing && !names.includes(drawer.showing) ? [...names, drawer.showing] : names;
   }
-  /** The conversations with an unsent reply here, or a box open for one: not put to sleep, nor ended by `shifu end`. */
+  /** Where a reply is typed outside a terminal: the Waiting rows, and the question above the drawer's terminal. */
+  const replyFields = [sidebar.element, drawer.top];
+  /** The conversations with a reply that is only in this window, typed and not sent, or a box open for one: not put to
+   *  sleep, nor ended by `shifu end`. The only place that knows. What is typed in a terminal goes to its program at
+   *  once, except the text dictation or an input method is still composing. */
   function replying(): string[] {
-    const names = new Set<string>();
-    sidebar.element.querySelectorAll<HTMLElement>(".wait-reply-form[data-agent], .ask-other[data-agent]").forEach((form) => {
-      if (form.dataset.agent) names.add(form.dataset.agent);
-    });
-    return [...names];
+    const typed = replyFields.flatMap((place) => Array.from(place.querySelectorAll<HTMLElement>(".wait-reply-form[data-agent], .ask-other[data-agent]")));
+    const composed = Array.from(dockArea.querySelectorAll(".composition-view.active"), (view) => view.closest<HTMLElement>(".term-panel"));
+    return [...new Set([...typed, ...composed].flatMap((at) => at?.dataset.agent ?? []))];
   }
   function withReplyEditors(visible: readonly string[]): string[] {
     return [...new Set([...visible, ...replying()])];
@@ -1147,7 +1149,10 @@ async function main() {
   }
   // Search and hiding the sidebar leave drafts intact. Only removing the editor ends its protection.
   const replyEditors = new MutationObserver(reportSleepProtection);
-  replyEditors.observe(sidebar.element, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-agent"] });
+  for (const place of replyFields) replyEditors.observe(place, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-agent"] });
+  // Text that is composed reaches the program a moment after that ends.
+  dockArea.addEventListener("compositionstart", reportSleepProtection);
+  dockArea.addEventListener("compositionend", () => window.setTimeout(reportSleepProtection, 1000));
   dockArea.append(drawer.element);
   dockArea.append(watch.panel);
   // A click or the keyboard landing anywhere in the dock outside the drawer (a tab header, the visible part of the
