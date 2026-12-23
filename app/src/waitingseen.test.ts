@@ -131,7 +131,7 @@ describe("previously opened states", () => {
     const opened = recordWaitingOpened({}, before);
     const partial = { ...before, pending_questions: ["第二问"], pending_question_ids: ["q:1"] };
     const refreshed = recordWaitingOpened(opened, partial);
-    expect(refreshed.a.keys).toEqual(["question:q:1"]);
+    expect(refreshed.a.keys).toEqual(["asked:question:q:1"]);
     expect(unseenWaitingAgent(partial, refreshed)).toBeNull();
   });
 });
@@ -147,12 +147,20 @@ describe("with the conversations that were read hidden (Appearance)", () => {
     for (const wait_id of ["A", undefined]) expect(rows({ ...question, wait_id, mark: "parked" }, {})).toEqual([false]);
   });
 
-  it("a wait marked by 0.4.34 or before, which took being in front for an opening, is no opened question; a finished turn stays read", () => {
-    const old = loadWaitingSeen({ getItem: () => JSON.stringify({ a: { session: "s1", keys: ["needs_reply:wait:A"] } }) });
+  it("no mark of 0.4.34 or before, which took being in front or behind a drawer for an opening, makes a question an opened one; a finished turn stays read", () => {
+    const old = loadWaitingSeen({ getItem: () => JSON.stringify({ a: { session: "s1", keys: ["needs_reply:wait:A", "question:call-a:0"] } }) });
     const done = { ...question, last_message: "Done." };
-    const asked = { ...done, ask: { id: "ask-1", question: "Merge?", options: [] } };
-    expect([rows(question, old), rows(asked, old), rows(done, old)]).toEqual([[false], [false], []]);
-    for (const a of [question, asked]) expect(rows(a, recordWaitingOpened(old, a))).toEqual([]);
+    const inTranscript: Partial<AgentView> = { kind: "codex", pending_questions: ["Which?"], pending_question_ids: ["call-a:0"] };
+    // Every way a conversation asks: in its last line, with `shifu ask --you`, and from a Codex transcript, at work or not.
+    const asking: AgentView[] = [question, { ...done, ask: { id: "ask-1", question: "Merge?", options: [] } },
+      agent("a", { ...inTranscript, status: "running" }), { ...done, ...inTranscript }];
+    for (const a of asking) expect([rows(a, old), rows(a, recordWaitingOpened(old, a))]).toEqual([[false], []]);
+    expect(rows(done, old)).toEqual([]);
+  });
+
+  it("a `shifu ask --you` question that was opened and then taken back leaves its closing line opened too", () => {
+    const opened = recordWaitingOpened({}, { ...question, ask: { id: "ask-1", question: "Merge?", options: [] } });
+    expect([rows(question, opened), rows({ ...question, wait_id: "B" }, opened)]).toEqual([[], [false]]);
   });
 
   it("an approval stays, by the agent's own status, whatever its row shows", () => {
