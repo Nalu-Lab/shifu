@@ -1,0 +1,2 @@
+- 在「在等你」里，看过但还没回答的提问不再变淡留着，而是离开列表、Dock 角标和 ⌘J；对话自己那一行仍显示它在等回答，同一个对话有了新的提问会照常出现。等批准的仍变淡留着，直到你批准。想和以前一样留着，在「外观」勾选“看过的提问仍留在「在等你」里”，马上生效。只需更新 App。
+- Waiting for you: a question you have read but not answered no longer stays there dimmed. It leaves the list, the Dock badge and ⌘J; the conversation's own row still shows that it waits for an answer, and a new question from it shows as usual. Approvals still stay, dimmed, until you answer them. To keep read questions as before, turn on "Keep read questions in Waiting for you" in Appearance; it applies at once. App update only.
