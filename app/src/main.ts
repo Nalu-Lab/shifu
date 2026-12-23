@@ -116,6 +116,7 @@ import {
   dropPickedFolder,
   getPickedFolders,
   initWaitingOpened,
+  setViewCovered,
   initPinnedTasks,
   onWaitingOpenedChange,
   getAgents,
@@ -855,6 +856,7 @@ async function main() {
   };
   function showProgress(): void {
     progress.element.hidden = false;
+    setViewCovered(true);
     progress.setAgents(getAgents());
     sidebar.setProgressActive(true);
     refreshGoals();
@@ -868,6 +870,7 @@ async function main() {
   function hideProgress(): void {
     if (progress.element.hidden) return;
     progress.element.hidden = true;
+    setViewCovered(false);
     sidebar.setProgressActive(false);
     window.clearInterval(progressTimer);
   }
@@ -1109,6 +1112,17 @@ async function main() {
   drawer.top.append(drawerAsk.element);
   // The drawer fills the area under the team bar: a line appearing there moves its buttons too.
   watchRows(drawer.top, [drawer.element]);
+  // The same question for the tab in front, which has no drawer over it (a Simple task's, a Team's lead's), under its
+  // terminal: once it was read, its row in Waiting for you, and the buttons there, are gone.
+  const tabAsk = new AskReply(() => workspace.focusActive());
+  dockArea.after(tabAsk.element);
+  watchRows(tabAsk.element, [dockArea]);
+  const renderTabAsk = () => {
+    const name = workspace.activeAgent();
+    const agent = name ? findAgent(name) : undefined;
+    const elsewhere = drawer.showing !== null || getWaitingList().some((w) => w.agent.name === name);
+    tabAsk.update(agent && (tabAsk.inUse || !elsewhere) ? agent : null);
+  };
   const renderDrawerAsk = () => drawerAsk.update(drawer.showing ? findAgent(drawer.showing) : null);
   /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */
   function focusSoon(name: string): void {
@@ -1154,6 +1168,7 @@ async function main() {
   subscribe(() => teamBar.render());
   subscribe(() => drawer.render());
   subscribe(renderDrawerAsk);
+  subscribe(renderTabAsk);
   subscribe(() => watch.render());
   void watch.start().catch(reportError);
   workspace.watchOnScreen(() => {

@@ -5183,6 +5183,8 @@ body.fullscreen.side-hidden .team-bar {
 .ask-status { flex: 1 1 100%; color: var(--text-2); overflow-wrap: anywhere; }
 .ask-status:empty { display: none; }
 .agent-drawer-top > .ask-reply { margin: 0; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+/* The tab in front's question, under its terminal. */
+.dock > .ask-reply { margin: 0; padding: 6px 8px; border-top: 1px solid var(--line); flex: none; }
 
 /* A Waiting row's action line: its answer buttons and Reply… (or a question's options, Other… and Open), then
    "Not now" at the end, then what a press said. The two answer panels lend it their parts, so everything flows on

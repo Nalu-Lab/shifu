@@ -2,7 +2,7 @@ import { workbenchOnlyText } from "./attacherror";
 import { markAgents, recordViewed, type Seen } from "./attention";
 import type { AgentView, AgentsSnapshot } from "./format";
 import { type AwaitingSignoff, type Task, type TaskFile, signoffRows, waitingList } from "./tasks";
-import { type WaitingSeen, forgetWaitingOpened, recordWaitingOpened } from "./waitingseen";
+import { type WaitingSeen, forgetWaitingOpened, recordWaitingOpened, unseenWaitingAgent } from "./waitingseen";
 import { isSnoozed } from "./snooze";
 
 type Listener = () => void;
@@ -25,6 +25,8 @@ let windowFocused = true;
  *  its task's layout, whose front panel may be another conversation waiting for the user (Eddie 11-22). */
 const VIEW_SETTLE_MS = 1500;
 let viewSettled = false;
+/** The progress page covers the panel in front: nothing in it is being looked at. */
+let viewCovered = false;
 /** Marked unread while in front: stays unread until the user switches away and back. */
 let unreadHold: string | null = null;
 let pinnedTasks: ReadonlySet<string> = new Set();
@@ -73,7 +75,7 @@ export const findAgent = (name: string) => agents.find((a) => a.name === name);
 
 /** Marks the agents, first recording the one in front of the user as seen, then tells whoever listens. */
 function refresh(): void {
-  const viewed = viewSettled && activeAgent !== unreadHold ? activeAgent : null;
+  const viewed = viewSettled && !viewCovered && activeAgent !== unreadHold ? activeAgent : null;
   const waiting = windowFocused && viewed ? rawAgents.find((agent) => agent.name === viewed) : undefined;
   const now = Date.now() / 1000;
   let opened = waitingOpened;
@@ -171,6 +173,9 @@ export function dismissWaitingFor(name: string): void {
   emit();
 }
 
+/** Whether what `agent` waits on was opened: it can be off the list before it was in front long enough to be parked. */
+export const wasOpened = (agent: AgentView): boolean => unseenWaitingAgent(agent, waitingOpened) === null;
+
 /** 标为未读: the reply counts as new again and returns to 在等你. */
 export function markUnread(name: string): void {
   const { [name]: _seen, ...restSeen } = seen;
@@ -233,6 +238,14 @@ export function setActiveAgent(name: string | null): void {
 export function setWindowFocused(focused: boolean): void {
   if (focused && !windowFocused) settle();
   windowFocused = focused;
+  refresh();
+}
+
+/** The progress page came over the panel in front, or went: the panel counts as seen a moment after it is back. */
+export function setViewCovered(covered: boolean): void {
+  if (covered === viewCovered) return;
+  viewCovered = covered;
+  if (!covered) settle();
   refresh();
 }
 

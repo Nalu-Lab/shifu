@@ -1355,6 +1355,84 @@ scene("no one-tap answers for Antigravity, approvals, question tools, interrupte
   expect(await replyCalls(page)).toHaveLength(0);
 });
 
+scene("a structured question that arrives in the tab in front of a Simple task is answered under its terminal", async (open) => {
+  const sample = askState({ status: "running", wait_id: undefined, ask: null });
+  sample.file = { current: "t-one", tasks: [{ ...task("t-one", "Review", 1, ["codex-r"]), mode: undefined }] };
+  sample.agents = sample.agents.filter((a) => a.name === "codex-r");
+  const page = await open(sample);
+  await frontIs(page, "Review release PR");
+  const card = page.locator(".dock > .ask-reply");
+  await page.waitForTimeout(SETTLED);
+  expect(await card.isVisible()).toBe(false);
+  // Read as it arrives: not in the list, so its buttons are here.
+  await emitAgents(page, `(a) => ({ ...a, status: "needs_reply", status_since: 50, wait_id: "wait-A", ask: ${JSON.stringify(asked)} })`);
+  await expect.poll(() => card.isVisible()).toBe(true);
+  expect(await waitRows(page)).toEqual([]);
+  expect(await card.locator(".ask-question").textContent()).toBe(asked.question);
+  await page.waitForTimeout(300);
+  await shot(page, "read-4-tab");
+  // Kept in the list, the buttons are there and not in two places.
+  await openAppearance(page);
+  await keepSwitch(page).check();
+  await expect.poll(() => card.isVisible()).toBe(false);
+  await keepSwitch(page).uncheck();
+  await expect.poll(() => card.isVisible()).toBe(true);
+  await page.keyboard.press("Escape");
+  await settle(page);
+  await card.getByRole("button", { name: "Stable", exact: true }).click();
+  await expect.poll(() => answers(page)).toEqual(["ask-you-7"]);
+  await emitAgents(page, working);
+  await expect.poll(() => card.isVisible()).toBe(false);
+});
+
+scene("a question that arrives behind the progress page is not read until the page is gone", async (open) => {
+  const { page, look } = await askedInFront(open);
+  await page.locator(".sidebar .nav-row", { hasText: "Progress" }).click();
+  await look();
+  await page.waitForTimeout(SETTLED);
+  expect(await waitRows(page)).toEqual([["Review release PR", false]]);
+  expect(await page.locator(".progress-page").isVisible()).toBe(true);
+  await taskEl(page, "t-release").locator(".task-fold").click();
+  await expect.poll(() => waitRows(page), { timeout: 5000 }).toEqual([]);
+});
+
+scene("a question read while its Not now times are open keeps its row until they close", async (open) => {
+  const { page, row, look } = await askedInFront(open);
+  await row.getByRole("button", { name: "Not now" }).click();
+  await look();
+  await page.waitForTimeout(SETTLED);
+  expect(await row.getByRole("menu").isVisible()).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect.poll(() => waitRows(page)).toEqual([]);
+  await badgeMatches(page);
+});
+
+scene("a question read while an answer to it fails leaves the list and the badge together; it can be marked unread at once", async (open) => {
+  const { page, row, look } = await askedInFront(open, { turn_done: true, wait_kind: "turn_done", ask: asked });
+  await page.evaluate("window.__hold('answer_ask'); window.__state.answerError = 'no luck'");
+  await row.getByRole("button", { name: "Stable", exact: true }).click();
+  await look();
+  await page.waitForTimeout(SETTLED);
+  expect(await listed(page)).toEqual(["Review release PR"]);
+  await page.evaluate("window.__unhold('answer_ask')");
+  await expect.poll(() => row.locator(".ask-status").textContent()).toMatch(/was not sent/i);
+  // The sidebar's own refresh (ages) draws the list with no news from the store.
+  await page.locator(".sidebar .side-search-input").fill("x");
+  await page.locator(".sidebar .side-search-input").fill("");
+  await expect.poll(() => waitRows(page)).toEqual([]);
+  await badgeMatches(page);
+  expect(await badge(page)).toBe(0);
+  // Opened and left before it was in front long enough to count as read: its menu brings it back.
+  await page.evaluate("window.dispatchEvent(new Event('blur'))");
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status_since: 99, wait_id: "wait-E", ask: { ...a.ask, id: "ask-you-9" } } : a`);
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
+  await row.locator(".wait-task").click();
+  await expect.poll(() => waitRows(page)).toEqual([]);
+  await tab(page, "Review release PR").click({ button: "right" });
+  await page.getByText("Mark as Unread").click();
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
+});
+
 // Decision queue step 4 (Eddie, 2026-12-16): a turn that ended on a `shifu ask --you` question shows it with one button
 // per option, a free-text answer and Open, on its Waiting row and above the Answer drawer.
 const asked = { id: "ask-you-7", question: "Which release should I build?", options: ["Stable", "Beta", "Both, stable first and the beta a day after it for the testers who asked"] };

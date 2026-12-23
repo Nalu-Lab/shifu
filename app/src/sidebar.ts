@@ -13,7 +13,7 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, keepRowsInUse, onError, reportError, subscribe } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, keepRowsInUse, onError, reportError, subscribe, attentionCount } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -468,9 +468,9 @@ class WaitingRow {
     if (!down && this.meta.parentElement !== this.head) this.head.append(this.meta);
   }
 
-  /** Its reply box holds the keyboard, a draft or an answer on its way. */
+  /** Its reply box holds the keyboard, a draft or an answer on its way, or Not now's times are open. */
   get inUse(): boolean {
-    return this.reply.inUse || this.ask.inUse;
+    return this.reply.inUse || this.ask.inUse || !!this.notNow.element.querySelector('[role="menu"]:not([hidden])');
   }
 
   /** The row left the list for good. */
@@ -1006,6 +1006,8 @@ export class Sidebar {
   private readonly waitingRows = new Map<string, WaitingRow>();
   /** A pointer press that began on Waiting for you is still down. */
   private waitingPressed = false;
+  /** Tells the store that a row's use ended (`keepWaitingRowsInUse`). */
+  private rowUseEnded = () => {};
   private readonly signoffViews = new Map<string, SignoffRowView>();
   private readonly signoffLabel = el("div", "wait-group", tr("等你签字", "Awaiting your sign-off"));
   /** Where and how the master signs, said once for all the sign-off rows. */
@@ -1407,13 +1409,13 @@ export class Sidebar {
   /** A question read (after a moment in front) while its row is under a press, or being answered, leaves the list when
    *  that ends, not under the person's hand. Rows leave for any other reason as they always did. */
   private keepWaitingRowsInUse(): void {
-    const ended = keepRowsInUse((name) => {
+    this.rowUseEnded = keepRowsInUse((name) => {
       const row = this.waitingRows.get(name);
       return !!row && (this.waitingPressed || row.inUse);
     });
     // After the event's own handlers: a click follows its pointerup, and the focus is nowhere until focusout is over.
     const look = () => setTimeout(() => {
-      if (getWaitingList().length !== this.waitingRows.size) ended();
+      if (getWaitingList().length !== this.waitingRows.size) this.rowUseEnded();
     });
     window.addEventListener("pointerdown", (e) => {
       this.waitingPressed = e.target instanceof Node && this.waitingBox.contains(e.target);
@@ -1421,13 +1423,13 @@ export class Sidebar {
     for (const type of ["pointerup", "pointercancel", "dragend", "blur"] as const) {
       window.addEventListener(type, (e) => {
         // A blur inside the page passes here too; only the window's own ends a press.
-        if (!this.waitingPressed || (type === "blur" && e.target !== window)) return;
+        if (type === "blur" && e.target !== window) return;
         setTimeout(() => { this.waitingPressed = false; });
         look();
       }, true);
     }
-    // Cancel and Esc remove the box and put the focus on its Reply… button.
-    for (const type of ["focusin", "focusout"] as const) this.waitingBox.addEventListener(type, look);
+    // Cancel and Esc remove the box and put the focus on its Reply… button; Esc closes Not now's times.
+    for (const type of ["focusin", "focusout", "keyup"] as const) this.waitingBox.addEventListener(type, look, true);
   }
 
   private renderPinned(currentId: string | null): void {
@@ -1457,6 +1459,8 @@ export class Sidebar {
 
   private render(): void {
     const waiting = getWaitingList();
+    // An answer that failed ends its row's use with no press or focus to say so: the Dock badge follows the list.
+    if (waiting.length !== attentionCount()) setTimeout(this.rowUseEnded);
     this.headerCat.dataset.state = waiting.length ? "waiting"
       : getAgents().some((agent) => agent.status === "running") ? "working" : "idle";
     const searching = this.query.trim() !== "";
