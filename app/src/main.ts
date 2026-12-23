@@ -118,7 +118,7 @@ import {
   getPickedFolders,
   initWaitingOpened,
   markUnread,
-  setViewCovered,
+  setInView,
   wasOpened,
   initPinnedTasks,
   onWaitingOpenedChange,
@@ -141,7 +141,7 @@ import {
   setWindowFocused,
   subscribe,
 } from "./store";
-import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
+import { inDraggedOrder, isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, leadOrder, ownTasks, rowKey, runningMember, taskAgents, taskLabel, taskLead, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, saveWaitingSeen } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -361,6 +361,10 @@ async function main() {
       ? taskLead(task, getAgents(), getAgentOrder()[id])
       : runningMember(task, getAgents(), workspace.activeAgent(), getAgentOrder()[id]);
     if (door && door.name !== workspace.activeAgent()) workspace.open(door.name);
+    // No conversation in front, as none works and the tabs were closed: the one that asks what the task's row shows.
+    const asking = workspace.activeAgent() ? undefined
+      : inDraggedOrder(taskAgents(task, getAgents()), getAgentOrder()[id]).find((agent) => rowKey(agent) === "asked");
+    if (asking) workspace.open(asking.name);
     const opened = workspace.activeAgent();
     if (opened) openedByUser(opened);
   };
@@ -864,7 +868,6 @@ async function main() {
   };
   function showProgress(): void {
     progress.element.hidden = false;
-    setViewCovered("progress", true);
     progress.setAgents(getAgents());
     sidebar.setProgressActive(true);
     refreshGoals();
@@ -878,7 +881,6 @@ async function main() {
   function hideProgress(): void {
     if (progress.element.hidden) return;
     progress.element.hidden = true;
-    setViewCovered("progress", false);
     sidebar.setProgressActive(false);
     window.clearInterval(progressTimer);
   }
@@ -1117,6 +1119,14 @@ async function main() {
     hasDraft: () => drawerAsk.draftOf !== null,
     dropDraft: () => drawerAsk.dropDraft(),
   });
+  // What was not on screen was not read (store.ts): the conversation looked at is the drawer's, else the tab in front,
+  // and nothing lies over the middle of its terminal, whatever that would be (a page, a guide, a remote Mac).
+  setInView((name) => {
+    if (name !== (drawer.showing ?? workspace.activeAgent())) return false;
+    const terminal = drawer.terminal ?? workspace.api.activePanel!.view.content.element;
+    const at = terminal.getBoundingClientRect();
+    return terminal.contains(document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2));
+  });
   // Above the drawer's terminal: the `shifu ask --you` question it waits on, with its buttons (decision queue step 4).
   const drawerAsk = new AskReply(() => { if (drawer.showing) drawer.show(drawer.showing); });
   addDraftSource(() => drawerAsk.draftOf ? [drawerAsk.draftOf] : []);
@@ -1127,8 +1137,6 @@ async function main() {
   // brings its row, where it is answered, back to Waiting for you.
   const tabAsk = Object.assign(document.createElement("div"), { className: "tab-ask", hidden: true });
   const tabAskText = document.createElement("span");
-  const tabAskShow = Object.assign(document.createElement("button"), { type: "button", className: "btn", textContent: tr("放回「在等你」", "Show in Waiting for you") });
-  tabAsk.append(tabAskText, tabAskShow);
   dockArea.after(tabAsk);
   const renderTabAsk = () => {
     const agent = drawer.showing ? undefined : findAgent(workspace.activeAgent() ?? "");
@@ -1137,10 +1145,16 @@ async function main() {
     tabAsk.hidden = !read;
     if (!read) return;
     setText(tabAskText, tabAskText.title = ask.question);
-    tabAskShow.onclick = () => {
+    if (tabAsk.dataset.ask === ask.id) return;
+    // A button of its own for each question: a press that began on another one's ends in nothing.
+    tabAsk.dataset.ask = ask.id;
+    const show = Object.assign(document.createElement("button"), { type: "button", className: "btn", textContent: tr("放回「在等你」", "Show in Waiting for you") });
+    show.addEventListener("click", () => {
       setSidebarHidden(false);
+      sidebar.clearSearch();
       markUnread(agent.name);
-    };
+    });
+    tabAsk.replaceChildren(tabAskText, show);
   };
   const renderDrawerAsk = () => drawerAsk.update(drawer.showing ? findAgent(drawer.showing) : null);
   /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */

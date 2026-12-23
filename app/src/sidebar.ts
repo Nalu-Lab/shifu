@@ -1179,11 +1179,8 @@ export class Sidebar {
     input.addEventListener("input", () => this.setQuery(input.value));
     input.addEventListener("keydown", (e) => {
       if (e.isComposing) return;
-      if (e.key === "Escape") {
-        input.value = "";
-        this.setQuery("");
-        input.blur();
-      } else if (e.key === "Enter") {
+      if (e.key === "Escape") this.clearSearch();
+      else if (e.key === "Enter") {
         (this.results.querySelector(".search-row") as HTMLElement | null)?.click();
       }
     });
@@ -1194,6 +1191,13 @@ export class Sidebar {
   focusSearch(): void {
     this.searchInput.focus();
     this.searchInput.select();
+  }
+
+  /** The lists again, in place of what was found. */
+  clearSearch(): void {
+    this.searchInput.value = "";
+    this.setQuery("");
+    this.searchInput.blur();
   }
 
   private setQuery(query: string): void {

@@ -26,6 +26,9 @@ describe("opening a waiting conversation", () => {
     expect(rows(waitingList([task], [{ ...a, status_since: 2, mark: "new" }, b], seen))).toEqual([["b", false], ["a", false]]);
     // Answered: it leaves.
     expect(rows(waitingList([task], [{ ...a, status: "running", status_since: 3 }, b], seen, undefined, keep))).toEqual([["b", false]]);
+    // A question tool's prompt is one without a question mark too.
+    const tool = { ...a, wait_id: "w", wait_kind: "question_tool" as const, waiting_for: "Choose a target branch", last_message: null };
+    expect(rows(waitingList([task], [tool], recordWaitingOpened({}, tool), undefined, keep))).toEqual([["a", true]]);
   });
 
   it("keeps opened async questions hidden through partial answers and shows a same-text new call", () => {

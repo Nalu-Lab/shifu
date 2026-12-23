@@ -25,8 +25,13 @@ let windowFocused = true;
  *  its task's layout, whose front panel may be another conversation waiting for the user (Eddie 11-22). */
 const VIEW_SETTLE_MS = 1500;
 let viewSettled = false;
-/** What covers the panel in front (the progress page, a remote Mac): nothing in it is being looked at. */
-const viewCovers = new Set<"progress" | "remote">();
+/** Whether the person can see that conversation: it is the one in front and nothing lies over it (main.ts tells). Only
+ *  then does anything in it count as read. */
+let inView: (name: string) => boolean = () => true;
+export const setInView = (ask: typeof inView): void => { inView = ask; };
+/** The person opened the conversation in front while something lay over it: what it waits on, an approval too, counts as
+ *  opened once nothing does. */
+let openedUnseen = false;
 /** Marked unread while in front: stays unread until the user switches away and back. */
 let unreadHold: string | null = null;
 let pinnedTasks: ReadonlySet<string> = new Set();
@@ -82,14 +87,23 @@ export const findAgent = (name: string) => agents.find((a) => a.name === name);
 
 /** Marks the agents, first recording the one in front of the user as seen, then tells whoever listens. */
 function refresh(): void {
-  const viewed = viewSettled && !viewCovers.size && activeAgent !== unreadHold ? activeAgent : null;
-  const waiting = windowFocused && viewed ? rawAgents.find((agent) => agent.name === viewed) : undefined;
+  const front = windowFocused && viewSettled && activeAgent !== unreadHold
+    ? rawAgents.find((agent) => agent.name === activeAgent) : undefined;
   const now = Date.now() / 1000;
   let opened = waitingOpened;
-  // A timestamp alone cannot tell two consecutive questions in the same second apart. A snoozed wait is not marked
-  // opened by being looked at: it comes back unseen when its time comes.
-  if (waiting?.status === "needs_reply" && waiting.wait_id && !waiting.pending_questions?.length && !isSnoozed(waiting, now)) {
-    opened = recordWaitingOpened(opened, waiting);
+  let next = seen;
+  // A snoozed wait is not read by being looked at: it comes back unseen, as new, when its time comes.
+  if (front && !isSnoozed(front, now)) {
+    // A timestamp alone cannot tell two consecutive questions in the same second apart.
+    if (openedUnseen || (front.status === "needs_reply" && front.wait_id && !front.pending_questions?.length)) {
+      opened = recordWaitingOpened(opened, front);
+    }
+    next = recordViewed(seen, rawAgents, front.name, true);
+    // Asked only when there is something to record. Not in view, nothing was read: asked again after the usual moment.
+    if ((opened !== waitingOpened || next !== seen) && !inView(front.name)) {
+      [opened, next] = [waitingOpened, seen];
+      settle();
+    } else openedUnseen = false;
   }
   // Snoozed here, from the CLI or from the phone: whatever said it was opened before is forgotten (step 5).
   for (const agent of rawAgents) if (isSnoozed(agent, now)) opened = forgetWaitingOpened(opened, agent);
@@ -97,9 +111,6 @@ function refresh(): void {
     waitingOpened = opened;
     waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
   }
-  // Nor is it read by being in front: it comes back as new.
-  const snoozedInFront = !!waiting && isSnoozed(waiting, now);
-  const next = recordViewed(seen, rawAgents, snoozedInFront ? null : viewed, windowFocused);
   if (next !== seen) {
     seen = next;
     seenListeners.forEach((l) => l(seen));
@@ -162,15 +173,28 @@ export function initWaitingOpened(initial: WaitingSeen): void {
   waitingOpened = initial;
 }
 
-/** Called only after a user-requested opening succeeded. Polling and active-panel restoration do not dismiss. */
-export function dismissWaitingFor(name: string): void {
+/** What `name` waits on counts as opened if it is in view. False when it is not (yet), and nothing was recorded. */
+function recordOpened(name: string): boolean {
   const agent = agents.find((a) => a.name === name);
-  if (!agent || isSnoozed(agent, Date.now() / 1000)) return;
+  if (!agent || isSnoozed(agent, Date.now() / 1000)) return true;
   const next = recordWaitingOpened(waitingOpened, agent);
-  if (next === waitingOpened) return;
+  if (next === waitingOpened) return true;
+  if (!inView(name)) return false;
   waitingOpened = next;
   waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
   emit();
+  return true;
+}
+
+/** Called only after a user-requested opening succeeded. Polling and active-panel restoration do not dismiss. */
+export function dismissWaitingFor(name: string): void {
+  if (recordOpened(name)) return;
+  // A tab just brought forward is laid out in the next frame.
+  requestAnimationFrame(() => {
+    if (recordOpened(name) || name !== activeAgent) return;
+    openedUnseen = true;
+    refresh();
+  });
 }
 
 /** Whether what `agent` waits on was opened: it can be off the list before it was in front long enough to be parked. */
@@ -230,6 +254,7 @@ export function setActiveAgent(name: string | null): void {
   if (name !== activeAgent) {
     settle();
     unreadHold = null;
+    openedUnseen = false;
   }
   activeAgent = name;
   refresh();
@@ -238,15 +263,6 @@ export function setActiveAgent(name: string | null): void {
 export function setWindowFocused(focused: boolean): void {
   if (focused && !windowFocused) settle();
   windowFocused = focused;
-  refresh();
-}
-
-/** `by` came over the panel in front, or went: the panel counts as seen a moment after nothing covers it. */
-export function setViewCovered(by: "progress" | "remote", covered: boolean): void {
-  if (covered === viewCovers.has(by)) return;
-  if (covered) viewCovers.add(by);
-  else viewCovers.delete(by);
-  if (!viewCovers.size) settle();
   refresh();
 }
 

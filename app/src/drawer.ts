@@ -105,6 +105,11 @@ export class AgentDrawer {
     return this.agent;
   }
 
+  /** Its conversation's terminal, if it is open. */
+  get terminal(): HTMLElement | undefined {
+    return this.panel?.element;
+  }
+
   /** Shows `name` in the drawer, replacing whatever was there. `answer`: opened to answer what it waits for. */
   show(name: string, answer = false): void {
     if (this.agent === name) {

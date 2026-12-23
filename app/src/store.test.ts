@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentView } from "./format";
-import { addPickedFolder, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initWaitingOpened, markUnread, receiveAgents, setActiveAgent, setAgents, setTaskFile, setTaskPinned, setViewCovered, setWindowFocused, subscribe } from "./store";
+import { addPickedFolder, dismissWaitingFor, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initWaitingOpened, markUnread, receiveAgents, setActiveAgent, setAgents, setInView, setTaskFile, setTaskPinned, setWindowFocused, subscribe } from "./store";
 
 const agent = (name: string): AgentView => ({
   name, kind: "codex", cwd: "/w", dir_name: "w", branch: null, title: name, status: "needs_reply",
@@ -17,7 +17,11 @@ describe("which conversation counts as seen", () => {
     setTaskFile({ current: null, tasks: [{ id: "career", project: "/w", name: "Career", auto_name: false, created_at: 1, agents: ["a", "b"] }] });
     setAgents([agent("a"), agent("b")]);
   });
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    setInView(() => true);
+  });
 
   it("records the exact wait read in place without reading its same-second replacement", () => {
     const turn = { ...agent("a"), wait_id: "A", wait_kind: "turn_question" as const, session_id: "s", last_message: "Which branch?" };
@@ -30,20 +34,91 @@ describe("which conversation counts as seen", () => {
     expect(getWaitingList().map((w) => !!w.seen)).toEqual([false]);
   });
 
-  it("a panel behind the progress page or a remote Mac is not read until nothing covers it", () => {
-    const turn = { ...agent("a"), wait_id: "A", wait_kind: "turn_question", last_message: "Shall I?" } as AgentView;
-    setAgents([turn]);
-    setViewCovered("remote", true);
-    setViewCovered("progress", true);
+  it("reads nothing that is not in view, asks only with something to record, and again each settle time while the window is in front", () => {
+    let visible = true;
+    const inView = vi.fn((_: string) => visible);
+    setInView(inView);
+    const rows = () => getWaitingList().map((w) => !!w.seen);
+    const question = { ...agent("a"), wait_id: "A", wait_kind: "turn_question", last_message: "Shall I?" } as AgentView;
+    setAgents([{ ...question, status: "running", wait_id: undefined }]);
     setActiveAgent("a");
     vi.advanceTimersByTime(5000);
-    setViewCovered("progress", false);
+    inView.mockClear();
+    // Something comes over it, and then it asks.
+    visible = false;
+    setAgents([question]);
+    expect(inView).toHaveBeenCalledTimes(1);
+    setAgents([{ ...question }]);
+    vi.advanceTimersByTime(1499);
+    expect(inView).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(3001);
+    expect(inView).toHaveBeenCalledTimes(4);
+    expect(rows()).toEqual([false]);
+    // Another window in front: no more asking, and no timer left.
+    setWindowFocused(false);
+    vi.advanceTimersByTime(1500);
+    expect(vi.getTimerCount()).toBe(0);
+    setWindowFocused(true);
+    visible = true;
+    vi.advanceTimersByTime(1499);
+    expect(rows()).toEqual([false]);
+    vi.advanceTimersByTime(1);
+    expect(rows()).toEqual([]);
+    // Nothing new to record: neither a layout nor a timer.
+    inView.mockClear();
+    setAgents([{ ...question }]);
+    expect(inView).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    // A finished reply goes by the same rule.
+    visible = false;
+    setAgents([{ ...agent("a"), wait_id: "B", wait_kind: "turn_done", status_since: 200 } as AgentView]);
     vi.advanceTimersByTime(5000);
-    expect(getWaitingList().map((w) => !!w.seen)).toEqual([false]);
-    setViewCovered("remote", false);
-    expect(getWaitingList()).toHaveLength(1);
+    expect([rows(), findAgent("a")?.mark]).toEqual([[false], "new"]);
+    visible = true;
+    vi.advanceTimersByTime(1500);
+    expect([rows(), findAgent("a")?.mark]).toEqual([[], "parked"]);
+  });
+
+  it("what the person opens is read at once, in the next frame, or once it comes into view, whatever it waits on", () => {
+    const frames: (() => void)[] = [];
+    vi.stubGlobal("requestAnimationFrame", (run: () => void) => frames.push(run));
+    let visible: string | null = null;
+    setInView((name) => name === visible);
+    const approval = (name: string, wait: string) => ({ ...agent(name), status: "needs_approval", wait_id: wait, wait_kind: "approval", waiting_for: "Bash：git push" }) as AgentView;
+    const seen = () => getWaitingList().map((w) => !!w.seen);
+    /** Opens `a`; `inNextFrame`: what is in view by then. */
+    const open = (agents: AgentView[], inNextFrame: string | null) => {
+      setAgents(agents);
+      visible = null;
+      dismissWaitingFor("a");
+      visible = inNextFrame;
+      frames.splice(0).forEach((run) => run());
+    };
+    setActiveAgent("a");
+    open([approval("a", "A")], "a");
+    expect(seen()).toEqual([true]);
+    // Something lies over it: opened once nothing does. The next one, which only comes in front, is not.
+    open([approval("a", "B")], null);
     vi.advanceTimersByTime(5000);
-    expect(getWaitingList()).toEqual([]);
+    expect(seen()).toEqual([false]);
+    visible = "a";
+    vi.advanceTimersByTime(1500);
+    expect(seen()).toEqual([true]);
+    setAgents([approval("a", "C")]);
+    vi.advanceTimersByTime(5000);
+    expect(seen()).toEqual([false]);
+    // Opened while another one is in front, or left for another one before it was in view: neither is opened by that.
+    const both = [approval("a", "D"), approval("b", "E")];
+    setActiveAgent("b");
+    open(both, "b");
+    vi.advanceTimersByTime(5000);
+    expect(seen()).toEqual([false, false]);
+    setActiveAgent("a");
+    open(both, null);
+    setActiveAgent("b");
+    visible = "b";
+    vi.advanceTimersByTime(5000);
+    expect(seen()).toEqual([false, false]);
   });
 
   it("marked unread in front, a question stays listed until it is opened anew", () => {

@@ -1500,13 +1500,16 @@ scene("a structured question read in the tab in front has one line under its ter
   expect(await line.locator("input").count()).toBe(0);
   await page.waitForTimeout(300);
   await shot(page, "read-4-tab");
-  // With the list hidden, the list is shown too.
+  // Behind what a search found, in a sidebar that is hidden, the list is shown again.
+  await page.locator(".side-search input").fill("release");
+  await expect.poll(() => page.locator(".search-row").count()).toBe(1);
   await page.locator(".side-toggle").click();
   await line.getByRole("button").click();
-  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
+  await expect.poll(() => waitRow(page, "Review release PR").isVisible()).toBe(true);
+  expect(await waitRows(page)).toEqual([["Review release PR", false]]);
   await badgeMatches(page);
   expect(await line.isVisible()).toBe(false);
-  expect(await page.evaluate("document.body.classList.contains('side-hidden')")).toBe(false);
+  expect(await page.locator(".side-search input").inputValue()).toBe("");
   // In front all the while, also as the window goes and comes back, it is not read again.
   await page.evaluate("window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus'))");
   await page.waitForTimeout(SETTLED);
@@ -1517,6 +1520,47 @@ scene("a structured question read in the tab in front has one line under its ter
   await emitAgents(page, working);
   await expect.poll(() => waitRows(page)).toEqual([]);
   expect(await line.isVisible()).toBe(false);
+});
+
+scene("a press begun on one question's line under the tab does nothing once another question's line is there", async (open) => {
+  const sample = askState();
+  sample.agents.push({ ...agentView("claude-s", "Login bug", "needs_reply"), wait_kind: "turn_done", wait_id: "wait-S", session_id: "session-S", ask: { ...asked, id: "ask-you-9" } });
+  sample.file = { current: "t-one", tasks: [{ ...task("t-one", "Review", 1, ["codex-r"]), mode: undefined }, solo] };
+  const page = await open(sample);
+  await frontIs(page, "Review release PR");
+  await expect.poll(() => waitRows(page), { timeout: 5000 }).toEqual([["Login bug", false]]);
+  await page.mouse.move(...centre(await page.locator(".tab-ask button").boundingBox()));
+  await page.mouse.down();
+  await menuItem(page, "jump");
+  await frontIs(page, "Login bug");
+  await expect.poll(() => waitRows(page)).toEqual([]);
+  await expect.poll(() => page.locator(".tab-ask").isVisible()).toBe(true);
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  expect(await waitRows(page)).toEqual([]);
+});
+
+scene("a Simple task's row that shows a question read before opens the conversation that asks it, its tab collapsed", async (open) => {
+  const sample = guardedState();
+  const simple = { ...task("t-one", "Review", 1, ["claude-r", "codex-r"]), mode: undefined };
+  sample.agents = sample.agents.map((a) => a.name === "claude-r" ? { ...a, status: "needs_reply", mark: "parked", last_message: "Merged." } : a);
+  sample.agents.push(agents().find((a) => a.name === "claude-s"));
+  for (const members of [["codex-r"], ["claude-r", "codex-r"]]) {
+    const page = await open({ ...sample, file: { current: "t-one", tasks: [{ ...simple, agents: members }, solo] }, layouts: {} });
+    await waitRow(page, "Review release PR").click();
+    await frontIs(page, "Review release PR");
+    await expect.poll(() => waitRows(page)).toEqual([]);
+    for (let left = (await tabTitles(page)).length; left > 0; left--) await menuItem(page, "close");
+    await expect.poll(() => tabTitles(page)).toEqual([]);
+    // Of several, from another task: a click on the open one only folds it.
+    if (members.length > 1) {
+      await taskEl(page, "t-solo").locator(".task-solo > *").first().click();
+      await frontIs(page, "Login bug");
+    }
+    await taskEl(page, "t-one").locator(members.length > 1 ? ".task-row" : ".task-solo > *").first().click();
+    await frontIs(page, "Review release PR");
+    expect(await tabTitles(page)).toEqual(["Review release PR"]);
+  }
 });
 
 scene("a question read between a key going down on its button and coming up keeps its row, and is answered", async (open) => {
@@ -1530,15 +1574,46 @@ scene("a question read between a key going down on its button and coming up keep
   await expect.poll(() => replyCalls(page)).toHaveLength(1);
 });
 
-scene("a question that arrives behind the progress page is not read until the page is gone", async (open) => {
-  const { page, look } = await askedInFront(open);
-  await page.locator(".sidebar .nav-row", { hasText: "Progress" }).click();
-  await look();
-  await page.waitForTimeout(SETTLED);
-  expect(await waitRows(page)).toEqual([["Review release PR", false]]);
-  expect(await page.locator(".progress-page").isVisible()).toBe(true);
+const menuItem = (page, item) => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "${item}"))`);
+// Nothing tells the store of any of these: it asks what is on top of the terminal (`setInView`).
+for (const [what, cover, show, hide] of [
+  ["the progress page", ".progress-page", (page) => page.locator(".sidebar .nav-row", { hasText: "Progress" }).click(), (page) => taskEl(page, "t-release").locator(".task-fold").click()],
+  ["the Setup Checklist", ".setup-overlay", (page) => menuItem(page, "setup-check"), (page) => page.keyboard.press("Escape")],
+  ["the Welcome Guide", ".welcome-guide", (page) => menuItem(page, "welcome-guide"), (page) => page.locator(".welcome-guide").getByRole("button", { name: "Skip", exact: true }).click()],
+]) {
+  scene(`a question that arrives behind ${what} is not read until it is gone`, async (open) => {
+    const { page, look } = await askedInFront(open);
+    await show(page);
+    await expect.poll(() => page.locator(cover).isVisible()).toBe(true);
+    await look();
+    await page.waitForTimeout(SETTLED);
+    expect(await waitRows(page)).toEqual([["Review release PR", false]]);
+    // The next one, as the window has long been in front.
+    await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-C" } : a`);
+    await page.waitForTimeout(SETTLED);
+    expect(await waitRows(page)).toEqual([["Review release PR", false]]);
+    expect(await badge(page)).toBe(1);
+    await hide(page);
+    await expect.poll(() => waitRows(page), { timeout: 5000 }).toEqual([]);
+  });
+}
+
+scene("a question the lead asks under a teammate's drawer is not read by a click on the task's folded line, which leaves the drawer there", async (open) => {
+  const page = await open(state());
+  await chip(page, "Smoke tests").click();
+  await inDrawer(page, "Smoke tests");
+  await emitAgents(page, `(a) => a.name === "claude-r" ? { ...a, status: "needs_reply", status_since: 500, wait_kind: "turn_done", wait_id: "wait-L", ask: ${JSON.stringify(asked)} } : a`);
+  const both = [["Review release PR", false], ["Release plan", false]];
+  await expect.poll(() => waitRows(page)).toEqual(both);
   await taskEl(page, "t-release").locator(".task-fold").click();
-  await expect.poll(() => waitRows(page), { timeout: 5000 }).toEqual([]);
+  await page.waitForTimeout(SETTLED);
+  expect(await drawerShows(page)).toBe("Smoke tests");
+  expect(await waitRows(page)).toEqual(both);
+  await badgeMatches(page);
+  // The drawer closed, it is the one looked at: read a moment later, and the line under its terminal says it waits.
+  await page.locator(".agent-drawer-close").click();
+  await expect.poll(() => waitRows(page), { timeout: 5000 }).toEqual(both.slice(0, 1));
+  expect(await page.locator(".tab-ask span").textContent()).toBe(asked.question);
 });
 
 scene("a question that arrives behind a remote Mac is not read until it is collapsed or disconnected", async (open) => {

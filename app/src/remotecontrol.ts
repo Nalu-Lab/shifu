@@ -8,7 +8,6 @@ import { specOf } from "./models";
 import { markFor, vendorIcon } from "./vendoricons";
 import { remoteAgents, remoteTaskGroups, remoteStatus, type RemoteAgent as Agent } from "./remoteagents";
 import { tr } from "./i18n";
-import { setViewCovered } from "./store";
 
 const button = (text: string) => Object.assign(document.createElement("button"), {type: "button", className: "btn", textContent: text});
 let active: RemoteView | null = null;
@@ -64,7 +63,6 @@ class RemoteView {
     this.root.className = "remote-control-workspace";
     this.root.id = "remote-control-workspace";
     this.local.forEach(({element}) => {element.inert = true;});
-    setViewCovered("remote", true);
     this.anchor.setAttribute("aria-controls", this.root.id); this.anchor.setAttribute("aria-expanded", "true");
     this.root.setAttribute("role", "region"); this.root.setAttribute("aria-label", tr("远程 Mac", "Remote Mac"));
     const head = document.createElement("header"); head.className = "remote-control-head";
@@ -322,7 +320,6 @@ class RemoteView {
     if (this.disposed || !this.visible) return;
     this.root.hidden = true;
     this.local.forEach(({element, inert}) => {element.inert = inert;});
-    setViewCovered("remote", false);
     this.anchor.dataset.minimized = "true";
     this.anchor.title = tr(`展开远程 Mac：${this.name}`, `Show Remote Mac: ${this.name}`);
     this.anchor.setAttribute("aria-label", this.anchor.title); this.anchor.setAttribute("aria-expanded", "false");
@@ -332,7 +329,6 @@ class RemoteView {
     if (this.disposed || this.visible) return;
     closeNewPopover();
     this.local.forEach(state => {state.inert = state.element.inert; state.element.inert = true;});
-    setViewCovered("remote", true);
     this.root.hidden = false;
     delete this.anchor.dataset.minimized;
     this.anchor.title = tr("远程连接", "Remote Connection");
@@ -345,7 +341,6 @@ class RemoteView {
     this.disposed = true; clearTimeout(this.reconnectTimer); clearTimeout(this.ackTimer); clearInterval(this.listTimer);
     this.socket?.close(); this.channel.fail(tr("已断开连接", "Disconnected"), true); this.observer.disconnect(); this.term.dispose(); this.root.remove(); this.online(false);
     if (this.visible) this.local.forEach(({element, inert}) => {element.inert = inert;});
-    setViewCovered("remote", false);
     delete this.anchor.dataset.minimized;
     this.anchor.title = tr("远程连接", "Remote Connection"); this.anchor.setAttribute("aria-label", this.anchor.title);
     this.anchor.removeAttribute("aria-expanded"); this.anchor.removeAttribute("aria-controls");

@@ -151,11 +151,12 @@ function endsOnQuestion(text: string | null): boolean {
   return /[?？]$/.test(plain);
 }
 
-type Waits = Pick<AgentView, "status" | "mark" | "last_message" | "waiting_for"> & { asleep?: boolean };
+type Waits = Pick<AgentView, "status" | "mark" | "last_message" | "waiting_for" | "wait_kind"> & { asleep?: boolean };
 
-/** `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */
-const asks = (agent: Pick<AgentView, "last_message" | "waiting_for">): boolean =>
-  endsOnQuestion(agent.waiting_for && !agent.last_message?.trimEnd().endsWith(agent.waiting_for)
+/** A question tool asks, however its prompt ends ("Choose a target branch"); a reply asks when it ends on a question.
+ *  `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */
+const asks = (agent: Pick<AgentView, "last_message" | "waiting_for" | "wait_kind">): boolean =>
+  agent.wait_kind === "question_tool" || endsOnQuestion(agent.waiting_for && !agent.last_message?.trimEnd().endsWith(agent.waiting_for)
     ? agent.waiting_for : agent.last_message || agent.waiting_for || null);
 
 export function viewKey(agent: Waits): ViewKey {
