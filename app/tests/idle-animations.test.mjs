@@ -1,4 +1,4 @@
-// Run with SHIFU_TEST_CONNECTOR (Chromium). Idle work in the page (docs/design/performance.md, row 3): the endless
+// Run with SHIFU_TEST_CONNECTOR. Idle work in the page (docs/design/performance.md, row 3): the endless
 // animations (running rings, the amber approval pulse, the header cat) are composited, so a page that only shows them
 // is not restyled every frame; and the decorative ones hold still while the window is in the background. The real
 // main.ts in the browser, against a small backend; style recalcs counted with the DevTools Protocol. In the background
@@ -94,6 +94,9 @@ async function start(browser, server) {
   return page;
 }
 
+/** Whether `browser` tells a test how often a page was restyled: only Chromium does. */
+const counts = (browser) => browser.browserType().name() === "chromium";
+
 /** Style recalcs a second over `ms`, read with the DevTools Protocol. */
 async function recalcsPerSecond(page, ms) {
   const cdp = await page.context().newCDPSession(page);
@@ -133,7 +136,7 @@ it.skipIf(!connector)("endless animations do not restyle the page, and decoratio
     expect(running).toContain("dot-spin");
     expect(running).toContain("dot-pulse");
     // Before: the approval pulse grew a box-shadow, ~60 restyles a second for as long as one conversation waited.
-    expect(await recalcsPerSecond(page, 3000)).toBeLessThan(10);
+    if (counts(browser)) expect(await recalcsPerSecond(page, 3000)).toBeLessThan(10);
 
     // The window goes to the background, as WebKit reports it: the page loses focus and hears `blur`.
     await blur(page);
@@ -142,7 +145,7 @@ it.skipIf(!connector)("endless animations do not restyle the page, and decoratio
     expect(await endless(page)).toEqual(pulses);
     expect(await page.evaluate("document.documentElement.classList.contains('window-away')")).toBe(true);
     // A few a second remain from the page's own timers (the usage line turns every 4 s); a restyling animation is 60.
-    expect(await recalcsPerSecond(page, 3000)).toBeLessThan(6);
+    if (counts(browser)) expect(await recalcsPerSecond(page, 3000)).toBeLessThan(6);
 
     // Back in front: they go on.
     await focus(page);
