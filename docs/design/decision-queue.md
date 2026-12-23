@@ -119,8 +119,9 @@ conversation's message or a compaction begins a turn, and the question stays. At
   line would look like what they answer, as it can be a question of its own. For the same reason a question that has
   left stays above what is left of it, the answer just given (until its wait is over) or text typed for it and not sent.
 - **An approval, or the conversation's own menu, comes first.** While one is up the window shows only that, in the row,
-  in the drawer and under the tab: a "Yes" beside an approval would be taken for the approval. The question is back,
-  read or not as it was, once that is answered.
+  in the drawer and under the tab: a "Yes" beside an approval would be taken for the approval, and a "yes" typed at it
+  must not end up in an answer to the question. The question is back, read or not as it was and with the text typed
+  for it, once that is answered.
 - **The answer** goes to the wait on screen, under the rule above. When there is none, or it is over before the answer
   is in, the answer goes in as an ordinary message, held at an approval, at the menu of the agent's own question tool
   (by its record, whatever the screen shows: a menu takes digits, and the answer's id is full of them) and while the

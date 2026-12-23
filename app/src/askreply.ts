@@ -169,11 +169,15 @@ export class AskReply {
     return !this.element.hidden && (this.identity !== null || this.settled !== null);
   }
 
-  /** What is still here of a question that has left: the answer just given, or text typed for it. Null under an approval
-   *  or a menu, which shows alone. */
+  /** What still shows of a question that has left: the answer just given, or text typed for it. */
   get leftover(): "answer" | "draft" | null {
-    if (this.element.hidden || !this.agent || shownAsk(this.agent) || menuUp(this.agent)) return null;
+    if (this.element.hidden || shownAsk(this.agent)) return null;
     return this.settled !== null ? "answer" : "draft";
+  }
+
+  /** It holds text typed for a question that an approval or a menu keeps out of sight. */
+  get draftHidden(): boolean {
+    return this.element.hidden && this.draftOf !== null;
   }
 
   /** The conversation an answer is typed for in Other and not sent; null with no text there, and once Send is pressed. */
@@ -186,9 +190,9 @@ export class AskReply {
     return this.sending !== null;
   }
 
-  /** The person drops the text not sent (the drawer's ×): it goes without a word. */
+  /** The person drops the text not sent (the drawer's ×): it goes without a word, unless it was out of sight. */
   dropDraft(): void {
-    if (this.draftOf !== null) this.clearField();
+    if (this.draftOf !== null && !this.draftHidden) this.clearField();
   }
 
   /** The field holds text for another question than the one shown, or for one that is away. */
@@ -205,8 +209,10 @@ export class AskReply {
   update(agent: AgentView | null | undefined): void {
     agent = agent ? getAgents().find((a) => a.name === agent!.name) ?? agent : null;
     this.agent = agent ?? null;
-    // Under an approval or a menu a draft stays, without the question and its options.
-    this.element.classList.toggle("ask-covered", !!agent && menuUp(agent));
+    // Under an approval or a menu only that shows. A draft is out of sight with its question, and back with it; the
+    // keyboard leaves the field, so what is typed at the approval is in no answer to the question.
+    const covered = !!agent && menuUp(agent);
+    if (covered && document.activeElement === this.input) this.input.blur();
     const ask = shownAsk(agent);
     const identity = askIdentity(agent);
     const onItsWay = this.isSending;
@@ -256,7 +262,7 @@ export class AskReply {
       }
       if (!this.settled) this.feedback.textContent = this.said();
     }
-    this.element.hidden = !ask && !this.settled && !keep;
+    this.element.hidden = covered || (!ask && !this.settled && !keep);
     if (!ask) {
       // Nothing asked any more: a refusal said earlier is not carried to the next question. A draft that stays says why it
       // is not sent now: the question can be taken back while an approval covers it.
@@ -307,7 +313,6 @@ export class AskReply {
   }
 
   private kept(): string {
-    if (this.agent?.ask && menuUp(this.agent)) return tr("它先要你处理别的，草稿留着", "It needs something else from you first. Your draft is kept.");
     return tr("对话已经往下走了，草稿留着，不会发给它", "The conversation moved on. Your draft is kept and will not be sent.");
   }
 

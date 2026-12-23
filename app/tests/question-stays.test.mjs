@@ -131,6 +131,7 @@ const closeDrawer = async (page) => {
   await page.mouse.move(700, 400);
   await expect.poll(() => page.locator(".agent-drawer").isVisible()).toBe(false);
 };
+const field = (at) => at.getByRole("textbox", { name: "Other answer" });
 /** Buttons take no press that begins within onetap.ts SETTLE_MS of their rows moving (#457). */
 const settle = (page) => page.waitForTimeout(700);
 const shots = process.env.SHIFU_SHOTS;
@@ -218,7 +219,7 @@ for (const gone of ["answered in the drawer", "taken back"]) {
     const now = (over) => waits("B", { wait_kind: "turn_question", waiting_for: other, last_message: other, ...over });
     await expect.poll(() => listed(page), { timeout: 5000 }).toEqual(all);
     await does(page, now());
-    const input = row(page).getByRole("textbox", { name: "Other answer" });
+    const input = field(row(page));
     await input.fill("Neither yet");
     if (gone === "taken back") await does(page, now({ ask: null }));
     else {
@@ -233,7 +234,7 @@ for (const gone of ["answered in the drawer", "taken back"]) {
     expect([await input.inputValue(), await row(page).locator("button:visible:enabled").allTextContents()]).toEqual(["Neither yet", ["Open", "Not now"]]);
     expect(await row(page).getAttribute("title")).toContain(ask.question);
     await does(page, { ...approval(), ask: null });
-    await expect.poll(lines).toEqual(["Run: npm publish", moved]);
+    await expect.poll(lines).toEqual(["Run: npm publish"]);
     await does(page, now({ ask: null }));
     await expect.poll(lines).toEqual([ask.question, moved, other]);
     // The text dropped, the row is the later question's, with its own buttons.
@@ -247,15 +248,15 @@ for (const gone of ["answered in the drawer", "taken back"]) {
 scene("an approval that comes while a typed answer is on its way shows at once", () => ended("A", "I asked you which one."), async (page) => {
   await expect.poll(() => listed(page), { timeout: 5000 }).toEqual(all);
   await page.evaluate("void (window.__hold = new Promise((go) => { window.__go = go; }))");
-  await row(page).getByRole("textbox", { name: "Other answer" }).fill("Neither");
+  await field(row(page)).fill("Neither");
   await page.keyboard.press("Enter");
   await does(page, approval());
-  const lines = () => row(page).locator(":is(.wait-what, .wait-turn):visible").allTextContents();
-  await expect.poll(lines).toEqual(["Run: npm publish"]);
+  const shows = async () => [await row(page).locator(":is(.wait-what, .wait-turn):visible").allTextContents(), await row(page).locator(".ask-reply :visible").count()];
+  await expect.poll(shows).toEqual([["Run: npm publish"], 0]);
   await page.evaluate("window.__go()");
   await expect.poll(() => answers(page)).toHaveLength(1);
   await settle(page);
-  expect([await lines(), await row(page).locator(".ask-reply:visible").count()]).toEqual([["Run: npm publish"], 0]);
+  expect(await shows()).toEqual([["Run: npm publish"], 0]);
 });
 
 // With read questions hidden: had the approval's opening marked the question as read, its row would not come back.
@@ -264,41 +265,67 @@ scene("under an approval nothing of the question shows, in the row and in the dr
   await does(page, approval());
   const approvalOnly = async () => {
     await expect.poll(() => row(page).locator(".wait-what").textContent()).toBe("Run: npm publish");
-    expect(await page.locator(".ask-reply:visible, .wait-working:visible, .wait-turn:visible").count()).toBe(0);
+    expect(await page.locator(".ask-reply :visible, .wait-working:visible, .wait-turn:visible").count()).toBe(0);
     expect(await text(page)).not.toContain(ask.question);
   };
+  /** The approval comes with the keyboard in the empty field: what is typed at it is in no answer to the question. */
+  const typedAtIt = async (at) => {
+    await does(page, works());
+    await field(at).click();
+    await does(page, approval());
+    await approvalOnly();
+    await page.keyboard.type("yes, publish");
+    await page.keyboard.press("Enter");
+    await does(page, works());
+    await expect.poll(() => field(at).isVisible()).toBe(true);
+    expect([await field(at).inputValue(), await answers(page)]).toEqual(["", []]);
+    await does(page, approval());
+  };
+  await approvalOnly();
+  await typedAtIt(row(page));
   await approvalOnly();
   // An approval comes first.
   expect(await listed(page)).toEqual(["Release build", "Login bug", "Changelog"]);
   await openRow(page);
   await approvalOnly();
+  await typedAtIt(drawer(page));
+  await approvalOnly();
   await does(page, works());
   await expect.poll(() => drawer(page).locator(".ask-option:visible").allTextContents()).toEqual(ask.options);
   expect(await drawer(page).locator(".ask-question").textContent()).toBe(ask.question);
+  // Text out of sight under an approval is not dropped with the drawer's × unseen.
+  await field(drawer(page)).fill("Neither");
+  await does(page, approval());
+  await approvalOnly();
   await closeDrawer(page);
+  await expect.poll(() => page.locator(".sidebar-errors .sidebar-error > span").allTextContents()).toEqual(["Your draft “Neither” for “codex-r” was not sent."]);
+  await does(page, works());
   await settle(page);
   expect([await listed(page), await row(page).locator(".wait-what").textContent(), await options(page)]).toEqual([all, ask.question, ask.options]);
 }, true);
 
-scene("an answer half typed keeps its text and the keyboard through a turn that begins, an approval and a turn that ends, and is then sent", () => ended("A", "I asked you which one."), async (page) => {
-  const other = row(page).getByRole("textbox", { name: "Other answer" });
+scene("an answer half typed keeps its text and the keyboard through a turn that begins; an approval puts it out of sight, and after it, it is back and sent", () => ended("A", "I asked you which one."), async (page) => {
+  const other = field(row(page));
   const send = row(page).getByRole("button", { name: "Send", exact: true });
-  const field = async () => [await other.inputValue(), await send.isDisabled(), await row(page).locator(".ask-status").textContent()];
+  const draft = async () => [await other.inputValue(), await send.isDisabled(), await row(page).locator(".ask-status").textContent()];
   await other.click();
   await page.keyboard.type("Neither");
   await does(page, works());
   await expect.poll(() => row(page).locator(".wait-working").isVisible()).toBe(true);
-  expect(await field()).toEqual(["Neither", false, ""]);
-  await page.keyboard.type(" yet: wait");
+  expect(await draft()).toEqual(["Neither", false, ""]);
+  await page.keyboard.type(" yet: wait for");
   await does(page, approval());
-  // Not to be sent beside the approval, and no option there to press.
-  await expect.poll(() => field()).toEqual(["Neither yet: wait", true, "It needs something else from you first. Your draft is kept."]);
-  expect([await options(page), (await text(page)).includes(ask.question)]).toEqual([[], false]);
+  await expect.poll(() => row(page).locator(".ask-reply :visible").count()).toBe(0);
+  await page.keyboard.type(" yes");
   await page.keyboard.press("Enter");
-  await page.keyboard.type(" for");
+  // Not now would take it away with the row, and says where it is.
+  await settle(page);
+  await row(page).getByRole("button", { name: "Not now", exact: true }).click();
+  expect(await row(page).locator(".wait-snooze-status").textContent()).toBe("Answer this first. The answer you started is kept and comes back after it.");
   await does(page, ended("B", "All 214 tests pass."));
-  await expect.poll(() => field()).toEqual(["Neither yet: wait for", false, ""]);
+  await expect.poll(draft).toEqual(["Neither yet: wait for", false, ""]);
   expect(await answers(page)).toEqual([]);
+  await other.evaluate((e) => { e.focus(); e.setSelectionRange(e.value.length, e.value.length); });
   await page.keyboard.type(" #12");
   await page.keyboard.press("Enter");
   await expect.poll(() => answers(page)).toEqual([{ ...answer, paneId: "%2", waitId: "B", text: "Neither yet: wait for #12" }]);

@@ -283,7 +283,7 @@ describe("the panel", () => {
     expect(sent()).toEqual([{ ...answer, paneId: "%1", waitId: "C", text: "After the release" }]);
   });
 
-  it("an approval or a menu takes the question and its options away; text in Other stays, unsent, and is its answer again after", () => {
+  it("an approval or a menu shows alone, and the keyboard leaves the field, empty or not; its text is back with the question, unsent", () => {
     const covers: Partial<AgentView>[] = [{ status: "needs_approval", wait_id: "P", wait_kind: "approval" }, { wait_id: "P", wait_kind: "question_tool" },
       { ...atWork, wait_kind: "question_tool", pending_questions: ["Which branch?"] }];
     for (const cover of covers) for (const text of ["", "After the release"]) {
@@ -295,24 +295,20 @@ describe("the panel", () => {
       const [input, send] = form.children;
       input.value = text;
       input.fire("input");
+      (document as unknown as { activeElement: unknown }).activeElement = input;
       live.agents = [{ ...agent, ...cover }];
       panel.update(live.agents[0]);
-      expect([panel.element.hidden, input.value, send.disabled], label).toEqual([!text, text, true]);
-      // Beside the draft: no question, no options (style.css `.ask-covered`), and why it does not go now.
-      expect(panel.element.classList.contains("ask-covered"), label).toBe(true);
-      expect(part(panel, "ask-options").hidden, label).toBe(true);
-      if (text) expect(status(panel), label).toBe("It needs something else from you first. Your draft is kept.");
+      expect([panel.element.hidden, document.activeElement, input.value, panel.draftHidden], label).toEqual([true, null, text, !!text]);
       form.fire("submit");
       option(panel, "Yes, merge").click();
       expect(invoke, label).not.toHaveBeenCalled();
       live.agents = [{ ...agent, ...atWork }];
       panel.update(live.agents[0]);
-      expect([panel.element.hidden, panel.element.classList.contains("ask-covered"), input.value, send.disabled, status(panel)], label)
-        .toEqual([false, false, text, !text, ""]);
+      expect([panel.element.hidden, input.value, send.disabled, status(panel), panel.draftHidden], label).toEqual([false, text, !text, "", false]);
     }
   });
 
-  it("a question taken back while an approval covers it: the draft stays, and no longer waits for the approval", () => {
+  it("a question taken back while an approval covers it: the draft shows after the approval, and is not sent", () => {
     const panel = new AskReply(() => {});
     live.agents = [agent];
     panel.update(agent);
@@ -320,13 +316,12 @@ describe("the panel", () => {
     input.value = "After the release";
     input.fire("input");
     const approval: AgentView = { ...agent, status: "needs_approval", wait_id: "P", wait_kind: "approval" };
-    const movedOn = "The conversation moved on. Your draft is kept and will not be sent.";
-    for (const [now, said] of [[approval, "It needs something else from you first. Your draft is kept."],
-      [{ ...approval, ask: null }, movedOn], [{ ...agent, ...atWork, ask: null }, movedOn]] as [AgentView, string][]) {
+    for (const [now, hidden] of [[approval, true], [{ ...approval, ask: null }, true], [{ ...agent, ...atWork, ask: null }, false]] as [AgentView, boolean][]) {
       live.agents = [now];
       panel.update(now);
-      expect([input.value, send.disabled, status(panel)]).toEqual(["After the release", true, said]);
+      expect([panel.element.hidden, input.value, send.disabled]).toEqual([hidden, "After the release", true]);
     }
+    expect(status(panel)).toBe("The conversation moved on. Your draft is kept and will not be sent.");
   });
 
   it("the next question of a conversation at work is offered, also when the first was not seen to leave", async () => {
@@ -631,6 +626,11 @@ describe("the panel", () => {
     "the drawer closed": ({ panel }) => panel.update(null),
     "the drawer closed after some work": ({ list, panel }) => { list(working); panel.update(null); },
     "the conversation gone": ({ panel }) => { live.agents = []; panel.update(undefined); },
+    "the drawer's ×, an approval keeping it out of sight": ({ list, panel }) => {
+      list({ status: "needs_approval", wait_id: "P", wait_kind: "approval" });
+      panel.dropDraft();
+      panel.update(null);
+    },
   };
 
   it("text not sent, or refused, is quoted in a notice when the panel takes its field away, once", async () => {

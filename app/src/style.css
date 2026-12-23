@@ -5340,7 +5340,7 @@ body.fullscreen.side-hidden .team-bar {
 .wait-reply.covered { display: none; }
 /* A shifu ask --you question (decision queue step 4): its options as buttons, a free-text answer, Open. */
 .ask-reply { margin: 4px 0 0 16px; font-size: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
-.ask-reply[hidden], .ask-reply [hidden], .ask-covered :is(.ask-question, .ask-options) { display: none; }
+.ask-reply[hidden], .ask-reply [hidden] { display: none; }
 .ask-question { flex: 1 1 100%; min-width: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .ask-options { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; max-width: 100%; }
 .ask-reply button { border: 1px solid var(--line-strong); color: var(--text); background: transparent; padding: 2px 7px; border-radius: var(--radius); font: inherit; }

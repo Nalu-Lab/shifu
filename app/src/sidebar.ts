@@ -441,7 +441,7 @@ class WaitingRow {
   private readonly ask: AskReply;
   /** "Not now" (decision queue step 5): last on the row's action line, after the answer buttons and Reply…, so the
    *  title does not share its line with it. Opening its times does not move the rows. */
-  private readonly notNow = new NotNow(() => this.hasDraft || this.sending);
+  private readonly notNow = new NotNow(() => this.hasDraft || this.sending, () => this.ask.draftHidden && !this.reply.hasDraft);
 
   /** `onDraft`: text typed in it was sent or cancelled, or is a draft again. */
   constructor(actions: SidebarActions, private waiting: Waiting, onDraft: () => void) {
