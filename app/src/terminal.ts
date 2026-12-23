@@ -129,17 +129,18 @@ function mouseMoved(data: string): boolean {
 /** A focus report (mode 1004, which Codex turns on): xterm saying the keyboard came or went, no input of the person's. */
 const focusReport = (data: string) => data === "\x1b[I" || data === "\x1b[O";
 
-/** While tabs close that nobody closed here (`keepingKeyboard`). */
+/** While tabs close or open by themselves (`keepingKeyboard`). */
 let keyboardStays = false;
 
-/** Runs `close`, which closes tabs that nobody closed here: something else ended their conversation (`shifu end`), or
- *  an agent moved it (`shifu move`). The tab dockview shows in their place must not take the keyboard, or keys typed
+/** Runs `change`, in which tabs close or open by themselves: something else ended their conversation (`shifu end`), an
+ *  agent moved it (`shifu move`), or it was started here and is ready only after the person opened something else. The
+ *  tab dockview then shows, the next one or one that opens as the only tab, must not take the keyboard, or keys typed
  *  meanwhile would go to another conversation. It hears that it is active before this returns, so nothing that the
  *  person opens before or after is held back. */
-export function keepingKeyboard(close: () => void): void {
+export function keepingKeyboard(change: () => void): void {
   keyboardStays = true;
   try {
-    close();
+    change();
   } finally {
     keyboardStays = false;
   }
@@ -250,7 +251,7 @@ export class TerminalPanel implements IContentRenderer {
       if (isVisible) this.drawFromNextFrame();
     });
     // A panel born active (a task switch rebuilds the dock) never gets the change event; focus it here.
-    if (params.api.isActive) this.focusWhenShown(params.api);
+    if (params.api.isActive && !keyboardStays) this.focusWhenShown(params.api);
   }
 
   /** A terminal behind another tab is not drawn (`.dv-render-overlay` in style.css): xterm.js pauses, and by itself

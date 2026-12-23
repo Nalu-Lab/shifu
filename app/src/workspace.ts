@@ -377,7 +377,8 @@ export class Workspace {
   }
 
   /** No `place`: focus the agent's panel, or open it in the active group. With `place`: open or move it there.
-   *  `behind`: the tab opens without taking the front from the one the user is on; one already open stays put. */
+   *  `behind`: the tab opens without taking the front from the one the user is on, and never takes the keyboard, also
+   *  when it is the only tab; one already open stays put. */
   open(name: string, place?: Place, behind = false): void {
     const existing = this.api.getPanel(name);
     const group = place?.group ?? this.api.activeGroup;
@@ -397,7 +398,7 @@ export class Workspace {
       if (this.pending.get(name) === opened) this.pending.delete(name);
       this.reconcile();
     }, GRACE_MS);
-    this.api.addPanel({
+    const add = () => this.api.addPanel({
       id: name,
       title: name,
       component: "terminal",
@@ -408,6 +409,8 @@ export class Workspace {
       inactive: behind && this.api.panels.length > 0,
       ...(group ? { position: { referenceGroup: group, direction, index: place?.index } } : {}),
     });
+    if (behind) keepingKeyboard(add);
+    else add();
   }
 
   /** Splitting a group's only panel against its own group would leave nothing to split from. */

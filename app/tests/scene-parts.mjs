@@ -41,8 +41,8 @@ export const parts = [
     "tests/since-looked.test.mjs": 9,
     "tests/image-beside.test.mjs": 5,
     "tests/guide-recorded.test.mjs": 5,
-    // New with #548: sixteen of its scenes took 39 s on CI, and the other three take 9 s on a Mac.
-    "tests/end-command.test.mjs": 48,
+    // New with #548: nineteen of its scenes took 57 s on CI, and the other three take 6 s on a Mac.
+    "tests/end-command.test.mjs": 63,
   },
 ];
 
