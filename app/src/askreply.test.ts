@@ -4,6 +4,7 @@ const live = vi.hoisted(() => ({ agents: [] as import("./format").AgentView[] })
 vi.mock("./store", async (original) => ({ ...await original<typeof import("./store")>(), getAgents: () => live.agents }));
 import { invoke } from "@tauri-apps/api/core";
 import { AskReply, MAX_OPTIONS, askIdentity, shownAsk, visibleOptions } from "./askreply";
+import { onError } from "./store";
 import type { AgentView } from "./format";
 import { setChinese } from "./i18n";
 import { waitingList, waitingSummary, type Task } from "./tasks";
@@ -335,13 +336,16 @@ describe("the panel", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  /** Types `text` in a new panel on `agent` and sends it; the call returns when told. */
+  /** What is told where errors are, and whether it stays until closed. */
+  const told: [string, boolean | undefined][] = [];
+  onError((message, keep) => told.push([message, keep]));
+  /** Types `text` in a new panel on `agent` and sends it; the call returns, and its poll says the outcome, when told. */
   const send = (text = "Later") => {
-    let [take, fail]: [(phase: string) => Promise<unknown>, (e: string) => Promise<unknown>] = [async () => {}, async () => {}];
-    vi.mocked(invoke).mockImplementationOnce(() => new Promise((resolve, reject) => {
-      take = (phase) => { resolve({ phase, input: "answer-1" }); return flush(); };
-      fail = (e) => { reject(e); return flush(); };
-    }) as never);
+    told.length = 0;
+    let [take, fail, outcome]: ((said: string) => void)[] = [];
+    const call = new Promise((resolve, reject) => { take = (phase) => resolve({ phase, input: "answer-1" }); fail = reject; });
+    vi.mocked(invoke).mockImplementation(((cmd: string) => cmd === "answer_ask" ? call
+      : new Promise((resolve) => { outcome = resolve; })) as never);
     live.agents = [agent];
     const panel = new AskReply(() => {});
     panel.update(agent);
@@ -352,9 +356,11 @@ describe("the panel", () => {
     form.fire("submit");
     const list = (over: Partial<AgentView>) => { live.agents = [{ ...agent, ...over }]; panel.update(live.agents[0]); };
     const held = () => [input.value, panel.draftOf, button.disabled];
-    return { panel, form, input, take: (phase = "received") => take(phase), fail: (e: string) => fail(e), list, held };
+    return { panel, form, input, list, held, take: (phase = "received") => { take(phase); return flush(); },
+      fail: (e: string) => { fail(e); return flush(); }, outcome: (phase: string) => { outcome(phase); return flush(); } };
   };
   const working = { status: "running", wait_id: undefined, ask: null } as Partial<AgentView>;
+  const another = { ask: { ...ask, id: "ask-you-2" } } as Partial<AgentView>;
 
   it("a sent answer is no draft, whichever comes first: the list or the call's return", async () => {
     for (const listFirst of [true, false]) {
@@ -370,7 +376,7 @@ describe("the panel", () => {
       await take();
       expect(held()).toEqual(["", null, true]);
       if (!listFirst) list(working);
-      expect([panel.element.hidden, panel.draftOf, panel.isSending, panel.awaiting]).toEqual([true, null, false, false]);
+      expect([panel.element.hidden, panel.draftOf, panel.isSending]).toEqual([true, null, false]);
       expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "answer_ask")).toHaveLength(1);
       vi.mocked(invoke).mockClear();
     }
@@ -410,40 +416,122 @@ describe("the panel", () => {
     expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "answer_ask")).toHaveLength(1);
     await take();
     expect(held()).toEqual(["", null, true]);
+    // Taken only now: that the question was away before says nothing of this answer.
+    expect(option(panel, "Yes, merge").disabled).toBe(true);
   });
 
-  it("an answer taken and then cancelled is a draft again, whether the poll or the list says so first", async () => {
-    for (const listFirst of [true, false]) {
-      let outcome: (phase: string) => void = () => {};
-      const { panel, take, list, held } = send();
-      vi.mocked(invoke).mockImplementationOnce(() => new Promise((resolve) => { outcome = resolve; }) as never);
+  it("an answer taken and then cancelled never comes back into the field: a notice has it, once, whatever the panel shows by then", async () => {
+    const lost = ["Your answer “Later” to “a” did not go in. Open the conversation to check.", true];
+    type Sending = ReturnType<typeof send>;
+    const byThen: Record<string, (s: Sending) => void> = {
+      "still queued": () => {},
+      "the question away": ({ list }) => list({ ask: null }),
+      "asked again": ({ list }) => { list({ ask: null }); list({}); },
+      "another question": ({ list }) => list(another),
+      "another question, not drawn during a search": () => { live.agents = [{ ...agent, ...another }]; },
+      "the conversation at work, its row gone": ({ list, panel }) => { list(working); (panel.element as unknown as FakeElement).isConnected = false; },
+      "another conversation in the drawer": ({ panel }) => { live.agents = [agent, { ...agent, name: "b", ask: null }]; panel.update(live.agents[1]); },
+      "the drawer closed": ({ panel }) => panel.update(null),
+    };
+    for (const [label, change] of Object.entries(byThen)) {
+      const sending = send();
+      const { panel, take, outcome, list, held } = sending;
       await take("queued");
-      list({ ask: null });
-      expect([...held(), panel.awaiting]).toEqual(["", null, true, true]);
-      if (listFirst) {
-        list({});
-        expect(held()).toEqual(["Later", "a", false]);
-        expect(status(panel)).toMatch(/did not go in/i);
-      }
-      outcome("cancelled");
-      await flush();
-      expect(status(panel)).toMatch(/did not go in/i);
+      change(sending);
+      expect(held(), label).toEqual(["", null, true]);
+      await outcome("cancelled");
+      expect(told, label).toEqual([lost]);
+      expect(held().slice(0, 2), label).toEqual(["", null]);
+      // Asked again: it is offered, with nothing in the field.
+      (panel.element as unknown as FakeElement).isConnected = true;
       list({});
-      expect([...held(), panel.awaiting]).toEqual(["Later", "a", false, false]);
+      expect([held(), option(panel, "Yes, merge").disabled], label).toEqual([["", null, true], false]);
+      expect(told, label).toEqual([lost]);
     }
   });
 
-  it("text that fails after another question took its field is told, not put under that question", async () => {
-    const { panel, fail, list, held } = send();
-    list({ ask: { ...ask, id: "ask-you-2" } });
+  it("text left in Other when an option is pressed was not sent: a draft, until it is cleared", async () => {
+    const { panel, input, take, list, held } = send("");
+    const type = (text: string) => { input.value = text; input.fire("input"); };
+    type("Later");
+    option(panel, "Yes, merge").click();
+    expect(held()).toEqual(["Later", "a", true]);
+    await take();
+    list(working);
+    expect(held()).toEqual(["Later", "a", true]);
+    expect(status(panel)).toMatch(/will not be sent/i);
+    type("");
+    expect(panel.draftOf).toBeNull();
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "answer_ask").map(([, args]) => (args as { text: string }).text)).toEqual(["Yes, merge"]);
+  });
+
+  it("the words are quoted as they are, whatever they say, also when the call itself says cancelled", async () => {
+    const { take, held } = send("workbench-only: {}");
+    await take("cancelled");
+    expect(told).toEqual([["Your answer “workbench-only: {}” to “a” did not go in. Open the conversation to check.", true]]);
     expect(held()).toEqual(["", null, true]);
-    const told: string[] = [];
-    const { onError } = await import("./store");
-    onError((message) => told.push(message));
-    await fail("no route");
-    expect(held()).toEqual(["", null, true]);
-    expect(told).toEqual(["Your answer “Later” to “a” was not sent (no route). Open the conversation to check."]);
-    expect(status(panel)).toBe("");
+  });
+
+  it("an older typed answer that did not go in is told also when a later one was sent, and leaves that one alone", async () => {
+    const { panel, form, input, take, outcome, list } = send();
+    await take("queued");
+    list({ ask: null });
+    list({});
+    // Its poll is still out when the next answer is taken.
+    vi.mocked(invoke).mockImplementation(((cmd: string) => cmd === "answer_ask" ? Promise.resolve({ phase: "queued", input: "answer-2" })
+      : new Promise(() => {})) as never);
+    input.value = "Now";
+    input.fire("input");
+    form.fire("submit");
+    await flush();
+    await outcome("cancelled");
+    expect(told).toEqual([["Your answer “Later” to “a” did not go in. Open the conversation to check.", true]]);
+    expect([input.value, option(panel, "Yes, merge").disabled, status(panel)]).toEqual(["", true, "Answer queued"]);
+    expect(buttonAnswerAt("a", "A")).toBeGreaterThan(0);
+  });
+
+  it("text whose field was taken before its call failed is told, not put under another question or in a row that is gone", async () => {
+    const taken: Record<string, (s: ReturnType<typeof send>) => void> = {
+      "another question": ({ list }) => list(another),
+      "another question, then at work and its row gone": ({ list, panel }) => { list(another); list(working); (panel.element as unknown as FakeElement).isConnected = false; },
+      "another question, not drawn during a search": () => { live.agents = [{ ...agent, ...another }]; },
+      "another question, then its own again": ({ list }) => { list(another); list({}); },
+      "the drawer closed": ({ panel }) => panel.update(null),
+    };
+    for (const [label, take] of Object.entries(taken)) {
+      const sending = send();
+      take(sending);
+      await sending.fail("no route");
+      expect(told, label).toEqual([["Your answer “Later” to “a” was not sent (no route). Open the conversation to check.", true]]);
+      expect(sending.held(), label).toEqual(["", null, true]);
+      expect(status(sending.panel), label).toBe("");
+    }
+  });
+
+  it("text refused because another answer won can be sent again once the question is asked again, also when that came first", async () => {
+    for (const againFirst of [true, false]) {
+      const { panel, fail, input, list, held } = send();
+      const again = () => { list({ ask: null }); list({}); };
+      if (againFirst) again();
+      await fail("already_answered");
+      if (!againFirst) again();
+      expect([...held(), input.disabled], String(againFirst)).toEqual(["Later", "a", false, false]);
+      expect(option(panel, "Yes, merge").disabled).toBe(false);
+      expect(status(panel)).toMatch(/already answered\. nothing was sent/i);
+      expect(told).toEqual([]);
+    }
+  });
+
+  it("a question asked again on the same wait was not answered: the Answer drawer does not count it, before any poll says so", async () => {
+    for (const typed of [true, false]) {
+      const { panel, take, list } = typed ? send() : send("");
+      if (!typed) option(panel, "Yes, merge").click();
+      await take("queued");
+      expect(buttonAnswerAt("a", "A"), String(typed)).toBeGreaterThan(0);
+      list({ ask: null });
+      list({});
+      expect(buttonAnswerAt("a", "A"), String(typed)).toBe(-Infinity);
+    }
   });
 
   it("a non-empty Other answer marks its conversation so it is not put to sleep", () => {

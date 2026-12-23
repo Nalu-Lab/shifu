@@ -475,14 +475,9 @@ class WaitingRow {
     return this.reply.hasDraft || this.ask.draftOf !== null;
   }
 
-  /** Text typed in it is on its way: no draft, but one again if the call fails. */
+  /** Text typed in it is on its way: no draft, but one again if its call fails. */
   get sending(): boolean {
     return this.reply.isSending || this.ask.isSending;
-  }
-
-  /** Text typed in it was taken, and is a draft again if it turns out not to have gone in. */
-  get awaiting(): boolean {
-    return this.reply.awaiting || this.ask.awaiting;
   }
 
   /** The row once its conversation left the list, for the text typed in it: as the conversation is now, or as last
@@ -1028,9 +1023,7 @@ export class Sidebar {
   private errors: Notice[] = [];
   private nextErrorId = 0;
   private readonly noticeBox = el("div", "sidebar-error");
-  /** The rows shown, and any off the list whose typed text may still come back (`WaitingRow.awaiting`). */
   private readonly waitingRows = new Map<string, WaitingRow>();
-  private waitingShown = 0;
   private readonly signoffViews = new Map<string, SignoffRowView>();
   private readonly signoffLabel = el("div", "wait-group", tr("等你签字", "Awaiting your sign-off"));
   /** Where and how the master signs, said once for all the sign-off rows. */
@@ -1153,7 +1146,7 @@ export class Sidebar {
 
     subscribe(() => this.render());
     this.render();
-    onError((m) => this.showError(m));
+    onError((m, keep) => this.showError(m, keep));
     // Wait times tick up without any event from the backend.
     whileShown(() => this.render(), REFRESH_AGE_MS);
   }
@@ -1455,9 +1448,9 @@ export class Sidebar {
     this.render();
   }
 
-  /** A row kept only for its text goes when that was sent or cancelled, or left empty, and is back when it did not go in. */
+  /** A row kept only for its text goes when that was sent or cancelled, or left empty. */
   private readonly draftMoved = () => void setTimeout(() => {
-    if (this.shownWaiting().length !== this.waitingShown) this.render();
+    if (this.shownWaiting().length !== this.waitingRows.size) this.render();
   });
 
   /** The rows of Waiting for you: `getWaitingList`, and any row that left it while it holds text not sent, whatever
@@ -1500,14 +1493,9 @@ export class Sidebar {
     const ctx: Ctx = { now: nowSecs(), currentId: getCurrentId(), activeAgent: this.activeName, fresh: this.fresh };
     this.renderPinned(ctx.currentId);
     const gone = [...this.waitingRows.values()];
-    const names = waiting.map((w) => w.agent.name);
-    const off = [...this.waitingRows].filter(([name, row]) => row.awaiting && !names.includes(name));
-    const rows = cached(this.waitingRows, [...names, ...off.map(([name]) => name)],
-      (name) => new WaitingRow(this.listActions, waiting.find((w) => w.agent.name === name)!, this.draftMoved));
-    this.waitingShown = waiting.length;
+    const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.listActions, waiting.find((w) => w.agent.name === name)!, this.draftMoved));
     for (const row of gone) if (!rows.includes(row)) row.dispose();
     waiting.forEach((w, i) => rows[i].update(w, ctx.now));
-    for (const [, row] of off) row.update(row.kept(), ctx.now);
     const signoffs = this.signoffsAll ? allSignoffs : allSignoffs.slice(0, SIGNOFFS_SHOWN);
     const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.listActions, signoffs.find((s) => s.task.id === id)!));
     signoffs.forEach((s, i) => signoffViews[i].update(s, ctx.now));
@@ -1575,11 +1563,12 @@ export class Sidebar {
     this.noticeBox.hidden = false;
   }
 
-  /** Each error is its own notice, gone after `ERROR_SHOW_MS` or its ×; a later one no longer hides it. */
-  private showError(message: string): void {
+  /** Each error is its own notice, gone after `ERROR_SHOW_MS` or its ×, one to `keep` only with its ×; a later one no
+   *  longer hides it. */
+  private showError(message: string, keep?: boolean): void {
     const id = ++this.nextErrorId;
-    this.errors = withNotice(this.errors, message, id);
-    window.setTimeout(() => this.dropError(id), ERROR_SHOW_MS);
+    this.errors = withNotice(this.errors, message, id, keep);
+    if (!keep) window.setTimeout(() => this.dropError(id), ERROR_SHOW_MS);
     this.renderErrors();
   }
 

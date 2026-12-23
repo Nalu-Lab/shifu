@@ -265,13 +265,17 @@ export const onAttentionChange = (l: (count: number) => void) => attentionListen
 export const attentionCount = () => Math.max(lastAttention, 0);
 
 /** Errors from backend commands show in the sidebar footer. */
-const errorListeners = new Set<(message: string) => void>();
-export const onError = (l: (message: string) => void) => errorListeners.add(l);
+const errorListeners = new Set<(message: string, keep?: boolean) => void>();
+export const onError = (l: (message: string, keep?: boolean) => void) => errorListeners.add(l);
 export function reportError(e: unknown): void {
   const raw = e instanceof Error ? e.message : String(e);
   // Close and other actions can meet a conversation only the workbench can move; say what to run.
   const message = workbenchOnlyText(raw) ?? raw;
   for (const l of errorListeners) l(message);
+}
+/** An error that quotes words the person typed, which are nowhere else: told as it is, until they close it. */
+export function reportKept(message: string): void {
+  for (const l of errorListeners) l(message, true);
 }
 /** Something the person should know that is not a failure, shown where errors are (the sidebar footer). */
 export function reportNotice(message: string): void {

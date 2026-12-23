@@ -2,13 +2,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { PAGE_OWNER } from "./api";
 import type { AgentView } from "./format";
 import { tr } from "./i18n";
-import { getAgents, reportError } from "./store";
+import { getAgents, reportError, reportKept } from "./store";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
 import { MOVED, bindPress, movedText, takePress } from "./onetap";
 
 let nextReply = 0;
 const warnedRequests = new Set<string>();
 const pollingRequests = new Map<string, symbol>();
+/** The typed replies the backend took, by request, until they went in or were told: another row may hear the outcome. */
+const typedTexts = new Map<string, string>();
 
 export function replyIdentity(agent: AgentView): string | null {
   if (agent.exited || agent.asleep || agent.status !== "needs_reply"
@@ -81,13 +83,8 @@ const message = (phase: string) => ({
 
 const submitting = () => tr("正在提交回复", "Submitting reply");
 
-/** A typed reply the backend took, until its outcome is known: no draft meanwhile, but one again if it did not go in. */
-interface Sent {
-  agent: AgentView;
-  identity: string;
-  prefill?: string;
-  text: string;
-}
+/** Typed words as a notice quotes them; nothing for an answer given by a button. */
+export const quoted = (text?: string) => text === undefined ? "" : tr(`「${text}」`, ` “${text}”`);
 
 interface Typed {
   /** The wait it was opened for (`replyIdentity`). */
@@ -102,9 +99,6 @@ interface Typed {
   sending: boolean;
   /** Why the text can never go to its wait, when the backend said so: answered already, or perhaps by this very text. */
   blocked: string | null;
-  /** Why the text is there again: its reply was taken and then cancelled. */
-  note: string;
-  prefill?: string;
 }
 
 /** Each receipt reserves one exact wait before invoking; refresh only queries it, never sends it again. */
@@ -124,8 +118,6 @@ export class WaitReply {
   private epoch = 0;
   /** The requests whose call has not returned. */
   private readonly outstanding = new Set<string>();
-  /** The typed replies the backend took, by request, until their outcome is known. */
-  private readonly sent = new Map<string, Sent>();
 
   /** `onDraft`: the open editor is closed (sent, or cancelled), or its text is a draft again. */
   constructor(private readonly onDraft: () => void = () => {}) {
@@ -211,11 +203,6 @@ export class WaitReply {
     return !!this.typed?.sending;
   }
 
-  /** The backend took a typed reply, and may still say that it did not go in. */
-  get awaiting(): boolean {
-    return this.sent.size > 0;
-  }
-
   private dropForm(): void {
     this.form?.remove();
     this.form = this.typed = null;
@@ -257,29 +244,16 @@ export class WaitReply {
 
   private edit(prefill?: string): void {
     if (this.form || this.button.disabled || !this.current()) return;
-    this.open({ ...this.agent! }, this.identity!, prefill, prefill ?? "", true);
-  }
-
-  /** Puts a reply that was taken and then cancelled back as the draft it was, with the reason. False when another
-   *  editor is open. */
-  private giveBack(sent: Sent): boolean {
-    if (this.form) return false;
-    this.open(sent.agent, sent.identity, sent.prefill, sent.text, document.activeElement === this.button);
-    this.typed!.note = message("cancelled");
-    this.typed!.redraw(true);
-    this.element.hidden = false;
-    return true;
-  }
-
-  /** Opens the editor for wait `identity` of `agent`, bound to it: its text goes there or nowhere. */
-  private open(agent: AgentView, identity: string, prefill: string | undefined, text: string, focus: boolean): void {
+    // Bind the editor to the original destination, even if a queued event outlives its form.
+    const agent = { ...this.agent! };
+    const identity = this.identity!;
     const form = document.createElement("form");
     form.className = "wait-reply-form";
     form.dataset.agent = agent.name;
     const input = document.createElement("input");
     input.type = "text";
     input.placeholder = tr("回复（最多 200 字）", "Reply (up to 200 characters)");
-    input.value = text;
+    if (prefill) input.value = prefill;
     input.setAttribute("aria-label", tr("回复内容", "Reply text"));
     const send = document.createElement("button");
     send.type = "submit";
@@ -290,11 +264,10 @@ export class WaitReply {
       if (typed.sending) return;
       const why = typed.blocked ?? draftHeld(agent.name, identity, getAgents());
       send.disabled = why !== null || !readyToSend(input.value, prefill);
-      if (why !== held || (moved && (why || typed.note))) this.feedback.textContent = [typed.note, why].filter(Boolean).join(" ");
+      if (why !== held || (moved && why)) this.feedback.textContent = why ?? "";
       held = why;
     };
     input.addEventListener("input", () => {
-      typed.note = "";
       redraw();
       this.feedback.textContent = held !== null ? held : !input.value.trim() || !send.disabled ? ""
         : validReply(input.value) ? tr("请补上原因", "Add a reason.")
@@ -312,7 +285,7 @@ export class WaitReply {
       // The row may have been kept for this text alone (sidebar.ts).
       this.onDraft();
     };
-    const typed: Typed = { identity, input, send, cancel, close, redraw, sending: false, blocked: null, note: "", prefill };
+    const typed: Typed = { identity, input, send, cancel, close, redraw, sending: false, blocked: null };
     // A menu over the form (another row's times) that goes as a press begins, because its wait was replaced or its
     // row left the list, shows Send or Cancel under a click aimed at the menu: that press sends nothing and keeps the
     // draft (#457). Only that counts, not the row's own height changing as one types.
@@ -344,7 +317,6 @@ export class WaitReply {
     this.form = form;
     this.typed = typed;
     this.element.append(form);
-    if (!focus) return;
     input.focus();
     if (prefill) input.setSelectionRange(input.value.length, input.value.length);
   }
@@ -377,9 +349,8 @@ export class WaitReply {
       // The wait may have been away and be back since.
       if (identity === this.identity) epoch = this.epoch;
       if (typed) {
-        // Taken: no draft any more, whether the list or this came first.
-        setSending(false);
-        this.sent.set(requestId, { agent, identity, prefill: typed.prefill, text });
+        // Taken: no draft any more, whether the list or this came first, and never one again.
+        typedTexts.set(requestId, text);
         typed.close();
       }
       this.showPhase(phase, agent.name, requestId, epoch, identity);
@@ -389,7 +360,13 @@ export class WaitReply {
       this.outstanding.delete(requestId);
       if (identity === this.identity) epoch = this.epoch;
       dropButtonAnswer(agent.name, agent.wait_id);
+      const lost = reason.includes("already_answered");
       const rejected = reason.includes("stale_wait") || reason.includes("invalid_reply");
+      // The text stays in its editor. Closed meanwhile: the notice has it.
+      if (typed && this.typed !== typed) {
+        this.warn(agent.name, requestId, lost || rejected ? "cancelled" : "unknown", text);
+        typed = null;
+      }
       if (rejected) {
         this.release(agent.name, requestId, identity);
         if (reason.includes("stale_wait") && (epoch !== this.epoch || identity !== this.identity || !this.current())) {
@@ -421,7 +398,6 @@ export class WaitReply {
       }
       // Another reply won, from another window say, or this one may have gone in all the same: the text stays, and
       // cannot go to this wait again.
-      const lost = reason.includes("already_answered");
       setSending(false);
       if (typed) typed.blocked = lost ? answered() : message("unknown");
       if (!lost) this.showPhase("unknown", agent.name, requestId, epoch, identity);
@@ -439,17 +415,15 @@ export class WaitReply {
     } catch { /* Keep the reservation when its ownership cannot be established. */ }
   }
 
-  /** `text`: what was typed, when no editor has it any more. */
+  /** `text`: what was typed, when it is in no editor any more: quoted, and kept until the person closes the notice. */
   private warn(name: string, requestId: string, phase: "unknown" | "cancelled", text?: string): void {
-    if (warnedRequests.has(requestId)) return;
+    if (text === undefined && warnedRequests.has(requestId)) return;
     warnedRequests.add(requestId);
-    reportError(phase === "unknown"
-      ? tr(`无法确认给「${name}」的回复是否送达，请打开原对话查看。`,
-        `Delivery of your reply to “${name}” is unconfirmed. Open the original conversation to check.`)
-      : text !== undefined ? tr(`给「${name}」的回复「${text}」已取消，请打开原对话查看。`,
-        `Your reply “${text}” to “${name}” was cancelled. Open the original conversation to check.`)
-      : tr(`给「${name}」的回复已取消，请打开原对话查看。`,
-        `Your reply to “${name}” was cancelled. Open the original conversation to check.`));
+    (text === undefined ? reportError : reportKept)(phase === "unknown"
+      ? tr(`无法确认给「${name}」的回复${quoted(text)}是否送达，请打开原对话查看。`,
+        `Delivery of your reply${quoted(text)} to “${name}” is unconfirmed. Open the original conversation to check.`)
+      : tr(`给「${name}」的回复${quoted(text)}已取消，请打开原对话查看。`,
+        `Your reply${quoted(text)} to “${name}” was cancelled. Open the original conversation to check.`));
   }
 
   private showPhase(phase: Phase, name: string, requestId: string, epoch: number, identity: string): void {
@@ -459,14 +433,12 @@ export class WaitReply {
       // Given back: it answered nothing (the identity is name, session, pane, wait id).
       dropButtonAnswer(name, JSON.parse(identity)[3]);
       this.release(name, requestId, identity);
-      // Also in a row off the list, which may be back with this wait.
-      if (identity === this.identity) this.busy(false);
+      if (visible) this.busy(false);
     }
-    const sent = pending(phase) ? undefined : this.sent.get(requestId);
-    if (sent) this.sent.delete(requestId);
-    const lost = sent && phase === "cancelled" && !this.giveBack(sent) ? sent.text : undefined;
-    if ((phase === "unknown" || phase === "cancelled") && (!visible || lost !== undefined)) this.warn(name, requestId, phase, lost);
-    if (sent) this.onDraft();
+    // Typed words that did not go in are told whatever this row shows, or whether anyone sees it.
+    const text = phase === "cancelled" ? typedTexts.get(requestId) : undefined;
+    if (phase === "received" || phase === "cancelled") typedTexts.delete(requestId);
+    if ((phase === "unknown" || phase === "cancelled") && (!visible || text !== undefined)) this.warn(name, requestId, phase, text);
   }
 
   private async poll(name: string, requestId: string, epoch: number, identity: string): Promise<void> {
