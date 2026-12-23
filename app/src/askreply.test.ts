@@ -95,11 +95,8 @@ describe("which questions get buttons", () => {
     // Put to sleep while it waits on the question: still listed, as a question.
     const asleep = { ...agent, status: "exited", exited: true, asleep: true } as AgentView;
     expect(waitingList([t], [asleep]).map((w) => w.agent.name)).toEqual(["a"]);
-    // Its own row says that it asks, however it was read: there it is found once it left the list.
-    for (const a of [{ ...agent, mark: "parked" as const }, { ...asleep, wait_id: undefined }]) {
-      expect(rowKey(a)).toBe("asked");
-      expect(taskStatus(t, [a])).toBe("asked");
-    }
+    // Its own row says that it asks, however it was read: it is found there while such rows are hidden from the list.
+    for (const a of [{ ...agent, mark: "parked" as const }, asleep]) expect([rowKey(a), taskStatus(t, [a])]).toEqual(["asked", "asked"]);
     expect(rowKey({ ...agent, mark: "parked", ask: null, last_message: "Done.", waiting_for: null })).toBe("parked");
   });
 });
@@ -663,22 +660,6 @@ describe("the panel", () => {
     expect(panel.element.hidden).toBe(true);
   });
 
-  it("an answer cancelled before its question is listed again is told as an error, not lost with the panel", async () => {
-    const errors: string[] = [];
-    onError((text) => errors.push(String(text)));
-    vi.mocked(invoke).mockImplementation(async (cmd) => {
-      if (cmd !== "answer_ask") return "cancelled" as never;
-      return { phase: "written", input: "answer-ask-you-1-1" } as never;
-    });
-    const panel = new AskReply(() => {});
-    panel.update(agent);
-    option(panel, "Yes, merge").click();
-    live.agents = [{ ...agent, ask: null }];
-    panel.update(live.agents[0]);
-    await flush();
-    expect(errors.join()).toMatch(/did not go in/);
-  });
-
   it("an answer that failed once its row had left the list is told as an error, not on the row", async () => {
     const errors: string[] = [];
     onError((text) => errors.push(String(text)));
@@ -691,7 +672,7 @@ describe("the panel", () => {
     expect(errors).toEqual([]);
     panel.update(agent);
     option(panel, "Yes, merge").click();
-    // Its question was read: the row goes once the pointer has left (sidebar.ts).
+    // Read, and hidden from the list once the pointer has left (sidebar.ts).
     Object.assign(panel.element, { isConnected: false });
     await flush();
     expect(errors.join()).toMatch(/Your answer to “a” was not sent/);

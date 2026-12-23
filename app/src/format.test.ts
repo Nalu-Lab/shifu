@@ -253,11 +253,6 @@ describe("waitingFor", () => {
     expect(displayKey({ ...long, mark: "parked" as const }, 5)).toBe("asked");
     const tool = { ...agent("a", "needs_reply", 1, "new", null, "上一轮做完了。"), waiting_for: "共 2 问：用哪个数据库？" };
     expect(viewKey(tool)).toBe("asked");
-    // A question tool's prompt asks without a question mark too, also once it was read.
-    const choose = { ...tool, waiting_for: "Choose a target branch" };
-    expect(viewKey(choose)).toBe("new");
-    expect(viewKey({ ...choose, wait_kind: "question_tool" as const })).toBe("asked");
-    expect(displayKey({ ...choose, wait_kind: "question_tool" as const, mark: "parked" as const })).toBe("asked");
     expect(viewKey({ ...agent("a", "needs_reply", 1, "new", null, "要不要推？"), waiting_for: "改动都在 HANDOFF 里。" })).toBe("new");
   });
 });

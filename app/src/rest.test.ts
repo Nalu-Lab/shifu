@@ -6,7 +6,7 @@ import { canRest } from "./notnow";
 import { currentlyNeeding, oldWaits, staleNotices } from "./notify";
 import type { Task } from "./tasks";
 import { waitingList } from "./tasks";
-import { recordWaitingOnScreen, recordWaitingOpened } from "./waitingseen";
+import { recordWaitingOpened } from "./waitingseen";
 import { addDraftSource, attentionCount, conversationsWithDrafts, findAgent, getAgents, getWaitingList, initSeen, initWaitingOpened, setActiveAgent, setAgents, setTaskFile } from "./store";
 
 const agent = (name: string, overrides: Partial<AgentView> = {}): AgentView => ({
@@ -60,16 +60,13 @@ describe("Done, let it rest", () => {
   it("a Codex question opened before the later turn was let rest is listed by the rule for seen questions", () => {
     const question = { kind: "codex", pending_questions: ["Which branch?"], pending_question_ids: ["q-1"] };
     const working = agent("c", { ...question, status: "running", wait_id: undefined, wait_kind: "question_tool" });
-    const dimmed = recordWaitingOpened({}, working);
-    for (const [opened, listed] of [[dimmed, 1], [recordWaitingOnScreen(dimmed, working), 0]] as const) {
-      const rows = (over: Partial<AgentView>) => waitingList([task], [agent("c", { ...question, ...over })], opened, 1000)
-        .map((w) => [w.agent.name, w.agent.pending_questions, w.seen]);
-      // The same as while it worked, before the turn that was let rest or snoozed.
-      const seen = waitingList([task], [working], opened, 1000).map((w) => [w.agent.name, w.agent.pending_questions, w.seen]);
-      expect(seen).toHaveLength(listed);
-      expect(rows({ rested: true })).toEqual(seen);
-      expect(rows({ snoozed_until: 2000 })).toEqual(seen);
-    }
+    const opened = recordWaitingOpened({}, working);
+    const rows = (over: Partial<AgentView>) => waitingList([task], [agent("c", { ...question, ...over })], opened, 1000)
+      .map((w) => [w.agent.name, w.agent.pending_questions, w.seen]);
+    // The same as while it worked, before the turn that was let rest or snoozed.
+    const seen = waitingList([task], [working], opened, 1000).map((w) => [w.agent.name, w.agent.pending_questions, w.seen]);
+    expect(rows({ rested: true })).toEqual(seen);
+    expect(rows({ snoozed_until: 2000 })).toEqual(seen);
   });
 
   it("tells which conversations hold an unsent draft, from every place one is typed; a draft lists no wait", () => {

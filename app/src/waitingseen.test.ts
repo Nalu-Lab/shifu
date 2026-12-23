@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentView } from "./format";
 import { nextWaiting, waitingGroup, waitingList, waitingPresentation, type Task } from "./tasks";
-import { forgetWaitingOpened, loadWaitingSeen, recordWaitingOnScreen, recordWaitingOpened, saveWaitingSeen, unseenWaitingAgent, WAITING_SEEN_KEY, type WaitingSeen } from "./waitingseen";
+import { loadWaitingSeen, recordWaitingOpened, unseenWaitingAgent, WAITING_SEEN_KEY, type WaitingSeen } from "./waitingseen";
 
 const agent = (name: string, overrides: Partial<AgentView> = {}): AgentView => ({
   name, kind: "codex", cwd: "/w", dir_name: "w", branch: null, title: null,
@@ -59,22 +59,8 @@ describe("opening a waiting conversation", () => {
     expect(waitingList([task], [{ ...approval, status_since: 3, waiting_for: "Bash：npm publish" }], opened)[0].seen).toBeUndefined();
   });
 
-  it("saves only what it changed, so a second copy of the app does not undo what the first did", () => {
-    let stored = "{}";
-    const storage = { getItem: () => stored, setItem: (_: string, value: string) => { stored = value; } };
-    const [a, b] = ["a", "b"].map((name) => agent(name, { status: "needs_reply", last_message: "OK?" }));
-    const first = recordWaitingOpened({}, a);
-    saveWaitingSeen(storage, {}, first);
-    const second = loadWaitingSeen(storage);
-    // `a` is marked unread here, then the other copy, which has not heard, opens `b`.
-    saveWaitingSeen(storage, first, {});
-    saveWaitingSeen(storage, second, recordWaitingOpened(second, b));
-    expect(Object.keys(loadWaitingSeen(storage))).toEqual(["b"]);
-  });
-
   it("ignores malformed stored preferences", () => {
     expect(loadWaitingSeen({ getItem: () => "{" })).toEqual({});
-    expect(loadWaitingSeen({ getItem: () => JSON.stringify({ a: { session: "s", keys: [], onScreen: [2] }, b: { session: "s", keys: [], onScreen: "b" } }) })).toEqual({});
     expect(loadWaitingSeen({ getItem: () => JSON.stringify({ a: { session: 1, keys: [] }, b: { session: "s", keys: [2] } }) })).toEqual({});
   });
 });
@@ -98,16 +84,16 @@ describe("waiting store openings", () => {
     store.dismissWaitingFor("missing");
     expect(store.getWaitingList()).toHaveLength(2);
     store.dismissWaitingFor("a");
-    // Opened, not answered (#422): still listed, after the unseen one.
+    // Opened, not answered (#422): still listed, in its place.
     const rows = () => store.getWaitingList().map((row) => [row.agent.name, !!row.seen]);
-    expect(rows()).toEqual([["b", false], ["a", true]]);
+    expect(rows()).toEqual([["a", true], ["b", false]]);
     store.setCurrent(null);
     store.setCurrent("t");
     store.setAgents([a, b]);
-    expect(rows()).toEqual([["b", false], ["a", true]]);
+    expect(rows()).toEqual([["a", true], ["b", false]]);
     store.initWaitingOpened(loadWaitingSeen({ getItem: () => JSON.stringify(persisted) }));
     store.setAgents([a, b]);
-    expect(rows()).toEqual([["b", false], ["a", true]]);
+    expect(rows()).toEqual([["a", true], ["b", false]]);
     store.setAgents([{ ...a, pending_question_ids: ["new-call:0"] }, b]);
     expect(store.getWaitingList().map((row) => row.agent.name)).toEqual(["a", "b"]);
   });
@@ -150,69 +136,50 @@ describe("previously opened states", () => {
   });
 });
 
-describe("a question leaves once it was opened and on screen", () => {
-  const rows = (a: AgentView, seen: WaitingSeen, keepRead = false) => waitingList([task], [a], seen, undefined, keepRead).map((row) => !!row.seen);
-  /** `a`, opened, is on screen. */
-  const look = (a: AgentView, seen: WaitingSeen = {}) => recordWaitingOnScreen(recordWaitingOpened(seen, a), a);
+describe("with the conversations that were read hidden (Appearance)", () => {
+  const rows = (a: AgentView, opened: WaitingSeen, hide = true) => waitingList([task], [a], opened, undefined, hide).map((row) => !!row.seen);
   const question = agent("a", { kind: "claude", status: "needs_reply", wait_id: "A", last_message: "OK?" });
 
-  it("neither one alone, and never an approval; kept, it stays dimmed; its next question is new", () => {
-    expect(rows(question, recordWaitingOpened({}, question))).toEqual([true]);
-    expect(rows(question, recordWaitingOnScreen({}, question))).toEqual([false]);
-    expect(rows(question, look(question))).toEqual([]);
-    expect(rows(question, look(question), true)).toEqual([true]);
-    expect(rows({ ...question, wait_id: "B" }, look(question))).toEqual([false]);
-    // Asked again in the same words, with no id, in a new session under the same name.
-    const old = agent("a", { pending_questions: ["OK?"] });
-    expect([rows(old, look(old)), rows({ ...old, session_id: "s2" }, look(old))]).toEqual([[], [false]]);
-    // The prompt of a question tool is a question without its mark too.
-    const tool: AgentView = { ...question, wait_kind: "question_tool", waiting_for: "Choose a target branch", last_message: null };
-    expect([rows(tool, recordWaitingOpened({}, tool)), rows(tool, look(tool))]).toEqual([[true], []]);
+  it("a question that was opened, or read in front, leaves, and the next one shows; without the switch it stays", () => {
+    const opened = recordWaitingOpened({}, question);
+    expect([rows(question, {}), rows(question, opened), rows(question, opened, false)]).toEqual([[false], [], [true]]);
+    expect(rows({ ...question, wait_id: "B" }, opened)).toEqual([false]);
+    expect(rows({ ...question, wait_id: undefined, mark: "parked" }, {})).toEqual([]);
   });
 
-  it("is saved, by its own id for a `shifu ask --you` question: one asked on a wait that was on screen before is not gone, one put to sleep does not come back", () => {
-    const ask = { id: "ask-1", question: "Merge?", options: [] };
-    const before = look(question);
-    const asked = { ...question, ask };
-    expect(rows(asked, before)).toEqual([true]);
-    const saved = JSON.stringify(look(asked, before));
-    const loaded = loadWaitingSeen({ getItem: () => saved });
-    expect(rows(asked, loaded)).toEqual([]);
+  it("an approval stays, by the agent's own status, whatever its row shows", () => {
+    const codex = (over: Partial<AgentView>) => agent("a", { pending_questions: ["Which?"], pending_question_ids: ["q-1"], ...over });
+    const approval = { status: "needs_approval", wait_id: "A", waiting_for: "Bash：git push" } as const;
+    // The question was read; the approval is opened before the transcript gives the question again.
+    const read = recordWaitingOpened({}, codex({}));
+    expect(rows(codex({}), read)).toEqual([]);
+    const opened = recordWaitingOpened(read, codex({ ...approval, pending_questions: [], pending_question_ids: [] }));
+    expect(rows(codex(approval), opened)).toEqual([false]);
+    expect(rows(codex(approval), recordWaitingOpened(opened, codex(approval)))).toEqual([true]);
+  });
+
+  it("a `shifu ask --you` question goes by its own id: new on a wait that was opened before, and still read once put to sleep", () => {
+    const asked: AgentView = { ...question, ask: { id: "ask-1", question: "Merge?", options: [] } };
+    const before = recordWaitingOpened({}, question);
+    const opened = recordWaitingOpened(before, asked);
+    expect([rows(asked, before), rows(asked, opened)]).toEqual([[false], []]);
     const asleep: AgentView = { ...asked, status: "exited", exited: true, asleep: true, wait_id: undefined };
-    expect(rows(asleep, loaded)).toEqual([]);
-    expect(rows(asleep, before)).toEqual([true]);
-  });
-
-  it("goes by each of Codex's questions, and stays gone when it is opened again", () => {
-    const codex = (...ids: string[]) => agent("a", { pending_questions: ids.map(() => "Which?"), pending_question_ids: ids });
-    const first = look(codex("q-1"));
-    const both = codex("q-1", "q-2");
-    // The new one is listed alone; opened under something, it stays, dimmed.
-    expect(waitingList([task], [both], recordWaitingOnScreen(first, both))[0].agent.pending_question_ids).toEqual(["q-2"]);
-    expect(rows(both, recordWaitingOpened(first, both))).toEqual([true]);
-    const all = look(both, first);
-    expect(rows(both, all)).toEqual([]);
-    expect(rows(codex("q-2"), recordWaitingOpened(all, codex("q-2")))).toEqual([]);
-  });
-
-  it("is forgotten with the opening when the wait is snoozed", () => {
-    const back = forgetWaitingOpened(look(question), question);
-    expect(rows(question, back)).toEqual([false]);
-    expect(rows(question, recordWaitingOpened(back, question))).toEqual([true]);
+    expect([rows(asleep, before), rows(asleep, opened)]).toEqual([[false], []]);
+    expect(rows({ ...asked, wait_id: undefined, mark: "parked" }, {})).toEqual([false]);
   });
 });
 
 describe("seen rows stay until answered (#422)", () => {
   const rows = (list: ReturnType<typeof waitingList>) => list.map((row) => [row.agent.name, !!row.seen]);
 
-  it("dims a question read in place, lists unseen before seen within a group, and keeps groups in order", () => {
+  it("knows a question read in place as seen, leaves it in its place, and keeps groups in order", () => {
     const task: Task = { id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a", "b", "c", "d"] };
     const readInPlace = agent("a", { kind: "claude", status: "needs_reply", mark: "parked", last_message: "Merge it now?", status_since: 1 });
     const askedLater = agent("b", { kind: "claude", status: "needs_reply", mark: "new", last_message: "Which branch?", status_since: 5 });
     const approval = agent("c", { status: "needs_approval", waiting_for: "Bash：git push", status_since: 9 });
     const done = agent("d", { kind: "claude", status: "needs_reply", mark: "new", last_message: "Done.", status_since: 2 });
     const all = [readInPlace, askedLater, approval, done];
-    expect(rows(waitingList([task], all))).toEqual([["c", false], ["b", false], ["a", true], ["d", false]]);
+    expect(rows(waitingList([task], all))).toEqual([["c", false], ["a", true], ["b", false], ["d", false]]);
     // A finished reply read in place is no longer waiting at all (as before).
     expect(rows(waitingList([task], [{ ...done, mark: "parked" }]))).toEqual([]);
   });
@@ -227,10 +194,10 @@ describe("seen rows stay until answered (#422)", () => {
     expect(next({}, null)).toBe("a");
     expect(next({}, "a")).toBe("b");
     expect(next({}, "c")).toBe("a");
-    // `a` opened sorts after `b` in its group; from it the next row is `c`, and from `c` it wraps to `b`, not `a`.
+    // `a` opened keeps its place; from it the next row is `b`, and from `c` it wraps to `b`, not `a`.
     const openedA = recordWaitingOpened({}, a);
-    expect(waitingList([task], [a, b, c], openedA).map((w) => w.agent.name)).toEqual(["b", "a", "c"]);
-    expect(next(openedA, "a")).toBe("c");
+    expect(waitingList([task], [a, b, c], openedA).map((w) => w.agent.name)).toEqual(["a", "b", "c"]);
+    expect(next(openedA, "a")).toBe("b");
     expect(next(openedA, "c")).toBe("b");
     // From an unseen row the next unseen one, skipping the seen row between them.
     const openedB = recordWaitingOpened({}, b);

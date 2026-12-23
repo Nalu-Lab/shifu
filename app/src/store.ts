@@ -1,8 +1,8 @@
 import { workbenchOnlyText } from "./attacherror";
 import { markAgents, recordViewed, type Seen } from "./attention";
 import type { AgentView, AgentsSnapshot } from "./format";
-import { type AwaitingSignoff, type Task, type TaskFile, signoffRows, waitingGroup, waitingList } from "./tasks";
-import { type WaitingSeen, forgetWaitingOpened, recordWaitingOnScreen, recordWaitingOpened } from "./waitingseen";
+import { type AwaitingSignoff, type Task, type TaskFile, signoffRows, waitingList } from "./tasks";
+import { type WaitingSeen, forgetWaitingOpened, recordWaitingOpened } from "./waitingseen";
 import { isSnoozed } from "./snooze";
 
 type Listener = () => void;
@@ -25,11 +25,7 @@ let windowFocused = true;
  *  its task's layout, whose front panel may be another conversation waiting for the user (Eddie 11-22). */
 const VIEW_SETTLE_MS = 1500;
 let viewSettled = false;
-/** Whether the person can see the conversation in front: nothing lies over it (main.ts tells). */
-let inView: () => boolean = () => true;
-export const setInView = (ask: typeof inView): void => { inView = ask; };
-let lookTimer: ReturnType<typeof setTimeout> | undefined;
-/** Marked unread while in front: stays unread until the user switches away and back. */
+/** Marked unread while in front: stays unread until the user switches away and back, or opens it again. */
 let unreadHold: string | null = null;
 let pinnedTasks: ReadonlySet<string> = new Set();
 let savePinned: (ids: string[]) => void = () => {};
@@ -39,9 +35,8 @@ const listeners = new Set<Listener>();
 const seenListeners = new Set<(seen: Seen) => void>();
 const attentionListeners = new Set<(count: number) => void>();
 const waitingOpenedListeners = new Set<(seen: WaitingSeen) => void>();
-
-/** The switch in Appearance: a question that was read stays in Waiting for you, dimmed, until it is answered. */
-let keepReadQuestions = false;
+/** "Hide conversations I've read from Waiting for you" (Appearance, hideread.ts). */
+let hideRead = false;
 
 /** The Dock badge counts exactly the rows of Waiting for you, seen ones included (#422), so the two never disagree.
  *  Told on every change of agents, tasks or openings, and only when the count moves. */
@@ -60,8 +55,15 @@ const emit = () => {
 let pendingCliTabs: Record<string, string> = {};
 export const getAgents = () => agents;
 export const getTasks = () => tasks;
-/** `keepRead`: with the questions that were read, as the switch in Appearance has it. */
-export const getWaitingList = (keepRead = keepReadQuestions) => waitingList(tasks, agents, waitingOpened, undefined, keepRead);
+/** `hide`: without the questions that were read, as the switch in Appearance has it. */
+export const getWaitingList = (hide = hideRead) => waitingList(tasks, agents, waitingOpened, undefined, hide);
+export const getHideRead = () => hideRead;
+/** Applied at once: the list, the Dock badge, ⌘J and the daily nudge all read `getWaitingList`. */
+export function setHideRead(hide: boolean): void {
+  if (hide === hideRead) return;
+  hideRead = hide;
+  emit();
+}
 const draftSources = new Set<() => Iterable<string>>();
 /** A part of the window where replies are typed says which conversations it holds text for. */
 export function addDraftSource(source: () => Iterable<string>): void {
@@ -95,16 +97,6 @@ function refresh(): void {
   }
   // Snoozed here, from the CLI or from the phone: whatever said it was opened before is forgotten (step 5).
   for (const agent of rawAgents) if (isSnoozed(agent, now)) opened = forgetWaitingOpened(opened, agent);
-  // Opened does not say that it was on screen, and only a question that was leaves the list (tasks.ts). The page is
-  // asked when there is something to record, and again after the usual moment while something lies over it.
-  const front = windowFocused && viewSettled ? rawAgents.find((agent) => agent.name === activeAgent) : undefined;
-  if (front && waitingGroup(front) === "asked") {
-    const looked = recordWaitingOnScreen(opened, front);
-    if (looked !== opened) {
-      if (inView()) opened = looked;
-      else lookLater();
-    }
-  }
   if (opened !== waitingOpened) {
     waitingOpened = opened;
     waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
@@ -119,11 +111,6 @@ function refresh(): void {
   agents = markAgents(rawAgents, seen);
   emit();
   wakeAtSnoozeEnd(now);
-}
-
-function lookLater(): void {
-  clearTimeout(lookTimer);
-  lookTimer = setTimeout(refresh, VIEW_SETTLE_MS);
 }
 
 let snoozeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -153,14 +140,6 @@ export function setAgents(next: readonly AgentView[]): void {
   refresh();
 }
 
-export const getKeepReadQuestions = () => keepReadQuestions;
-/** Applies at once: the list, the Dock badge and ⌘J all read `getWaitingList`. */
-export function setKeepReadQuestions(keep: boolean): void {
-  if (keep === keepReadQuestions) return;
-  keepReadQuestions = keep;
-  emit();
-}
-
 let agentsSeq = -1;
 
 /** The list from the backend, from a command's reply or a watcher event. One read earlier than the list already
@@ -183,12 +162,13 @@ export function initWaitingOpened(initial: WaitingSeen): void {
 export function dismissWaitingFor(name: string): void {
   const agent = agents.find((a) => a.name === name);
   if (!agent || isSnoozed(agent, Date.now() / 1000)) return;
+  // Opened again, it is no longer held unread.
+  if (name === unreadHold) unreadHold = null;
   const next = recordWaitingOpened(waitingOpened, agent);
   if (next === waitingOpened) return;
   waitingOpened = next;
   waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
-  emit();
-  lookLater();
+  refresh();
 }
 
 /** 标为未读: the reply counts as new again and returns to 在等你. */

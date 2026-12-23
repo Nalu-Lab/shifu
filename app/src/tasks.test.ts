@@ -175,8 +175,8 @@ describe("taskStatus", () => {
   it("keeps a read follow-up in the waiting area without adding unread attention", () => {
     const followup = { ...agent("a", "needs_reply", 1, "parked"), last_message: "继续吗？" };
     expect(taskStatus(t, [followup])).toBe("asked");
-    expect(taskNeedsYou(t, [followup])).toBe(false);
     expect(rowKey(followup)).toBe("asked");
+    expect(taskNeedsYou(t, [followup])).toBe(false);
     expect(waitingList([t], [followup]).map(w => w.agent.name)).toEqual(["a"]);
     expect(taskStatus(t, [followup, agent("b", "running")])).toBe("running");
     expect(taskStatus(t, [followup, agent("b", "needs_approval")])).toBe("needs_approval");

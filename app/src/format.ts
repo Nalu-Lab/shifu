@@ -151,12 +151,11 @@ function endsOnQuestion(text: string | null): boolean {
   return /[?？]$/.test(plain);
 }
 
-type Waits = Pick<AgentView, "status" | "mark" | "last_message" | "waiting_for" | "wait_kind"> & { asleep?: boolean };
+type Waits = Pick<AgentView, "status" | "mark" | "last_message" | "waiting_for"> & { asleep?: boolean };
 
-/** A question tool asks, however its prompt ends ("Choose a target branch"); a reply asks when it ends on a question.
- *  `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */
-const asks = (agent: Pick<AgentView, "last_message" | "waiting_for" | "wait_kind">): boolean =>
-  agent.wait_kind === "question_tool" || endsOnQuestion(agent.waiting_for && !agent.last_message?.trimEnd().endsWith(agent.waiting_for)
+/** `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */
+const asks = (agent: Pick<AgentView, "last_message" | "waiting_for">): boolean =>
+  endsOnQuestion(agent.waiting_for && !agent.last_message?.trimEnd().endsWith(agent.waiting_for)
     ? agent.waiting_for : agent.last_message || agent.waiting_for || null);
 
 export function viewKey(agent: Waits): ViewKey {
@@ -226,7 +225,7 @@ export function clip(text: string, max: number, keep: "start" | "end"): string {
 /** Reading a follow-up is not answering it. Keep its icon until the reported status changes.
  *  A missing readiness callback is a reason to inspect the terminal, not proof of idle or an approval. */
 export function displayKey(agent: AgentView, nowSecs = Math.floor(Date.now() / 1000)): ViewKey {
-  if (agent.status === "needs_reply" && (agent.ask?.id || asks(agent))) return "asked";
+  if (agent.status === "needs_reply" && asks(agent)) return "asked";
   return agent.status === "starting" && nowSecs - agent.status_since >= STARTUP_CHECK_SECS
     ? "unready" : viewKey(agent);
 }

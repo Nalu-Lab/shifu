@@ -6,7 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 import "dockview/dist/styles/dockview.css";
 import "./style.css";
 import { showAppearancePopover } from "./appearance";
-import { loadKeepReadQuestions } from "./readquestions";
+import { loadHideRead } from "./hideread";
 import { sidebarSignoffs } from "./sidebarsignoffs";
 import { bindSidebarResize } from "./sidebarresize";
 import { checkForUpdates, startUpdateChecks, updateButton } from "./update";
@@ -118,7 +118,6 @@ import {
   getPickedFolders,
   initWaitingOpened,
   markUnread,
-  setInView,
   initPinnedTasks,
   onWaitingOpenedChange,
   getAgents,
@@ -140,8 +139,8 @@ import {
   setWindowFocused,
   subscribe,
 } from "./store";
-import { inDraggedOrder, isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, leadOrder, ownTasks, rowKey, runningMember, taskAgents, taskLabel, taskLead, taskOfAgent } from "./tasks";
-import { loadWaitingSeen, saveWaitingSeen } from "./waitingseen";
+import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
+import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
 /** Saved by an older or interrupted write, or absent: then nothing is pinned. */
@@ -192,20 +191,16 @@ async function main() {
   initSeen(seen);
   pauseAnimationsWhileAway();
   reportHidden((hidden) => void windowHiddenSet(hidden).catch(reportError));
-  let savedOpened = loadWaitingSeen(localStorage);
-  initWaitingOpened(savedOpened);
-  loadKeepReadQuestions();
+  initWaitingOpened(loadWaitingSeen(localStorage));
   initPinnedTasks(loadPinnedTasks(localStorage), (ids) => {
     try { localStorage.setItem(PINNED_TASKS_KEY, JSON.stringify(ids)); } catch (error) { reportError(error); }
   });
   onWaitingOpenedChange((next) => {
-    try {
-      saveWaitingSeen(localStorage, savedOpened, next);
-      savedOpened = next;
-    } catch (error) { reportError(error); }
+    try { localStorage.setItem(WAITING_SEEN_KEY, JSON.stringify(next)); } catch (error) { reportError(error); }
   });
   onSeenChange((next) => void seenSave(next).catch(reportError));
   onAttentionChange((count) => void setAttention(count).catch(reportError));
+  loadHideRead();
   setWindowFocused(document.hasFocus());
   window.addEventListener("focus", () => {
     setWindowFocused(true);
@@ -360,10 +355,6 @@ async function main() {
       ? taskLead(task, getAgents(), getAgentOrder()[id])
       : runningMember(task, getAgents(), workspace.activeAgent(), getAgentOrder()[id]);
     if (door && door.name !== workspace.activeAgent()) workspace.open(door.name);
-    // No conversation in front, as none works and the tabs were closed: the one that asks what the task's row shows.
-    const asking = workspace.activeAgent() ? undefined
-      : inDraggedOrder(taskAgents(task, getAgents()), getAgentOrder()[id]).find((agent) => rowKey(agent) === "asked");
-    if (asking) workspace.open(asking.name);
     const opened = workspace.activeAgent();
     if (opened) openedByUser(opened);
   };
@@ -1118,32 +1109,23 @@ async function main() {
     hasDraft: () => drawerAsk.draftOf !== null,
     dropDraft: () => drawerAsk.dropDraft(),
   });
-  // Only a question that was on screen leaves Waiting for you (store.ts): nothing lies over the middle of the terminal in
-  // front (the drawer's, else the tab's), whatever that would be (a page, a guide, a remote Mac).
-  setInView(() => {
-    const terminal = drawer.terminal ?? workspace.api.activePanel?.view.content.element;
-    if (!terminal) return false;
-    const at = terminal.getBoundingClientRect();
-    return terminal.contains(document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2));
-  });
   // Above the drawer's terminal: the `shifu ask --you` question it waits on, with its buttons (decision queue step 4).
   const drawerAsk = new AskReply(() => { if (drawer.showing) drawer.show(drawer.showing); });
   addDraftSource(() => drawerAsk.draftOf ? [drawerAsk.draftOf] : []);
   drawer.top.append(drawerAsk.element);
   // The drawer fills the area under the team bar: a line appearing there moves its buttons too.
   watchRows(drawer.top, [drawer.element]);
-  // The tab in front has no such card: once its question was read, one line under its terminal says it still waits and
-  // brings its row, where it is answered, back to Waiting for you.
+  // The tab in front has no such card: while its question is hidden from Waiting for you as it was read, one line under
+  // its terminal says it still waits, and brings back its row, where it is answered.
   const tabAsk = Object.assign(document.createElement("div"), { className: "tab-ask", hidden: true });
   const tabAskText = document.createElement("span");
   dockArea.after(tabAsk);
   const renderTabAsk = () => {
     const agent = drawer.showing ? undefined : findAgent(workspace.activeAgent() ?? "");
     const ask = shownAsk(agent);
-    const listed = (keepRead?: boolean) => getWaitingList(keepRead).some((w) => w.agent.name === agent?.name);
-    const read = !!agent && !!ask && !listed() && listed(true);
-    tabAsk.hidden = !read;
-    if (!read) return;
+    const listed = (hide?: boolean) => getWaitingList(hide).some((w) => w.agent.name === agent?.name);
+    tabAsk.hidden = !agent || !ask || listed() || !listed(false);
+    if (tabAsk.hidden || !agent || !ask) return;
     setText(tabAskText, tabAskText.title = ask.question);
     if (tabAsk.dataset.ask === ask.id) return;
     // A button of its own for each question: a press that began on another one's ends in nothing.

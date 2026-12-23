@@ -2,8 +2,8 @@ import { present } from "./newpopover";
 import { tr } from "./i18n";
 import { appRelaunch, languageSet } from "./api";
 import { LANGUAGE_CHOICES, chooseLanguage, getLanguage, languageName, onLanguageChange, restartHint, restartPending } from "./language";
-import { getKeepReadQuestions, reportError } from "./store";
-import { chooseKeepReadQuestions } from "./readquestions";
+import { getHideRead, reportError } from "./store";
+import { chooseHideRead } from "./hideread";
 import type { sidebarSignoffs } from "./sidebarsignoffs";
 import { SIDEBAR_RANGE, SIDEBAR_WIDTH_RANGE, TERMINAL_RANGE, getFontSizes, onFontSizesChange, setFontSizes, type FontSizes } from "./fontsize";
 import { PRESETS, type Theme, getTheme, resetTheme, sameTheme, setTheme } from "./theme";
@@ -96,7 +96,10 @@ export function showAppearancePopover(anchor: HTMLElement, signoffs: ReturnType<
     return row;
   };
   const signoffRow = switchRow(tr("在侧栏显示待签收任务", "Show sign-offs in the sidebar"), signoffs.visible, (on) => void signoffs.setVisible(on));
-  const readRow = switchRow(tr("看过的提问仍留在「在等你」里", "Keep read questions in Waiting for you"), getKeepReadQuestions(), chooseKeepReadQuestions);
+  const hideRow = switchRow(tr("看过的对话不再留在「在等你」里", "Hide conversations I've read from Waiting for you"), getHideRead(), chooseHideRead);
+  const hideNote = document.createElement("div");
+  hideNote.className = "theme-note";
+  hideNote.textContent = tr("有新的提问时会再出现。等批准的始终留着。", "They come back when they ask something new. Approvals always stay.");
 
   const foot = document.createElement("div");
   foot.className = "pop-foot";
@@ -162,7 +165,8 @@ export function showAppearancePopover(anchor: HTMLElement, signoffs: ReturnType<
     label(tr("字号（终端 ⌘= ⌘- ⌘0，侧栏 ⌥⌘= ⌥⌘- ⌥⌘0）", "Text Size (terminal ⌘= ⌘- ⌘0, sidebar ⌥⌘= ⌥⌘- ⌥⌘0)")),
     ...sizes.map((size) => size.row),
     signoffRow,
-    readRow,
+    hideRow,
+    hideNote,
     label(tr("语言", "Language")),
     languages,
     restart,

@@ -411,9 +411,7 @@ export class AskReply {
   /** What became of an answer the backend took. The panel stays on its wait with it; a cancelled one frees the
    *  question to be answered again. `words`: what was typed, in no field any more. */
   private settle(name: string, wait: string | null, phase: Phase, words?: string): void {
-    // Cancelled before the question is back in the list: the panel has nothing to say it on.
-    const here = this.element.isConnected && wait !== null && (wait === this.settled || wait === waitOf(this.identity))
-      && !(phase === "cancelled" && this.identity === null);
+    const here = this.element.isConnected && wait !== null && (wait === this.settled || wait === waitOf(this.identity));
     if (phase === "cancelled" && this.settled === wait) this.settled = null;
     // Given back: it answered nothing (the wait string is name, session, pane, wait id).
     if (phase === "cancelled" && wait) dropButtonAnswer(name, JSON.parse(wait)[3]);

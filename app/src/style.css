@@ -741,11 +741,6 @@ body.fullscreen.side-hidden .team-bar {
   background: var(--bg-hover);
 }
 
-/* Opened but not answered yet (#422): stays in its group, dimmed. */
-.wait-row.seen {
-  opacity: 0.55;
-}
-
 .wait-head {
   display: flex;
   align-items: center;
@@ -2814,6 +2809,12 @@ body.fullscreen.side-hidden .team-bar {
 .theme-color input::-webkit-color-swatch {
   border: none;
   border-radius: 2px;
+}
+
+.theme-note {
+  padding: 0 10px 4px;
+  font-size: 12px;
+  color: var(--text-3);
 }
 
 /* ---------- progress page ---------- */
@@ -5145,7 +5146,6 @@ body.fullscreen.side-hidden .team-bar {
 
 .wait-reply { margin: 4px 0 0 16px; font-size: 12px; }
 .wait-reply[hidden] { display: none; }
-.wait-row.seen:focus-within { opacity: 1; }
 .wait-reply button { border: 1px solid var(--line-strong); color: var(--text); background: transparent; padding: 3px 6px; border-radius: var(--radius); }
 .wait-reply button:hover:enabled { background: var(--bg-active); }
 .wait-reply .wait-reply-open { color: var(--blue); border: none; padding-left: 0; }
@@ -5183,7 +5183,7 @@ body.fullscreen.side-hidden .team-bar {
 .ask-status { flex: 1 1 100%; color: var(--text-2); overflow-wrap: anywhere; }
 .ask-status:empty { display: none; }
 .agent-drawer-top > .ask-reply { margin: 0; padding: 6px 8px; border-bottom: 1px solid var(--line); }
-/* The tab in front's read question, one line under its terminal. */
+/* The tab in front's question, hidden from Waiting for you as it was read: one line under its terminal. */
 .tab-ask { display: flex; flex: none; gap: 8px; align-items: center; padding: 4px 8px; border-top: 1px solid var(--line); }
 .tab-ask[hidden] { display: none; }
 .tab-ask > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -5224,8 +5224,6 @@ body.fullscreen.side-hidden .team-bar {
   box-shadow: 0 4px 14px var(--shadow); }
 .wait-snooze-menu.up { top: auto; bottom: calc(100% + 2px); }
 .wait-snooze-menu[hidden] { display: none; }
-/* A dimmed row is its own stacking context: while its times are open it is lifted over the rows below, whole. */
-.wait-row:has(.wait-snooze-open[aria-expanded="true"]) { position: relative; z-index: 21; opacity: 1; }
 .wait-snooze-choice { text-align: left; border: none; background: transparent; color: var(--text); padding: 4px 8px; border-radius: var(--radius); font: inherit; font-size: 12px; }
 .wait-snooze-choice:hover, .wait-snooze-choice:focus-visible { background: var(--bg-active); }
 /* "Done, let it rest" ends the wait, where the times above it put it off. */

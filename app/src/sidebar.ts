@@ -437,7 +437,7 @@ class WaitingRow {
   private readonly notNow = new NotNow(() => this.hasDraft || this.sending);
 
   /** `onDraft`: text typed in it was sent or cancelled, or is a draft again. */
-  constructor(actions: SidebarActions, public waiting: Waiting, onDraft: () => void) {
+  constructor(actions: SidebarActions, private waiting: Waiting, onDraft: () => void) {
     this.reply = new WaitReply(onDraft);
     this.ageRoom.setAttribute("aria-hidden", "true");
     this.age.append(this.ageNow, this.ageRoom);
@@ -486,7 +486,7 @@ class WaitingRow {
    *  seen, and not to be reached, when it is in no list at all. */
   kept(): Waiting {
     const { agent, task } = this.waiting;
-    return { agent: findAgent(agent.name) ?? { ...agent, exited: true }, task: taskOfAgent(getTasks(), agent.name) ?? task, seen: true, kept: true };
+    return { agent: findAgent(agent.name) ?? { ...agent, exited: true }, task: taskOfAgent(getTasks(), agent.name) ?? task, kept: true };
   }
 
   /** Already kept for its text, and the keyboard is still in it: emptied, to be typed in again. */
@@ -510,8 +510,6 @@ class WaitingRow {
     this.reply.element.classList.toggle("covered", this.ask.answering && !this.reply.hasDraft && !this.reply.isSending);
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
-    // Opened but not answered yet (#422): still listed, drawn quieter than the ones not looked at.
-    this.element.classList.toggle("seen", !!waiting.seen);
     setText(this.task, agentLabel(waiting.agent));
     paintMark(this.kind, waiting.agent);
     // A background question can arrive long after the agent entered its current state.
@@ -1458,30 +1456,26 @@ export class Sidebar {
     this.render();
   }
 
-  /** A row that is only kept (`shownWaiting`) goes once nothing keeps it: its text was sent or cancelled, or left empty,
-   *  or the pointer and the keyboard have left. */
+  /** A row that is only kept goes once nothing keeps it: its text was sent or cancelled, or left empty, or the pointer
+   *  and the keyboard have left. */
   private readonly draftMoved = () => void setTimeout(() => {
     if (this.shownWaiting().length !== this.waitingRows.size) this.render();
   });
 
   /** The rows of Waiting for you: `getWaitingList`, and any row that left it while it holds text not sent, whatever
-   *  took it off. A row whose question was only read stays too, as it is, so reading moves nothing under the person's
-   *  hand: while the pointer is over the sidebar's list, task rows included, and the window is in front, or while the
-   *  keyboard is in Waiting for you, on a button (not where a click left the focus) or in a text field, which stays open
-   *  also with another window in front. Such rows are not waiting, so the badge, ⌘J and the daily nudge, which read the
-   *  list, leave them out. */
+   *  took it off. A question that is hidden as it was read keeps its row too, so that reading moves nothing under the
+   *  person's hand: while the pointer is over the sidebar's list and the window is in front, or while the keyboard is in
+   *  Waiting for you, on a button (not where a click left the focus) or in a text field. Such rows are not waiting, so
+   *  the badge, ⌘J and the daily nudge, which read the list, leave them out. */
   private shownWaiting(): Waiting[] {
     const list = getWaitingList();
     const off = [...this.waitingRows].filter(([name]) => !list.some((w) => w.agent.name === name));
     if (!off.length) return list;
     const focused = document.activeElement;
     const held = (this.pointed && isWindowFocused()) || (this.waitingBox.contains(focused) && focused!.matches("input, :focus-visible"));
-    const unanswered = held ? getWaitingList(true) : [];
-    const kept = off.flatMap(([name, row]) => {
-      const read = unanswered.find((w) => w.agent.name === name);
-      if (read) return { ...read, seen: row.waiting.seen };
-      return row.hasDraft || row.sending || row.retyping ? row.kept() : [];
-    });
+    const read = held ? getWaitingList(false) : [];
+    const kept = off.flatMap(([name, row]) => read.find((w) => w.agent.name === name)
+      ?? (row.hasDraft || row.sending || row.retyping ? row.kept() : []));
     return kept.length ? inWaitingOrder([...list, ...kept]) : list;
   }
 

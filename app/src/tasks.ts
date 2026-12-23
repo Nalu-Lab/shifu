@@ -1,4 +1,4 @@
-import { type WaitingSeen, type WaitingAgent, unseenWaitingAgent, wasOnScreen } from "./waitingseen";
+import { type WaitingSeen, type WaitingAgent, unseenWaitingAgent } from "./waitingseen";
 import { isSnoozed } from "./snooze";
 import { tr } from "./i18n";
 import { type AgentView, approvalSummary, clip, displayKey, needsYou, sortAgents, statusLabel, waitingFor, type ViewKey } from "./format";
@@ -258,9 +258,8 @@ export const taskNeedsYou = (task: Task, agents: readonly AgentView[]): boolean 
 export interface Waiting {
   agent: WaitingAgent;
   task: Task;
-  /** Opened, or looked at, but not answered yet (#422): an approval or a question stays listed, dimmed, after the
-   *  unseen rows of its group, until its state changes. A finished reply leaves the list once opened instead, and a
-   *  question once it was also on screen (`waitingList`). */
+  /** Opened, or looked at, but not answered yet (#422): an approval or a question stays listed, in its place, until its
+   *  state changes; a question not with `hideRead` (`waitingList`). A finished reply leaves the list once opened. */
   seen?: boolean;
   /** Not waiting: the sidebar still shows the row for the text typed in it (sidebar.ts `shownWaiting`). */
   kept?: true;
@@ -283,7 +282,7 @@ export function waitingPresentation(agent: WaitingAgent, nowSecs?: number): { st
 }
 
 /** The state a conversation's own row shows: `displayKey`, or that it asks the user something, also while it works or
- *  sleeps. A question read there is not in Waiting for you any more, so this is where it is found again. */
+ *  sleeps: hidden from Waiting for you once read, its question is found again there. */
 export const rowKey = (agent: AgentView, nowSecs?: number): ViewKey =>
   waitingPresentation(agent, nowSecs).status === "asked" ? "asked" : displayKey(agent, nowSecs);
 
@@ -320,17 +319,16 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
   return { status, line, full: items.join("\n") };
 }
 
-/** "在等你": approvals first, then questions, then finished replies; in each, the unseen before the seen (#422),
- *  then the longest wait first. The order depends only on each record (state, `status_since`, name) and on what
- *  was opened, so rows do not jump about between polls. An approval or a question that was opened, or a question
- *  that stayed in front long enough to count as read (`mark` "parked"), stays as a seen row until it is answered;
- *  a finished reply that asks nothing leaves once opened, and a question once it was opened and on screen in front of
- *  the person (`wasOnScreen`), unless `keepRead` (the switch in Appearance) keeps it: an approval does not, as the
- *  agent is blocked on it. A wait put aside with "Not now" is left out until its time
+/** "在等你": approvals first, then questions, then finished replies; in each, the longest wait first. The order depends
+ *  only on each record (state, `status_since`, name), so rows do not jump about between polls or as one is opened. An
+ *  approval or a question that was opened, or a question that stayed in front long enough to count as read (`mark`
+ *  "parked"), stays as a seen row until it is answered. With `hideRead` (the switch in Appearance) such a question
+ *  leaves; an approval, which its agent is blocked on, stays all the same.
+ *  A finished reply that asks nothing leaves once opened. A wait put aside with "Not now" is left out until its time
  *  (`nowSecs`; snooze.ts), and one let rest ("Done, let it rest") for good. The Dock badge counts this list (store.ts);
- *  a row the sidebar goes on showing for the person who is at it (sidebar.ts `shownWaiting`) is not on it. */
+ *  a row the sidebar only keeps in place (sidebar.ts `shownWaiting`) is not on it. */
 export function waitingList(tasks: readonly Task[], agents: readonly AgentView[], opened: WaitingSeen = {},
-  nowSecs = Date.now() / 1000, keepRead = false): Waiting[] {
+  nowSecs = Date.now() / 1000, hideRead = false): Waiting[] {
   const out: Waiting[] = [];
   for (const agent of agents) {
     const task = taskOfAgent(tasks, agent.name);
@@ -350,20 +348,20 @@ export function waitingList(tasks: readonly Task[], agents: readonly AgentView[]
     if (!unseen) {
       if (unanswered) out.push({ agent, task, seen: true });
     } else {
-      // A question read in place (in front for a moment, not opened from the list) counts as seen too.
-      const read = !agent.wait_id && unseen === agent && agent.mark === "parked" && waitingGroup(agent) === "asked" && !agent.pending_questions?.length;
+      // A question read in place (in front for a moment, not opened from the list) counts as seen too; not one that
+      // `shifu ask --you` asked, which can come after its turn was read.
+      const read = !agent.wait_id && !agent.ask?.id && unseen === agent && agent.mark === "parked" && waitingGroup(agent) === "asked" && !agent.pending_questions?.length;
       out.push(read ? { agent, task, seen: true } : { agent: unseen, task });
     }
   }
-  return inWaitingOrder(keepRead ? out : out.filter((w) => !wasOnScreen(w.agent, opened)));
+  return inWaitingOrder(hideRead ? out.filter((w) => !w.seen || w.agent.status === "needs_approval") : out);
 }
 
 /** Sorts the rows of `waitingList` in place, in its order. */
 export function inWaitingOrder(rows: Waiting[]): Waiting[] {
   const rank = (w: Waiting) => WAITING_GROUPS.findIndex((g) => g.key === waitingGroup(w.agent));
   return rows.sort(
-    (a, b) => rank(a) - rank(b) || Number(!!a.seen) - Number(!!b.seen) || a.agent.status_since - b.agent.status_since
-      || a.agent.name.localeCompare(b.agent.name),
+    (a, b) => rank(a) - rank(b) || a.agent.status_since - b.agent.status_since || a.agent.name.localeCompare(b.agent.name),
   );
 }
 
