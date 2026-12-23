@@ -1010,12 +1010,14 @@ scene("an opened question keeps its look and its place in Waiting for you, with 
   await rows[1].getByRole("textbox", { name: "Reply text" }).fill("half a thought");
   await page.locator(".sidebar .new-task").focus();
   await away(page);
+  // The colour of the row under the pointer fades out first, here and below.
+  await settle(page);
   const before = await drawn(page);
   await rows[0].locator(".wait-task").click();
   await inDrawer(page, "Review release PR");
   expect(await openedKeys(page, "codex-r")).toHaveLength(1);
   await away(page);
-  expect(await drawn(page)).toEqual(before);
+  await expect.poll(() => drawn(page), { timeout: 5000 }).toEqual(before);
 });
 
 scene("the switch in Appearance hides a question that was read from the list, the badge and ⌘J at once, until it asks something new; an approval stays", async (open) => {
