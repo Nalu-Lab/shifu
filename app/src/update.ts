@@ -121,6 +121,10 @@ let availableVersion: string | null = null;
 let entry: HTMLButtonElement | null = null;
 /** A manual check is waiting for `update_check`: another click opens its card instead of asking again. */
 let asking = false;
+/** The last release a check found (the one `update_install` would install): a check that fails offers it again. */
+let found: UpdateCheck | null = null;
+/** The card shows a failed check: a release that another check finds then takes its place. */
+let failed = false;
 
 /** Keep the same card and its live progress listener when it is tucked into the toolbar. */
 function setCardOpen(open: boolean, moveFocus = true): void {
@@ -172,6 +176,7 @@ function showCard(heading: string, fill: (body: HTMLElement) => void): void {
   const head = card.firstElementChild!;
   while (head.nextSibling) head.nextSibling.remove();
   head.querySelector(".update-title")!.textContent = heading;
+  failed = false;
   fill(card);
   paintEntry();
 }
@@ -258,7 +263,8 @@ function showAvailable(check: UpdateCheck): void {
 }
 
 /** A manual check puts up its card at once and fills it in place with the answer, open or minimized as the user
- *  left it; another manual check while it waits opens that card. The automatic one shows only a new release. */
+ *  left it; another manual check while it waits opens that card. The automatic one shows only a new release. A
+ *  failure never drops a release the other check found, whichever answers first. */
 async function check(manual: boolean): Promise<void> {
   if (installing || asking || (!manual && card)) {
     if (manual) setCardOpen(true);
@@ -276,14 +282,21 @@ async function check(manual: boolean): Promise<void> {
   try {
     result = await invoke<UpdateCheck | null>("update_check", { manual });
   } catch (error) {
-    if (!manual) console.warn("update check:", error);
-    else if (!superseded())
+    if (!manual || found) console.warn("update check:", error);
+    if (!manual || superseded()) return;
+    if (found) showAvailable(found);
+    else {
       showMessage(String(error), button(tr("好", "OK"), false, closeCard), button(tr("再试一次", "Try Again"), true, checkForUpdates));
+      failed = true;
+    }
     return;
   } finally {
     if (manual) asking = false;
   }
-  if (superseded()) return;
+  // Not while installing: a failed install puts its own release back as the one to install.
+  if (result?.status === "available" && !installing) found = result;
+  else if (manual && result?.status === "latest") found = null;
+  if (superseded() && !(failed && result?.status === "available")) return;
   if (result?.status === "available") showAvailable(result);
   else if (!manual) return;
   else if (result?.status === "latest")

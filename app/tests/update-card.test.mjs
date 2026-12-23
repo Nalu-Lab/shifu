@@ -126,15 +126,23 @@ it.skipIf(!connector)("shows the check at once and fills the same card when a sl
     expect(await card.getByRole("button", { name: "更新并重启" }).count()).toBe(1);
     expect(await page.evaluate(() => document.getElementById("update-card") === window.firstCard)).toBe(true);
 
-    // The menu item over that card: checking at once in the same card; an error offers Try Again.
+    // The menu item over that card: checking at once in the same card; a failure brings the release back (#543).
     await page.evaluate(() => window.menu());
     expect(await card.textContent()).toContain("正在检查更新…");
     expect(await card.getByRole("button", { name: "更新并重启" }).count()).toBe(0);
     await page.evaluate(() => window.answer("检查更新失败：offline", true));
+    await expect.poll(() => card.locator(".update-title").textContent()).toBe("Shifu 1.1 可以更新了");
+
+    // With no release found, an error offers Try Again.
+    await page.evaluate(() => window.menu());
+    await page.evaluate(() => window.answer({ status: "latest", current: "1.0" }));
+    await expect.poll(() => card.textContent()).toContain("Shifu 1.0 已是最新版本。");
+    await page.evaluate(() => window.menu());
+    await page.evaluate(() => window.answer("检查更新失败：offline", true));
     await expect.poll(() => card.textContent()).toContain("检查更新失败：offline");
     await card.getByRole("button", { name: "再试一次" }).click();
     expect(await card.textContent()).toContain("正在检查更新…");
-    expect(await page.evaluate(() => window.checks)).toBe(3);
+    expect(await page.evaluate(() => window.checks)).toBe(5);
     await page.evaluate(() => window.answer({ status: "latest", current: "1.0" }));
     await expect.poll(() => card.textContent()).toContain("Shifu 1.0 已是最新版本。");
     expect(await page.evaluate(() => document.getElementById("update-card") === window.firstCard)).toBe(true);
@@ -151,7 +159,7 @@ it.skipIf(!connector)("shows the check at once and fills the same card when a sl
         window.setTimeout = later;
       }
     });
-    expect(await page.evaluate(() => window.checks)).toBe(4);
+    expect(await page.evaluate(() => window.checks)).toBe(6);
     await answered();
     expect(await page.locator("#update-card").count()).toBe(0);
     await page.evaluate(() => window.answer({ status: "latest", current: "1.0" }));
