@@ -460,7 +460,7 @@ fn request_wait_returns_with_the_persons_answer() {
     assert!(stderr.contains(&id), "it says what it waits for: {stderr}");
     assert!(!stderr.contains("nonexistent") && !stderr.contains("not installed") && !stderr.contains("还没安装"), "a helper was looked for: {stderr}");
     // Asking again and being turned down: the grant it already holds is not taken for the answer.
-    let (ok, value, _, id) = answered(&|id| grants::deny(&fixed, id).unwrap());
+    let (ok, value, _, id) = answered(&|id| { grants::deny(&fixed, id, SystemTime::now()).unwrap(); });
     assert!(!ok, "{value}");
     assert_eq!((&value["error"]["code"], &value["result"]["requestId"]), (&serde_json::json!("grant_denied"), &serde_json::json!(id)), "{value}");
     // --timeout without --wait asks nothing.
