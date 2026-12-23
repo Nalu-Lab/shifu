@@ -8,9 +8,11 @@
 #        without a file: every one of them, about 17 minutes
 set -eu
 root=$(CDPATH= cd "$(dirname "$0")/../.." && pwd)
-for needed in app web; do
-  if [ ! -d "$root/$needed/node_modules" ]; then
-    echo "run npm ci in $root/$needed first" >&2
+# Playwright takes these from the shell: the first opens a window in spite of `headless`, the second is a file it empties.
+unset PWDEBUG DEBUG_FILE
+for needed in app/node_modules/vitest web/node_modules/playwright-core; do
+  if [ ! -d "$root/$needed" ]; then
+    echo "run npm ci in $root/${needed%%/*} first" >&2
     exit 2
   fi
 done
@@ -22,8 +24,8 @@ if ! node -e 'require("fs").accessSync(require(process.argv[1]).webkit.executabl
 fi
 if [ $# -eq 0 ]; then
   # An assignment of its own, so that a failure ends the script: without a file, npm test would run every test there is.
-  files=$(node -e 'import("./tests/scene-parts.mjs").then((m) => console.log(m.parts.flatMap((p) => Object.keys(p)).join(" ")))')
-  # The names hold no spaces: scene-parts.mjs refuses such a file.
+  # scene-parts.mjs refuses a list that misses a scene file, and a name with a space.
+  files=$(node tests/scene-parts.mjs all)
   set -- $files
 fi
 # One file at a time: they all start Vite in app/ and share its dependency cache.

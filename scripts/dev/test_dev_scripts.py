@@ -1,6 +1,6 @@
 """Tests for scripts/dev/clippy.sh: it pins an exact Rust release, and CI runs it inside the CLI job. And the desktop
 app's Rust (app/src-tauri) is compiled by a job that runs on pull requests, and the browser check runs in parallel
-parts behind the one check name the ruleset requires.
+parts behind the one check name the ruleset requires. And scripts/dev/scenes.sh, which runs those scenes in WebKit.
 Run: python3 scripts/dev/test_dev_scripts.py"""
 
 import os
@@ -166,6 +166,62 @@ echo "rustup $*" >> "$CALLS"; exit 1
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith(f"toolchain:cargo-clippy clippy RUSTUP_TOOLCHAIN={toolchain} "), lines)
         self.assertIn(f"--manifest-path {ROOT}/Cargo.toml", lines[0])
+
+
+class ScenesInWebKit(unittest.TestCase):
+    """scenes.sh in a small copy of the tree, with stand-ins for node and npm that write down how they were called."""
+
+    def scenes(self, *files, webkit=True, listed=True, without=None):
+        tmp = Path(tempfile.mkdtemp(prefix="scenes-test.")).resolve()
+        self.addCleanup(shutil.rmtree, tmp)
+        for d in ("scripts/dev", "app/node_modules/vitest", "web/node_modules/playwright-core", "bin"):
+            (tmp / d).mkdir(parents=True)
+        if without:
+            (tmp / without).rmdir()
+        for script in ("scenes.sh", "isolated-test.sh"):
+            shutil.copy(DEV / script, tmp / "scripts" / "dev" / script)
+        note = 'echo "$(basename "$0")|${PWDEBUG-}${DEBUG_FILE-}|${SHIFU_SOCKET-}|$HOME|${SHIFU_TEST_CONNECTOR-}|$*" >> "$CALLS"'
+        (tmp / "bin" / "npm").write_text(f"#!/bin/sh\n{note}\n")
+        (tmp / "bin" / "node").write_text(f"""#!/bin/sh
+{note}
+case "$*" in
+  "tests/scene-parts.mjs all") {'echo "tests/a.test.mjs tests/b.test.mjs"' if listed else 'exit 1'};;
+  *executablePath*) {'exit 0' if webkit else 'exit 1'};;
+  *) exit 9;;
+esac
+""")
+        for tool in ("npm", "node"):
+            (tmp / "bin" / tool).chmod(0o755)
+        calls = tmp / "calls"
+        calls.touch()
+        env = {"PATH": f"{tmp}/bin:/usr/bin:/bin", "HOME": str(tmp), "TMPDIR": str(tmp), "CALLS": str(calls), "CDPATH": ".",
+               "PWDEBUG": "1", "DEBUG_FILE": str(tmp / "log"), "SHIFU_SOCKET": "live"}
+        r = subprocess.run([str(tmp / "scripts" / "dev" / "scenes.sh"), *files], capture_output=True, text=True, env=env)
+        called = [line.split("|") for line in calls.read_text().splitlines()]
+        return r, tmp, [c for c in called if c[0] == "node"], [c for c in called if c[0] == "npm"]
+
+    def test_it_runs_the_scenes_in_webkit_away_from_the_person(self):
+        for files, expected in (((), "tests/a.test.mjs tests/b.test.mjs"), (("tests/b.test.mjs",), "tests/b.test.mjs")):
+            r, tmp, node, npm = self.scenes(*files)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(npm), 1, npm)
+            _, _, socket, home, connector, args = npm[0]
+            self.assertEqual(args, f"test -- --no-file-parallelism {expected}")
+            self.assertEqual(connector, f"{tmp}/web/test/webkit-connector.cjs")
+            # isolated-test.sh's doing: another home, and nothing of the live session.
+            self.assertNotEqual(home, str(tmp))
+            self.assertEqual(socket, "")
+            # What makes Playwright open a window or empty a file reaches nothing that loads it.
+            self.assertEqual({c[1] for c in node + npm}, {""})
+
+    def test_when_something_is_missing_it_says_so_and_runs_no_test(self):
+        for how, says in ((dict(webkit=False), "npx playwright-core install --no-remove webkit"), (dict(listed=False), ""),
+                          (dict(without="app/node_modules/vitest"), "app first"),
+                          (dict(without="web/node_modules/playwright-core"), "web first")):
+            r, _, _, npm = self.scenes(**how)
+            self.assertNotEqual(r.returncode, 0, how)
+            self.assertIn(says, r.stderr)
+            self.assertEqual(npm, [], how)
 
 
 if __name__ == "__main__":
