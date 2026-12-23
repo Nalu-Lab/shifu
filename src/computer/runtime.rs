@@ -335,7 +335,9 @@ pub fn serve() -> Result<(), String> {
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let mut native = Native::start(&home)?;
-    let mut relay = super::record::Relay::new(super::record::fixed_dir()?);
+    let own = super::record::fixed_dir()?;
+    let mut cleanup = super::shots::Cleanup::new(&home, &own);
+    let mut relay = super::record::Relay::new(own);
     relay.prune();
     // An older helper would not refuse protected windows, stop between steps or keep to the caller's grant: then
     // only its handshake is sent.
@@ -343,9 +345,8 @@ pub fn serve() -> Result<(), String> {
     relay.helper_current = handshake.is_ok_and(|h| h["result"]["supports"]["safety"]["stopBetweenSteps"] == true
         && h["result"]["supports"]["safety"]["grantScope"] == true);
     let mut last = Instant::now();
-    let mut cleanup = super::shots::Cleanup::default();
     let result = loop {
-        cleanup.tick(&home, SystemTime::now());
+        cleanup.tick(SystemTime::now());
         let mut client = match listener.accept() {
             Ok((s, _)) => s,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -744,8 +745,8 @@ mod tests {
             assert!(persist_screenshot_in(&mut response, &home), "{response}");
             PathBuf::from(response["result"]["screenshot"]["path"].as_str().unwrap())
         };
-        let clean_up = || super::super::shots::Cleanup::default()
-            .tick(&home, SystemTime::now() + Duration::from_secs(8 * 24 * 3600)).unwrap().join().unwrap();
+        let clean_up = || super::super::shots::Cleanup::new(&home, &home)
+            .tick(SystemTime::now() + Duration::from_secs(8 * 24 * 3600)).unwrap().join().unwrap();
         let first = captured();
         // Nothing can be deleted from a read-only folder: the clean-up gives up quietly, and the next capture works.
         fs::set_permissions(home.join("screenshots"), fs::Permissions::from_mode(0o500)).unwrap();
