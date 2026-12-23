@@ -574,8 +574,11 @@ scene("a snapshot that lands during a press costs no click, and one that changes
   const answers = () => page.evaluate(() => window.__calls.computer_grant_answer ?? []);
   const switches = () => page.evaluate(() => window.__calls.computer_control_set ?? []);
   const cards = page.locator(".watch-approvals .watch-request");
-  // The request asks for another app by the release: that is not what the person pressed Approve on.
-  await press(cards.first().locator(".watch-approve"), 'window.__state.computer.requests[0].apps = ["com.apple.Terminal"]');
+  // Another request, for the same or for another app, has taken its place by the release: not the one pressed on.
+  const asks = (change) => `Object.assign(window.__state.computer.requests[0], ${JSON.stringify(change)})`;
+  await press(cards.first().locator(".watch-approve"), asks({ id: "1796637845000-00000001" }));
+  await press(cards.first().locator(".watch-deny"), asks({ id: "1796637845000-00000002" }));
+  await press(cards.first().locator(".watch-approve"), asks({ id: "1796637845000-0a1b2c3d", apps: ["com.apple.Terminal"] }));
   await expect.poll(() => cards.first().locator(".watch-request-app").allTextContents()).toEqual(["com.apple.Terminal"]);
   expect(await answers()).toEqual([]);
   // WebKit, the app's engine, sends no click when the text pressed on is replaced, even by the same one. Chromium does,
@@ -588,18 +591,92 @@ scene("a snapshot that lands during a press costs no click, and one that changes
   await expect.poll(() => cards.count()).toBe(0);
   expect(await answers()).toEqual([{ id: "1796637845000-0a1b2c3d", approve: true }, { id: "1796637900000-ffffffff", approve: false }]);
   expect(await page.evaluate((all) => all.map((s, i) => document.querySelector(s).firstChild === window.__words[i]), words)).toEqual([true, true]);
-  // The hotkey stops everything while Stop is being pressed: the release does not resume.
-  const stop = page.locator(".watch-stop-label");
-  await press(stop, "Object.assign(window.__state.computer.control, { stopped: true, stopGeneration: 1, stoppedAt: new Date().toISOString() })");
-  await expect.poll(() => stop.textContent()).toBe("Resume computer use");
-  // Nor does a press on Resume end a Stop that came after it began.
-  await press(stop, "window.__state.computer.control.stopGeneration = 2");
-  expect(await switches()).toEqual([]);
-  await press(stop);
-  await expect.poll(switches).toEqual([{ stopped: false, generation: 2 }]);
-  await expect.poll(() => stop.textContent()).toBe("Stop computer use");
-  await press(stop);
-  await expect.poll(switches).toEqual([{ stopped: false, generation: 2 }, { stopped: true }]);
+});
+
+scene("Stop always stops, and only a press that began on Resume resumes (#552)", async (open) => {
+  const page = await open({ computer: computer() });
+  // Without the burst, which keeps the button busy for a while, Resume stands there as soon as Stop is done.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await chip(page).click();
+  await expect.poll(() => panel(page).isVisible()).toBe(true);
+  const button = page.locator(".watch-stop");
+  const says = (label) => expect.poll(() => button.locator(".watch-stop-label").textContent()).toBe(label);
+  const settle = () => page.waitForTimeout(700);
+  const stops = "Object.assign(window.__state.computer.control, { stopped: true, stopGeneration: window.__state.computer.control.stopGeneration + 1 }); window.__push()";
+  /** What was sent since the last look. */
+  let seen = 0;
+  const sent = async () => {
+    const all = await page.evaluate(() => window.__calls.computer_control_set ?? []);
+    const news = all.slice(seen);
+    seen = all.length;
+    return news;
+  };
+  const stop = { stopped: true };
+  await says("Stop computer use");
+  await settle();
+  // A double click on Stop.
+  await button.dblclick();
+  await says("Resume computer use");
+  await settle();
+  expect(await sent()).toEqual([stop]);
+  // Another Stop comes while Resume is pressed; then a press of its own.
+  await button.hover();
+  await page.mouse.down();
+  await page.evaluate(stops);
+  await page.mouse.up();
+  await settle();
+  expect(await sent()).toEqual([]);
+  await button.click();
+  await says("Stop computer use");
+  expect(await sent()).toEqual([{ stopped: false, generation: 2 }]);
+  // The hotkey stops everything while Stop is pressed, with the mouse and with Space.
+  const resume = async () => {
+    await says("Resume computer use");
+    await settle();
+    expect(await sent()).toEqual([]);
+    await page.evaluate(() => document.querySelector(".watch-stop").click());
+    await says("Stop computer use");
+    expect((await sent()).map((c) => c.stopped)).toEqual([false]);
+  };
+  await page.mouse.down();
+  await page.evaluate(stops);
+  await page.mouse.up();
+  await resume();
+  await button.focus();
+  await page.keyboard.down("Space");
+  await page.evaluate(stops);
+  await page.keyboard.up("Space");
+  await resume();
+  // Enter held down on Stop.
+  await button.focus();
+  for (let i = 0; i < 4; i++) {
+    await page.keyboard.down("Enter");
+    await page.waitForTimeout(60);
+  }
+  await page.keyboard.up("Enter");
+  await says("Resume computer use");
+  await settle();
+  expect(await sent()).toEqual([stop]);
+  await page.evaluate(() => document.querySelector(".watch-stop").click());
+  await says("Stop computer use");
+  await sent();
+  // Presses let go elsewhere, on this button and on another, leave the next click of an assistive tool alone.
+  await button.focus();
+  await page.keyboard.down("Space");
+  await page.locator(".watch-switch").focus();
+  await page.keyboard.up("Space");
+  await page.keyboard.down("Space");
+  await page.locator(".watch-close").focus();
+  await page.keyboard.up("Space");
+  await button.hover();
+  await page.mouse.down();
+  await page.mouse.move(5, 5);
+  await page.mouse.up();
+  await page.waitForTimeout(50);
+  expect(await sent()).toEqual([]);
+  await page.evaluate(() => document.querySelector(".watch-stop").click());
+  await says("Resume computer use");
+  expect(await sent()).toEqual([stop]);
 });
 
 scene("same-named conversations of two Shifu homes each show their own launch's title, and only the other home is named", async (open) => {

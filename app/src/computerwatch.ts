@@ -17,7 +17,7 @@ import {
 } from "./computerfeed";
 import { tr } from "./i18n";
 import { MoteCanvas } from "./motes";
-import { bindPress, takePress } from "./onetap";
+import { SETTLE_MS } from "./onetap";
 import { setParts, setText } from "./settext";
 
 /** The combination the backend registers (computerwatch.rs `register_hotkey`). */
@@ -117,6 +117,8 @@ export class ComputerWatch {
   private revokeError: string | null = null;
   /** The last Stop (button or hotkey) could not write the switch: said in the chip and the panel until a Stop works. */
   private stopFailure: string | null = null;
+  /** When Stop turned to Resume in front of the person (`performance.now()`). */
+  private turnedAt = -Infinity;
   private panelExpiry: number | undefined;
   private controlError: string | null = null;
   private hotkey: Hotkey = { registered: false, error: null };
@@ -282,12 +284,24 @@ export class ComputerWatch {
 
     this.stopButton.type = "button";
     this.stopButton.append(this.stopCanvas, el("span", "watch-stop-icon"), this.stopLabel, this.stopKeys);
-    // A press does what the button said when it began: one on Stop does not resume when the hotkey stopped everything
-    // before the release, nor one on Resume when another Stop came.
-    bindPress(this.stopButton, () => this.switchTo());
-    this.stopButton.addEventListener("click", (e) => {
-      const pressed = takePress(this.stopButton, e);
-      if (pressed === null || pressed === this.switchTo()) void this.toggleStop();
+    // Stop always stops. Resume needs a press that began on this same Resume, once it had been there for a moment: the
+    // hotkey can stop everything under a press on Stop, another Stop can come under one on Resume, and the second
+    // click of a double click on Stop lands on Resume. A click that no press led to (assistive technology) counts.
+    let press: { on: string } | null = null;
+    const begin = () => { press = { on: performance.now() - this.turnedAt < SETTLE_MS ? "just turned" : this.switchTo() }; };
+    // After the click it ends in, if any; a press begun since is another one.
+    const end = () => {
+      const ended = press;
+      window.setTimeout(() => { if (press === ended) press = null; });
+    };
+    this.stopButton.addEventListener("pointerdown", begin);
+    for (const over of ["pointerup", "pointercancel"]) window.addEventListener(over, end, true);
+    this.stopButton.addEventListener("keydown", (e) => { if (!e.repeat) begin(); });
+    this.stopButton.addEventListener("keyup", end);
+    this.stopButton.addEventListener("blur", () => { press = null; });
+    this.stopButton.addEventListener("click", () => {
+      const now = this.switchTo();
+      if (now === "stop" || !press || press.on === now) void this.toggleStop();
     });
     this.stopCanvas.setAttribute("aria-hidden", "true");
 
@@ -335,6 +349,8 @@ export class ComputerWatch {
     this.panel.hidden = false;
     this.rendered = false;
     this.renderPanel();
+    // A Resume it opens with did not turn in front of anyone.
+    this.turnedAt = -Infinity;
     this.chip.setAttribute("aria-expanded", "true");
     requestAnimationFrame(() => {
       this.panel.classList.add("open");
@@ -392,6 +408,7 @@ export class ComputerWatch {
     if (acting) this.panelExpiry = window.setTimeout(() => this.render(), Math.max(50, acting.until - this.now() + 20));
     // An unreadable switch counts as stopped, but only Stop can rewrite it: the button stays Stop until then.
     const resume = stopped && this.control.readable;
+    if (resume && this.panelOpen && !this.stopButton.classList.contains("resume")) this.turnedAt = performance.now();
     this.stopButton.classList.toggle("resume", resume);
     this.stopButton.disabled = this.busy;
     setText(this.stopLabel, resume ? tr("恢复电脑操作", "Resume computer use") : tr("停止电脑操作", "Stop computer use"));

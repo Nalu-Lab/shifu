@@ -489,9 +489,17 @@ scene("an update replaces nothing on screen, so a press it lands in keeps its ta
   await taskEl(page, "t-empty").locator(".task-row").click();
   await expect.poll(() => page.locator(".empty-buttons").isVisible()).toBe(true);
   await expect.poll(() => replacedByUpdate(page, "claude-s")).toEqual([]);
-  // Which agent each one opens is part of what is compared: two may share a name.
-  const kinds = await page.locator(".empty-buttons button").evaluateAll((all) => all.map((b) => b.dataset.kind));
-  expect(kinds).toEqual(expect.arrayContaining(["claude", "codex", "kimi", "qwen"]));
+  // Two agents of one's own that trade names look the same as before: the buttons are drawn anew all the same, and
+  // open the agent that has the name now.
+  const own = async (first, second) => {
+    const agents = [[first, "Reviewer"], [second, "Writer"]].map(([kind, name]) => ({ kind, name, path: `/bin/${kind}`, install_url: "" }));
+    await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("clis", ${JSON.stringify({ ...clis, agents: [...clis.agents, ...agents] })}))`);
+    await expect.poll(() => page.locator(".empty-buttons button", { hasText: "Reviewer" }).getAttribute("data-kind")).toBe(first);
+  };
+  await own("mine-a", "mine-b");
+  await own("mine-b", "mine-a");
+  await page.locator(".empty-buttons button", { hasText: "Reviewer" }).click();
+  await expect.poll(() => page.evaluate(() => (window.__calls.task_add_agent ?? []).map((c) => c.kind))).toEqual(["mine-b"]);
 });
 
 scene("choosing a tab over an open drawer closes it and types into that tab; closing the drawer gives the keyboard back", async (open) => {
