@@ -16,25 +16,28 @@ function textKey(text: string): string {
   return (hash >>> 0).toString(36);
 }
 
-export function waitingKeys(agent: AgentView): { state: string | null; ask: string | null; questions: string[] } {
+/** What `agent` shows, by identity: its wait, as every version has recorded it, and what it asks the person. The marks
+ *  of a question (`ask:`, `asked:`) are ones no version up to 0.4.34 wrote. Those recorded a wait for being in front too,
+ *  and a question behind a drawer, which is no opening of it. */
+export function waitingKeys(agent: AgentView): { state: string | null; asks: string[]; questions: string[] } {
   const state = agent.status === "needs_reply" || agent.status === "needs_approval"
     ? agent.wait_id ? `${agent.status}:wait:${agent.wait_id}` : `${agent.status}:${agent.status_since}:${textKey(`${agent.waiting_for ?? ""}\n${agent.last_message ?? ""}`)}`
     : null;
   const questions = agent.kind === "codex" && !agent.exited && agent.status !== "exited"
-    ? (agent.pending_questions ?? []).map((text, index) => `question:${agent.pending_question_ids?.[index] ?? textKey(text)}`)
+    ? (agent.pending_questions ?? []).map((text, index) => `asked:question:${agent.pending_question_ids?.[index] ?? textKey(text)}`)
     : [];
-  // What it asks the person has a key of its own beside its wait's. A `shifu ask --you` question goes by its id: it can
-  // come on a wait that was opened without it, and it still waits, with no wait id left, once its conversation is put to
-  // sleep. One in its last line goes by the wait: up to 0.4.34 a wait was also recorded for being in front, which is no
-  // opening of a question.
-  const ask = agent.ask?.id && (agent.status === "needs_reply" || agent.asleep) ? `ask:${agent.ask.id}`
-    : agent.status === "needs_reply" && displayKey(agent) === "asked" ? `asked:${state}` : null;
-  return { state, ask, questions };
+  const asks: string[] = [];
+  // A `shifu ask --you` question goes by its id: it can come on a wait that was opened without it, and it still waits,
+  // with no wait id left, once its conversation is put to sleep.
+  if (agent.ask?.id && (agent.status === "needs_reply" || agent.asleep)) asks.push(`ask:${agent.ask.id}`);
+  // One in its last line goes by the wait, also beside the other: it is what is left when that one is taken back.
+  if (agent.status === "needs_reply" && displayKey(agent) === "asked") asks.push(`asked:${state}`);
+  return { state, asks, questions };
 }
 
 export function recordWaitingOpened(seen: WaitingSeen, agent: AgentView): WaitingSeen {
-  const { state, ask, questions } = waitingKeys(agent);
-  const keys = [...(state ? [state] : []), ...(ask ? [ask] : []), ...questions];
+  const { state, asks, questions } = waitingKeys(agent);
+  const keys = [...(state ? [state] : []), ...asks, ...questions];
   if (keys.length === 0) return seen;
   const previous = seen[agent.name];
   const session = agent.session_id ?? null;
@@ -58,7 +61,7 @@ export function unseenWaitingAgent(agent: AgentView, seen: WaitingSeen): Waiting
   if (!entry || entry.session !== (agent.session_id ?? null)) return agent;
   const keys = waitingKeys(agent);
   const remaining = keys.questions.map((key, index) => ({ key, index })).filter(({ key }) => !entry.keys.includes(key));
-  const stateUnseen = [keys.state, keys.ask].some((key) => key !== null && !entry.keys.includes(key));
+  const stateUnseen = [keys.state, ...keys.asks].some((key) => key !== null && !entry.keys.includes(key));
   if (!stateUnseen && remaining.length === 0) return null;
   if (remaining.length === keys.questions.length && stateUnseen) return agent;
   return {
