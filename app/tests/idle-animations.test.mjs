@@ -262,12 +262,10 @@ it.skipIf(!connector)("a terminal behind another tab is not drawn, and shows its
     // shown the tab and just before the frame is painted. The cursor is on neither row (xterm.js redraws its row at once).
     const firstFrame = (id) => page.evaluate(`new Promise((done) => {
       const tab = [...document.querySelectorAll(".dv-tab")].find((t) => t.textContent.includes("Task ${id - 1}"));
+      const own = [...document.querySelectorAll(".term-host .xterm")].find((t) => t.querySelector(".xterm-rows").textContent.includes("PTY${id}"));
       const { x, y } = tab.getBoundingClientRect(), at = { bubbles: true, button: 0, clientX: x + 9, clientY: y + 9 };
       for (const e of [new PointerEvent("pointerdown", at), new MouseEvent("mousedown", at), new PointerEvent("pointerup", at), new MouseEvent("mouseup", at), new MouseEvent("click", at)]) tab.dispatchEvent(e);
-      const look = () => requestAnimationFrame(() => {
-        const text = [...document.querySelectorAll(".term-host .xterm")].filter((t) => getComputedStyle(t).visibility === "visible").map((t) => t.querySelector(".xterm-rows").textContent).find((t) => t.includes("PTY${id}"));
-        text === undefined ? look() : done(text);
-      });
+      const look = () => requestAnimationFrame(() => getComputedStyle(own).visibility === "visible" ? done(own.querySelector(".xterm-rows").textContent) : look());
       look();
     })`);
     await page.evaluate(`window.__out(2, "\\x1b[2J\\x1b[4;1HPTY2 cleared\\x1b[6;3H")`);
