@@ -640,7 +640,7 @@ async fn task_new_with_agent(app: AppHandle, project: String, name: String) -> R
 }
 
 #[tauri::command]
-async fn task_delete(app: AppHandle, id: String, expected: Option<Vec<String>>) -> Result<TaskFile, String> {
+async fn task_delete(app: AppHandle, id: String, expected: Option<Vec<tasks::Confirmed>>) -> Result<TaskFile, String> {
     off_main(move || app.state::<Tasks>().delete(&app.state::<Config>(), &id, expected.as_deref())).await?
 }
 

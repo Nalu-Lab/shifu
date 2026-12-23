@@ -59,7 +59,10 @@ async function start(browser, server, mode) {
     window.__replaceOutside = async (agent) => { state.agents = state.agents.map((a) => (a.name === agent.name ? agent : a)); await emit("agents", listed()); };
     window.__startOutside = async (agent) => { state.agents.push(agent); state.file.tasks[0].agents.push(agent.name); await emit("agents", listed()); await emit("tasks-changed", null); };
     window.__killed = [];
+    window.__deleted = [];
     window.__drafts = [];
+    // The backend's rule (\`Identity::is\`, src/app_session.rs).
+    const same = (chosen, now) => now?.created_at === chosen.created_at && (!chosen.session_id || chosen.session_id === now.session_id);
     let waits = 0;
     const turn = async (name, now) => {
       Object.assign(state.agents.find((a) => a.name === name), now);
@@ -79,10 +82,18 @@ async function start(browser, server, mode) {
         case "tasks_load": return copy(state.file);
         case "agent_kill": {
           window.__killed.push(args);
-          // The backend's rule (\`Identity::is\`, src/app_session.rs).
-          const now = state.agents.find((a) => a.name === args.name), { created_at, session_id } = args.chosen;
-          if (now?.created_at !== created_at || (session_id && session_id !== now.session_id)) throw args.name + " is no longer the conversation you chose End for; it was left open";
+          if (!same(args.chosen, state.agents.find((a) => a.name === args.name))) throw args.name + " is no longer the conversation you chose End for; it was left open";
           end(args.name);
+          await emit("agents", listed());
+          return copy(state.file);
+        }
+        case "task_delete": {
+          window.__deleted.push(args);
+          const task = state.file.tasks.find((t) => t.id === args.id);
+          const other = state.agents.find((a) => task.agents.includes(a.name) && !args.expected.some((e) => e.name === a.name && same(e, a)));
+          if (other) throw other.name + " joined the task since you chose Delete; nothing was ended.";
+          for (const name of [...task.agents]) end(name);
+          state.file = { current: null, tasks: state.file.tasks.filter((t) => t !== task) };
           await emit("agents", listed());
           return copy(state.file);
         }
@@ -209,6 +220,59 @@ scene("End here, and the next list has another conversation of that name: it is 
   await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(false);
   await page.waitForTimeout(5500);
   expect(await page.evaluate("window.__killed")).toEqual([]);
+});
+
+const said = (page) => page.locator(".sidebar-errors .sidebar-error > span").allTextContents();
+const item = (page, name) => page.getByRole("menuitem", { name });
+
+scene("End takes the conversation its menu was opened for, not one that has its name by the click, in every menu that offers it", async (page) => {
+  await helperInFront(page);
+  const menus = {
+    "the tab's ×": () => helperTab(page).locator(".dv-default-tab-action").click(),
+    "the tab's menu": () => helperTab(page).click({ button: "right" }),
+    "the sidebar's menu": () => page.locator('.sidebar .row[data-agent="claude-helper"]').click({ button: "right" }),
+  };
+  let launch = 1;
+  for (const [menu, open] of Object.entries(menus)) {
+    await page.evaluate("window.__works('claude-helper')");
+    await open();
+    await item(page, /^End /).click();
+    await item(page, /^Confirm End/).waitFor();
+    // Ended elsewhere, and its name another's, while the menu asks.
+    await page.evaluate(`window.__replaceOutside(${JSON.stringify(agentRecord("claude-helper", "Helper", ++launch))})`);
+    await item(page, /^Confirm End/).click();
+    await expect.poll(() => said(page), { message: menu }).toEqual(["“Helper” is no longer the conversation you chose End for; it was left open"]);
+    expect(await page.locator(".end-notices .undo-close").count(), menu).toBe(0);
+    await page.locator(".sidebar-errors").getByRole("button", { name: "Close", exact: true }).click();
+  }
+  // Gone, with nothing in its place.
+  await page.locator('.sidebar .row[data-agent="claude-helper"]').click({ button: "right" });
+  await page.evaluate("window.__endOutside('claude-helper')");
+  await item(page, /^End /).click();
+  await expect.poll(() => said(page)).toEqual(["“Helper” has already ended"]);
+  // Nothing is on its way either: that shows an Undo notice first.
+  expect([await page.locator(".end-notices .undo-close").count(), await page.evaluate("window.__killed")]).toEqual([0, []]);
+});
+
+scene("Delete Task ends the conversations its menu was opened for, not one that has the name of one of them by the click", async (page) => {
+  const remove = async (before = () => {}) => {
+    await page.locator(".task-row", { hasText: "Release" }).click({ button: "right" });
+    await item(page, /^Delete Task/).click();
+    await item(page, /^End 2 agents/).waitFor();
+    await before();
+    await item(page, /^End 2 agents/).click();
+  };
+  // What each delete asked for, its conversations by name (the task lists the one that needs you first).
+  const asked = () => page.evaluate("window.__deleted.map(({ id, expected }) => [id, ...expected.toSorted((a, b) => (a.name < b.name ? -1 : 1))])");
+  const all = (helper) => ["t-1", { name: "claude-helper", created_at: helper, session_id: `s-${helper}` }, { name: "claude-lead", created_at: 1, session_id: "s-1" }];
+  await remove(() => page.evaluate(`window.__replaceOutside(${JSON.stringify(agentRecord("claude-helper", "Helper", 2))})`));
+  await expect.poll(() => said(page)).toEqual(["claude-helper joined the task since you chose Delete; nothing was ended."]);
+  expect(await asked()).toEqual([all(1)]);
+  // Its tabs are back, and chosen again it goes.
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Lead", "Helper"]);
+  await remove();
+  await expect.poll(() => page.locator(".task-row", { hasText: "Release" }).count(), { timeout: 5000 }).toBe(0);
+  expect(await asked()).toEqual([all(1), all(2)]);
 });
 
 /** The conversations the window last said have a reply here that was not sent. */

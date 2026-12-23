@@ -61,6 +61,16 @@ describe("Ending a conversation", () => {
     expect(putAway).toHaveBeenCalledOnce();
     expect(end).not.toHaveBeenCalled();
   });
+
+  it("is for the conversation the menu was opened for, whichever has its name by the click (#548)", () => {
+    const end = vi.fn();
+    agents = [view("a", { status: "running", created_at: 1 })];
+    const ending = agentMenuItems("a", { ...hooks, end }).find(item => item.danger)!;
+    const [opened] = agents;
+    agents = [view("a", { created_at: 2, session_id: "another" })];
+    ending.run();
+    expect(end.mock.calls).toEqual([[opened]]);
+  });
 });
 
 describe("Restart on a conversation's menu", () => {

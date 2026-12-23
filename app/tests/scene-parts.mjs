@@ -30,7 +30,7 @@ export const parts = [
     "tests/large-drop.test.mjs": 2,
     "tests/composition-wrap.test.mjs": 2,
     "tests/update-card.test.mjs": 1,
-    // New with #548: its first ten scenes took 43 s on CI, and one more waits out the five-second Undo.
+    // New with #548: its first eleven scenes took 42 s on CI, and two more take 3 s on a Mac.
     "tests/end-command.test.mjs": 50,
     // Not in CI's list before #501, so not measured there; about a second on a Mac.
     "tests/new-task-agent.test.mjs": 1,
@@ -38,8 +38,8 @@ export const parts = [
   {
     "tests/sidebar-resize.test.mjs": 137,
     "tests/codex-title-real-bytes.test.mjs": 130,
-    // New with #548: five seconds on a Mac.
-    "tests/phone-reply.test.mjs": 8,
+    // New with #548: its first two scenes took 5 s on CI, and all five take 14 s on a Mac.
+    "tests/phone-reply.test.mjs": 14,
   },
   {
     "tests/team-bar.test.mjs": 281,

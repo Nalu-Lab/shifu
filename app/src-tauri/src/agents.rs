@@ -1254,7 +1254,8 @@ mod tests {
 
     /// #548: End in the app, from the list the page is sent to the conversation's end, for whatever it is doing. The
     /// page sends fields of the view it showed back as they came (api.ts `agentKill`), so the identity is read from
-    /// that view's own JSON here too. In a child test process with a home and a tmux server issued to it.
+    /// that view's own JSON here too. Delete Task does the same for all of its task's (`taskDelete`). In a child test
+    /// process with a home and a tmux server issued to it.
     #[test]
     fn end_takes_the_conversation_the_page_was_shown_whatever_it_is_doing() {
         const CHILD: &str = "SHIFU_END_VIEW_TEST";
@@ -1304,9 +1305,12 @@ mod tests {
         let task = serde_json::json!({ "id": "t-1", "project": "/work", "name": "Task", "created_at": 1, "agents": names() });
         shifu::taskfile::write(&cfg, &serde_json::from_value(serde_json::json!({ "tasks": [task] })).unwrap()).unwrap();
 
-        let sent = snapshot(&SnapshotClock::default(), &Branches::default(), &PendingQuestions::default(), &HeldMessages::default());
-        let sent = serde_json::to_value(sent).unwrap();
-        let shown = sent["agents"].as_array().unwrap();
+        let sent = || {
+            let list = snapshot(&SnapshotClock::default(), &Branches::default(), &PendingQuestions::default(), &HeldMessages::default());
+            serde_json::to_value(list).unwrap()["agents"].take()
+        };
+        let list = sent();
+        let shown = list.as_array().unwrap();
         // The page is told a pane only where a reply can be sent, so nothing about End may ask for it
         // (tests/end-command.test.mjs sends its views the same way).
         let with_pane: Vec<_> = shown.iter().filter(|view| view.get("pane_id").is_some()).map(|view| &view["name"]).collect();
@@ -1324,7 +1328,25 @@ mod tests {
             }
         }
         assert_eq!((shown.len(), refused), (6, vec![]));
-        assert_eq!((names(), tmux(&["list-panes", "-a", "-F", "#{pane_id}"])), (vec![], kept), "only their panes are closed");
+        let panes = || tmux(&["list-panes", "-a", "-F", "#{pane_id}"]);
+        assert_eq!((names(), panes()), (vec![], kept.clone()), "only their panes are closed");
+
+        for name in ["claude-first", "claude-second"] {
+            save(agent(name, Status::Idle, Some(&pane(name))));
+        }
+        let task = serde_json::json!({ "id": "t-2", "project": "/work", "name": "Task", "created_at": 1, "agents": names() });
+        shifu::taskfile::write(&cfg, &serde_json::from_value(serde_json::json!({ "tasks": [task] })).unwrap()).unwrap();
+        let delete = |menu: serde_json::Value| {
+            let confirmed: Vec<crate::tasks::Confirmed> = serde_json::from_value(menu).unwrap();
+            crate::tasks::Tasks::default().delete(&cfg, "t-2", Some(&confirmed))
+        };
+        // Its menu is open while one of the two ends and another starts with its name.
+        let (menu, open) = (sent(), (names(), panes()));
+        save(Agent { created_at: 2, ..agent::load("claude-second").unwrap().unwrap() });
+        assert!(delete(menu).unwrap_err().contains("claude-second"));
+        assert_eq!((names(), panes()), open, "neither is ended");
+        assert_eq!(delete(sent()).unwrap().tasks.len(), 0);
+        assert_eq!((names(), panes()), (vec![], kept));
     }
 
     fn agent(name: &str, status: Status, pane: Option<&str>) -> Agent {

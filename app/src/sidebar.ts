@@ -59,7 +59,7 @@ export interface SidebarActions {
   focusAgent(taskId: string, name: string): void;
   /** Put the agent's open panel away, as its tab's 收起 does; undefined when it has no panel open. */
   putAway(name: string): (() => void) | undefined;
-  killAgent(name: string): void;
+  killAgent(agent: AgentView): void;
   /** An agent's tab or row was dropped on another task: it now belongs there. */
   moveAgent(name: string, taskId: string): void;
   /** An agent was dropped on a folder with no task yet: a new task there, named after the folder, takes it. */
@@ -78,7 +78,7 @@ export interface SidebarActions {
   setTeam?(task: string, team: boolean): void;
   renameTask(id: string, name: string): void;
   revealPath(path: string): void;
-  deleteTask(id: string, expected: readonly string[]): void;
+  deleteTask(id: string, expected: readonly AgentView[]): void;
   /** Computer use (computerwatch.ts): the panel, for the whole Mac. Neither switches task nor wakes a conversation. */
   openComputer?(): void;
   /** What the task menu's Computer item says beside its name ("Stopped"), or null. */
@@ -347,7 +347,7 @@ class Row {
     return agentMenuItems(name, {
       rename: () => this.startEdit(),
       putAway: this.actions.putAway(name),
-      end: () => this.actions.killAgent(name),
+      end: (agent) => this.actions.killAgent(agent),
       makeLead: () => this.actions.makeLead(name),
     });
   }
@@ -785,7 +785,7 @@ class TaskView {
           ? tr(`结束这个任务的 ${count} 个 agent 并删掉任务`, `End ${count} agent${count === 1 ? "" : "s"} and Delete Task`)
           : tr("删掉任务", "Delete Task"),
         danger: true,
-        run: () => this.actions.deleteTask(id, mine.map((a) => a.name)),
+        run: () => this.actions.deleteTask(id, mine),
       },
     ];
   }

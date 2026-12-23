@@ -20,7 +20,7 @@ use shifu::taskfile::{canonical_dir, move_agent_file, new_task_mode, now_ms, uni
 use crate::config::Config;
 use crate::{layout, session};
 use serde::Serialize;
-use shifu::agent::{self, Res};
+use shifu::agent::{self, Agent, Res};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -404,21 +404,23 @@ impl Tasks {
     /// Ends the task's agents, deletes its layout and the task. If an agent cannot be ended the task stays (the
     /// agents already ended are gone from it on the next try, since a missing record counts as ended).
     /// `expected`: the conversations the person confirmed ending. When the task holds any other by now (an agent
-    /// moved one in with `shifu move` while the menu was open), nothing is ended and the task stays.
-    pub fn delete(&self, cfg: &Config, task_id: &str, expected: Option<&[String]>) -> Res<TaskFile> {
+    /// moved one in with `shifu move` while the menu was open, or ended one of them and started one of its name),
+    /// nothing is ended and the task stays.
+    pub fn delete(&self, cfg: &Config, task_id: &str, expected: Option<&[Confirmed]>) -> Res<TaskFile> {
         let _held = lock(cfg)?;
         let file = Self::current_file(cfg)?;
         let task = file.tasks.iter().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
         // A name no record can have (not `is_safe_name`) has nothing to end.
-        let live = task.agents.iter().filter(|name| agent::is_safe_name(name)).map(|name| Ok((name, agent::load(name)?.is_some())))
-            .collect::<Res<Vec<_>>>()?.into_iter().filter(|(_, live)| *live).map(|(name, _)| name).collect::<Vec<_>>();
+        let live = task.agents.iter().filter(|name| agent::is_safe_name(name)).map(|name| Ok((name, agent::load(name)?)))
+            .collect::<Res<Vec<_>>>()?.into_iter().filter_map(|(name, record)| Some((name, record?))).collect::<Vec<_>>();
         if let Some(other) = unconfirmed(&live, expected) {
             return Err(crate::trf!(
                 "任务里多了对话 {other}，没有删除。请再看一下再删。",
                 "{other} joined the task since you chose Delete; nothing was ended. Check the task and delete it again."
             ));
         }
-        for name in live {
+        // By name: while the task list, locked here, has it, no other conversation is given it (`names_in_tasks`).
+        for (name, _) in live {
             session::kill_agent(name)?;
         }
         layout::remove(cfg, task_id)?;
@@ -496,9 +498,18 @@ impl Tasks {
     }
 }
 
+/// A conversation the person confirmed ending with its task, as the menu showed it.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Confirmed {
+    name: String,
+    #[serde(flatten)]
+    chosen: session::Identity,
+}
+
 /// The first conversation `delete` would end that the person did not confirm (`expected`), if any.
-fn unconfirmed<'a>(live: &[&'a String], expected: Option<&[String]>) -> Option<&'a String> {
-    expected.and_then(|expected| live.iter().copied().find(|name| !expected.contains(name)))
+fn unconfirmed<'a>(live: &[(&'a String, Agent)], expected: Option<&[Confirmed]>) -> Option<&'a String> {
+    let confirmed = |name: &String, record: &Agent| expected.is_none_or(|all| all.iter().any(|e| e.name == *name && e.chosen.is(record)));
+    live.iter().find(|(name, record)| !confirmed(name, record)).map(|(name, _)| *name)
 }
 
 #[cfg(test)]
@@ -810,12 +821,23 @@ mod tests {
     #[test]
     fn delete_ends_only_what_the_person_confirmed() {
         let (p, q) = ("p".to_string(), "q".to_string());
+        let live = |name, launched: u64| {
+            let record = serde_json::json!({ "name": name, "kind": "claude", "command": "claude", "cwd": "/w", "status": "idle", "status_since": 1,
+                "created_at": launched, "session_id": format!("s-{launched}") });
+            (name, serde_json::from_value::<shifu::agent::Agent>(record).unwrap())
+        };
+        // As the page sends them (api.ts `taskDelete`).
+        let shown = |names: &[&str]| -> Vec<super::Confirmed> {
+            serde_json::from_value(names.iter().map(|name| serde_json::json!({ "name": name, "created_at": 1, "session_id": "s-1" })).collect()).unwrap()
+        };
         // Confirmed on an empty task, and a conversation was moved in since: refused.
-        assert_eq!(super::unconfirmed(&[&p], Some(&[])), Some(&p));
-        assert_eq!(super::unconfirmed(&[&p, &q], Some(&[p.clone()])), Some(&q));
+        assert_eq!(super::unconfirmed(&[live(&p, 1)], Some(&[])), Some(&p));
+        assert_eq!(super::unconfirmed(&[live(&p, 1), live(&q, 1)], Some(&shown(&["p"]))), Some(&q));
+        // So is one that has the name of a confirmed one, which ended meanwhile (#548).
+        assert_eq!(super::unconfirmed(&[live(&p, 1), live(&q, 2)], Some(&shown(&["p", "q"]))), Some(&q));
         // The same members, or fewer (one ended meanwhile): goes ahead. No list (an older caller): as before.
-        assert_eq!(super::unconfirmed(&[&p], Some(&[p.clone(), q.clone()])), None);
-        assert_eq!(super::unconfirmed(&[&p, &q], None), None);
+        assert_eq!(super::unconfirmed(&[live(&p, 1)], Some(&shown(&["p", "q"]))), None);
+        assert_eq!(super::unconfirmed(&[live(&p, 1), live(&q, 1)], None), None);
     }
 
     #[test]

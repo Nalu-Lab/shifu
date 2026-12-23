@@ -12,7 +12,7 @@ import { checkForUpdates, startUpdateChecks, updateButton } from "./update";
 import { applyStoredTheme } from "./theme";
 import { ProgressPage } from "./progress";
 import { progressReader } from "./progressrefresh";
-import { EndNotices } from "./endnotices";
+import { EndNotices, sameConversation } from "./endnotices";
 import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, setClis, specOf, usableKind } from "./models";
 import {
   agentKill,
@@ -131,6 +131,7 @@ import {
   attentionCount,
   onSeenChange,
   reportError,
+  reportNotice,
   receiveAgents,
   setActiveAgent,
   setAwaitingSignoffs,
@@ -587,7 +588,7 @@ async function main() {
     else showAddAgentPopover(anchor, (picked) => start(picked, beginNav()), { agentsOnly: true });
   };
 
-  const deleteTask = async (id: string, expected: readonly string[]) => {
+  const deleteTask = async (id: string, expected: readonly AgentView[]) => {
     // Asked again while it is being deleted (its row stays until the backend answers): the delete under way is
     // the one. A second one would fail with "no task" once the first went through, and its recovery would put the
     // deleted task back on screen and let its layout be saved again.
@@ -897,9 +898,13 @@ async function main() {
       workspace.endingHere.delete(name);
     }
   }, () => workspace.api.activePanel?.view.content.focus?.());
-  function endAgent(name: string): void {
-    const agent = findAgent(name);
-    if (agent) endNotices.schedule(agent, agentLabel(agent));
+  /** Ends the conversation the person chose, as their menu showed it, and no other that has its name by now. */
+  function endAgent(chosen: AgentView): void {
+    const agent = findAgent(chosen.name), label = agentLabel(chosen);
+    if (agent && sameConversation(chosen, agent)) endNotices.schedule(agent, agentLabel(agent));
+    else reportNotice(agent
+      ? tr(`「${label}」已经不是你选「结束」时的那个对话，没有结束`, `“${label}” is no longer the conversation you chose End for; it was left open`)
+      : tr(`「${label}」已经结束了`, `“${label}” has already ended`));
   }
   /** "Make Lead" on a tab or a sidebar row (#355): it moves to the top of its task's order, which is what leads. */
   function makeLead(name: string): void {

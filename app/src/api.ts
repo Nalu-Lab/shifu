@@ -41,9 +41,10 @@ const relaunching = (name: string, cmd: string, more: Record<string, unknown> = 
 export const agentNew = (kind: string, cwd: string) => starting<string>(kind, "agent_new", { kind, cwd });
 /** The conversations with a reply here that was not sent: names only, for commands outside the app (`shifu end`). */
 export const draftsSet = (names: readonly string[]) => invoke<void>("drafts_set", { names });
+/** What tells a conversation from a later one of its name, to the backend (`Identity`, src/app_session.rs). */
+const identity = ({ created_at, session_id }: AgentView) => ({ created_at, session_id });
 /** Takes `agent` off its task and ends it, the conversation as it was when End was chosen; the backend refuses once its name is another's. */
-export const agentKill = (agent: AgentView) =>
-  invoke<TaskFile>("agent_kill", { name: agent.name, chosen: { created_at: agent.created_at, session_id: agent.session_id } });
+export const agentKill = (agent: AgentView) => invoke<TaskFile>("agent_kill", { name: agent.name, chosen: identity(agent) });
 /** null before the first start of this version. */
 /** Blank goes back to the conversation topic. */
 export const agentRename = (name: string, label: string) => invoke<void>("agent_rename", { name, label });
@@ -139,7 +140,8 @@ export const taskMoveAgent = (name: string, toId: string) => invoke<TaskFile>("t
 export const taskNewWithAgent = (project: string, name: string) => invoke<TaskFile>("task_new_with_agent", { project, name });
 /** `expected`: the conversations the person confirmed ending; the backend ends nothing if the task holds others by
  *  then (another agent may have moved one in while the menu was open). */
-export const taskDelete = (id: string, expected?: readonly string[]) => invoke<TaskFile>("task_delete", { id, expected });
+export const taskDelete = (id: string, expected?: readonly AgentView[]) =>
+  invoke<TaskFile>("task_delete", { id, expected: expected?.map((agent) => ({ name: agent.name, ...identity(agent) })) });
 /** Drag a project folder onto another: the whole displayed order is sent, and only the order changes. */
 export const projectReorder = (paths: string[]) => invoke<TaskFile>("project_reorder", { paths });
 export const taskReorder = (project: string, ids: string[]) => invoke<TaskFile>("task_reorder", { project, ids });

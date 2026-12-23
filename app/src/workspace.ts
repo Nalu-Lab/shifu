@@ -21,7 +21,7 @@ import { TerminalPanel, holdTerminalFocus } from "./terminal";
 import { FILE_PREFIX, FilePanel, isFilePanel, setFileOpener } from "./preview";
 import { findAgent, getAgentOrder, getAgents, getCurrentId, getCurrentTask, getPendingCliTabs, getTasks, reportError, subscribe } from "./store";
 import { isTeam, taskLead } from "./tasks";
-import { agentLabel } from "./format";
+import { type AgentView, agentLabel } from "./format";
 import { showMenu } from "./menu";
 import { type DockPort, TaskDock } from "./taskdock";
 
@@ -50,7 +50,7 @@ export interface WorkspaceHooks {
    *  neighbour closing). */
   tabChosen(name: string): void;
   selectTask(id: string): Promise<void>;
-  endAgent(name: string): void;
+  endAgent(agent: AgentView): void;
   /** A tab's "Make Lead" (#355). */
   makeLead(name: string): void;
   tabClosed(message: string): void;
