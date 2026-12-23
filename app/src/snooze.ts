@@ -37,7 +37,9 @@ export const isSnoozed = (agent: Pick<AgentView, "snoozed_until">, nowSecs: numb
 
 /** What a "Not now" press is bound to (onetap.ts): the conversation and the wait it shows. A row without a recorded
  *  wait (one from before wait ids, or a Codex question read from the transcript) cannot be snoozed. */
-export function snoozeIdentity(agent: Pick<AgentView, "name" | "wait_id" | "status" | "exited" | "pending_questions">): string | null {
+export function snoozeIdentity(agent: Pick<AgentView, "name" | "wait_id" | "status" | "exited" | "pending_questions" | "rested">): string | null {
+  // Its row is there only for text typed in it (sidebar.ts `shownWaiting`): its wait is over.
+  if (agent.rested) return null;
   if (agent.exited || !agent.wait_id?.trim() || (agent.status !== "needs_reply" && agent.status !== "needs_approval")) return null;
   // A row that shows Codex questions read from the transcript would hide them too: they have no wait id of their own.
   if (agent.pending_questions?.length) return null;

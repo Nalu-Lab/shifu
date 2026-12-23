@@ -71,18 +71,28 @@ const CODEX_EVENTS: [&str; 7] = [
     "SessionEnd",
 ];
 
-pub fn claude_hooks_json(shifu: &str) -> Value {
-    hooks_json(shifu, "claude")
+/// The first Claude Code that has `StopFailure`. One that does not know a name in the list stops on a settings window
+/// at every start, and before this version it also dropped the whole file, every status with it (seen with 2.0.77,
+/// 2.1.77 and 2.1.334, #561). So the name goes only to a version known to have it.
+const STOP_FAILURE_SINCE: (u32, u32, u32) = (2, 1, 78);
+
+/// `version` is that of the Claude Code about to start, `None` when it is not known (`clis::claude_version`).
+///
+/// Not `Interrupt` (Esc, from 2.1.335 on): with a message queued, Claude goes straight on with it after that event and
+/// nothing says so, and a conversation that works would show as waiting.
+pub fn claude_hooks_json(shifu: &str, version: Option<(u32, u32, u32)>) -> Value {
+    let failed_turns = version.is_some_and(|v| v >= STOP_FAILURE_SINCE).then_some("StopFailure");
+    hooks_json(shifu, "claude", CLAUDE_EVENTS.into_iter().chain(failed_turns))
 }
 
 /// CodeBuddy takes Claude's hook events and settings format; only the label in the command differs.
 pub fn codebuddy_hooks_json(shifu: &str) -> Value {
-    hooks_json(shifu, "codebuddy")
+    hooks_json(shifu, "codebuddy", CLAUDE_EVENTS)
 }
 
-fn hooks_json(shifu: &str, kind: &str) -> Value {
+fn hooks_json<'a>(shifu: &str, kind: &str, events: impl IntoIterator<Item = &'a str>) -> Value {
     let mut hooks = serde_json::Map::new();
-    for event in CLAUDE_EVENTS {
+    for event in events {
         let group = json!({
             "hooks": [{"type": "command", "command": hook_command(shifu, kind, event)}]
         });
@@ -1083,7 +1093,7 @@ mod tests {
 
     #[test]
     fn claude_hooks_json_structure() {
-        let v = claude_hooks_json("/opt/shifu");
+        let v = claude_hooks_json("/opt/shifu", None);
         let hooks = v["hooks"].as_object().unwrap();
         assert_eq!(hooks.len(), 7);
         for ev in ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "Stop", "SessionEnd"] {
@@ -1097,6 +1107,24 @@ mod tests {
             assert!(groups[0].get("matcher").is_none(), "{ev} 不应有 matcher");
         }
         assert!(hooks.get("Interrupt").is_none());
+    }
+
+    #[test]
+    fn only_a_claude_that_knows_stop_failure_is_given_it() {
+        let events = |version| claude_hooks_json("/opt/shifu", version)["hooks"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        let known = events(None);
+        assert_eq!(known.len(), 7);
+        for version in [(2, 1, 77), (2, 0, 200), (1, 9, 99)] {
+            assert_eq!(events(Some(version)), known, "{version:?} would stop at start on a name it does not know");
+        }
+        for version in [(2, 1, 78), (2, 1, 357), (2, 2, 0), (3, 0, 0)] {
+            let mut with = events(Some(version));
+            with.retain(|event| !known.contains(event));
+            assert_eq!(with, ["StopFailure"], "{version:?}");
+        }
+        assert_eq!(claude_hooks_json("/opt/shifu", Some((2, 1, 78)))["hooks"]["StopFailure"][0]["hooks"][0]["command"], "/opt/shifu hook claude StopFailure");
+        // CodeBuddy numbers its versions its own way: its list stays the one it was checked with.
+        assert_eq!(codebuddy_hooks_json("/opt/shifu")["hooks"].as_object().unwrap().len(), 7);
     }
 
     #[test]

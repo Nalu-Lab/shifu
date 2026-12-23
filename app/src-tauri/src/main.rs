@@ -154,6 +154,13 @@ async fn snooze_wait(name: String, wait_id: String, until: u64) -> Result<(), St
     }).await?
 }
 
+/// "Done, let it rest" on a Waiting row (#542): ends the wait the row showed, a finished turn that asks nothing, in the
+/// Shifu home. `stale_wait`, with nothing written, when that is no longer its wait.
+#[tauri::command]
+async fn rest_wait(name: String, wait_id: String) -> Result<(), String> {
+    off_main(move || shifu::rest::let_rest(&name, &wait_id, &shifu::tmux::Tmux::from_env().known_panes()?)).await?
+}
+
 /// Tasks awaiting the master's sign-off, listed read-only in Waiting for you: signing is `shifu sign --master`, typed
 /// by the person in a terminal of their own, never from the window.
 #[tauri::command]
@@ -1241,6 +1248,7 @@ fn main() {
             wait_reply_status,
             answer_ask,
             snooze_wait,
+            rest_wait,
             signoffs_awaiting,
             ask_answer_status,
             goals_get,

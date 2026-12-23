@@ -54,4 +54,11 @@ describe("withNotice", () => {
     for (let i = 0; i < MAX_NOTICES + 2; i++) list = withNotice(list, `n${i}`, 10 + i);
     expect(list.map((n) => n.text)).toEqual(["n2", "n3", "n4", "n5"].slice(-MAX_NOTICES));
   });
+
+  it("keeps one to keep past the limit, beside as many others as ever", () => {
+    let list = withNotice([], "Your answer “Later” did not go in", 1, true);
+    for (let i = 0; i < MAX_NOTICES + 1; i++) list = withNotice(list, `n${i}`, 10 + i);
+    expect(list.map((n) => n.text)).toEqual(["Your answer “Later” did not go in", "n1", "n2", "n3", "n4"]);
+    expect(withNotice(list, "Your answer “Later” did not go in", 20, true).filter((n) => n.keep)).toEqual([{ id: 20, text: "Your answer “Later” did not go in", keep: true }]);
+  });
 });

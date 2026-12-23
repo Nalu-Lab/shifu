@@ -474,7 +474,7 @@ fn write_settings(cfg: &Config, kind: Kind, cwd: &str) -> Res<String> {
         return write_claude_hooks(kind, &cfg.shifu_bin);
     }
     let path = crate::commands::agent_hook_path(kind);
-    let mut settings = crate::launch::claude_hooks_json(&cfg.shifu_bin);
+    let mut settings = crate::launch::claude_hooks_json(&cfg.shifu_bin, crate::clis::claude_version());
     statusline::install(cfg, &mut settings)?;
     let rules = crate::read_grants::rules(&cfg.home, Path::new(cwd));
     if !rules.is_empty() {
