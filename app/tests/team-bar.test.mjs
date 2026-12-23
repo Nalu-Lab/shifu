@@ -84,9 +84,9 @@ async function start(browser, server, state) {
           if ((state.answers ??= {})[args.askId]) throw "already_answered";
           if (!agent || agent.ask?.id !== args.askId || agent.wait_id !== args.waitId || agent.session_id !== args.sessionId || agent.pane_id !== args.paneId) throw "stale_wait";
           state.answers[args.askId] = args;
-          return { phase: state.answerPhase ?? "queued", input: "answer-" + args.askId + "-1" };
+          return { phase: "queued", input: "answer-" + args.askId + "-1" };
         }
-        case "ask_answer_status": return state.answerPhases?.[args.name] ?? state.answerPhase ?? "queued";
+        case "ask_answer_status": return "queued";
         // "Not now" (step 5): kept per wait, refused once the wait the row showed is gone, as src/snooze.rs does.
         case "snooze_wait": {
           if (state.snoozeError) throw state.snoozeError;
@@ -144,7 +144,8 @@ async function start(browser, server, state) {
         case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
         case "goals_get": return { files: [], agents: {} };
         case "task_goals_get": case "task_record_new": return {};
-        case "search_conversations": case "bot_list": case "models_list": case "remote_macs_load": return [];
+        case "search_conversations": case "bot_list": case "models_list": return [];
+        case "remote_macs_load": return state.remoteMacs ?? [];
         // The memory meter reads warn from this every few seconds: an answer with nothing to warn about.
         case "resources_get": return { agents: [], shifu: { app: 0, web: 0, tmux: 0, cpu: 0 }, strays: [], host_total: 16e9, host_used_percent: 40, pressure: 1, swap_used: 0, swap_total: 0, warn: false };
         default: return null;
@@ -1355,109 +1356,41 @@ scene("no one-tap answers for Antigravity, approvals, question tools, interrupte
   expect(await replyCalls(page)).toHaveLength(0);
 });
 
-scene("a structured question that arrives in the tab in front of a Simple task is answered under its terminal", async (open) => {
+scene("a structured question read in the tab in front has one line under its terminal, which brings its row back unread", async (open) => {
   const sample = askState({ status: "running", wait_id: undefined, ask: null });
   sample.file = { current: "t-one", tasks: [{ ...task("t-one", "Review", 1, ["codex-r"]), mode: undefined }] };
   sample.agents = sample.agents.filter((a) => a.name === "codex-r");
   const page = await open(sample);
   await frontIs(page, "Review release PR");
-  const card = page.locator(".dock > .ask-reply");
+  const line = page.locator(".tab-ask");
   await page.waitForTimeout(SETTLED);
-  expect(await card.isVisible()).toBe(false);
-  // Read as it arrives: not in the list, so its buttons are here.
+  expect(await line.isVisible()).toBe(false);
+  // Read as it arrives.
   await emitAgents(page, `(a) => ({ ...a, status: "needs_reply", status_since: 50, wait_id: "wait-A", ask: ${JSON.stringify(asked)} })`);
-  await expect.poll(() => card.isVisible()).toBe(true);
+  await expect.poll(() => line.isVisible()).toBe(true);
   expect(await waitRows(page)).toEqual([]);
-  expect(await card.locator(".ask-question").textContent()).toBe(asked.question);
+  expect(await line.locator("span").textContent()).toBe(asked.question);
+  expect(await line.locator("button").allTextContents()).toEqual(["Show in Waiting for you"]);
+  expect(await line.locator("input").count()).toBe(0);
   await page.waitForTimeout(300);
   await shot(page, "read-4-tab");
-  // Kept in the list, the buttons are there and not in two places.
-  await openAppearance(page);
-  await keepSwitch(page).check();
-  await expect.poll(() => card.isVisible()).toBe(false);
-  await keepSwitch(page).uncheck();
-  await expect.poll(() => card.isVisible()).toBe(true);
-  await page.keyboard.press("Escape");
+  // With the list hidden, the list is shown too.
+  await page.locator(".side-toggle").click();
+  await line.getByRole("button").click();
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
+  await badgeMatches(page);
+  expect(await line.isVisible()).toBe(false);
+  expect(await page.evaluate("document.body.classList.contains('side-hidden')")).toBe(false);
+  // In front all the while, also as the window goes and comes back, it is not read again.
+  await page.evaluate("window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus'))");
+  await page.waitForTimeout(SETTLED);
+  expect(await waitRows(page)).toEqual([["Review release PR", false]]);
   await settle(page);
-  await card.getByRole("button", { name: "Stable", exact: true }).click();
+  await waitRow(page, "Review release PR").getByRole("button", { name: "Stable", exact: true }).click();
   await expect.poll(() => answers(page)).toEqual(["ask-you-7"]);
   await emitAgents(page, working);
-  await expect.poll(() => card.isVisible()).toBe(false);
-});
-
-/** Two conversations of a Simple task, each with a structured question read in its own tab. */
-const twoAsked = async (open, extra = {}) => {
-  const sample = askState();
-  sample.agents = sample.agents.filter((a) => a.name === "codex-r");
-  sample.agents.push({ ...sample.agents[0], name: "kimi-r", kind: "claude", title: "Changelog", wait_id: "wait-K", session_id: "session-K", pane_id: "%3",
-    ask: { id: "ask-you-8", question: "Which heading?", options: ["Changed", "Fixed"] } });
-  sample.file = { current: "t-one", tasks: [{ ...task("t-one", "Review", 1, ["codex-r", "kimi-r"]), mode: undefined }] };
-  const page = await open({ ...sample, ...extra, layouts: { "t-one": tabsLayout(["codex-r", "kimi-r"]) } });
-  await frontIs(page, "Review release PR");
-  const card = page.locator(".dock > .ask-reply");
-  const show = async (title, question) => {
-    await tab(page, title).click();
-    await frontIs(page, title);
-    await expect.poll(() => card.locator(".ask-question").textContent()).toBe(question);
-    await expect.poll(() => card.isVisible()).toBe(true);
-    await settle(page);
-  };
-  const showA = () => show("Review release PR", asked.question);
-  const showB = () => show("Changelog", "Which heading?");
-  return { page, card, other: card.getByRole("textbox", { name: "Other answer" }), showA, showB };
-};
-
-scene("an answer half typed under one tab is there again after another tab was in front, and goes only to its own question", async (open) => {
-  const { page, other, showA, showB } = await twoAsked(open);
-  await showB();
-  await showA();
-  await other.click();
-  await page.keyboard.type("Neither yet");
-  await showB();
-  expect(await other.inputValue()).toBe("");
-  await other.click();
-  await page.keyboard.type("Notes");
-  await showA();
-  expect(await other.inputValue()).toBe("Neither yet");
-  await other.press("Enter");
-  await expect.poll(() => answerCalls(page)).toHaveLength(1);
-  expect((await answerCalls(page))[0]).toMatchObject({ name: "codex-r", askId: "ask-you-7", text: "Neither yet" });
-  // B's is still B's; A's was sent and is gone.
-  await showB();
-  expect(await other.inputValue()).toBe("Notes");
-  await showA();
-  expect(await other.inputValue()).toBe("");
-  // Emptied by hand, it does not come back either.
-  await showB();
-  await other.fill("");
-  await showA();
-  await showB();
-  expect(await other.inputValue()).toBe("");
-});
-
-scene("an answer cancelled while another tab's question was answered says so on its own card and no longer counts as given", async (open) => {
-  const { page, card, showA, showB } = await twoAsked(open, { answerPhase: "written" });
-  const given = (name, wait) => page.evaluate(`import("/src/answered.ts").then((m) => m.buttonAnswerAt("${name}", "${wait}") > 0)`);
-  await showB();
-  await showA();
-  await card.getByRole("button", { name: "Stable", exact: true }).click();
-  await expect.poll(() => answers(page)).toHaveLength(1);
-  await showB();
-  await card.getByRole("button", { name: "Fixed", exact: true }).click();
-  await expect.poll(() => answers(page)).toHaveLength(2);
-  expect(await given("codex-r", "wait-A")).toBe(true);
-  // Shown again before anything came of it: still on its way, its buttons out of use.
-  await showA();
-  expect(await card.locator(".ask-option", { hasText: "Stable" }).first().isDisabled()).toBe(true);
-  await showB();
-  await page.evaluate("window.__state.answerPhases = { 'codex-r': 'cancelled' }; delete window.__state.answers['ask-you-7']");
-  await expect.poll(() => given("codex-r", "wait-A"), { timeout: 5000 }).toBe(false);
-  expect(await given("kimi-r", "wait-K")).toBe(true);
-  expect(await card.locator(".ask-status").textContent()).toMatch(/submitted/i);
-  await showA();
-  expect(await card.locator(".ask-status").textContent()).toMatch(/did not go in/i);
-  await card.getByRole("button", { name: "Beta", exact: true }).click();
-  await expect.poll(() => page.evaluate("window.__state.answers['ask-you-7']?.text")).toBe("Beta");
+  await expect.poll(() => waitRows(page)).toEqual([]);
+  expect(await line.isVisible()).toBe(false);
 });
 
 scene("a question read between a key going down on its button and coming up keeps its row, and is answered", async (open) => {
@@ -1482,6 +1415,32 @@ scene("a question that arrives behind the progress page is not read until the pa
   await expect.poll(() => waitRows(page), { timeout: 5000 }).toEqual([]);
 });
 
+scene("a question that arrives behind a remote Mac is not read until it is collapsed or disconnected", async (open) => {
+  const { page, look } = await askedInFront(open);
+  await page.evaluate(`window.confirm = () => true; window.__state.remoteMacs = [{ name: "Far Mac", relay: "http://127.0.0.1:9", host: "${"a".repeat(32)}", credential: { id: "${"b".repeat(32)}", key: "${"c".repeat(64)}" } }]`);
+  const button = page.getByRole("button", { name: "Remote Connection" });
+  const covered = async () => {
+    await page.waitForTimeout(SETTLED);
+    expect(await page.locator(".remote-control-workspace").isVisible()).toBe(true);
+    expect(await waitRows(page)).toEqual([["Review release PR", false]]);
+  };
+  const next = async (wait) => {
+    await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "${wait}" } : a`);
+    await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
+  };
+  await button.click();
+  await page.locator(".remote-control-enter").click();
+  await look();
+  await covered();
+  await page.getByRole("button", { name: "Collapse, Use This Mac" }).click();
+  await expect.poll(() => waitRows(page), { timeout: 5000 }).toEqual([]);
+  await page.locator(".remote-control[data-minimized], [data-minimized]").first().click();
+  await next("wait-R");
+  await covered();
+  await page.getByRole("button", { name: "Disconnect and return to this Mac" }).click();
+  await expect.poll(() => waitRows(page), { timeout: 5000 }).toEqual([]);
+});
+
 scene("a question read while its Not now times are open keeps its row until they close", async (open) => {
   const { page, row, look } = await askedInFront(open);
   await row.getByRole("button", { name: "Not now" }).click();
@@ -1493,7 +1452,7 @@ scene("a question read while its Not now times are open keeps its row until they
   await badgeMatches(page);
 });
 
-scene("a question read while an answer to it fails leaves the list and the badge together; it can be marked unread at once", async (open) => {
+scene("a question read while an answer to it fails keeps its row, saying so, in the list, the badge and ⌘J alike", async (open) => {
   const { page, row, look } = await askedInFront(open, { turn_done: true, wait_kind: "turn_done", ask: asked });
   await page.evaluate("window.__hold('answer_ask'); window.__state.answerError = 'no luck'");
   await row.getByRole("button", { name: "Stable", exact: true }).click();
@@ -1502,15 +1461,22 @@ scene("a question read while an answer to it fails leaves the list and the badge
   expect(await listed(page)).toEqual(["Review release PR"]);
   await page.evaluate("window.__unhold('answer_ask')");
   await expect.poll(() => row.locator(".ask-status").textContent()).toMatch(/was not sent/i);
-  // The sidebar's own refresh (ages) draws the list with no news from the store.
-  await page.locator(".sidebar .side-search-input").fill("x");
-  await page.locator(".sidebar .side-search-input").fill("");
-  await expect.poll(() => waitRows(page)).toEqual([]);
+  await page.waitForTimeout(300);
+  const inStore = () => page.evaluate(`import("/src/store.ts").then((m) => m.getWaitingList().length)`);
+  expect(await waitRows(page)).toEqual([["Review release PR", true]]);
   await badgeMatches(page);
+  expect(await inStore()).toBe(1);
+  // Answered again, it goes in, and the row leaves with its wait.
+  await page.evaluate("delete window.__state.answerError");
+  await row.getByRole("button", { name: "Beta", exact: true }).click();
+  await expect.poll(() => answers(page)).toEqual(["ask-you-8"]);
+  await emitAgents(page, working);
+  await expect.poll(() => waitRows(page)).toEqual([]);
   expect(await badge(page)).toBe(0);
+  expect(await inStore()).toBe(0);
   // Opened and left before it was in front long enough to count as read: its menu brings it back.
   await page.evaluate("window.dispatchEvent(new Event('blur'))");
-  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status_since: 99, wait_id: "wait-E", ask: { ...a.ask, id: "ask-you-9" } } : a`);
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "needs_reply", status_since: 99, turn_done: true, wait_id: "wait-E", ask: ${JSON.stringify({ ...asked, id: "ask-you-9" })} } : a`);
   await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
   await row.locator(".wait-task").click();
   await expect.poll(() => waitRows(page)).toEqual([]);

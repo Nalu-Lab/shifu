@@ -7,9 +7,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { AgentView } from "./format";
 import { tr } from "./i18n";
-import { getAgents, reportError } from "./store";
+import { getAgents, reportError, rowUseEnded } from "./store";
 import { replyIdentity, validReply } from "./waitreply";
-import { draftFor, keepDraft, waitOf } from "./drafts";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
 import { MOVED, bindPress, movedText, takePress } from "./onetap";
 
@@ -42,16 +41,9 @@ export function visibleOptions(ask: Ask): { shown: string[]; more: number } {
   return { shown: options.slice(0, MAX_OPTIONS), more: Math.max(0, options.length - MAX_OPTIONS) };
 }
 
-/** An answer given from a panel, by the wait it went to (without the question, which leaves once answered). */
-interface Sent {
-  /** Its inbox message once queued: a later answer to the same wait takes its place. */
-  input: string;
-  chosen: { ask: string; text: string } | null;
-  /** What became of it so far, as the panel says it. */
-  note: string;
-  /** It did not go in: the question is offered again, with the note. */
-  open: boolean;
-}
+/** The wait an answer went to: name, session, pane, wait id, without the question (which leaves once answered); the
+ *  same string `replyIdentity` gives for that wait. */
+const waitOf = (identity: string | null) => identity ? JSON.stringify(JSON.parse(identity).slice(0, 4)) : null;
 
 const changed = () => tr("等待内容已变化，没有发送", "The wait changed. Nothing was sent.");
 const taken = () => tr("这个问题已经回答过了，没有发送", "This question was already answered. Nothing was sent.");
@@ -88,9 +80,8 @@ export class AskReply {
   /** The question left the list while its answer was settled: if it comes back on the same wait, that answer was
    *  given back (cancelled), and the buttons are offered again. */
   private sawGone = false;
-  /** The answers sent from here whose waits have not ended. The panel can show another conversation (the drawer, the
-   *  tab in front) while one is on its way; each keeps its own outcome until its conversation is shown again. */
-  private readonly sent = new Map<string, Sent>();
+  /** The inbox message of the latest answer sent from here: an older one's outcome does not touch the panel. */
+  private attempt = "";
   /** The question an answer in progress (or given) went to, and the option it was, when a button gave it: marked
    *  while the others are out of use, as long as that question's options are the ones drawn (they stay once it is
    *  claimed and leaves the list; the same turn may ask another on the same wait, whose options are not ticked). */
@@ -99,8 +90,6 @@ export class AskReply {
   private drawnAsk: string | null = null;
   /** The conversation whose draft in Other is kept after its question went away (see `update`). */
   private keptFor: string | null = null;
-  /** The conversation shown now. */
-  private shows: string | null = null;
 
   /** `withQuestion`: show the question's text (a Waiting row already shows it as its line). `onOpen`: open the
    *  conversation's terminal. */
@@ -130,7 +119,6 @@ export class AskReply {
     this.input.addEventListener("input", () => {
       if (this.input.value.trim()) this.draftFor ??= this.identity;
       else this.draftFor = null;
-      if (this.identity && (this.draftFor ?? this.identity) === this.identity) keepDraft(this.identity, this.input.value);
       this.markDraft();
       // A draft kept for a wait that is gone (see `update`) stays unsendable, and says so.
       const elsewhere = this.draftFor !== null && this.draftFor !== this.identity;
@@ -172,13 +160,10 @@ export class AskReply {
     return !this.element.hidden && (this.identity !== null || this.settled !== null);
   }
 
-  /** An answer is being typed, or was given and its wait has not ended (as `WaitReply.inUse`). */
+  /** An answer is being typed, was given and its wait has not ended, or did not go in and the panel says so. */
   get inUse(): boolean {
-    return this.settled !== null || document.activeElement === this.input || !!this.input.value.trim();
-  }
-
-  inUseFor(name: string): boolean {
-    return this.shows === name && this.inUse;
+    return this.settled !== null || document.activeElement === this.input || !!this.input.value.trim()
+      || (!this.element.hidden && !!this.feedback.textContent);
   }
 
   update(agent: AgentView | null | undefined): void {
@@ -186,8 +171,6 @@ export class AskReply {
     this.agent = agent ?? null;
     const ask = shownAsk(agent);
     const identity = askIdentity(agent);
-    const before = this.shows;
-    this.shows = agent?.name ?? null;
     // After an answer the question leaves; its wait keeps the panel until it ends.
     if (this.settled && (!agent || replyIdentity(agent) !== this.settled)) {
       this.settled = null;
@@ -211,32 +194,17 @@ export class AskReply {
       && (document.activeElement === this.input || !!this.input.value.trim());
     const dropKept = this.keptFor !== null && !keep;
     this.keptFor = keep ? agent!.name : null;
-    const wait = agent ? replyIdentity(agent) : null;
-    // An answer to a wait of this conversation that is over needs no more following.
-    if (agent) for (const key of this.sent.keys()) if (key !== wait && JSON.parse(key)[0] === agent.name) this.sent.delete(key);
-    // Shown again after another conversation: what became of the answer given here meanwhile.
-    const sent = before !== this.shows && wait ? this.sent.get(wait) : undefined;
-    // What was said about another conversation's question is not said about this one's.
-    if (before !== this.shows) this.stale = "";
-    if (sent) {
-      this.settled = sent.open ? null : wait;
-      this.chosen = sent.chosen;
-      this.sawGone = false;
-      this.stale = sent.open ? sent.note : "";
-    }
     if (identity !== this.identity || dropKept) {
       this.identity = identity;
       if (!keep) {
         // Typing on cannot carry a half-written answer over to the next question.
         if (document.activeElement === this.input) this.input.blur();
-        // Its own text comes back with a question that was shown before.
-        this.input.value = this.settled ? "" : draftFor(identity);
-        this.draftFor = this.input.value ? identity : null;
+        this.input.value = "";
+        this.draftFor = null;
         this.markDraft();
       }
       if (!this.settled) this.feedback.textContent = keep && this.draftFor !== null ? this.kept() : this.stale;
     }
-    if (sent && this.settled) this.feedback.textContent = sent.note;
     this.element.hidden = !ask && !this.settled && !keep;
     if (!ask) {
       // Nothing asked any more: a refusal said earlier is not carried to the next question.
@@ -328,13 +296,11 @@ export class AskReply {
     // The list may have heard of a newer wait since this panel was drawn.
     if (!this.element.isConnected || !getAgents().some((a) => askIdentity(a) === identity)) return this.refuse();
     const wait = waitOf(identity);
-    const mine: Sent = { input: "", chosen: typed ? null : { ask: agent.ask.id, text }, note: tr("正在提交答复", "Submitting answer"), open: false };
-    this.sent.set(wait, mine);
     // Taken at once: a second press (or the question leaving the list once claimed) cannot send another.
     this.settled = wait;
-    this.chosen = mine.chosen;
+    this.chosen = typed ? null : { ask: agent.ask.id, text };
     this.stale = "";
-    this.feedback.textContent = mine.note;
+    this.feedback.textContent = tr("正在提交答复", "Submitting answer");
     this.paintControls(true);
     this.sawGone = false;
     // The person answered this wait (the Answer drawer counts it, #393), unless it turns out not to go in.
@@ -343,48 +309,45 @@ export class AskReply {
     void invoke<{ phase: Phase; input: string }>("answer_ask", {
       name: agent.name, askId: agent.ask.id, sessionId: agent.session_id, paneId: agent.pane_id, waitId: agent.wait_id, text,
     }).then(({ phase, input }) => {
-      // Only what was sent: another question's text in the field, or typed for this one since, stays.
-      if (typed && draftFor(identity).trim() === text) keepDraft(identity, "");
       if (typed && identity === this.identity) { this.input.value = ""; this.draftFor = null; this.markDraft(); }
-      mine.input = input;
-      this.settle(agent.name, wait, mine, phase);
-      if (pending(phase)) void this.poll(agent.name, wait, mine);
+      this.attempt = input;
+      this.settle(agent.name, wait, phase);
+      if (pending(phase)) void this.poll(agent.name, input, wait);
+      if (phase === "cancelled") dropButtonAnswer(agent.name, waitId);
     }).catch((error: unknown) => {
       const reason = String(error);
       dropButtonAnswer(agent.name, waitId);
-      mine.open = !reason.includes("already_answered");
-      mine.chosen = null;
-      mine.note = !mine.open ? taken() : reason.includes("stale_wait") ? changed() : reason.includes("invalid_reply")
-        ? tr("答复未提交，请输入一行，不超过 200 字", "Answer not submitted. Enter one line of up to 200 characters.")
-        : tr(`答复没有送出：${reason}`, `The answer was not sent: ${reason}`);
       if (identity !== this.identity) {
-        // The panel shows another question now: what happened to this one is not said under that one, but told, and
-        // said here when its conversation is shown again.
+        // The panel shows another question now: what happened to this one is not said under that one, but told.
         if (this.settled === wait) this.settled = null;
         reportError(tr(`给「${agent.name}」的答复没有送出（${reason}），请打开原对话查看。`,
           `Your answer to “${agent.name}” was not sent (${reason}). Open the conversation to check.`));
       } else if (reason.includes("already_answered")) {
         // Another answer won: the buttons stay out of use, and this one is not marked as the answer.
         this.chosen = null;
-        this.refuse(mine.note);
+        this.stale = taken();
+        this.feedback.textContent = this.stale;
       } else {
         if (this.settled === wait) this.settled = null;
         if (reason.includes("stale_wait")) this.refuse();
-        else this.feedback.textContent = mine.note;
+        else this.feedback.textContent = reason.includes("invalid_reply")
+          ? tr("答复未提交，请输入一行，不超过 200 字", "Answer not submitted. Enter one line of up to 200 characters.")
+          : tr(`答复没有送出：${reason}`, `The answer was not sent: ${reason}`);
       }
       this.update(this.agent);
+      rowUseEnded();
     });
   }
 
   /** What became of an answer the backend took. The panel stays on its wait with it; a cancelled one frees the
    *  question to be answered again. */
-  private settle(name: string, wait: string, sent: Sent, phase: Phase): void {
-    sent.note = message(phase);
-    sent.open = phase === "cancelled";
-    const here = this.element.isConnected && (wait === this.settled || (this.identity !== null && wait === waitOf(this.identity)));
+  private settle(name: string, wait: string | null, phase: Phase): void {
+    // Cancelled before the question is back in the list: the panel has nothing to say it on.
+    const here = this.element.isConnected && wait !== null && (wait === this.settled || wait === waitOf(this.identity))
+      && !(phase === "cancelled" && this.identity === null);
     if (phase === "cancelled" && this.settled === wait) this.settled = null;
     // Given back: it answered nothing (the wait string is name, session, pane, wait id).
-    if (phase === "cancelled") dropButtonAnswer(name, JSON.parse(wait)[3]);
+    if (phase === "cancelled" && wait) dropButtonAnswer(name, JSON.parse(wait)[3]);
     if (here) this.feedback.textContent = message(phase);
     else if (phase === "cancelled" || phase === "unknown") {
       // Its row moved on (or is gone): the outcome is still told, against the conversation it was for.
@@ -393,6 +356,7 @@ export class AskReply {
         : tr(`无法确认给「${name}」的答复是否送达，请打开原对话查看。`, `Delivery of your answer to “${name}” is unconfirmed. Open the conversation to check.`));
     }
     this.update(this.agent);
+    if (!pending(phase)) rowUseEnded();
   }
 
   /** A non-empty free-text answer keeps its conversation from being put to sleep (main.ts `withReplyEditors`). */
@@ -402,8 +366,7 @@ export class AskReply {
     else delete this.form.dataset.agent;
   }
 
-  private async poll(name: string, wait: string, sent: Sent): Promise<void> {
-    const { input } = sent;
+  private async poll(name: string, input: string, wait: string | null): Promise<void> {
     for (;;) {
       let phase: Phase;
       try {
@@ -411,10 +374,9 @@ export class AskReply {
       } catch {
         phase = "unknown";
       }
-      // A later answer to the same wait replaced this one: its outcome is that one's to show. One whose wait is over
-      // is followed to its end all the same: a cancelled one is told.
-      if ((this.sent.get(wait) ?? sent) !== sent) return;
-      this.settle(name, wait, sent, phase);
+      // A later answer from here replaced this one: its outcome is that one's to show.
+      if (input !== this.attempt) return;
+      this.settle(name, wait, phase);
       if (!pending(phase)) return;
       await new Promise((resolve) => setTimeout(resolve, phase === "queued" ? 10000 : 2000));
     }

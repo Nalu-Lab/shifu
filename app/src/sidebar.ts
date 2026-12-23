@@ -13,7 +13,7 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, keepRowsInUse, onError, reportError, subscribe, attentionCount } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, keepRowsInUse, onError, reportError, rowUseEnded, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -468,7 +468,7 @@ class WaitingRow {
     if (!down && this.meta.parentElement !== this.head) this.head.append(this.meta);
   }
 
-  /** Its reply box holds the keyboard, a draft or an answer on its way, or Not now's times are open. */
+  /** Its reply box holds the keyboard, a draft, an answer on its way or one that failed, or Not now's times are open. */
   get inUse(): boolean {
     return this.reply.inUse || this.ask.inUse || !!this.notNow.element.querySelector('[role="menu"]:not([hidden])');
   }
@@ -1006,8 +1006,6 @@ export class Sidebar {
   private readonly waitingRows = new Map<string, WaitingRow>();
   /** A press that began on Waiting for you, of the pointer or of Space or Enter, is still down. */
   private waitingPressed = false;
-  /** Tells the store that a row's use ended (`keepWaitingRowsInUse`). */
-  private rowUseEnded = () => {};
   private readonly signoffViews = new Map<string, SignoffRowView>();
   private readonly signoffLabel = el("div", "wait-group", tr("等你签字", "Awaiting your sign-off"));
   /** Where and how the master signs, said once for all the sign-off rows. */
@@ -1409,13 +1407,13 @@ export class Sidebar {
   /** A question read (after a moment in front) while its row is under a press, or being answered, leaves the list when
    *  that ends, not under the person's hand. Rows leave for any other reason as they always did. */
   private keepWaitingRowsInUse(): void {
-    this.rowUseEnded = keepRowsInUse((name) => {
+    keepRowsInUse((name) => {
       const row = this.waitingRows.get(name);
       return !!row && (this.waitingPressed || row.inUse);
     });
     // After the event's own handlers: a click follows its pointerup, and the focus is nowhere until focusout is over.
     const look = () => setTimeout(() => {
-      if (getWaitingList().length !== this.waitingRows.size) this.rowUseEnded();
+      if (getWaitingList().length !== this.waitingRows.size) rowUseEnded();
     });
     window.addEventListener("pointerdown", (e) => {
       this.waitingPressed = e.target instanceof Node && this.waitingBox.contains(e.target);
@@ -1463,8 +1461,6 @@ export class Sidebar {
 
   private render(): void {
     const waiting = getWaitingList();
-    // An answer that failed ends its row's use with no press or focus to say so: the Dock badge follows the list.
-    if (waiting.length !== attentionCount()) setTimeout(this.rowUseEnded);
     this.headerCat.dataset.state = waiting.length ? "waiting"
       : getAgents().some((agent) => agent.status === "running") ? "working" : "idle";
     const searching = this.query.trim() !== "";
@@ -1498,6 +1494,8 @@ export class Sidebar {
     const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.listActions, waiting.find((w) => w.agent.name === name)!));
     for (const row of gone) if (!rows.includes(row)) row.dispose();
     waiting.forEach((w, i) => rows[i].update(w, ctx.now));
+    // A row brought up to date can be done with its answer: the list is asked again once this is drawn.
+    if (getWaitingList().length !== waiting.length) setTimeout(rowUseEnded);
     const signoffs = this.signoffsAll ? allSignoffs : allSignoffs.slice(0, SIGNOFFS_SHOWN);
     const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.listActions, signoffs.find((s) => s.task.id === id)!));
     signoffs.forEach((s, i) => signoffViews[i].update(s, ctx.now));

@@ -4,8 +4,8 @@ const live = vi.hoisted(() => ({ agents: [] as import("./format").AgentView[] })
 vi.mock("./store", async (original) => ({ ...await original<typeof import("./store")>(), getAgents: () => live.agents }));
 import { invoke } from "@tauri-apps/api/core";
 import { AskReply, MAX_OPTIONS, askIdentity, shownAsk, visibleOptions } from "./askreply";
-import { pruneDrafts } from "./drafts";
 import type { AgentView } from "./format";
+import { onError } from "./store";
 import { setChinese } from "./i18n";
 import { rowKey, taskStatus, waitingList, waitingSummary, type Task } from "./tasks";
 import { recordWaitingOpened } from "./waitingseen";
@@ -122,7 +122,6 @@ describe("the panel", () => {
     vi.stubGlobal("document", { createElement: (tag: string) => new FakeElement(tag.toUpperCase()), addEventListener() {} });
     live.agents = [agent];
     resetPresses();
-    pruneDrafts(new Set());
   });
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -423,6 +422,23 @@ describe("the panel", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("an answer cancelled before its question is listed again is told as an error, not lost with the panel", async () => {
+    const errors: string[] = [];
+    onError((text) => errors.push(String(text)));
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd !== "answer_ask") return "cancelled" as never;
+      return { phase: "written", input: "answer-ask-you-1-1" } as never;
+    });
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    option(panel, "Yes, merge").click();
+    live.agents = [{ ...agent, ask: null }];
+    panel.update(live.agents[0]);
+    await flush();
+    expect(errors.join()).toMatch(/did not go in/);
+    expect(panel.inUse).toBe(false);
   });
 
   it("a delivery the guard cancels gives the buttons back", async () => {

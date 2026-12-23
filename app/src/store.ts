@@ -25,8 +25,8 @@ let windowFocused = true;
  *  its task's layout, whose front panel may be another conversation waiting for the user (Eddie 11-22). */
 const VIEW_SETTLE_MS = 1500;
 let viewSettled = false;
-/** The progress page covers the panel in front: nothing in it is being looked at. */
-let viewCovered = false;
+/** What covers the panel in front (the progress page, a remote Mac): nothing in it is being looked at. */
+const viewCovers = new Set<"progress" | "remote">();
 /** Marked unread while in front: stays unread until the user switches away and back. */
 let unreadHold: string | null = null;
 let pinnedTasks: ReadonlySet<string> = new Set();
@@ -75,7 +75,7 @@ export const findAgent = (name: string) => agents.find((a) => a.name === name);
 
 /** Marks the agents, first recording the one in front of the user as seen, then tells whoever listens. */
 function refresh(): void {
-  const viewed = viewSettled && !viewCovered && activeAgent !== unreadHold ? activeAgent : null;
+  const viewed = viewSettled && !viewCovers.size && activeAgent !== unreadHold ? activeAgent : null;
   const waiting = windowFocused && viewed ? rawAgents.find((agent) => agent.name === viewed) : undefined;
   const now = Date.now() / 1000;
   let opened = waitingOpened;
@@ -137,12 +137,13 @@ export function setKeepReadQuestions(keep: boolean): void {
   emit();
 }
 
-/** `inUse`: a row under a press, or being answered, does not leave because its question was read. The returned function
- *  says that a use ended. */
-export function keepRowsInUse(inUse: (name: string) => boolean): () => void {
+/** `inUse`: a row under a press, or being answered, does not leave because its question was read. */
+export function keepRowsInUse(inUse: (name: string) => boolean): void {
   rowInUse = inUse;
-  return emit;
 }
+
+/** A row's use ended with no news from the backend: the list, the Dock badge and ⌘J look again, together. */
+export const rowUseEnded = (): void => emit();
 
 let agentsSeq = -1;
 
@@ -241,11 +242,12 @@ export function setWindowFocused(focused: boolean): void {
   refresh();
 }
 
-/** The progress page came over the panel in front, or went: the panel counts as seen a moment after it is back. */
-export function setViewCovered(covered: boolean): void {
-  if (covered === viewCovered) return;
-  viewCovered = covered;
-  if (!covered) settle();
+/** `by` came over the panel in front, or went: the panel counts as seen a moment after nothing covers it. */
+export function setViewCovered(by: "progress" | "remote", covered: boolean): void {
+  if (covered === viewCovers.has(by)) return;
+  if (covered) viewCovers.add(by);
+  else viewCovers.delete(by);
+  if (!viewCovers.size) settle();
   refresh();
 }
 

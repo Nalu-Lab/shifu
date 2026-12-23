@@ -228,10 +228,11 @@ describe("seen rows stay until answered (#422)", () => {
     store.setKeepReadQuestions(false);
     expect(badge).toBe(1);
     // A row in use stays until that ends.
-    const ended = store.keepRowsInUse((name) => name === "b");
-    ended();
+    store.keepRowsInUse((name) => name === "b");
+    store.rowUseEnded();
     expect(badge).toBe(2);
-    store.keepRowsInUse(() => false)();
+    store.keepRowsInUse(() => false);
+    store.rowUseEnded();
     expect(badge).toBe(1);
     store.setKeepReadQuestions(true);
     // Approved: gone from both.

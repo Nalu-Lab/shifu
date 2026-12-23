@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentView } from "./format";
-import { addPickedFolder, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initWaitingOpened, markUnread, receiveAgents, setActiveAgent, setAgents, setTaskFile, setTaskPinned, setWindowFocused, subscribe } from "./store";
+import { addPickedFolder, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initWaitingOpened, markUnread, receiveAgents, setActiveAgent, setAgents, setTaskFile, setTaskPinned, setViewCovered, setWindowFocused, subscribe } from "./store";
 
 const agent = (name: string): AgentView => ({
   name, kind: "codex", cwd: "/w", dir_name: "w", branch: null, title: name, status: "needs_reply",
@@ -28,6 +28,40 @@ describe("which conversation counts as seen", () => {
     setActiveAgent(null);
     setAgents([{ ...turn, wait_id: "B" }]);
     expect(getWaitingList().map((w) => !!w.seen)).toEqual([false]);
+  });
+
+  it("a panel behind the progress page or a remote Mac is not read until nothing covers it", () => {
+    const turn = { ...agent("a"), wait_id: "A", wait_kind: "turn_question", last_message: "Shall I?" } as AgentView;
+    setAgents([turn]);
+    setViewCovered("remote", true);
+    setViewCovered("progress", true);
+    setActiveAgent("a");
+    vi.advanceTimersByTime(5000);
+    setViewCovered("progress", false);
+    vi.advanceTimersByTime(5000);
+    expect(getWaitingList().map((w) => !!w.seen)).toEqual([false]);
+    setViewCovered("remote", false);
+    expect(getWaitingList()).toHaveLength(1);
+    vi.advanceTimersByTime(5000);
+    expect(getWaitingList()).toEqual([]);
+  });
+
+  it("marked unread in front, a question stays listed until it is opened anew", () => {
+    const turn = { ...agent("a"), wait_id: "A", wait_kind: "turn_question", last_message: "Shall I?" } as AgentView;
+    setAgents([turn]);
+    setActiveAgent("a");
+    vi.advanceTimersByTime(5000);
+    expect(getWaitingList()).toEqual([]);
+    markUnread("a");
+    setWindowFocused(false);
+    setWindowFocused(true);
+    setAgents([{ ...turn }]);
+    vi.advanceTimersByTime(5000);
+    expect(getWaitingList().map((w) => !!w.seen)).toEqual([false]);
+    setActiveAgent(null);
+    setActiveAgent("a");
+    vi.advanceTimersByTime(5000);
+    expect(getWaitingList()).toEqual([]);
   });
 
   it("a panel passed through while another opens keeps its 在等你 row", () => {

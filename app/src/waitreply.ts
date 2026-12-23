@@ -141,9 +141,9 @@ export class WaitReply {
     }
   }
 
-  /** A reply is being typed or is on its way: the row stays, though its question was read (sidebar.ts). */
+  /** A reply is being typed, is on its way, or did not go in and the row says so (sidebar.ts). */
   get inUse(): boolean {
-    return this.identity !== null && (this.form !== null || this.button.disabled);
+    return this.identity !== null && (this.form !== null || this.button.disabled || !!this.feedback.textContent);
   }
 
   private busy(on: boolean): void {

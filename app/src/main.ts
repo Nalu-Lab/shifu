@@ -6,8 +6,6 @@ import "@xterm/xterm/css/xterm.css";
 import "dockview/dist/styles/dockview.css";
 import "./style.css";
 import { showAppearancePopover } from "./appearance";
-import { draftKeys, pruneDrafts } from "./drafts";
-import { replyIdentity } from "./waitreply";
 import { loadKeepReadQuestions } from "./readquestions";
 import { sidebarSignoffs } from "./sidebarsignoffs";
 import { bindSidebarResize } from "./sidebarresize";
@@ -118,7 +116,9 @@ import {
   dropPickedFolder,
   getPickedFolders,
   initWaitingOpened,
+  markUnread,
   setViewCovered,
+  wasOpened,
   initPinnedTasks,
   onWaitingOpenedChange,
   getAgents,
@@ -158,7 +158,7 @@ import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
 import { AgentDrawer } from "./drawer";
-import { AskReply, askIdentity } from "./askreply";
+import { AskReply, shownAsk } from "./askreply";
 import { watchRows } from "./onetap";
 import { pauseAnimationsWhileAway, whileShown } from "./visibility";
 import { reportHidden } from "./backendhidden";
@@ -862,7 +862,7 @@ async function main() {
   };
   function showProgress(): void {
     progress.element.hidden = false;
-    setViewCovered(true);
+    setViewCovered("progress", true);
     progress.setAgents(getAgents());
     sidebar.setProgressActive(true);
     refreshGoals();
@@ -876,7 +876,7 @@ async function main() {
   function hideProgress(): void {
     if (progress.element.hidden) return;
     progress.element.hidden = true;
-    setViewCovered(false);
+    setViewCovered("progress", false);
     sidebar.setProgressActive(false);
     window.clearInterval(progressTimer);
   }
@@ -1118,16 +1118,24 @@ async function main() {
   drawer.top.append(drawerAsk.element);
   // The drawer fills the area under the team bar: a line appearing there moves its buttons too.
   watchRows(drawer.top, [drawer.element]);
-  // The same question for the tab in front, which has no drawer over it (a Simple task's, a Team's lead's), under its
-  // terminal: once it was read, its row in Waiting for you, and the buttons there, are gone.
-  const tabAsk = new AskReply(() => workspace.focusActive());
-  dockArea.after(tabAsk.element);
-  watchRows(tabAsk.element, [dockArea]);
+  // The tab in front has no such card: once its question was read, one line under its terminal says it still waits and
+  // brings its row, where it is answered, back to Waiting for you.
+  const tabAsk = Object.assign(document.createElement("div"), { className: "tab-ask", hidden: true });
+  const tabAskText = document.createElement("span");
+  const tabAskShow = Object.assign(document.createElement("button"), { type: "button", className: "btn", textContent: tr("放回「在等你」", "Show in Waiting for you") });
+  tabAsk.append(tabAskText, tabAskShow);
+  dockArea.after(tabAsk);
   const renderTabAsk = () => {
-    const name = workspace.activeAgent();
-    const agent = name ? findAgent(name) : undefined;
-    const elsewhere = drawer.showing !== null || getWaitingList().some((w) => w.agent.name === name);
-    tabAsk.update(agent && (tabAsk.inUseFor(agent.name) || !elsewhere) ? agent : null);
+    const agent = drawer.showing ? undefined : findAgent(workspace.activeAgent() ?? "");
+    const ask = shownAsk(agent);
+    const read = !!agent && !!ask && wasOpened(agent) && !getWaitingList().some((w) => w.agent.name === agent.name);
+    tabAsk.hidden = !read;
+    if (!read) return;
+    tabAskText.textContent = tabAskText.title = ask.question;
+    tabAskShow.onclick = () => {
+      setSidebarHidden(false);
+      markUnread(agent.name);
+    };
   };
   const renderDrawerAsk = () => drawerAsk.update(drawer.showing ? findAgent(drawer.showing) : null);
   /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */
@@ -1146,9 +1154,6 @@ async function main() {
     sidebar.element.querySelectorAll<HTMLElement>(".wait-reply-form[data-agent], .ask-other[data-agent]").forEach((form) => {
       if (form.dataset.agent) names.add(form.dataset.agent);
     });
-    // An answer half typed above the drawer or under a tab is kept while another conversation is in front.
-    const drafts = new Set(draftKeys());
-    for (const agent of getAgents()) if (drafts.has(askIdentity(agent) ?? "")) names.add(agent.name);
     return [...names];
   }
   function reportSleepProtection(): void {
@@ -1178,7 +1183,6 @@ async function main() {
   subscribe(() => drawer.render());
   subscribe(renderDrawerAsk);
   subscribe(renderTabAsk);
-  subscribe(() => pruneDrafts(new Set(getAgents().flatMap((agent) => replyIdentity(agent) ?? []))));
   subscribe(() => watch.render());
   void watch.start().catch(reportError);
   workspace.watchOnScreen(() => {
