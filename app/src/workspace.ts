@@ -527,8 +527,14 @@ export class Workspace {
     return null;
   }
 
-  /** Close panels whose agent is gone from the list. */
+  /** Conversations the person is ending in this window: the tab dockview shows next takes the keyboard, as always. */
+  readonly endingHere = new Set<string>();
+
+  /** Close panels whose agent is gone from the list. When the one in front was ended by something else (`shifu end`,
+   *  #548), the tab that takes its place does not take the keyboard. */
   reconcile(): void {
+    const front = this.api.activePanel?.id;
+    if (front && !isFilePanel(front) && !findAgent(front) && !this.pending.has(front) && !this.endingHere.has(front)) holdTerminalFocus();
     for (const panel of [...this.api.panels]) {
       if (isFilePanel(panel.id)) continue;
       if (findAgent(panel.id)) this.pending.delete(panel.id);

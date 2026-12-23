@@ -569,6 +569,50 @@ fn caller_conversation(home: &Path, by_record: bool) -> Res<(String, Option<u64>
     found.ok_or_else(|| "No matching live pane".into())
 }
 
+/// Who runs a command that acts on other conversations of `home` (`shifu end`, #548).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Runner {
+    /// The conversation whose live pane the command runs in (`signer`).
+    Conversation(String),
+    /// A person at a terminal of their own.
+    Person,
+}
+
+/// Tells an agent from a person, and refuses when it cannot. A conversation is known only by its live pane
+/// (`signer`). Everyone else must pass the check in front of a master sign-off (`master_refusal`): no Shifu
+/// conversation or pane anywhere among its ancestors, its session or its terminals, and input typed at its own
+/// controlling terminal, which a command run by an agent's tool does not have. As said there, it does not stop a
+/// program of the same account that sets out to defeat it; such a program can end any process of the account anyway.
+pub(crate) fn runner(home: &Path) -> Res<Runner> {
+    runner_with(signer(home), || master_caller(home))
+}
+
+fn runner_with(conversation: Res<String>, caller: impl FnOnce() -> Res<Caller>) -> Res<Runner> {
+    if let Ok(name) = conversation {
+        return Ok(Runner::Conversation(name));
+    }
+    match caller().map(|caller| master_refusal(&caller)) {
+        Ok(None) => Ok(Runner::Person),
+        Ok(Some(Refusal::Conversation)) => Err(tr(
+            "这里是 Shifu 对话，但无法核实是哪一个；没有动任何对话。Agent 要在它自己的 Shifu 窗格里运行（Shifu 终端里手动启动的不行），本人请用自己的终端或应用里的「结束」",
+            "This runs inside a Shifu conversation that could not be verified; nothing was ended. An agent runs it from its own Shifu pane (not one started by hand in a Shifu terminal); a person uses a terminal of their own, or End in the app",
+        )
+        .into()),
+        Ok(Some(Refusal::NoTerminal)) => Err(tr(
+            "无法确认是谁在运行：既不是 Shifu 对话的窗格，也不是本人在自己的终端里直接输入；没有动任何对话",
+            "Could not tell who runs this: it is neither a Shifu conversation's pane nor a person typing in a terminal of their own; nothing was ended",
+        )
+        .into()),
+        Err(e) => Err(crate::trf!("无法确认是谁在运行，没有动任何对话：{e}", "Could not tell who runs this, so nothing was ended: {e}")),
+    }
+}
+
+/// Whether `tmux`, chosen by the environment, is the server `home`'s conversations run on. On another one every
+/// conversation of the home would look ended while its process goes on.
+pub(crate) fn is_home_server(home: &Path, tmux: &crate::tmux::Tmux) -> Res<bool> {
+    Ok(origin(home)?.is_none_or(|(_, socket)| tmux.is_at(&socket)))
+}
+
 /// Only verified membership in a workbench pane selects its home. Used before any text is localized.
 pub fn caller_in_workbench(home: &Path) -> bool {
     signer(home).is_ok()

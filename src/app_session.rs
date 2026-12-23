@@ -715,12 +715,26 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
 /// Keep the record until the conversation ends. A live workbench pane must be reclaimed before its session can
 /// be ended. An exited workbench pane has no process left to identify, so Close dismisses only the record.
 pub fn kill_agent(name: &str) -> Res<()> {
+    kill_agent_if(name, None).map(|_| ())
+}
+
+/// Whether a conversation may be ended now, asked by `kill_agent_if`.
+pub type MayEnd<'a> = &'a dyn Fn(&Tmux, &Agent) -> Res<()>;
+
+/// `kill_agent`, asking `may_end` first when given (`shifu end`, #548), and the record as it was ended. `may_end` is
+/// asked of the record as it is under the record lock, which is held until the conversation has ended: a hook
+/// reporting a new turn, an approval or a question is either in that record already or waits until the record is gone.
+pub fn kill_agent_if(name: &str, may_end: Option<MayEnd>) -> Res<Agent> {
     agent::check_name(name)?;
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     let _launch = agent::Launch::begin(&record.name)?;
     let tmux = Tmux::from_env();
     let _starting = tmux.start_lock()?;
+    let _reports = may_end.map(|_| agent::lock()).transpose()?;
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    if let Some(may_end) = may_end {
+        may_end(&tmux, &record)?;
+    }
     if let Some(pane) = &record.pane_id
         && let Some(info) = tmux.known_panes()?.get(pane)
     {
@@ -733,7 +747,8 @@ pub fn kill_agent(name: &str) -> Res<()> {
     }
     // A hook that is already saving finishes first. Later hooks see that the record is gone.
     let _lock = agent::lock()?;
-    agent::remove(name)
+    agent::remove(name)?;
+    Ok(record)
 }
 
 /// Whether `record`'s conversation can be ended now and picked up again later (#285): its agent type resumes a
@@ -809,7 +824,7 @@ fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collec
 
 /// The pane's input box is positively empty (`inbox::box_surely_empty`, stricter than the queue's check): a sleep
 /// would lose a draft, so anything that might be one keeps the conversation awake.
-fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
+pub(crate) fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
     tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| crate::inbox::box_surely_empty(kind, &screen))
 }
 

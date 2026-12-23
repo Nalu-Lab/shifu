@@ -150,13 +150,6 @@ pub fn remove_task(mut file: TaskFile, id: &str) -> TaskFile {
     file
 }
 
-pub fn forget_agent(mut file: TaskFile, name: &str) -> TaskFile {
-    for t in &mut file.tasks {
-        t.agents.retain(|a| a != name);
-    }
-    file
-}
-
 /// A task in `project` named after its folder, holding `agent`, which leaves every other task.
 pub fn new_task_with_agent(mut file: TaskFile, project: &str, agent: &str, now_ms: u64, now_secs: u64) -> TaskFile {
     for t in &mut file.tasks {
@@ -440,14 +433,9 @@ impl Tasks {
         Ok(file)
     }
 
-    /// Ends one agent and takes its name off its task.
+    /// Ends one agent and takes its name off its task, as `shifu end` does.
     pub fn kill_agent(&self, cfg: &Config, name: &str) -> Res<TaskFile> {
-        agent::check_name(name)?;
-        let _held = lock(cfg)?;
-        session::kill_agent(name)?;
-        let file = forget_agent(Self::current_file(cfg)?, name);
-        write(cfg, &file)?;
-        Ok(file)
+        shifu::taskfile::end_agent(cfg, name, true, || session::kill_agent(name)).map(|(file, ())| file)
     }
 
     /// Dragging an agent's tab onto another task changes only its ownership: the agent keeps running and no
@@ -545,6 +533,7 @@ mod tests {
     }
 
     use super::*;
+    use shifu::taskfile::forget_agent;
 
     fn aref(name: &str, cwd: &str, created_at: u64) -> AgentRef {
         AgentRef { name: name.into(), cwd: cwd.into(), created_at }

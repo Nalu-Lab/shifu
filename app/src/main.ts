@@ -884,9 +884,14 @@ async function main() {
   dismissUndo.setAttribute("aria-label", tr("关闭撤销提示", "Dismiss undo notice"));
   undoNotice.append(undoMessage, undoButton, dismissUndo);
   const endNotices = new EndNotices(async (name) => {
-    await agentKill(name);
-    await syncTasks();
-    workspace.closePanel(name);
+    workspace.endingHere.add(name);
+    try {
+      await agentKill(name);
+      await syncTasks();
+      workspace.closePanel(name);
+    } finally {
+      workspace.endingHere.delete(name);
+    }
   }, () => workspace.api.activePanel?.view.content.focus?.());
   function endAgent(name: string): void {
     const agent = findAgent(name);

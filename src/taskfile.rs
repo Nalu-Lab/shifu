@@ -149,6 +149,28 @@ pub fn write(cfg: &Config, file: &TaskFile) -> Res<()> {
     write_atomic(&file_path(cfg), &text)
 }
 
+/// Takes a conversation off its task, with a tab asked for it (`pending_cli_tabs`) that has not opened yet.
+pub fn forget_agent(mut file: TaskFile, name: &str) -> TaskFile {
+    for t in &mut file.tasks {
+        t.agents.retain(|a| a != name);
+    }
+    file.pending_cli_tabs.remove(name);
+    file
+}
+
+/// Ends one conversation and takes its name off its task: the app's End and `shifu end` (#548). `end` ends it, while
+/// the task list is locked; when it refuses, nothing is written. `desktop`: the app writes, which marks the list as
+/// its own (`TaskFile::desktop_shares_lock`); a CLI write leaves that mark as it is.
+pub fn end_agent<T>(cfg: &Config, name: &str, desktop: bool, end: impl FnOnce() -> Res<T>) -> Res<(TaskFile, T)> {
+    crate::agent::check_name(name)?;
+    let _held = lock(cfg)?;
+    let ended = end()?;
+    let mut file = forget_agent(read(cfg)?.unwrap_or_default(), name);
+    file.desktop_shares_lock |= desktop;
+    write(cfg, &file)?;
+    Ok((file, ended))
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }

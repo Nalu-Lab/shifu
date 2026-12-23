@@ -358,6 +358,12 @@ pub(crate) fn current(home: &Path, open: &[Ask], agent: &Agent, status: Status) 
         .map(|a| Pending { id: a.id.clone(), question: a.question.clone(), options: a.options.clone() })
 }
 
+/// The question `agent` asked the person that is still open (`still_open`), whatever status it shows: what
+/// `shifu end` would leave without anyone to answer to.
+pub(crate) fn unanswered(home: &Path, agent: &Agent) -> Option<String> {
+    open_asks(home).into_iter().filter(|a| still_open(home, a, agent)).max_by_key(|a| (a.at, a.id.clone())).map(|a| a.id)
+}
+
 /// The open questions to the person, read once for a whole list, for readers outside this crate (the app's sidebar
 /// list, which must not offer a plain one-tap answer to a conversation waiting on one).
 pub struct OpenAsks {
