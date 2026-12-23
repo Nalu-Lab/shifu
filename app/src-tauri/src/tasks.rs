@@ -385,13 +385,7 @@ impl Tasks {
     pub fn rename(&self, cfg: &Config, task_id: &str, name: &str) -> Res<TaskFile> {
         let _held = lock(cfg)?;
         let mut file = Self::current_file(cfg)?;
-        let name = name.trim();
-        if name.is_empty() {
-            return Err("task name is empty".to_string());
-        }
-        let task = file.tasks.iter_mut().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
-        task.name = name.to_string();
-        task.auto_name = false;
+        shifu::taskfile::rename_task(&mut file, task_id, name)?;
         write(cfg, &file)?;
         Ok(file)
     }
