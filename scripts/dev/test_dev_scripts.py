@@ -35,6 +35,14 @@ class ClippyPin(unittest.TestCase):
         self.assertTrue(os.access(DEV / "clippy.sh", os.X_OK))
 
 
+class MainChecksFinish(unittest.TestCase):
+    """The next merge does not cancel main's run: its macOS job runs nowhere else (#571)."""
+
+    def test_only_a_pull_request_cancels_its_earlier_run(self):
+        workflow = (ROOT / ".github" / "workflows" / "checks.yml").read_text()
+        self.assertEqual(re.findall(r"(?m)^ *cancel-in-progress: (.*)$", workflow), ["${{ github.event_name == 'pull_request' }}"])
+
+
 class AppCrateCheck(unittest.TestCase):
     """The desktop app's Rust (app/src-tauri) is compiled by a job that runs on pull requests (#476)."""
 
