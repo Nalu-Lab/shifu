@@ -14,7 +14,9 @@ import { getAgents, receiveAgents, reportError } from "./store";
 
 const changed = () => tr("等待内容已变化，没有推迟", "The wait changed. Nothing was snoozed.");
 const notRested = () => tr("等待内容已变化，它还在等你", "The wait changed. It was not let rest.");
-const draftFirst = () => tr("先发送或取消写了一半的回复", "Send or cancel the reply you started first.");
+const draftFirst = (hidden: boolean) => hidden
+  ? tr("先处理这个：你写了一半的答复还留着，之后会回来", "Answer this first. The answer you started is kept and comes back after it.")
+  : tr("先发送或取消写了一半的回复", "Send or cancel the reply you started first.");
 
 /** Whether the wait `agent` shows can be let rest: a finished turn, by its recorded kind and by the row's own reading
  *  of its last line, with no question to the person open. The backend checks the wait again (src/rest.rs). */
@@ -39,8 +41,9 @@ export class NotNow {
   };
 
   /** `hasDraft` says whether the row holds an answer typed and not sent: the row leaves the list when snoozed, and its
-   *  editors with it, so it is not snoozed until the draft is sent or cancelled. */
-  constructor(private readonly hasDraft: () => boolean = () => false) {
+   *  editors with it, so it is not snoozed until the draft is sent or cancelled. `hidden`: an approval or a menu keeps
+   *  that draft out of sight. */
+  constructor(private readonly hasDraft: () => boolean = () => false, private readonly hidden: () => boolean = () => false) {
     this.element.className = "wait-snooze";
     this.element.hidden = true;
     this.status.className = "wait-snooze-status";
@@ -95,7 +98,7 @@ export class NotNow {
   private draftHeld(): boolean {
     if (!this.hasDraft()) return false;
     this.close();
-    this.reveal(draftFirst());
+    this.reveal(draftFirst(this.hidden()));
     return true;
   }
 
@@ -173,7 +176,7 @@ export class NotNow {
       const pressed = takePress(b, e);
       if (pressed === MOVED) { this.refuse(movedText()); return; }
       if (!this.sameWait(pressed, stale())) { this.refuse(stale()); return; }
-      if (this.hasDraft()) { this.refuse(draftFirst()); return; }
+      if (this.hasDraft()) { this.refuse(draftFirst(this.hidden())); return; }
       run();
     });
     this.menu.append(b);

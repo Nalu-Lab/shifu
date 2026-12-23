@@ -8,7 +8,7 @@ import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
 import { AGENT_MIME, appName, searchConversations, type BotId, type BotProfile, type ResidentBot } from "./api";
 import { findAgents, type Found, highlight, type Hit } from "./search";
-import { type AgentView, agentLabel, ageText, displayKey, heldSummary, heldText, rowSubline, statusHint, statusLabel, statusLine } from "./format";
+import { type AgentView, agentLabel, ageText, displayKey, heldSummary, heldText, rowSubline, shownAsk, statusHint, statusLabel, statusLine, waitSince } from "./format";
 import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
@@ -414,6 +414,8 @@ class WaitingRow {
   private readonly dot = el("span", "dot");
   private readonly task = el("span", "wait-task");
   private readonly kind = el("span", "row-mark-box");
+  /** Its question waits while it works. */
+  private readonly working = el("span", "wait-working", statusLabel("running"));
   private readonly age = el("span", "wait-age");
   private readonly ageNow = el("span", "wait-age-now");
   /** The widest age, unseen: on the action line the age keeps its width as it counts up, so nothing beside it moves
@@ -429,25 +431,34 @@ class WaitingRow {
   /** What decided the mark and the age's width and whether they can go before Not now, when they were last placed. */
   private placedFor = "";
   private readonly what = el("div", "wait-what");
+  /** What its conversation says itself, below a question and its buttons, which do not answer it, and which stay where
+   *  they are when it comes. */
+  private readonly turn = el("div", "wait-turn");
+  /** The question to the person that the row showed last: its lines, and its whole text. */
+  private asked: { lines: string[]; full: string } = { lines: [], full: "" };
 
   /** A `shifu ask --you` question's buttons (decision queue step 4); the row's line already says the question. */
   private readonly ask: AskReply;
   /** "Not now" (decision queue step 5): last on the row's action line, after the answer buttons and Reply…, so the
    *  title does not share its line with it. Opening its times does not move the rows. */
-  private readonly notNow = new NotNow(() => this.hasDraft || this.sending);
+  private readonly notNow = new NotNow(() => this.hasDraft || this.sending, () => this.ask.draftHidden && !this.reply.hasDraft);
 
   /** `onDraft`: text typed in it was sent or cancelled, or is a draft again. */
   constructor(actions: SidebarActions, private waiting: Waiting, onDraft: () => void) {
     this.reply = new WaitReply(onDraft);
     this.ageRoom.setAttribute("aria-hidden", "true");
     this.age.append(this.ageNow, this.ageRoom);
-    this.meta.append(this.kind, this.age);
+    this.meta.append(this.working, this.kind, this.age);
     this.head.append(this.dot, this.task, this.meta);
-    this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false, onDraft);
+    this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false, () => {
+      // The lines go by what the panel still shows of a question that has left.
+      this.update(this.waiting, nowSecs());
+      onDraft();
+    });
     // One line of actions, in reading and Tab order: the answers, then Not now, then what a press said.
     this.end.append(this.notNow.element);
     this.actionLine.append(this.ask.element, this.reply.element, this.end, this.notNow.status);
-    this.element.append(this.head, this.what, this.actionLine);
+    this.element.append(this.head, this.what, this.actionLine, this.turn);
     this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
     waitingRowOf.set(this.element, this);
     waitingRowOf.set(this.actionLine, this);
@@ -506,15 +517,17 @@ class WaitingRow {
     this.ask.update(waiting.agent);
     this.reply.update(waiting.agent);
     this.notNow.update(waiting.agent);
+    const leftover = this.ask.leftover;
     // A question asked with options is answered by its own buttons, not by a plain Reply that would not answer it.
-    this.reply.element.classList.toggle("covered", this.ask.answering && !this.reply.hasDraft && !this.reply.isSending);
+    this.reply.element.classList.toggle("covered", (this.ask.answering || leftover !== null) && !this.reply.hasDraft && !this.reply.isSending);
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
     setText(this.task, agentLabel(waiting.agent));
     paintMark(this.kind, waiting.agent);
     // A background question can arrive long after the agent entered its current state.
     this.age.hidden = status === "asked" && !!waiting.agent.pending_questions?.length;
-    setText(this.ageNow, ageText(now - waiting.agent.status_since));
+    setText(this.ageNow, ageText(now - waitSince(waiting.agent)));
+    this.working.hidden = waiting.agent.status !== "running" || !shownAsk(waiting.agent);
     const room = tr("00 分钟", "just now");
     setText(this.ageRoom, room);
     // Not now shown or gone, the age shown or hidden, another mark: placed again now, as the sizes `metaRoom` watches
@@ -524,9 +537,17 @@ class WaitingRow {
       this.placedFor = placedFor;
       this.placeMeta();
     }
-    setText(this.what, line);
-    this.what.hidden = !line;
-    this.element.title = [`${statusLabel(status)}  ${waiting.agent.name}`, full].filter(Boolean).join("\n");
+    // As long as anything of a question stands here, its buttons, the answer just given or text typed for it, that
+    // question is above it, and what the conversation says itself is below: above, it would look like what they are for.
+    // On the wait an answer went to nothing changes; text can stay long after, beside whatever the conversation says.
+    const lines = waiting.agent.ask_seen ? line.split("\n") : [line];
+    if (shownAsk(waiting.agent)) this.asked = { lines, full: full.split("\n")[0] };
+    const [what = "", turn = ""] = leftover === "answer" ? this.asked.lines : leftover === "draft" ? [this.asked.lines[0], line] : lines;
+    setText(this.what, what);
+    this.what.hidden = !what;
+    setText(this.turn, turn);
+    this.turn.hidden = !turn;
+    this.element.title = [`${statusLabel(status)}  ${waiting.agent.name}`, leftover && this.asked.full, full].filter(Boolean).join("\n");
   }
 }
 

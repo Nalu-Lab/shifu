@@ -1,4 +1,4 @@
-import { type AgentView, displayKey } from "./format";
+import { type AgentView, displayKey, shownAsk } from "./format";
 
 export interface WaitingSeenEntry {
   session: string | null;
@@ -6,7 +6,8 @@ export interface WaitingSeenEntry {
 }
 
 export type WaitingSeen = Record<string, WaitingSeenEntry>;
-export type WaitingAgent = AgentView & { waiting_state_seen?: boolean };
+/** `ask_seen`: its question to the person was read, and the turn that ended since was not. */
+export type WaitingAgent = AgentView & { waiting_state_seen?: boolean; ask_seen?: boolean };
 export const WAITING_SEEN_KEY = "shifu.waiting-seen";
 
 // Persist an identifier for a state, without retaining its question or response text.
@@ -27,32 +28,37 @@ export function waitingKeys(agent: AgentView): { state: string | null; asks: str
     ? (agent.pending_questions ?? []).map((text, index) => `asked:question:${agent.pending_question_ids?.[index] ?? textKey(text)}`)
     : [];
   const asks: string[] = [];
-  // A `shifu ask --you` question goes by its id: it can come on a wait that was opened without it, and it still waits,
-  // with no wait id left, once its conversation is put to sleep.
-  if (agent.ask?.id && (agent.status === "needs_reply" || agent.asleep)) asks.push(`ask:${agent.ask.id}`);
+  // A `shifu ask --you` question goes by its id: it outlives the waits, and has none while its conversation works or
+  // sleeps.
+  const ask = shownAsk(agent);
+  if (ask) asks.push(`ask:${ask.id}`);
   // One in its last line goes by the wait, also beside the other: it is what is left when that one is taken back.
   if (agent.status === "needs_reply" && displayKey(agent) === "asked") asks.push(`asked:${state}`);
   return { state, asks, questions };
 }
 
-export function recordWaitingOpened(seen: WaitingSeen, agent: AgentView): WaitingSeen {
+/** `inFront`: a finished turn that was only in front of the person, which opens no question. That, and an opening while
+ *  an approval or a menu covers the open question (`menuUp`), leaves the question read or unread, as it was. */
+export function recordWaitingOpened(seen: WaitingSeen, agent: AgentView, inFront = false): WaitingSeen {
   const { state, asks, questions } = waitingKeys(agent);
-  const keys = [...(state ? [state] : []), ...asks, ...questions];
-  if (keys.length === 0) return seen;
   const previous = seen[agent.name];
   const session = agent.session_id ?? null;
   const known = previous?.session === session ? previous.keys : [];
+  const keys = [...new Set([...(state ? [state] : []), ...(inFront ? [] : asks),
+    ...known.filter((key) => key === `ask:${agent.ask?.id}`), ...questions])];
+  if (keys.length === 0) return seen;
   if (keys.length === known.length && keys.every((key) => known.includes(key))) return seen;
   return { ...seen, [agent.name]: { session, keys } };
 }
 
-/** Forgets that the wait `agent` shows now was opened, so it comes back unseen when its snooze ends (decision queue
- *  step 5). Its Codex questions keep their own marks. */
+/** Forgets that the wait `agent` shows now was opened, with what it asks, so it comes back unseen when its snooze ends
+ *  (decision queue step 5). Its Codex questions keep their own marks. */
 export function forgetWaitingOpened(seen: WaitingSeen, agent: AgentView): WaitingSeen {
   const entry = seen[agent.name];
-  const { state } = waitingKeys(agent);
-  if (!entry || !state || !entry.keys.includes(state)) return seen;
-  return { ...seen, [agent.name]: { ...entry, keys: entry.keys.filter((key) => key !== state) } };
+  const { state, asks } = waitingKeys(agent);
+  const keys = entry?.keys.filter((key) => key !== state && !asks.includes(key));
+  if (!keys || !state || keys.length === entry.keys.length) return seen;
+  return { ...seen, [agent.name]: { ...entry, keys } };
 }
 
 /** A waiting row can contain only the newly arrived questions from the same conversation. */
@@ -63,9 +69,13 @@ export function unseenWaitingAgent(agent: AgentView, seen: WaitingSeen): Waiting
   const remaining = keys.questions.map((key, index) => ({ key, index })).filter(({ key }) => !entry.keys.includes(key));
   const stateUnseen = [keys.state, ...keys.asks].some((key) => key !== null && !entry.keys.includes(key));
   if (!stateUnseen && remaining.length === 0) return null;
+  const ask = shownAsk(agent);
+  if (ask && entry.keys.includes(`ask:${ask.id}`)) return { ...agent, ask_seen: true };
   if (remaining.length === keys.questions.length && stateUnseen) return agent;
   return {
     ...agent,
+    // Codex questions cover it also when none of them is left here.
+    ask: null,
     waiting_state_seen: keys.state !== null && !stateUnseen,
     pending_questions: remaining.map(({ index }) => agent.pending_questions![index]),
     pending_question_ids: remaining.map(({ index }) => agent.pending_question_ids?.[index] ?? keys.questions[index]),

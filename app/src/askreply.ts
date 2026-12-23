@@ -1,14 +1,15 @@
 /** Buttons for a `shifu ask --you` question (decision queue step 4, Eddie 2026-12-16): on a Waiting row and above the
  *  Answer drawer, the question, one button per option (at most four), a free-text "Other" answer, and "Open". A tap
  *  answers through `shifu reply`'s own path (`answer_ask`, src/ask_you.rs `answer_shown`); nothing new is stored.
- *  Each press is bound to the question and the wait the row showed when it began: if either changed, or the question
- *  was answered meanwhile, nothing is sent, the row says so, and the item stays on the list. Only Claude and Codex
- *  get answers this way (the kinds step 3 delivers to); any other shows the question and "Open". */
+ *  Each press is bound to the question the row showed when it began: if that changed, or was answered meanwhile,
+ *  nothing is sent, the row says so, and the item stays on the list. Turns that begin or end change nothing: the
+ *  question outlives them, and so does an answer half typed. Only Claude and Codex get answers this way (the kinds
+ *  step 3 delivers to); any other shows the question and "Open". */
 import { invoke } from "@tauri-apps/api/core";
-import type { AgentView } from "./format";
+import { type AgentView, menuUp, shownAsk } from "./format";
 import { tr } from "./i18n";
 import { getAgents, reportError, reportKept } from "./store";
-import { quoted, replyIdentity, validReply } from "./waitreply";
+import { quoted, validReply } from "./waitreply";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
 import { MOVED, bindPress, movedText, takePress } from "./onetap";
 import { setText } from "./settext";
@@ -21,19 +22,12 @@ type Ask = NonNullable<AgentView["ask"]>;
 type Phase = "queued" | "delivering" | "written" | "received" | "unknown" | "cancelled";
 const pending = (phase: string) => ["queued", "delivering", "written"].includes(phase);
 
-/** The question `agent` waits on the person for, when the app should show it: a finished turn, or asleep since. */
-export function shownAsk(agent: AgentView | null | undefined): Ask | null {
-  if (!agent?.ask?.id || typeof agent.ask.question !== "string") return null;
-  return agent.status === "needs_reply" || agent.asleep ? agent.ask : null;
-}
-
-/** The exact question and wait a button answers, or null when this conversation cannot be answered by button: not a
- *  Claude or Codex turn that finished with an identified wait (the same conditions as a typed Reply), or no question. */
+/** The exact question a button answers: its conversation, session and id. Null when it cannot be answered by button: not
+ *  a Claude or Codex conversation, one that sleeps, or no question shown. */
 export function askIdentity(agent: AgentView | null | undefined): string | null {
   const ask = shownAsk(agent);
-  const wait = agent && replyIdentity(agent);
-  if (!ask || !wait || agent.turn_done !== true) return null;
-  return JSON.stringify([...JSON.parse(wait), ask.id]);
+  if (!agent || !ask || agent.asleep || !["claude", "codex"].includes(agent.kind) || !agent.session_id?.trim()) return null;
+  return JSON.stringify([agent.name, agent.session_id, ask.id]);
 }
 
 /** The options drawn as buttons, and how many more there are. */
@@ -42,9 +36,10 @@ export function visibleOptions(ask: Ask): { shown: string[]; more: number } {
   return { shown: options.slice(0, MAX_OPTIONS), more: Math.max(0, options.length - MAX_OPTIONS) };
 }
 
-/** The wait an answer went to: name, session, pane, wait id, without the question (which leaves once answered); the
- *  same string `replyIdentity` gives for that wait. */
-const waitOf = (identity: string | null) => identity ? JSON.stringify(JSON.parse(identity).slice(0, 4)) : null;
+/** The wait an answer goes to: name, session, pane, wait id, the last two "" while the conversation has none (it works),
+ *  without the question (which leaves once answered). Null once it has ended or shows an approval or a menu. */
+const waitOf = (agent: AgentView | null | undefined): string | null => !agent || agent.exited || menuUp(agent) ? null
+  : JSON.stringify([agent.name, agent.session_id, agent.pane_id ?? "", agent.wait_id ?? ""]);
 
 const changed = () => tr("等待内容已变化，没有发送", "The wait changed. Nothing was sent.");
 const taken = () => tr("这个问题已经回答过了，没有发送", "This question was already answered. Nothing was sent.");
@@ -80,15 +75,15 @@ export class AskReply {
   /** A press found its wait gone: said on the row even after it shows the next wait. */
   private stale = "";
   /** The question left the list while its answer was settled, or on its way: if it comes back on the same wait, that
-   *  answer was given back (cancelled), and the buttons are offered again. */
+   *  answer was given back (cancelled), and the buttons are offered again, as they are on another question. */
   private sawGone = false;
   /** Counts the answers sent from here. The latest has the panel from its press on, not only once its call returns: an
    *  older one's outcome does not touch it. */
   private attempt = 0;
   /** The question an answer in progress (or given) went to, and the option it was, when a button gave it: marked
    *  while the others are out of use, as long as that question's options are the ones drawn (they stay once it is
-   *  claimed and leaves the list; the same turn may ask another on the same wait, whose options are not ticked). */
-  private chosen: { ask: string; text: string } | null = null;
+   *  claimed and leaves the list). */
+  private chosen: { ask: string; text: string | null } | null = null;
   /** The question whose options are drawn now. */
   private drawnAsk: string | null = null;
   /** The conversation whose draft in Other is kept after its question went away (see `update`). */
@@ -102,7 +97,8 @@ export class AskReply {
   private why = "";
 
   /** `withQuestion`: show the question's text (a Waiting row already shows it as its line). `onOpen`: open the
-   *  conversation's terminal. `onDraft`: a typed answer was taken, or its text is a draft again. */
+   *  conversation's terminal. `onDraft`: a typed answer was taken, or its text is a draft again, or `leftover` may have
+   *  changed without an update from outside. */
   constructor(private readonly onOpen: () => void, withQuestion = true, private readonly onDraft: () => void = () => {}) {
     this.element.className = "ask-reply";
     this.element.hidden = true;
@@ -139,7 +135,10 @@ export class AskReply {
     });
     // A field kept for a draft (see `update`) goes once it is left empty.
     this.input.addEventListener("blur", () => {
-      if (!this.input.value.trim()) setTimeout(() => this.update(this.agent));
+      if (!this.input.value.trim()) setTimeout(() => {
+        this.update(this.agent);
+        this.onDraft();
+      });
     });
     this.bindPress(this.send);
     this.send.addEventListener("click", (e) => {
@@ -170,6 +169,17 @@ export class AskReply {
     return !this.element.hidden && (this.identity !== null || this.settled !== null);
   }
 
+  /** What still shows of a question that has left: the answer just given, or text typed for it. */
+  get leftover(): "answer" | "draft" | null {
+    if (this.element.hidden || shownAsk(this.agent)) return null;
+    return this.settled !== null ? "answer" : "draft";
+  }
+
+  /** It holds text typed for a question that an approval or a menu keeps out of sight. */
+  get draftHidden(): boolean {
+    return this.element.hidden && this.draftOf !== null;
+  }
+
   /** The conversation an answer is typed for in Other and not sent; null with no text there, and once Send is pressed. */
   get draftOf(): string | null {
     return !this.sending && this.input.value.trim() ? this.agent?.name ?? null : null;
@@ -180,9 +190,9 @@ export class AskReply {
     return this.sending !== null;
   }
 
-  /** The person drops the text not sent (the drawer's ×): it goes without a word. */
+  /** The person drops the text not sent (the drawer's ×): it goes without a word, unless it was out of sight. */
   dropDraft(): void {
-    if (this.draftOf !== null) this.clearField();
+    if (this.draftOf !== null && !this.draftHidden) this.clearField();
   }
 
   /** The field holds text for another question than the one shown, or for one that is away. */
@@ -199,6 +209,10 @@ export class AskReply {
   update(agent: AgentView | null | undefined): void {
     agent = agent ? getAgents().find((a) => a.name === agent!.name) ?? agent : null;
     this.agent = agent ?? null;
+    // Under an approval or a menu only that shows. A draft is out of sight with its question, and back with it; the
+    // keyboard leaves the field, so what is typed at the approval is in no answer to the question.
+    const covered = !!agent && menuUp(agent);
+    if (covered && document.activeElement === this.input) this.input.blur();
     const ask = shownAsk(agent);
     const identity = askIdentity(agent);
     const onItsWay = this.isSending;
@@ -208,12 +222,12 @@ export class AskReply {
     // After an answer the question leaves; its wait keeps the panel until it ends, and while the call is out.
     if (this.sending) {
       this.sawGone ||= !ask;
-    } else if (this.settled && (!agent || replyIdentity(agent) !== this.settled)) {
+    } else if (this.settled && waitOf(agent) !== this.settled) {
       this.settled = null;
       if (!identity) this.feedback.textContent = this.draftOf ? this.said() : "";
     } else if (this.settled && !ask) {
       this.sawGone = true;
-    } else if (this.settled && ask && this.sawGone) {
+    } else if (this.settled && ask && (this.sawGone || ask.id !== this.chosen?.ask)) {
       this.settled = null;
       this.sawGone = false;
       this.stale = "";
@@ -248,10 +262,14 @@ export class AskReply {
       }
       if (!this.settled) this.feedback.textContent = this.said();
     }
-    this.element.hidden = !ask && !this.settled && !keep;
+    this.element.hidden = covered || (!ask && !this.settled && !keep);
     if (!ask) {
-      // Nothing asked any more: a refusal said earlier is not carried to the next question.
-      if (!this.settled) this.stale = "";
+      // Nothing asked any more: a refusal said earlier is not carried to the next question. A draft that stays says why it
+      // is not sent now: the question can be taken back while an approval covers it.
+      if (!this.settled) {
+        this.stale = "";
+        if (keep) this.feedback.textContent = this.said();
+      }
       this.paintControls(false, keep);
       return;
     }
@@ -336,12 +354,12 @@ export class AskReply {
     const agent = this.agent;
     if (this.settled || !identity || this.outstanding.has(identity) || !agent?.ask || !validReply(text)) return;
     if (pressed !== null && pressed !== identity) return this.refuse();
-    // The list may have heard of a newer wait since this panel was drawn.
+    // The list may have heard of another question, or of an approval, since this panel was drawn.
     if (!this.element.isConnected || !getAgents().some((a) => askIdentity(a) === identity)) return this.refuse();
-    const wait = waitOf(identity);
+    const wait = waitOf(agent);
     // Taken at once: a second press (or the question leaving the list once claimed) cannot send another.
     this.settled = wait;
-    this.chosen = typed ? null : { ask: agent.ask.id, text };
+    const chosen = this.chosen = { ask: agent.ask.id, text: typed ? null : text };
     const words = typed ? text : undefined;
     const attempt = ++this.attempt;
     if (typed) this.sending = this.draftFor = identity;
@@ -354,7 +372,7 @@ export class AskReply {
     const waitId = agent.wait_id;
     noteButtonAnswer(agent.name, waitId);
     void invoke<{ phase: Phase; input: string }>("answer_ask", {
-      name: agent.name, askId: agent.ask.id, sessionId: agent.session_id, paneId: agent.pane_id, waitId: agent.wait_id, text,
+      name: agent.name, askId: agent.ask.id, sessionId: agent.session_id, paneId: agent.pane_id ?? "", waitId: waitId ?? "", text,
     }).then(({ phase, input }) => {
       this.outstanding.delete(identity);
       if (typed && this.sending === identity) {
@@ -366,7 +384,6 @@ export class AskReply {
       this.update(this.agent);
       this.settle(agent.name, attempt === this.attempt ? wait : null, phase, words);
       if (pending(phase)) void this.poll(agent.name, input, attempt, wait, words);
-      this.onDraft();
     }).catch((error: unknown) => {
       const reason = String(error);
       const lost = reason.includes("already_answered");
@@ -376,7 +393,7 @@ export class AskReply {
       // As the list is now: another question may have taken the field while a search kept the row from being drawn.
       this.update(this.agent);
       // Another answer won: the buttons stay out of use, and this one is not marked as the answer.
-      if (lost && identity === this.identity) this.chosen = null;
+      if (lost && identity === this.identity) chosen.text = null;
       else if (latest && this.settled === wait) {
         this.settled = null;
         this.feedback.textContent = this.said();
@@ -411,7 +428,8 @@ export class AskReply {
   /** What became of an answer the backend took. The panel stays on its wait with it; a cancelled one frees the
    *  question to be answered again. `words`: what was typed, in no field any more. */
   private settle(name: string, wait: string | null, phase: Phase, words?: string): void {
-    const here = this.element.isConnected && wait !== null && (wait === this.settled || wait === waitOf(this.identity));
+    const here = this.element.isConnected && wait !== null && (wait === this.settled
+      || (this.identity !== null && this.chosen?.ask === this.drawnAsk && wait === waitOf(this.agent)));
     if (phase === "cancelled" && this.settled === wait) this.settled = null;
     // Given back: it answered nothing (the wait string is name, session, pane, wait id).
     if (phase === "cancelled" && wait) dropButtonAnswer(name, JSON.parse(wait)[3]);
@@ -425,6 +443,7 @@ export class AskReply {
       reportError(tr(`无法确认给「${name}」的答复是否送达，请打开原对话查看。`, `Delivery of your answer to “${name}” is unconfirmed. Open the conversation to check.`));
     }
     this.update(this.agent);
+    this.onDraft();
   }
 
   /** A non-empty free-text answer keeps its conversation from being put to sleep (main.ts `withReplyEditors`). */

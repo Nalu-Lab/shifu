@@ -17,7 +17,8 @@ const WAITING_FOR_CHARS: usize = 200;
 pub struct HookInput {
     pub tool_name: Option<String>,
     pub session_id: Option<String>,
-    /// Why a session starts: Claude says `startup`, `resume`, `clear` or `compact`.
+    /// Why a session starts: Claude says `startup`, `resume`, `clear` or `compact`. With a prompt, where the prompt
+    /// comes from (`by_person`).
     pub source: Option<String>,
     pub last_message: Option<String>,
     pub prompt: Option<String>,
@@ -210,7 +211,7 @@ fn closing_line(message: &str) -> Option<String> {
 
 /// What a turn that ended on a question to the person waits for: the question's closing line, else the question on
 /// one line (its end, where the question is).
-fn asked_line(question: &str) -> Option<String> {
+pub(crate) fn asked_line(question: &str) -> Option<String> {
     closing_line(question).or_else(|| {
         let flat: Vec<char> = question.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
         (!flat.is_empty()).then(|| flat[flat.len().saturating_sub(WAITING_FOR_CHARS)..].iter().collect())
@@ -492,6 +493,9 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     } else {
         None
     };
+    // Before the lock too: the queue, which is not under it either, tells whether the person wrote a prompt.
+    let person = event == "UserPromptSubmit" && !input.from_sub_agent
+        && agent::load(&name)?.is_some_and(|agent| by_person(&agent::shifu_home(), &agent, &input));
     let lock = agent::lock()?;
     let Some(agent) = agent::load(&name)? else {
         return Ok(());
@@ -499,7 +503,8 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     if foreign_caller(kind, &agent, &input) { return Ok(()); }
     if foreign_thread(kind, &agent.cwd, &input) { return Ok(()); }
     input.asked_you = turn_question(&agent, &input, asked);
-    let updated = apply_event(&agent, event, &input, now_secs());
+    let mut updated = apply_event(&agent, event, &input, now_secs());
+    updated.wait.person += u64::from(person);
     // An event that changes nothing (most tool calls of a running turn) writes nothing: the record keeps its revision,
     // so the app has no new list to send to its page (#516).
     if updated != agent {
@@ -550,6 +555,24 @@ fn handle(kind: &str, event: &str) -> Res<()> {
         writeln!(std::io::stdout().lock(), "{context}").map_err(|e| crate::trf!("写指南上下文失败: {e}", "Writing the guide context failed: {e}"))?;
     }
     Ok(())
+}
+
+/// Whether the person wrote the prompt `input` begins a turn of `agent` with (`WaitRecord::person`): only that closes a
+/// question they were asked (`ask_you::still_open`, #563). Not when the agent's own program wrote it, nor when it is a
+/// message Shifu queued for another conversation or itself (`inbox::from_elsewhere`). What cannot be told is the person's.
+fn by_person(home: &std::path::Path, agent: &Agent, input: &HookInput) -> bool {
+    let claude = agent.kind == agent::Kind::Claude;
+    // Claude Code says where a prompt comes from: `system` is the notice of a background task that finished, or going on
+    // by itself after a compaction; the others are wakeups the agent set up.
+    if claude && matches!(input.source.as_deref(), Some("system" | "loop_wakeup" | "schedule_wakeup" | "poll_event")) {
+        return false;
+    }
+    let Some(prompt) = input.prompt.as_deref() else { return true };
+    // A build of it that does not say it: such a notice is a prompt of its own that begins with this tag.
+    if claude && input.source.is_none() && prompt.trim_start().starts_with("<task-notification>") {
+        return false;
+    }
+    !crate::inbox::from_elsewhere(home, agent, prompt)
 }
 
 fn guide_context(kind: &str, event: &str, name: &str, registered: &Agent, input: &HookInput) -> Res<Option<String>> {
@@ -631,8 +654,8 @@ fn talk_note() -> Res<String> {
 pub(crate) fn talk_note_for(path: &str) -> String {
     let shifu = crate::launch::sh_quote(path);
     crate::trf!(
-        "下面的 shifu 指 {shifu}。用命令联系其他对话，别截图点开：shifu status 看有谁；shifu read <对话> 看它最近输出；shifu ask <对话> <问题> 等回复；shifu tell <对话> <话> 只通知。用户要求移动本对话时，用 shifu tree 查分组，再用 shifu move --task <ID>。收到「编号 ask-…」用 shifu reply <编号> <答复>。问本人封闭问题用 shifu ask --you --option 选项... <问题>，问完结束这一轮。",
-        "Below, shifu means {shifu}. Reach the other conversations with commands, not screenshots or clicks. shifu status lists them. shifu read <chat> shows recent output. shifu ask <chat> <question> waits for a reply. shifu tell <chat> <message> only notifies. For id ask-…, use shifu reply <id> <answer>. For closed questions use shifu ask --you --option X... <question> and end your turn. On request, find the task in shifu tree and move this chat with shifu move --task <ID>.",
+        "下面的 shifu 指 {shifu}。用命令联系其他对话，别截图点开：shifu status 看有谁；shifu read <对话> 看它最近输出；shifu ask <对话> <问题> 等回复；shifu tell <对话> <话> 只通知。用户要求移动本对话时，用 shifu tree 查分组，再用 shifu move --task <ID>。收到「编号 ask-…」用 shifu reply <编号> <答复>。问本人封闭问题用 shifu ask --you --option 选项... <问题>，问完结束这一轮；不需要了就 --withdraw <编号>。",
+        "Below, shifu means {shifu}. Reach the other conversations with commands, not screenshots or clicks. shifu status lists them. shifu read <chat> shows recent output. shifu ask <chat> <question> waits for a reply. shifu tell <chat> <message> only notifies. For id ask-…, use shifu reply <id> <answer>. For closed questions use shifu ask --you --option X... <question> and end your turn. Answer no longer needed: --withdraw <id>. On request, find the task in shifu tree and move this chat with shifu move --task <ID>.",
     )
 }
 
@@ -1292,6 +1315,79 @@ mod tests {
         // A sub-agent's Stop is not the conversation's turn.
         let sub = HookInput { from_sub_agent: true, sub_agent: Some("sub-1".into()), ..asked };
         assert_eq!(apply_event(&before, "Stop", &sub, 5).waiting_for, None);
+    }
+
+    #[test]
+    fn only_a_prompt_the_person_wrote_counts_as_theirs() {
+        use crate::inbox::{self, SentAs};
+        use serde_json::json;
+        let home = crate::test_common::test_dir::root().join(format!("by-person-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("agents")).unwrap();
+        let a = Agent { session_id: Some("s".into()), ..agent(Status::Running) };
+        std::fs::write(home.join("agents/claude-p.json"), serde_json::to_vec(&a).unwrap()).unwrap();
+        let theirs = |hook: Value| by_person(&home, &a, &parse_input(&hook.to_string()));
+        // Claude Code's own prompts, by the source its hook names, and a finished background task's notice from a build
+        // that names none.
+        for source in ["system", "loop_wakeup", "schedule_wakeup", "poll_event"] {
+            assert!(!theirs(json!({"prompt": "go on", "source": source})), "{source}");
+        }
+        assert!(!theirs(json!({"prompt": "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>"})));
+        // Typed, and whatever cannot be told: no source, one not known here, no text (StepFun, Pi, opencode).
+        for hook in [json!({"prompt": "yes"}), json!({"prompt": "yes", "source": "user"}), json!({"prompt": "yes", "source": "sdk"}),
+            json!({"prompt": "yes", "source": "another"}), json!({}), json!({"prompt": "what is <task-notification>?"}),
+            json!({"prompt": "<task-notification> is what I pasted", "source": "user"})] {
+            assert!(theirs(hook.clone()), "{hook}");
+        }
+        // Both are Claude Code's own signs: anywhere else, somebody wrote them.
+        let codex = Agent { kind: Kind::Codex, ..a.clone() };
+        for hook in [json!({"prompt": "<task-notification>\nwhat is this?"}), json!({"prompt": "go on", "source": "system"})] {
+            assert!(by_person(&home, &codex, &parse_input(&hook.to_string())), "{hook}");
+        }
+
+        // Messages Shifu typed in: by what their queue record says.
+        let row = |id: &str, phase: &str, change: &dyn Fn(&mut Value)| {
+            let path = home.join(format!("inbox/claude-p/{id}.json"));
+            let mut row: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            row["phase"] = phase.into();
+            change(&mut row);
+            std::fs::write(&path, row.to_string()).unwrap();
+        };
+        let sent = |id: &str, from: Option<&str>, kind: SentAs| inbox::enqueue_sent(&home, &a, id, id, from, kind, None, None).unwrap();
+        let plain = |id: &str| inbox::enqueue(&home, &a, id, id, None, None).unwrap();
+        sent("told", Some("codex-b"), SentAs::Tell);
+        sent("asked", Some("codex-b"), SentAs::Ask);
+        sent("reported", Some("codex-b"), SentAs::Report);
+        // A late answer of another conversation, and Shifu's notes about a task, name no sender and no kind.
+        for id in ["tell-1-2", "goal-t-1-2", "lead-1-2"] { plain(id); }
+        // The person's answer to a question closes that one only: a newer one, asked before it went in, stays.
+        plain("answer-ask-you-1-2-3");
+        for id in ["told", "asked", "reported", "tell-1-2", "goal-t-1-2", "lead-1-2", "answer-ask-you-1-2-3"] {
+            assert!(theirs(json!({"prompt": id})), "{id}: not typed in yet, so this one is not it");
+            // As the hook can find it: Enter not pressed yet on record, written, seen in the transcript, or left in the box.
+            for phase in ["delivering", "written", "received", "unknown"] {
+                row(id, phase, &|_| ());
+                assert!(!theirs(json!({"prompt": format!("{id}\n"), "source": "user"})), "{id} {phase}");
+            }
+            row(id, "received", &|row| row["hook_claimed"] = true.into());
+            assert!(theirs(json!({"prompt": id})), "{id}: it began an earlier turn; the same words again are typed");
+        }
+        // The person's own messages: from a terminal outside Shifu, and a reply from their row.
+        sent("from-outside", None, SentAs::Tell);
+        plain("reply-1");
+        for (id, wait) in [("from-outside", None), ("reply-1", Some("w-ab-1"))] {
+            row(id, "written", &|row| row["wait_id"] = wait.into());
+            assert!(theirs(json!({"prompt": id})), "{id}");
+        }
+        // The same words from both: cannot be told, so the person's.
+        inbox::enqueue_sent(&home, &a, "both", "from-outside", Some("codex-b"), SentAs::Tell, None, None).unwrap();
+        row("both", "written", &|_| ());
+        assert!(theirs(json!({"prompt": "from-outside"})));
+        // So is anything while the queue cannot be read.
+        row("told", "written", &|row| row["hook_claimed"] = false.into());
+        assert!(!theirs(json!({"prompt": "told"})));
+        std::fs::write(home.join("inbox/claude-p/broken.json"), "{").unwrap();
+        assert!(theirs(json!({"prompt": "told"})));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

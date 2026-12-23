@@ -127,6 +127,11 @@ pub struct WaitRecord {
     /// terminal included).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<Wait>,
+    /// How many prompts the person wrote here (`hook::by_person`), whichever of its sessions they were in. A question they
+    /// were asked is open while it is the same (`ask_you::still_open`, #563). Saved with the status such a prompt sets, so
+    /// whoever sees that a turn began sees whose it is.
+    #[serde(default)]
+    pub person: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,7 +151,7 @@ pub struct Wait {
 
 impl WaitRecord {
     pub fn is_empty(&self) -> bool {
-        self.epoch.is_empty() && self.seq == 0 && self.current.is_none()
+        self.epoch.is_empty() && self.seq == 0 && self.current.is_none() && self.person == 0
     }
 
     /// A new wait, with the next id.
@@ -154,10 +159,10 @@ impl WaitRecord {
         let epoch = if self.epoch.is_empty() { new_epoch() } else { self.epoch.clone() };
         let seq = self.seq + 1;
         let id = format!("w-{epoch}-{seq}");
-        WaitRecord { epoch, seq, current: Some(Wait { id, kind, event: event.to_string(), key, call }) }
+        WaitRecord { epoch, seq, current: Some(Wait { id, kind, event: event.to_string(), key, call }), person: self.person }
     }
 
-    /// No wait on now; the epoch and the count stay.
+    /// No wait on now; the epoch and the counts stay.
     pub fn ended(&self) -> WaitRecord {
         WaitRecord { current: None, ..self.clone() }
     }

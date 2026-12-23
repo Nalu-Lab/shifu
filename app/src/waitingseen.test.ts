@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentView } from "./format";
-import { nextWaiting, waitingGroup, waitingList, waitingPresentation, type Task } from "./tasks";
+import { nextWaiting, waitingGroup, waitingList, waitingPresentation, waitingSummary, type Task } from "./tasks";
 import { loadWaitingSeen, recordWaitingOpened, unseenWaitingAgent, WAITING_SEEN_KEY, type WaitingSeen } from "./waitingseen";
 
 const agent = (name: string, overrides: Partial<AgentView> = {}): AgentView => ({
@@ -185,6 +185,104 @@ describe("with the conversations that were read hidden (Appearance)", () => {
   });
 });
 
+describe("a `shifu ask --you` question that outlives its turn, and what a later turn ended with (#563)", () => {
+  const ask = { id: "ask-1", question: "Merge?", options: [] };
+  const over = (extra: Partial<AgentView>) => agent("a", { kind: "claude", ask, ...extra });
+  /** What a turn closed with, as the hook records it. */
+  const said = (text: string) => ({ last_message: text, waiting_for: text });
+  /** The wait of a turn that ended, each later than the one before it in the alphabet. */
+  const waits = (wait_id: string, extra: Partial<AgentView> = {}) =>
+    over({ status: "needs_reply", status_since: wait_id.charCodeAt(0), wait_id, ...said("Done."), ...extra });
+  const works = over({ status: "running", status_since: 2 });
+  const approval = over({ status: "needs_approval", wait_id: "P", waiting_for: "Bash：git push" });
+  /** The line of each row, and whether what it shows was read. */
+  const shown = (list: ReturnType<typeof waitingList>) => list.map((row) => [waitingSummary(row.agent).line, !!row.seen]);
+  const rows = (a: AgentView, opened: WaitingSeen, hide = false) => shown(waitingList([task], [a], opened, undefined, hide));
+
+  it("read, it stays read while its conversation works; what a later turn ended with comes under it, not read, until that is opened", () => {
+    const read = recordWaitingOpened({}, waits("A"));
+    for (const a of [waits("A"), works]) expect([rows(a, read), rows(a, read, true)]).toEqual([[["Merge?", true]], []]);
+    for (const hide of [false, true]) {
+      expect(rows(waits("B"), read, hide)).toEqual([["Merge?\n做完了：Done.", false]]);
+      expect(rows(waits("B", said("Shall I tag it too?")), read, hide)).toEqual([["Merge?\n待回复：Shall I tag it too?", false]]);
+    }
+    const both = recordWaitingOpened(read, waits("B"));
+    expect([rows(waits("B"), both), rows(waits("B"), both, true)]).toEqual([[["Merge?", true]], []]);
+    // Unread, the row is the question alone, whatever turns have ended.
+    for (const a of [works, waits("A"), waits("B")]) expect(rows(a, {}, true)).toEqual([["Merge?", false]]);
+  });
+
+  it("the line of a later turn keeps its start, where its word is, and is there also without a closing line", () => {
+    const read = recordWaitingOpened({}, waits("A"));
+    const line = (extra: Partial<AgentView>) => (rows(waits("B", extra), read)[0][0] as string).split("\n")[1];
+    const long = line({ last_message: null, waiting_for: `Built it. ${"x".repeat(200)}` });
+    expect([long.startsWith("做完了：Built it. x"), long.endsWith("…"), [...long].length]).toEqual([true, true, 72]);
+    // It ended without a word: the record still has the reply before it, which is not what this turn said.
+    expect(line({ last_message: "Tests pass.", waiting_for: null })).toBe("做完了");
+  });
+
+  it("opened for an approval or a menu that covers it, it stays read or unread as it was", () => {
+    const menu = over({ status: "needs_reply", wait_kind: "question_tool", wait_id: "M", waiting_for: "Which branch?" });
+    const codex = over({ kind: "codex", status: "running", wait_kind: "question_tool", pending_questions: ["Which branch?"], pending_question_ids: ["q"] });
+    for (const cover of [approval, menu, codex]) {
+      const label = JSON.stringify(cover);
+      expect(rows(cover, recordWaitingOpened({}, waits("A")))[0][0], label).not.toMatch(/Merge/);
+      expect(rows(works, recordWaitingOpened({}, cover)), label).toEqual([["Merge?", false]]);
+      const read = recordWaitingOpened(recordWaitingOpened({}, waits("A")), cover);
+      expect([rows(works, read), rows(waits("B"), read)], label).toEqual([[["Merge?", true]], [["Merge?\n做完了：Done.", false]]]);
+    }
+    // The Codex question was read and is still open: a turn that ends since shows as itself, without the covered question.
+    const ended = { ...codex, status: "needs_reply" as const, wait_kind: "turn_done" as const, wait_id: "B", last_message: "Done." };
+    expect(rows(ended, recordWaitingOpened({}, codex))).toEqual([["Done.", false]]);
+  });
+
+  describe("in the window", () => {
+    let store: typeof import("./store");
+    beforeEach(async () => {
+      vi.useFakeTimers();
+      store = await import("./store");
+      store.initSeen({});
+      store.initWaitingOpened({});
+      store.setWindowFocused(true);
+      store.setActiveAgent(null);
+      store.setTaskFile({ current: "t", tasks: [task] });
+    });
+    afterEach(() => vi.useRealTimers());
+    /** The conversation in front of the person, past the moment it takes to count. */
+    const inFront = (a: AgentView) => {
+      store.setAgents([a]);
+      store.setActiveAgent("a");
+      vi.advanceTimersByTime(5000);
+      const list = shown(store.getWaitingList());
+      store.setActiveAgent(null);
+      return list;
+    };
+
+    it("a later turn that ended in front of the person is read, with no line of its own; the question is read or unread as it was", () => {
+      expect(inFront(waits("A"))).toEqual([["Merge?", false]]);
+      expect(inFront(waits("B"))).toEqual([["Merge?", false]]);
+      store.dismissWaitingFor("a");
+      expect(inFront(waits("C"))).toEqual([["Merge?", true]]);
+      store.setAgents([waits("D")]);
+      expect(shown(store.getWaitingList())).toEqual([["Merge?\n做完了：Done.", false]]);
+      // One that ended on a question in its last line is read by opening it only, as on a conversation without a question.
+      expect(inFront(waits("E", said("Tag it?")))).toEqual([["Merge?\n待回复：Tag it?", false]]);
+    });
+
+    it("put off with Not now, the whole question is back at its time: unread, and with no line under it", () => {
+      const until = Date.now() / 1000 + 3600;
+      store.setAgents([waits("A")]);
+      store.dismissWaitingFor("a");
+      store.setAgents([waits("B")]);
+      expect(shown(store.getWaitingList())).toEqual([["Merge?\n做完了：Done.", false]]);
+      store.setAgents([waits("B", { snoozed_until: until })]);
+      expect(store.getWaitingList()).toEqual([]);
+      vi.advanceTimersByTime(3601_000);
+      expect(shown(store.getWaitingList())).toEqual([["Merge?", false]]);
+    });
+  });
+});
+
 describe("seen rows stay until answered (#422)", () => {
   const rows = (list: ReturnType<typeof waitingList>) => list.map((row) => [row.agent.name, !!row.seen]);
 
@@ -220,7 +318,7 @@ describe("seen rows stay until answered (#422)", () => {
     expect(waitingList([task], [a, b, c], openedB).map((w) => w.agent.name)).toEqual(["a", "b", "c"]);
     expect(next(openedB, "a")).toBe("c");
     // Everything opened: it steps through the seen rows in list order, wrapping.
-    const openedAll = [a, b, c].reduce(recordWaitingOpened, {} as WaitingSeen);
+    const openedAll = [a, b, c].reduce((seen, opened) => recordWaitingOpened(seen, opened), {} as WaitingSeen);
     expect(next(openedAll, "a")).toBe("b");
     expect(next(openedAll, "c")).toBe("a");
     expect(next(openedAll, "elsewhere")).toBe("a");

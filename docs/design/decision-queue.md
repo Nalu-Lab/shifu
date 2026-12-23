@@ -84,14 +84,51 @@ Not measured, and why:
 | Wait | Claude Code | Codex | Antigravity | How the answer would reach the agent |
 |---|---|---|---|---|
 | Finished turn, question in prose (`needs_reply` after Stop) | Yes | Yes | Not through the inbox today: `send()` pastes with only a status check | A new prompt through the inbox, with the wait-id guard of step 2. This is the bulk of the backlog. |
-| Structured question asked through Shifu (step 3) | Yes | Yes | After Antigravity goes through the inbox, or with the guard added to `send()` | The answer is a reply to the ask id; the inbox delivers it as a prompt once the agent has ended its turn. |
+| Structured question asked through Shifu (step 3) | Yes | Yes | After Antigravity goes through the inbox, or with the guard added to `send()` | The answer is a reply to the ask id; the inbox delivers it as a prompt, whatever the agent does by then ([when a question ends](#when-a-question-to-the-person-ends-563)). |
 | AskUserQuestion menu | **No, today.** Shifu does not store the options, and no local path presses menu keys. | (Codex `request_user_input`: same) | No such tool | Two possible ways, both open (step 9): a guarded key into the menu, unverified; or a PreToolUse hook answering through `updatedInput.answers`, which only works while the hook is still running, i.e. not hours later, and blocks the terminal while it waits. |
 | Permission prompt (`needs_approval`) | **No, today.** Same reasons. A PermissionRequest hook can return allow/deny, but only while it runs (600 s default hook timeout). | Codex approvals: same | No permission event | As above. The phone can already press keys into it (`input`, documented in docs/REMOTE.md), with only an "is it exited" guard: that path is not the one to copy. |
 | Awaiting master sign-off | No: needs owner authentication outside Shifu panes by design | | | Question 5. |
 
 The one rule all paths keep: **an answer is delivered only if the wait it answers is still active and still the wait on screen**
 (same agent, session id, pane and `wait_id` from step 1, and for a structured question the same ask id). Anything
-else is cancelled and the item comes back to the queue, never typed into whatever is there now.
+else is cancelled and the item comes back to the queue, never typed into whatever is there now. One exception, for
+structured questions only, is below.
+
+### When a question to the person ends (#563)
+
+A question asked with `shifu ask --you` ends when Eddie answers it, when he writes something in that conversation
+himself, when its agent takes it back (`--withdraw`), or when the same conversation asks a newer one, which takes the
+older one back. It also ends with its session. Nothing else ends it: a background task that finished, another
+conversation's message or a compaction begins a turn, and the question stays. At first any new turn ended it, and 8 of
+18 unanswered questions in five days were lost that way.
+
+- **Who asked** is told by the pane the command runs in, as for `--withdraw`, not by its `SHIFU_ID`: the app's home and
+  the terminal workbench's can each have a conversation of one name, and an answer goes to the one in the question's
+  home. Where no pane says who asked (a script outside every pane, a sandbox that keeps the agent from running `ps`),
+  any other turn ends the question, as before.
+- **Who began a turn** is told by the prompt hook (`hook::by_person`): not Eddie when the agent's own program wrote the
+  prompt (Claude Code's `source`, or its `<task-notification>`), or when Shifu typed in a message he did not write
+  (its queue record). When it cannot be told, it was him.
+- **Shown** from the end of the turn that asked, also while the agent works on something else; and asleep, but not once
+  the conversation has ended. The conversation then has one row in Waiting for you, and that row is the question: its
+  text, its buttons, and its place and age by when it was asked (`ask.at`), read or not. A question five days old says
+  so, though its agent finished something a minute ago.
+- **Beside the question** the row says in one word that the agent works. When the question was read and a later turn has
+  ended since, what that turn ended with is a line below the question's buttons, and the row counts as not read until
+  the conversation is opened: with "Hide conversations I've read" on, it comes back for that. Above the buttons that
+  line would look like what they answer, as it can be a question of its own. For the same reason a question that has
+  left stays above what is left of it, the answer just given (until its wait is over) or text typed for it and not sent.
+- **An approval, or the conversation's own menu, comes first.** While one is up the window shows only that, in the row,
+  in the drawer and under the tab: a "Yes" beside an approval would be taken for the approval, and a "yes" typed at it
+  must not end up in an answer to the question. The question is back, read or not as it was and with the text typed
+  for it, once that is answered.
+- **The answer** goes to the wait on screen, under the rule above. When there is none, or it is over before the answer
+  is in, the answer goes in as an ordinary message, held at an approval, at the menu of the agent's own question tool
+  (by its record, whatever the screen shows: a menu takes digits, and the answer's id is full of them) and while the
+  input box is in use. It says which question it answers (`Answer to <id>: …`), so it cannot be taken for an answer to
+  something else. It is cancelled when Eddie writes there before it is in: the agent would read it after what he wrote
+  since. A press, and a draft in "Other…", belong to the question and not to a wait: they outlast turns that begin and
+  end.
 
 ## The plan, ranked
 

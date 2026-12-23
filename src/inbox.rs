@@ -133,6 +133,16 @@ pub struct Input {
     pub turns_ended: Option<u64>,
 }
 
+impl Input {
+    /// Whether the person wrote it: a reply from its row or the Answer drawer, or a `shifu tell` or `shifu ask` from
+    /// outside Shifu that names no sender. Any other message is another conversation's, or a note of Shifu's own. The
+    /// answer to a question is the person's too, but it names that question and says nothing about a newer one.
+    fn by_person(&self) -> bool {
+        crate::ask_you::question_of(&self.id, self.sent_as).is_none()
+            && (self.wait_id.is_some() || (self.from.is_none() && self.sent_as.is_some()))
+    }
+}
+
 /// What a message from another conversation is (#366).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -322,10 +332,14 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
     if !matches!(agent.kind, Kind::Codex | Kind::Claude) {
         return Err("queued input currently supports Codex and Claude conversations".into());
     }
+    let answer = crate::ask_you::question_of(id, sent_as).is_some();
     if reply.is_none() && !matches!(
         agent.status,
         Status::Running | Status::Idle | Status::NeedsReply
-    ) {
+    )
+        // The answer to a question is taken here too, and held until the approval is over or the start is done.
+        && !(answer && matches!(agent.status, Status::NeedsApproval | Status::Starting))
+    {
         return Err("conversation cannot receive queued input in its current state".into());
     }
     if text.trim().is_empty()
@@ -602,7 +616,8 @@ pub fn reply_status(home: &Path, name: &str, id: &str) -> Res<Phase> {
     let dest = path(home, name, id)?;
     let _lock = lock(dest.parent().unwrap())?;
     let mut input = read(&dest)?;
-    if input.wait_id.is_none() || input.agent != name || input.id != id {
+    let answer = crate::ask_you::question_of(&input.id, input.sent_as).is_some();
+    if (input.wait_id.is_none() && !answer) || input.agent != name || input.id != id {
         return Err("invalid_reply".into());
     }
     if matches!(input.phase, Phase::Queued | Phase::Delivering | Phase::Written)
@@ -840,13 +855,59 @@ fn reply_changed(home: &Path, input: &Input) -> bool {
 /// A live pane number can be reused after a tmux restart. Check its owner before taking the
 /// hook record lock, then keep that lock only through the actual paste or Enter.
 fn reply_guard(home: &Path, input: &Input, tmux: &Tmux) -> Res<Option<crate::agent::RecordLock>> {
-    if input.wait_id.is_none() { return Ok(None); }
+    // The answer to a question keeps this guard when it has no wait.
+    if input.wait_id.is_none() && question_stands(home, input).is_none() { return Ok(None); }
     if crate::app_session::pane_owner(tmux, &input.pane).as_deref() != Some(input.agent.as_str()) {
         return Err("stale_wait".into());
     }
     let guard = crate::agent::lock()?;
-    if reply_changed(home, input) { return Err("stale_wait".into()); }
+    let on_its_wait = input.wait_id.is_some() && !reply_changed(home, input);
+    if !on_its_wait && !goes_in_alone(home, input, |now| takes_typing(input, now, now.status)) { return Err("stale_wait".into()); }
     Ok(Some(guard))
+}
+
+/// Whether the question that `input` answers still stands in its conversation as it is now (`ask_you::stands`, #563).
+/// None for any other message, and for the answer to a question from before the person's prompts were counted.
+fn question_stands(home: &Path, input: &Input) -> Option<bool> {
+    let question = crate::ask_you::question_of(&input.id, input.sent_as)?;
+    crate::ask_you::stands(home, question, &current_conversation(home, &input.agent).ok()?)
+}
+
+/// Whether `input` goes in without a wait: it answers a question that still stands, in a conversation that `takes` it as
+/// it is now, and the wait it was queued for, if any, is over there. It names its question, so it is not taken for the
+/// answer to anything else. A wait that is still on, with a Codex transcript that changed, is as for any reply
+/// (`reply_changed`).
+fn goes_in_alone(home: &Path, input: &Input, takes: impl FnOnce(&Agent) -> bool) -> bool {
+    question_stands(home, input) == Some(true) && current_conversation(home, &input.agent).is_ok_and(|now| {
+        matches(input, &now) && takes(&now) && input.wait_id.as_deref().is_none_or(|wait| !active_reply(&now, wait))
+    })
+}
+
+/// Whether `input` may be typed into `agent`, whose status shows as `status`. Not the answer to a question asked with
+/// `shifu ask --you` while a question tool's menu is up by the record, whatever the screen shows (#563): the menu may be
+/// about to be drawn, and it takes digits, which the answer's id is full of.
+fn takes_typing(input: &Input, agent: &Agent, status: Status) -> bool {
+    let menu = agent.wait_shown(status).0 == crate::status::WaitKind::QuestionTool;
+    let answer = crate::ask_you::question_of(&input.id, input.sent_as).is_some();
+    matches!(status, Status::Running | Status::Idle | Status::NeedsReply) && !(menu && answer)
+}
+
+/// The wait a reply was queued for is over, and nothing of it was typed yet: it is cancelled. Only an answer that goes
+/// in without that wait (`goes_in_alone`) goes on, as an ordinary message, held as any is. Whether it goes on.
+fn outlives_wait(home: &Path, dest: &Path, input: &mut Input) -> Res<bool> {
+    if !goes_in_alone(home, input, |now| now.status != Status::Exited) {
+        cancel_stale(dest, input)?;
+        return Ok(false);
+    }
+    input.wait_id = None;
+    input.checked_log = None;
+    save(dest, input)?;
+    Ok(true)
+}
+
+/// Whether wait `id` is still the one on in conversation `name`, read just now.
+pub(crate) fn waits_on(home: &Path, name: &str, id: &str) -> bool {
+    current_conversation(home, name).is_ok_and(|now| active_reply(&now, id))
 }
 
 fn cancel_stale(dest: &Path, input: &mut Input) -> Res<()> {
@@ -868,7 +929,7 @@ fn current_target(input: &Input, tmux: &Tmux) -> Res<bool> {
         return Ok(agent.kind == Kind::Codex && matches!(status, Status::Starting | Status::Idle)
             && pane_pid(tmux, &input.pane)? == pid);
     }
-    Ok(matches!(status, Status::Running | Status::Idle | Status::NeedsReply))
+    Ok(takes_typing(input, &agent, status))
 }
 
 fn fifo_key(input: &Input) -> (u64, &str) {
@@ -1152,8 +1213,7 @@ impl InboxPump {
                 save(&dest, &input)?;
                 continue;
             }
-            if reply_changed(home, &input) {
-                cancel_stale(&dest, &mut input)?;
+            if reply_changed(home, &input) && !outlives_wait(home, &dest, &mut input)? {
                 continue;
             }
             let startup = input.session_id.is_none();
@@ -1217,8 +1277,8 @@ impl InboxPump {
                     return note_wait(&dest, &mut input, QueueWait::Welcome);
                 }
                 if !current_target(&input, tmux)? {
-                    if input.wait_id.is_some() {
-                        return cancel_stale(&dest, &mut input);
+                    if input.wait_id.is_some() && !outlives_wait(home, &dest, &mut input)? {
+                        return Ok(());
                     }
                     return note_wait(&dest, &mut input, QueueWait::Target);
                 }
@@ -1558,6 +1618,21 @@ pub fn turn_ended(home: &Path, agent: &Agent) -> Res<()> {
 /// earlier turn is never taken for this one's, even when that turn never reported its end (`ask_you::asked_this_turn`).
 pub fn turn_started(home: &Path, agent: &Agent) -> Res<()> {
     count_turn(home, agent, |ended| ended.started += 1)
+}
+
+/// Whether `prompt`, which begins a turn of `agent`, is a queued message the person did not write
+/// (`Input::by_person`). Asked before `acknowledge` marks that message as received. False when it cannot be told: no
+/// such message, the same text from the person too, or an inbox that cannot be read.
+pub fn from_elsewhere(home: &Path, agent: &Agent, prompt: &str) -> bool {
+    let (mut found, mut by_person) = (false, false);
+    let read = scan_inputs(home, &agent.name, |_, row| {
+        if same_conversation(&row, agent) && !row.hook_claimed && row.text.trim() == prompt.trim()
+            && matches!(row.phase, Phase::Delivering | Phase::Written | Phase::Received | Phase::Unknown) {
+            found = true;
+            by_person |= row.by_person();
+        }
+    });
+    read.is_ok() && found && !by_person
 }
 
 fn count_turn(home: &Path, agent: &Agent, count: impl FnOnce(&mut Ended)) -> Res<()> {

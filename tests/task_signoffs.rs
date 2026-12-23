@@ -2,9 +2,12 @@
 mod common;
 use common::child;
 use common::test_dir::{TestDir, TmuxServer};
+use shifu::agent::Agent;
+use shifu::ask_you::{OpenAsks, ShownWait, answer_shown};
 use std::{
     ffi::OsStr,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -273,7 +276,8 @@ fn publish(path: &Path, text: &str) {
 /// - `sign`: a conversation's sign-off, with an environment that proves nothing;
 /// - `master <home>`: a master sign-off typed at the pane's terminal, naming `home` and hiding `SHIFU_ID`;
 /// - `orphan <home>`: the same from a child left in the background, which pid 1 adopts;
-/// - `withdraw <id>`: `shifu ask --you --withdraw <id>` as `claude-same`, with no `SHIFU_HOME` (#518).
+/// - `withdraw <id>`: `shifu ask --you --withdraw <id>` as `claude-same`, with no `SHIFU_HOME` (#518);
+/// - `question <text>`: `shifu ask --you <text>`, the same way (#563).
 ///
 /// Its home is the fake user's folder, and its orders are in the folder `steps-<label>` there, `<label>` being
 /// `SHIFU_TEST_SIGN_STEPS`. No master sign-off here can put a dialog on screen: `SHIFU_SIGN_NO_PROMPT` fails it where
@@ -326,10 +330,12 @@ fn sign_when_asked() {
                 let said = wait_for(&said).unwrap_or_default();
                 format!("{} {said}", said.contains("status=0"))
             }
-            "withdraw" => {
-                // The rest of the order is the question's id. No SHIFU_HOME: the CLI picks the app's home.
+            "withdraw" | "question" => {
+                // The rest of the order is the question's id, or its text. No SHIFU_HOME: the CLI picks the app's home.
+                let args: &[&str] = if kind == "question" { &[home] } else { &["--withdraw", home, "Settled", "in", "#510"] };
                 let out = Command::new(binary)
-                    .args(["ask", "--you", "--withdraw", home, "Settled", "in", "#510"])
+                    .args(["ask", "--you"])
+                    .args(args)
                     .env_remove("SHIFU_HOME")
                     .env("HOME", &user)
                     .env("SHIFU_TMUX", "/does/not/exist")
@@ -337,7 +343,7 @@ fn sign_when_asked() {
                     .env("SHIFU_ID", "claude-same")
                     .output()
                     .unwrap();
-                format!("{} {}", out.status.success(), String::from_utf8_lossy(&out.stderr))
+                format!("{} {}", out.status.success(), child::report(&out))
             }
             other => panic!("unknown order {other}"),
         };
@@ -419,34 +425,16 @@ fn a_conversation_still_signs_after_its_pane_moves_to_another_page_and_nobody_el
 /// with a conversation named `claude-same`, and the app's has asked a question. Neither a process outside every pane
 /// that calls itself `claude-same` nor the workbench's `claude-same`, from the pane its own home records for it, can
 /// withdraw the question: with no SHIFU_HOME the CLI picks the app's home, where that pane is not the asker's. The
-/// asker can, from its own pane. Both homes record this test's one server; real homes have one each, which only puts
-/// the workbench's pane further from the app's home.
+/// asker can, from its own pane.
 #[test]
 fn only_the_askers_own_pane_withdraws_its_question_not_a_namesake_of_the_other_home() {
-    let tmux = PrivateTmux::new("withdraw-homes");
+    let TwoHomes { tmux, workbench, app, desk, work, .. } = &two_homes("withdraw-homes");
     let user = tmux.user.path();
-    let workbench = user.join(".shifu");
-    let app = workbench.join("app");
-    let (desk, work) = (user.join("steps-desk"), user.join("steps-work"));
-    for dir in [&workbench.join("agents"), &app.join("agents"), &desk, &work] {
-        fs::create_dir_all(dir).unwrap();
-    }
-    let text = |args: Vec<String>| tmux.run(&args.iter().map(String::as_str).collect::<Vec<_>>());
-    let mut start = vec!["new-session".to_owned(), "-d".into()];
-    start.extend(tmux.worker("sign_when_asked", "desk", Some("claude-same")));
-    let ids = text(start);
-    let (desk_pane, desk_page) = ids.split_once(' ').unwrap();
-    let mut other = vec!["new-window".to_owned(), "-d".into()];
-    other.extend(tmux.worker("sign_when_asked", "work", Some("claude-same")));
-    let ids = text(other);
-    let (work_pane, work_page) = ids.split_once(' ').unwrap();
-    for (home, pane, page) in [(&app, desk_pane, desk_page), (&workbench, work_pane, work_page)] {
-        fs::write(home.join("tmux-origin.json"), serde_json::to_vec(&(&tmux.bin, &tmux.socket)).unwrap()).unwrap();
-        fs::write(home.join("agents/claude-same.json"), serde_json::json!({
-            "name":"claude-same","kind":"claude","command":"claude","cwd":"/tmp","created_at":1,"status":"needs_reply",
-            "status_since":1,"pane_id":pane,"window_id":page,"session_id":"s"
-        }).to_string()).unwrap();
-    }
+    let row = |home: &Path| {
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(home.join("agents/claude-same.json")).unwrap()).unwrap();
+        let wait = &record["wait"]["current"];
+        (record["waiting_for"].clone(), wait["id"].as_str().unwrap().to_owned(), wait["kind"].as_str().unwrap().to_owned())
+    };
     let shifu = |args: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shifu"));
         cmd.args(args).env("HOME", user).env("SHIFU_ID", "claude-same").env("SHIFU_TMUX", "/does/not/exist")
@@ -454,21 +442,102 @@ fn only_the_askers_own_pane_withdraws_its_question_not_a_namesake_of_the_other_h
         cmd
     };
     // The app's conversation asks.
-    let asked = shifu(&["ask", "--you", "Merge PR 12?"]).env("SHIFU_HOME", &app).output().unwrap();
+    let asked = shifu(&["ask", "--you", "Merge PR 12?"]).env("SHIFU_HOME", app).output().unwrap();
     assert!(asked.status.success(), "{}", child::report(&asked));
     let id = fs::read_dir(app.join("asks")).unwrap().flatten()
         .find_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_owned)).unwrap();
     let withdrawn = app.join("asks").join(format!("{id}.withdrawn"));
     let outside = shifu(&["ask", "--you", "--withdraw", &id]).env_remove("SHIFU_HOME").output().unwrap();
     assert!(!outside.status.success(), "a process outside every pane withdrew it: {}", child::report(&outside));
-    let namesake = ask(&work, 1, &format!("withdraw {id}"));
+    let namesake = ask(work, 1, &format!("withdraw {id}"));
     assert!(namesake.starts_with("false "), "the other home's namesake withdrew it: {namesake}");
     assert!(!withdrawn.exists());
-    let own = ask(&desk, 1, &format!("withdraw {id}"));
+    let on_question = ("Merge PR 12?".into(), "w-e-1".to_owned(), "turn_question".to_owned());
+    assert_eq!(row(app), on_question);
+    let own = ask(desk, 1, &format!("withdraw {id}"));
     assert!(own.starts_with("true "), "the asker could not withdraw it from its own pane: {own}");
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&withdrawn).unwrap()).unwrap();
     assert_eq!(saved["reason"], "Settled in #510");
-    assert!(!workbench.join("asks").exists(), "nothing was written in the workbench's home");
+    // Its row no longer waits on the question (#563): a finished turn that asks nothing, the same wait as before.
+    assert_eq!(row(app), (serde_json::Value::Null, "w-e-1".to_owned(), "turn_done".to_owned()));
+    assert!(!workbench.join("asks").exists() && row(workbench) == on_question, "nothing was written in the workbench's home");
+}
+
+/// The same two homes (#563). The workbench's `claude-same` asks, and the CLI takes the question for the app's
+/// `claude-same`: only the name says so, not the pane. So the next turn there ends it, whoever begins that, and an answer
+/// goes to neither conversation. The same for one that the app's `claude-other` asks under that name. What the app's own
+/// `claude-same` asks from its own pane stays through such a turn, and the answer is on its way to that pane.
+#[test]
+fn a_question_from_the_other_homes_namesake_ends_with_the_next_turn_and_no_answer_goes_out() {
+    let TwoHomes { tmux, workbench, app, desk, work, other } = &two_homes("ask-homes");
+    // What Claude Code tells the app's conversation.
+    let hook = |event: &str, input: serde_json::Value| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shifu"));
+        let mut hook = tmux.server.env(&mut cmd).args(["hook", "claude", event]).env("HOME", tmux.user.path()).env("SHIFU_HOME", app)
+            .env("SHIFU_ID", "claude-same").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        hook.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        assert!(hook.wait().unwrap().success());
+    };
+    let begins = |prompt: &str, source: &str| hook("UserPromptSubmit", serde_json::json!({"session_id":"s","prompt":prompt,"source":source}));
+    let ends = || hook("Stop", serde_json::json!({"session_id":"s","last_assistant_message":"Done."}));
+    let queued = |home: &Path| fs::read_dir(home.join("inbox/claude-same")).into_iter().flatten().flatten()
+        .filter(|file| file.path().extension().is_some_and(|end| end == "json")).count();
+    for (steps, own) in [(work, false), (other, false), (desk, true)] {
+        begins("Get PR 12 ready.", "user");
+        let said = ask(steps, 1, "question Merge PR 12?");
+        assert!(said.starts_with("true "), "{said}");
+        let id: String = said[said.find("ask-you-").unwrap()..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        ends();
+        begins("<task-notification>", "system");
+        ends();
+        let now: Agent = serde_json::from_slice(&fs::read(app.join("agents/claude-same.json")).unwrap()).unwrap();
+        let shown = OpenAsks::load(app).of(&now, now.status).map(|ask| ask.id);
+        assert_eq!(shown, own.then(|| id.clone()), "asked from its own pane: {own}");
+        let wait = now.wait.current.as_ref().unwrap();
+        let on_row = ShownWait { session_id: "s", pane: now.pane_id.as_deref().unwrap(), wait_id: &wait.id };
+        let answer = answer_shown(app, &id, "Yes", &now, on_row, None).map(|input| input.pane);
+        assert_eq!(answer, if own { Ok(now.pane_id.clone().unwrap()) } else { Err("stale_wait".to_owned()) });
+        assert_eq!((queued(app), queued(workbench)), (usize::from(own), 0));
+    }
+}
+
+/// The app's home and the terminal workbench's, of one user, each with a conversation `claude-same` whose pane takes
+/// orders (`ask`): the app's from the folder `desk`, the workbench's from `work`. The app's `claude-other` takes them from
+/// `other`. Both homes record this test's one server; real homes have one each, which only puts the workbench's pane
+/// further from the app's home.
+struct TwoHomes {
+    tmux: PrivateTmux,
+    workbench: PathBuf,
+    app: PathBuf,
+    desk: PathBuf,
+    work: PathBuf,
+    other: PathBuf,
+}
+
+fn two_homes(test: &str) -> TwoHomes {
+    let tmux = PrivateTmux::new(test);
+    let user = tmux.user.path();
+    let workbench = user.join(".shifu");
+    let app = workbench.join("app");
+    let [desk, work, other] = ["desk", "work", "other"].map(|steps| user.join(format!("steps-{steps}")));
+    for dir in [&workbench.join("agents"), &app.join("agents"), &desk, &work, &other] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    for (home, name, command, steps) in [(&app, "claude-same", "new-session", "desk"),
+        (&workbench, "claude-same", "new-window", "work"), (&app, "claude-other", "new-window", "other")] {
+        let mut start = vec![command.to_owned(), "-d".into()];
+        start.extend(tmux.worker("sign_when_asked", steps, Some(name)));
+        let ids = tmux.run(&start.iter().map(String::as_str).collect::<Vec<_>>());
+        let (pane, page) = ids.split_once(' ').unwrap();
+        fs::write(home.join("tmux-origin.json"), serde_json::to_vec(&(&tmux.bin, &tmux.socket)).unwrap()).unwrap();
+        // As after a turn that ended on the question without a word of its own (#459): the row says the question.
+        fs::write(home.join(format!("agents/{name}.json")), serde_json::json!({
+            "name":name,"kind":"claude","command":"claude","cwd":"/tmp","created_at":1,"status":"needs_reply",
+            "status_since":1,"pane_id":pane,"window_id":page,"session_id":"s","turn_done":true,"waiting_for":"Merge PR 12?",
+            "wait":{"epoch":"e","seq":1,"current":{"id":"w-e-1","kind":"turn_question","event":"Stop","key":"k"}}
+        }).to_string()).unwrap();
+    }
+    TwoHomes { tmux, workbench, app, desk, work, other }
 }
 
 /// Whether this Mac keeps the environment of its own binaries to itself: with System Integrity Protection on, as Macs

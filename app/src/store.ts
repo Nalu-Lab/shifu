@@ -92,10 +92,11 @@ function refresh(): void {
   const now = Date.now() / 1000;
   let opened = waitingOpened;
   // A finished turn in front is recorded as opened, by its wait: a timestamp alone cannot tell two in the same second
-  // apart. A question is not: it may be covered there or scrolled away, and once opened it can leave the list, so only
-  // the person's own opening counts (`dismissWaitingFor`). Nor is a snoozed wait: it comes back unseen at its time.
-  if (waiting?.status === "needs_reply" && waitingGroup(waiting) === "new" && waiting.wait_id && !waiting.pending_questions?.length && !isSnoozed(waiting, now)) {
-    opened = recordWaitingOpened(opened, waiting);
+  // apart. So is one under an open `shifu ask --you` question. A question is not: it may be covered there or scrolled
+  // away, and once opened it can leave the list, so only the person's own opening counts (`dismissWaitingFor`). Nor is a
+  // snoozed wait: it comes back unseen at its time.
+  if (waiting?.status === "needs_reply" && waitingGroup({ ...waiting, ask: null }) === "new" && waiting.wait_id && !waiting.pending_questions?.length && !isSnoozed(waiting, now)) {
+    opened = recordWaitingOpened(opened, waiting, true);
   }
   // Snoozed here, from the CLI or from the phone: whatever said it was opened before is forgotten (step 5).
   for (const agent of rawAgents) if (isSnoozed(agent, now)) opened = forgetWaitingOpened(opened, agent);

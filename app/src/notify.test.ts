@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { AgentView, Mark, Status } from "./format";
 import {
   bodyOf, currentlyNeeding, dailyNudger, localDay, NUDGE_HOUR, NUDGE_NOTICE, type Notice, nextNotices, nudgeNotice,
-  nudgeTarget, staleNotices,
+  nudgeTarget, oldWaits, staleNotices,
 } from "./notify";
 import { getSignoffRows, getWaitingList, setAgents, setAwaitingSignoffs, setTaskFile } from "./store";
 import { type Task, waitingList } from "./tasks";
@@ -233,6 +233,14 @@ describe("the daily nudge", () => {
     // Answered since the summary went out: the next oldest.
     expect(nudgeTarget(waitingList(tasks, [waitAged("old", 30), waitAged("young", 2)], {}, now))?.agent.name).toBe("old");
     expect(nudgeTarget([])).toBe(null);
+  });
+
+  it("a question to the person counts from when it was asked, not from the turn that ended since (#563)", () => {
+    const now = secs(local(16, 9));
+    const asked = waitAged("young", 2, { ask: { id: "ask-1", question: "Merge?", options: [], at: now - 60 * HOUR } });
+    const list = waitingList(tasks, [waitAged("old", 30), waitAged("older", 50), asked], {}, now);
+    expect(oldWaits(list, now).map((w) => w.agent.name)).toEqual(["young", "older", "old"]);
+    expect(nudgeTarget(list)?.agent.name).toBe("young");
   });
 
   it("names the local day, padded", () => {

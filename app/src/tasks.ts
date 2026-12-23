@@ -1,7 +1,7 @@
 import { type WaitingSeen, type WaitingAgent, unseenWaitingAgent } from "./waitingseen";
 import { isSnoozed } from "./snooze";
 import { tr } from "./i18n";
-import { type AgentView, approvalSummary, clip, displayKey, needsYou, sortAgents, statusLabel, waitingFor, type ViewKey } from "./format";
+import { type AgentView, approvalSummary, clip, displayKey, needsYou, shownAsk, sortAgents, statusLabel, waitSince, waitingFor, type ViewKey } from "./format";
 
 /** Mirrors `Task` / `TaskFile` in app/src-tauri/src/tasks.rs. */
 export interface Task {
@@ -269,10 +269,15 @@ export interface Waiting {
 export function waitingPresentation(agent: WaitingAgent, nowSecs?: number): { status: ViewKey; text: string } {
   const questions = agent.kind === "codex" && !agent.exited && agent.status !== "exited" ? agent.pending_questions ?? [] : [];
   const approval = agent.status === "needs_approval" && !agent.waiting_state_seen;
-  // A turn that ended on a `shifu ask --you` question (step 4) is a question to the person: listed as one, with the
-  // question itself as its line, and kept on the list once opened until it is answered; asleep too (Open wakes it).
-  const ask = (agent.status === "needs_reply" || agent.asleep) && agent.ask?.id && typeof agent.ask.question === "string" ? agent.ask : null;
-  if (ask && !questions.length) return { status: "asked", text: ask.question.replace(/\s+/g, " ").trim() };
+  // An open `shifu ask --you` question (step 4) is the row, whatever its conversation does meanwhile: listed as a question
+  // until it is answered, with itself as the line. Once it was read, a turn that ended since has a line under it, with
+  // its own closing line only: after a turn without a word `last_message` is still the reply before it.
+  const ask = shownAsk(agent);
+  if (ask) {
+    const lines = [ask.question];
+    if (agent.ask_seen) lines.push([statusLabel(displayKey(agent, nowSecs)), agent.waiting_for].filter(Boolean).join(tr("：", ": ")));
+    return { status: "asked", text: lines.map((line) => line.replace(/\s+/g, " ").trim()).join("\n") };
+  }
   const status = questions.length > 0 && !approval ? "asked" : displayKey(agent, nowSecs);
   const what = waitingFor(agent);
   const text = questions.length > 0
@@ -315,12 +320,13 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
   if (approval) items = items.length ? [approvalSummary(items[0]), ...items.slice(1)] : [tr("要你批准一个操作", "Needs your approval for an action")];
   // An older record or a long reply leaves no closing line; its saved start still says what happened.
   if (!items.length && agent.last_message?.trim()) items = [agent.last_message];
-  const line = items.map((item, i) => clip(item, SUMMARY_CHARS, approval && i === 0 ? "start" : "end")).join("\n");
+  // The line under a question starts with the word for the turn it is about.
+  const line = items.map((item, i) => clip(item, SUMMARY_CHARS, (approval && i === 0) || (agent.ask_seen && i === 1) ? "start" : "end")).join("\n");
   return { status, line, full: items.join("\n") };
 }
 
 /** "在等你": approvals first, then questions, then finished replies; in each, the longest wait first. The order depends
- *  only on each record (state, `status_since`, name), so rows do not jump about between polls or as one is opened. An
+ *  only on each record (state, `waitSince`, name), so rows do not jump about between polls or as one is opened. An
  *  approval or a question that the person opened while it waited (`opened`) stays as a seen row until it is answered;
  *  one that was only in front of them (`mark` "parked") is not a seen row. With `hideRead` (the switch in Appearance) an
  *  opened question leaves; an approval, which its agent is blocked on, stays all the same.
@@ -356,7 +362,7 @@ export function waitingList(tasks: readonly Task[], agents: readonly AgentView[]
 export function inWaitingOrder(rows: Waiting[]): Waiting[] {
   const rank = (w: Waiting) => WAITING_GROUPS.findIndex((g) => g.key === waitingGroup(w.agent));
   return rows.sort(
-    (a, b) => rank(a) - rank(b) || a.agent.status_since - b.agent.status_since || a.agent.name.localeCompare(b.agent.name),
+    (a, b) => rank(a) - rank(b) || waitSince(a.agent) - waitSince(b.agent) || a.agent.name.localeCompare(b.agent.name),
   );
 }
 

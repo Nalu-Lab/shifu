@@ -1701,21 +1701,21 @@ scene("a stale or already answered question sends nothing, says so, and stays on
   await emitAgents(page, "(a) => a");
   await expect.poll(() => panel.locator(".ask-status").textContent()).toMatch(/nothing was sent/i);
   expect((await waitRows(page)).map(([title]) => title)).toContain("Review release PR");
-  // A press that a new wait replaced before its release gets nothing either.
+  // A press whose question a newer one replaced before its release gets nothing either.
   const box = await panel.getByRole("button", { name: "Beta", exact: true }).boundingBox();
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.down();
-  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-C" } : a`);
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-C", ask: { ...a.ask, id: "ask-you-8" } } : a`);
   await page.waitForTimeout(300);
   await page.mouse.up();
   await expect.poll(() => panel.locator(".ask-status").textContent()).toMatch(/wait changed\. nothing was sent/i);
   expect(await answers(page)).toEqual([]);
   // Answered meanwhile somewhere else (shifu reply, or the drawer): nothing sent, said, and the row stays.
-  await page.evaluate(`window.__state.answers = { "ask-you-7": { text: "from the terminal" } }`);
+  await page.evaluate(`window.__state.answers = { "ask-you-8": { text: "from the terminal" } }`);
   await settle(page);
   await panel.getByRole("button", { name: "Beta", exact: true }).click();
   await expect.poll(() => panel.locator(".ask-status").textContent()).toMatch(/already answered\. nothing was sent/i);
-  expect(await page.evaluate(`window.__state.answers["ask-you-7"].text`)).toBe("from the terminal");
+  expect(await page.evaluate(`window.__state.answers["ask-you-8"].text`)).toBe("from the terminal");
   expect((await waitRows(page)).map(([title]) => title)).toContain("Review release PR");
   await shot(page, "ask-stale");
 });
