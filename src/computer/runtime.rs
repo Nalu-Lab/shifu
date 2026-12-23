@@ -335,9 +335,9 @@ pub fn serve() -> Result<(), String> {
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let mut native = Native::start(&home)?;
-    let own = super::record::fixed_dir()?;
-    let mut cleanup = super::shots::Cleanup::new(&home, &own);
-    let mut relay = super::record::Relay::new(own);
+    let fixed = super::record::fixed_dir()?;
+    let mut cleanup = super::shots::Cleanup::new(super::record::system_home(), &home, &fixed, |name| std::env::var_os(name).is_some());
+    let mut relay = super::record::Relay::new(fixed);
     relay.prune();
     // An older helper would not refuse protected windows, stop between steps or keep to the caller's grant: then
     // only its handshake is sent.
@@ -739,13 +739,14 @@ mod tests {
 
     #[test]
     fn a_saved_screenshot_is_cleaned_up_later_and_a_failed_clean_up_does_not_fail_a_capture() {
-        let home = screenshot_home("clean-up");
+        let user = screenshot_home("clean-up");
+        let home = user.join(".shifu/computer");
         let captured = || {
             let mut response = json!({"result":{"screenshot":{"format":"png","data":b64(b"pixels")}}});
             assert!(persist_screenshot_in(&mut response, &home), "{response}");
             PathBuf::from(response["result"]["screenshot"]["path"].as_str().unwrap())
         };
-        let clean_up = || super::super::shots::Cleanup::new(&home, &home)
+        let clean_up = || super::super::shots::Cleanup::new(Some(user.clone()), &home, &home, |_| false)
             .tick(SystemTime::now() + Duration::from_secs(8 * 24 * 3600)).unwrap().join().unwrap();
         let first = captured();
         // Nothing can be deleted from a read-only folder: the clean-up gives up quietly, and the next capture works.
@@ -757,7 +758,7 @@ mod tests {
         // The clean-up knows the names captures are really saved under.
         clean_up();
         assert!(!first.exists() && !second.exists());
-        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&user);
     }
 
     #[test]

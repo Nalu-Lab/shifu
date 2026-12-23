@@ -1,13 +1,17 @@
 //! Deletes old screenshots from `<computer home>/screenshots/`. They can show anything that was in a granted app, so
-//! they are not kept forever. Only the private folder Shifu makes for itself in the user's home is cleaned, never one
-//! named by `SHIFU_COMPUTER_HOME`, and in it only files whose name and modification time together are those of a
+//! they are not kept forever. Only the folder Shifu makes for itself in the user's home is cleaned, never when an
+//! override such as `SHIFU_COMPUTER_HOME` is set, and in it only files whose name and modification time together are those of a
 //! screenshot Shifu saved (`written_by_shifu`). Anything unclear stays.
 use std::ffi::{CStr, CString};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Where Shifu keeps screenshots, one folder in the other, below the home folder the system has for this user.
+const FOLDERS: [&CStr; 3] = [c".shifu", c"computer", c"screenshots"];
+/// Variables that move the relay's folders. With one set, whatever its value, nothing is cleaned.
+const OVERRIDES: [&str; 2] = ["SHIFU_COMPUTER_HOME", "SHIFU_COMPUTER_TEST_FIXED_HOME"];
 /// Screenshots last modified longer ago than this are deleted.
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 /// A relay that keeps running cleans up again after this long.
@@ -23,31 +27,38 @@ const WRITE_TIME: Duration = Duration::from_secs(1);
 /// macOS's highest process ID (`PID_MAX`).
 const MAX_PID: u64 = 99_999;
 
-/// The clean-up of one relay: the folder, `None` when it is not Shifu's own, and when the last one started.
-pub struct Cleanup { folder: Option<PathBuf>, last: Option<SystemTime> }
+/// The clean-up of one relay: the user's home folder, `None` when this relay must not clean, and when the last one
+/// started.
+pub struct Cleanup { user_home: Option<PathBuf>, last: Option<SystemTime> }
 
 impl Cleanup {
-    /// `home` is where this relay's screenshots go, `own` the fixed place under the system's home folder for this user
-    /// (`record::fixed_dir`). When they differ (`SHIFU_COMPUTER_HOME`, or another `$HOME`), nothing is ever deleted.
-    pub fn new(home: &Path, own: &Path) -> Self {
-        Self { folder: (home == own).then(|| own.join("screenshots")), last: None }
+    /// `user_home` is the home folder the system has for this user (`record::system_home`), `home` where this relay's
+    /// screenshots go, `fixed` where its record goes (`record::fixed_dir`), `is_set` whether an environment variable
+    /// is set. Nothing is ever deleted unless both are Shifu's own place in `user_home` and no override is set.
+    pub fn new(user_home: Option<PathBuf>, home: &Path, fixed: &Path, is_set: impl Fn(&str) -> bool) -> Self {
+        let user_home = user_home.filter(|user| {
+            let own = user.join(".shifu/computer");
+            home == own && fixed == own && !OVERRIDES.iter().any(|name| is_set(name))
+        });
+        Self { user_home, last: None }
     }
 
     /// Called on every turn of the relay's loop: starts a clean-up on the first call, then once per `INTERVAL`, on a
     /// thread of its own, so that no request waits for it or fails with it.
     pub fn tick(&mut self, now: SystemTime) -> Option<JoinHandle<()>> {
-        let folder = self.folder.clone()?;
+        let user_home = self.user_home.as_ref()?;
         // Wall clock, which goes on while the Mac sleeps. Set back to before the last clean-up, it counts as due.
         if self.last.is_some_and(|last| now.duration_since(last).is_ok_and(|since| since < INTERVAL)) { return None; }
+        let user_home = user_home.clone();
         self.last = Some(now);
-        std::thread::Builder::new().name("screenshot clean-up".into()).spawn(move || delete_old(&folder, now)).ok()
+        std::thread::Builder::new().name("screenshot clean-up".into()).spawn(move || delete_old(&user_home, now)).ok()
     }
 }
 
-/// Deletes the screenshots directly in `folder` that are older than `RETENTION` at `now`. A file that cannot be read
-/// or deleted is left for the next time.
-fn delete_old(folder: &Path, now: SystemTime) {
-    let Some(folder) = Folder::open(folder) else { return };
+/// Deletes the screenshots directly in Shifu's folder in `user_home` that are older than `RETENTION` at `now`. A file
+/// that cannot be read or deleted is left for the next time.
+fn delete_old(user_home: &Path, now: SystemTime) {
+    let Some(folder) = Folder::open(user_home) else { return };
     for name in folder.names() { folder.delete_if_old(&name, now); }
 }
 
@@ -73,20 +84,30 @@ fn written_by_shifu(name: &str, modified: Duration) -> bool {
 struct Folder(*mut libc::DIR);
 
 impl Folder {
-    /// `None` when there is no such folder, it is a link, or it is not private to this user as Shifu makes it.
-    fn open(path: &Path) -> Option<Self> {
-        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-        // SAFETY: `path` is a C string; the descriptor is handed to `fdopendir` (then closed with `folder`), or closed
-        // here if that fails; `stat` is a plain struct, read only after `fstat` filled it.
+    /// Opens `FOLDERS` below `user_home`, each through the one before. `None` when one is missing, is a link or is on
+    /// another volume (a disk mounted there), or when the last is not this user's or its mode gives others access.
+    fn open(user_home: &Path) -> Option<Self> {
+        // The home folder itself is where the system says, links in its path included.
+        let mut folder = OwnedFd::from(std::fs::File::open(user_home).ok()?);
+        let volume = stat(&folder)?.st_dev;
+        for name in FOLDERS {
+            // SAFETY: `name` is a C string and `folder` an open descriptor; the new descriptor is owned from here on.
+            folder = unsafe {
+                let fd = libc::openat(folder.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                if fd < 0 { return None; }
+                OwnedFd::from_raw_fd(fd)
+            };
+            if stat(&folder)?.st_dev != volume { return None; }
+        }
+        let last = stat(&folder)?;
+        // SAFETY: geteuid only reads this process's user ID.
+        if last.st_uid != unsafe { libc::geteuid() } || last.st_mode & 0o077 != 0 { return None; }
+        let fd = folder.into_raw_fd();
+        // SAFETY: `fd` is an open folder nothing else owns; the stream owns it from here on, or it is closed here.
         unsafe {
-            let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-            if fd < 0 { return None; }
             let dir = libc::fdopendir(fd);
             if dir.is_null() { libc::close(fd); return None; }
-            let folder = Self(dir);
-            let mut stat: libc::stat = std::mem::zeroed();
-            let private = libc::fstat(fd, &mut stat) == 0 && stat.st_uid == libc::geteuid() && stat.st_mode & 0o077 == 0;
-            private.then_some(folder)
+            Some(Self(dir))
         }
     }
 
@@ -124,6 +145,14 @@ impl Folder {
     }
 }
 
+fn stat(file: &OwnedFd) -> Option<libc::stat> {
+    // SAFETY: `file` is an open descriptor; `stat` is a plain struct, returned only after `fstat` filled it.
+    unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        (libc::fstat(file.as_raw_fd(), &mut stat) == 0).then_some(stat)
+    }
+}
+
 impl Drop for Folder {
     fn drop(&mut self) {
         // SAFETY: opened in `open`, closed only here.
@@ -135,21 +164,26 @@ impl Drop for Folder {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     const DAY: Duration = Duration::from_secs(24 * 3600);
     const MS: Duration = Duration::from_millis(1);
 
+    /// A user's home folder with Shifu's folders in it.
     struct Home(PathBuf);
 
     impl Home {
         fn new(name: &str) -> Self {
             let home = crate::test_common::test_dir::root().join(format!("shifu-shot-cleanup-{}-{name}", std::process::id()));
-            fs::create_dir_all(home.join("screenshots")).unwrap();
-            set_mode(&home.join("screenshots"), 0o700);
-            Self(home)
+            let home = Self(home);
+            fs::create_dir_all(home.shots()).unwrap();
+            set_mode(&home.shots(), 0o700);
+            home
         }
-        fn shots(&self) -> PathBuf { self.0.join("screenshots") }
+        fn computer(&self) -> PathBuf { self.0.join(".shifu/computer") }
+        fn shots(&self) -> PathBuf { self.computer().join("screenshots") }
+        fn cleanup(&self) -> Cleanup { Cleanup::new(Some(self.0.clone()), &self.computer(), &self.computer(), |_| false) }
     }
 
     impl Drop for Home {
@@ -189,7 +223,7 @@ mod tests {
         let old = now() - 7 * DAY - 4 * MS;
         let gone = ["-4242-0.png", ".png", ".jpg", "-1-12.jpg", "-99999-3.png"].map(|rest| shot(&shots, old, rest));
         let kept = [now() - 7 * DAY - 3 * MS, now() - DAY, now() + 30 * DAY].map(|time| shot(&shots, time, "-1-1.png"));
-        delete_old(&shots, now());
+        delete_old(&home.0, now());
         for path in gone { assert!(!path.exists(), "{path:?} is old"); }
         for path in kept { assert!(path.exists(), "{path:?} is exactly seven days old, newer, or in the future"); }
     }
@@ -205,7 +239,7 @@ mod tests {
             kept.push(home.shots().join(name));
             write(kept.last().unwrap(), time);
         }
-        delete_old(&home.shots(), now());
+        delete_old(&home.0, now());
         for path in kept { assert!(path.exists(), "{path:?}"); }
     }
 
@@ -236,7 +270,7 @@ mod tests {
         let gone = [shot(&home.shots(), first, "-1-1.png"), file(format!("{}-7-1.png", nanos(old)), old),
             file(format!("{}-8-1.png", nanos(old)), old + second),
             shot(&home.shots(), first_jpeg - MS, "-1-1.png"), shot(&home.shots(), first_jpeg, "-1-1.jpg")];
-        delete_old(&home.shots(), now());
+        delete_old(&home.0, now());
         for path in kept { assert!(path.exists(), "{path:?}"); }
         for path in gone { assert!(!path.exists(), "{path:?}"); }
     }
@@ -255,31 +289,53 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         let inside = shot(&folder, old, "-1-1.png");
         set_modified(&folder, old);
-        delete_old(&shots, now());
+        delete_old(&home.0, now());
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert!(target.exists());
         assert!(inside.exists());
     }
 
     #[test]
-    fn a_screenshots_folder_that_is_a_link_is_left_alone() {
-        let home = Home::new("linked-folder");
-        let elsewhere = home.0.join("elsewhere");
-        fs::rename(home.shots(), &elsewhere).unwrap();
-        let kept = shot(&elsewhere, now() - 10 * DAY, "-1-1.png");
-        symlink(&elsewhere, home.shots()).unwrap();
-        delete_old(&home.shots(), now());
-        assert!(kept.exists());
+    fn a_link_anywhere_on_the_way_to_the_folder_keeps_everything() {
+        for linked in [".shifu", ".shifu/computer", ".shifu/computer/screenshots"] {
+            let home = Home::new(&format!("linked-{}", linked.replace('/', "-")));
+            let kept = shot(&home.shots(), now() - 10 * DAY, "-1-1.png");
+            let (folder, elsewhere) = (home.0.join(linked), home.0.join("elsewhere"));
+            fs::rename(&folder, &elsewhere).unwrap();
+            symlink(&elsewhere, &folder).unwrap();
+            assert!(kept.exists(), "reached through the link");
+            delete_old(&home.0, now());
+            assert!(kept.exists(), "{linked} is a link");
+            fs::remove_file(&folder).unwrap();
+            fs::rename(&elsewhere, &folder).unwrap();
+            delete_old(&home.0, now());
+            assert!(!kept.exists(), "the same file goes once {linked} is a folder again");
+        }
     }
 
     #[test]
-    fn a_computer_home_other_than_shifus_own_is_never_cleaned() {
-        let (own, other) = (Home::new("own"), Home::new("override"));
+    fn nothing_is_cleaned_with_an_override_or_another_home() {
+        let (own, other) = (Home::new("own"), Home::new("other"));
         let kept = [&own, &other].map(|home| shot(&home.shots(), now() - 10 * DAY, "-1-1.png"));
-        assert!(Cleanup::new(&other.0, &own.0).tick(now()).is_none());
+        let user = Some(own.0.clone());
+        for mut cleanup in [
+            // Set to the default path or elsewhere: that it is set is enough.
+            Cleanup::new(user.clone(), &own.computer(), &own.computer(), |name| name == "SHIFU_COMPUTER_HOME"),
+            Cleanup::new(user.clone(), &other.computer(), &own.computer(), |name| name == "SHIFU_COMPUTER_HOME"),
+            Cleanup::new(user.clone(), &own.computer(), &own.computer(), |name| name == "SHIFU_COMPUTER_TEST_FIXED_HOME"),
+            Cleanup::new(user.clone(), &own.computer(), &other.computer(), |name| name == "SHIFU_COMPUTER_TEST_FIXED_HOME"),
+            // Both at one fixture folder, the reviewer's example.
+            Cleanup::new(user.clone(), &other.computer(), &other.computer(), |_| true),
+            // Moved without either: `$HOME`, or a debug build's temporary `SHIFU_HOME`.
+            Cleanup::new(user.clone(), &other.computer(), &own.computer(), |_| false),
+            Cleanup::new(user, &own.computer(), &other.computer(), |_| false),
+            Cleanup::new(None, &own.computer(), &own.computer(), |_| false),
+        ] {
+            assert!(cleanup.tick(now()).is_none());
+        }
         for path in &kept { assert!(path.exists(), "{path:?}"); }
-        Cleanup::new(&own.0, &own.0).tick(now()).unwrap().join().unwrap();
-        assert!(!kept[0].exists(), "the same file goes from Shifu's own folder");
+        own.cleanup().tick(now()).unwrap().join().unwrap();
+        assert!(!kept[0].exists(), "without an override the same file goes");
         assert!(kept[1].exists());
     }
 
@@ -289,11 +345,11 @@ mod tests {
         let kept = shot(&home.shots(), now() - 10 * DAY, "-1-1.png");
         for mode in [0o755, 0o750, 0o710, 0o701, 0o704, 0o702] {
             set_mode(&home.shots(), mode);
-            delete_old(&home.shots(), now());
+            delete_old(&home.0, now());
             assert!(kept.exists(), "{mode:o}");
         }
         set_mode(&home.shots(), 0o700);
-        delete_old(&home.shots(), now());
+        delete_old(&home.0, now());
         assert!(!kept.exists());
     }
 
@@ -305,7 +361,7 @@ mod tests {
             let rests = ["-1-1.png", "-1-2.png", "-1-3.png"];
             for rest in rests { shot(&home.shots(), old, rest); }
             // The steps of `delete_old`, with the folder replaced after the first file.
-            let folder = Folder::open(&home.shots()).unwrap();
+            let folder = Folder::open(&home.0).unwrap();
             let names = folder.names();
             let ours = |name: &&CString| name.to_bytes().ends_with(b".png");
             assert_eq!(names.iter().filter(ours).count(), 3);
@@ -327,7 +383,7 @@ mod tests {
     #[test]
     fn the_relay_cleans_up_when_it_starts_and_then_once_a_day() {
         let home = Home::new("schedule");
-        let mut cleanup = Cleanup::new(&home.0, &home.0);
+        let mut cleanup = home.cleanup();
         let mut ran = |now: SystemTime| {
             let shot = shot(&home.shots(), now - 8 * DAY, "-1-1.png");
             if let Some(thread) = cleanup.tick(now) { thread.join().unwrap(); }
@@ -347,7 +403,7 @@ mod tests {
     fn a_home_without_screenshots_is_fine() {
         let home = Home::new("missing");
         fs::remove_dir(home.shots()).unwrap();
-        Cleanup::new(&home.0, &home.0).tick(now()).unwrap().join().unwrap();
+        home.cleanup().tick(now()).unwrap().join().unwrap();
         assert!(!home.shots().exists(), "nothing is created");
     }
 }
