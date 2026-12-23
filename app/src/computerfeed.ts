@@ -133,8 +133,9 @@ function lasting(seconds: number): string {
   return rest ? tr(`${hours} 小时 ${rest} 分钟`, `${hours} hours ${rest} ${rest === 1 ? "minute" : "minutes"}`) : tr(`${hours} 小时`, `${hours} hours`);
 }
 
-/** Two pieces of a Chinese sentence: a space between them where Chinese meets Latin letters. */
-const beside = (left: string, right: string) => `${left}${/[!-~]$/.test(left) === /^[!-~]/.test(right) ? "" : " "}${right}`;
+/** Two pieces of a Chinese sentence: a space between them, unless Chinese (or Kana) stands on both sides. */
+const beside = (left: string, right: string) =>
+  `${left}${/[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]$/.test(left) && /^[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(right) ? "" : " "}${right}`;
 
 /** "You approved Finder and Notes for 60 minutes", "You denied Finder". */
 export function answerText(answer: Answer): string {

@@ -139,6 +139,9 @@ describe("what the person answered", () => {
     expect(say()).toEqual(["You approved Finder and Notes for 60 minutes", "你批准了 Finder 和 Notes，60 分钟"]);
     expect(say({ kind: "denied", apps: [finder] })).toEqual(["You denied Finder", "你拒绝了 Finder"]);
     expect(say({ apps: [finder, notes, unnamed], durationSeconds: 7200 })).toEqual(["You approved Finder, 备忘录 and com.example.app for 2 hours", "你批准了 Finder、备忘录和 com.example.app，2 小时"]);
+    // A space stands only where Chinese meets other letters.
+    expect(say({ kind: "denied", apps: [{ bundleId: "com.apple.iWork.Pages", name: null }], menubar: true })[1]).toBe("你拒绝了 com.apple.iWork.Pages 和菜单栏");
+    expect(say({ kind: "denied", apps: [notes, { bundleId: "tracesOf.Uebersicht", name: "Übersicht" }] })[1]).toBe("你拒绝了备忘录和 Übersicht");
     expect(say({ apps: [], menubar: true, durationSeconds: 60 })).toEqual(["You approved the menu bar for 1 minute", "你批准了菜单栏，1 分钟"]);
     expect(say({ apps: [notes], menubar: true, durationSeconds: 9000 })).toEqual(["You approved 备忘录 and the menu bar for 2 hours 30 minutes", "你批准了备忘录和菜单栏，2 小时 30 分钟"]);
   });
