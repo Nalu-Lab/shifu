@@ -1,4 +1,4 @@
-//! A short record of what idle sleep did (#361, #513): each sleep, close by hand, wake and refusal is one line of
+//! A short record of what idle sleep did (#361, #513): each sleep, close by hand, wake, refusal and `shifu end` is one line of
 //! `<SHIFU_HOME>/sleep.log`, so why a conversation was left awake, or when it slept and woke, can be told afterwards
 //! (`shifu status` shows the reason under a conversation it kept awake). A line holds the time, what happened, the
 //! conversation's name and the reason Shifu gave, never message text. Only the last `KEEP` lines are kept.
@@ -32,15 +32,18 @@ pub enum Event {
     Woke,
     /// Waking it failed: the reason says why; it stays asleep.
     WakeFailed,
+    /// `shifu end` ended it for good and took it off its task (#548): the reason says who asked.
+    Ended,
 }
 
-const EVENTS: [(Event, &str); 6] = [
+const EVENTS: [(Event, &str); 7] = [
     (Event::Slept, "slept"),
     (Event::KeptAwake, "kept-awake"),
     (Event::Closed, "closed"),
     (Event::LeftOpen, "left-open"),
     (Event::Woke, "woke"),
     (Event::WakeFailed, "wake-failed"),
+    (Event::Ended, "ended"),
 ];
 
 impl Event {

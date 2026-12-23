@@ -128,7 +128,7 @@ jobs:
       # Every part runs to the end, so one failure does not hide another.
       fail-fast: false
       matrix:
-        part: [1, 2, 3]
+        part: [1, 2, 3, 4]
     # One output per part, set by that part alone and only once its tests have passed (the last step). The gate below
     # needs all of them: GitHub can report the matrix as a whole as `success` when a part was cancelled before it got
     # a runner (https://github.com/orgs/community/discussions/211624).
@@ -136,6 +136,7 @@ jobs:
       part1: ${{ steps.passed.outputs.part1 }}
       part2: ${{ steps.passed.outputs.part2 }}
       part3: ${{ steps.passed.outputs.part3 }}
+      part4: ${{ steps.passed.outputs.part4 }}
     defaults:
       run:
         working-directory: web
@@ -152,7 +153,7 @@ jobs:
           node test/ci-connector.cjs serve &
           for i in $(seq 1 30); do nc -z 127.0.0.1 9339 && break; sleep 1; done
       # web/'s own tests run once, in the part with the fewest seconds of scenes.
-      - if: matrix.part == 1
+      - if: matrix.part == 4
         run: npm test
         env:
           SHIFU_TEST_CONNECTOR: ${{ github.workspace }}/web/test/ci-connector.cjs
@@ -182,10 +183,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: |
-          if [ "$RESULT" != success ] || [ "$PASSED" != "1=passed 2=passed 3=passed" ]; then
+          if [ "$RESULT" != success ] || [ "$PASSED" != "1=passed 2=passed 3=passed 4=passed" ]; then
             echo "::error::Not every part of the shifu web runtime passed (result: $RESULT; parts: $PASSED)"
             exit 1
           fi
         env:
           RESULT: ${{ needs.web.result }}
-          PASSED: 1=${{ needs.web.outputs.part1 }} 2=${{ needs.web.outputs.part2 }} 3=${{ needs.web.outputs.part3 }}
+          PASSED: 1=${{ needs.web.outputs.part1 }} 2=${{ needs.web.outputs.part2 }} 3=${{ needs.web.outputs.part3 }} 4=${{ needs.web.outputs.part4 }}

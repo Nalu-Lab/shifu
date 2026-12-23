@@ -536,6 +536,24 @@ pub fn queued(home: &Path, agent: &Agent, pane_pid: Option<i32>) -> Res<Option<Q
     }))
 }
 
+/// How many messages to `agent` have not reached it: queued, being delivered, or written into it with no receipt
+/// and no turn known to have ended since. One queued before its session had an id counts too.
+pub(crate) fn undelivered(home: &Path, agent: &Agent) -> Res<usize> {
+    let mut count = 0;
+    scan_inputs(home, &agent.name, |_, input| {
+        let its_own = same_agent(&input, agent) && (input.session_id.is_none() || input.session_id == agent.session_id);
+        count += usize::from(its_own && match input.phase {
+            Phase::Queued | Phase::Delivering => true,
+            Phase::Written => {
+                let now = turns_ended(home, &agent.name, agent.session_id.as_deref());
+                !matches!((input.turns_ended, now), (Some(then), Some(now)) if then < now)
+            }
+            _ => false,
+        });
+    })?;
+    Ok(count)
+}
+
 fn note_wait(dest: &Path, input: &mut Input, why: QueueWait) -> Res<()> {
     if input.queue_wait != Some(why) {
         input.queue_wait = Some(why);
@@ -698,9 +716,11 @@ pub fn composer_empty(kind: Kind, screen: &str) -> bool {
 
 /// Stricter than `composer_empty`, for closing a conversation (#361), where a draft taken for empty is lost: only the
 /// layouts the agents draw today with nothing typed count, and anything else is a draft. Claude: the box's line holds
-/// nothing but dim text (its suggestion; with colour off, nothing at all) and the rule under the box comes on the very
-/// next line. Codex: the box's line holds only its dim placeholder, which it draws only while nothing is typed (on
-/// every Codex screen on Eddie's Mac, 2026-12-06), and a blank line follows; with colour off nothing counts.
+/// nothing but dim text (its suggestion; with colour off, nothing at all), with the box's rules on the lines right
+/// above, which can carry a label, and below. They start at the screen's edge and a draft's further lines are
+/// indented, so a draft that ends in the prompt mark, or holds a pasted rule, is not taken for an empty box. Codex: the
+/// box's line holds only its dim placeholder, which it draws only while nothing is typed (on every Codex screen on
+/// Eddie's Mac, 2026-12-06), and a blank line follows; with colour off nothing counts.
 pub fn box_surely_empty(kind: Kind, screen: &str) -> bool {
     let styled: Vec<Vec<(char, bool)>> = screen.lines().map(styled).collect();
     let plain: Vec<String> = styled.iter().map(|line| line.iter().map(|(c, _)| c).collect()).collect();
@@ -712,8 +732,9 @@ pub fn box_surely_empty(kind: Kind, screen: &str) -> bool {
     let rest = &lines[at + 1..];
     match kind {
         Kind::Claude => {
-            let rule = rest.first().is_some_and(|l| { let t = l.trim(); !t.is_empty() && t.chars().all(|c| c == '─') });
-            only_dim && rule
+            let upper = at > 0 && lines[at - 1].starts_with('─');
+            let lower = rest.first().is_some_and(|l| l.starts_with('─') && l.trim_end().chars().all(|c| c == '─'));
+            only_dim && upper && lower
         }
         // Codex draws its placeholder, dim, only while nothing is typed; typed words are not dim, and without colour
         // the two cannot be told apart. Under an empty box comes a blank line before its footer.
@@ -2181,6 +2202,17 @@ mod tests {
         // A draft that starts on a second line, even one reading like Codex's model footer (review, 2026-12-06).
         assert!(!box_surely_empty(Kind::Claude, &claude("\n  GPT-5 migration plan\n  Preserve the customer notes.")));
         assert!(!box_surely_empty(Kind::Claude, "❯ \n? for shortcuts"));
+        // The box as captured with its colours, and with a label in its upper rule.
+        for upper in [rule.clone(), format!("\x1b[38;5;244m{rule}\x1b[39m"), format!("{rule} high ──")] {
+            let screen = format!("⏺ Done.\n{upper}\n\x1b[39m❯\u{a0}\x1b[2m确认\x1b[0m\n{rule}\n  ⏵⏵ bypass permissions on");
+            assert!(box_surely_empty(Kind::Claude, &screen), "{screen}");
+        }
+        // A draft whose last line is the prompt mark alone, as in a pasted shell example (review of #549), under words,
+        // an empty first line, or a pasted rule; and one that goes on with a rule, or holds a whole pasted box.
+        for draft in ["Explain this output\n  ❯", "\n  ❯", &format!("What is this?\n  {rule}\n  ❯"), &format!("\n  {rule}\n  What is this?"),
+            &format!("What is this?\n  {rule}\n  ❯\n  {rule}")] {
+            assert!(!box_surely_empty(Kind::Claude, &claude(draft)), "{draft}");
+        }
         let codex = "\x1b[1m»\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  \x1b[2mGPT-6.2-Sol xhigh · Main\x1b[0m\n  \x1b[2m← for agents · ? for shortcuts\x1b[0m";
         assert!(box_surely_empty(Kind::Codex, codex));
         assert!(!box_surely_empty(Kind::Codex, &codex.replace("\x1b[2mAsk Codex to do anything\x1b[0m", "half a reply")));

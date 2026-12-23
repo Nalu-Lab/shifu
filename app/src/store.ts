@@ -35,6 +35,7 @@ const listeners = new Set<Listener>();
 const seenListeners = new Set<(seen: Seen) => void>();
 const attentionListeners = new Set<(count: number) => void>();
 const waitingOpenedListeners = new Set<(seen: WaitingSeen) => void>();
+const receivedListeners = new Set<() => void>();
 /** "Hide conversations I've read from Waiting for you" (Appearance, hideread.ts). */
 let hideRead = false;
 
@@ -152,8 +153,13 @@ export function receiveAgents(snapshot: AgentsSnapshot): boolean {
     agentsSeq = snapshot.seq;
   }
   setAgents(snapshot.agents);
+  receivedListeners.forEach((listener) => listener());
   return true;
 }
+
+/** Told of every list `receiveAgents` took, whichever way it came: once a command's list has brought a change, the
+ *  watcher has nothing new to say. */
+export const onAgentsReceived = (listener: () => void) => receivedListeners.add(listener);
 
 export function initWaitingOpened(initial: WaitingSeen): void {
   waitingOpened = initial;

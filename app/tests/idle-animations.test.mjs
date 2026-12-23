@@ -1,4 +1,4 @@
-// Run with SHIFU_TEST_CONNECTOR (Chromium). Idle work in the page (docs/design/performance.md, row 3): the endless
+// Run with SHIFU_TEST_CONNECTOR. Idle work in the page (docs/design/performance.md, row 3): the endless
 // animations (running rings, the amber approval pulse, the header cat) are composited, so a page that only shows them
 // is not restyled every frame; and the decorative ones hold still while the window is in the background. The real
 // main.ts in the browser, against a small backend; style recalcs counted with the DevTools Protocol. In the background
@@ -44,7 +44,7 @@ async function start(browser, server) {
     const state = ${JSON.stringify({ agents, file: { current: "t0", tasks } })};
     const copy = (v) => JSON.parse(JSON.stringify(v));
     let seq = 0;
-    const work = (cmd) => {
+    const work = (cmd, args) => {
       switch (cmd) {
         case "agents_list": return { seq: ++seq, agents: copy(state.agents) };
         case "tasks_load": return copy(state.file);
@@ -61,9 +61,15 @@ async function start(browser, server) {
         case "goals_get": return { files: [], agents: {} }; case "task_goals_get": return {};
         case "computer_watch_get": return computer();
         case "search_conversations": case "bot_list": case "models_list": return [];
+        // claude-0 is PTY 1, and so on.
+        case "term_attach": return Number(args.name.split("-")[1]) + 1;
+        case "pty_resize": window.__resized.push(args); return null;
+        case "pty_write": window.__written.push(args); return null;
         default: return null;
       }
     };
+    window.__resized = [];
+    window.__written = [];
     const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
     // Computer use: nobody acting until a scene calls __act, which reports one action by claude-0 (in the task on
     // screen) just now; it counts as acting for 5 seconds (computerfeed.ts, ACTIVE_MS).
@@ -78,7 +84,7 @@ async function start(browser, server) {
     };
     window.__hidden = [];
     window.__asked = 0;
-    mockIPC(async (cmd, args) => { if (cmd === "window_hidden_set") window.__hidden.push(args.hidden); if (cmd === "limits_refresh") window.__asked++; return work(cmd); }, { shouldMockEvents: true });
+    mockIPC(async (cmd, args) => { if (cmd === "window_hidden_set") window.__hidden.push(args.hidden); if (cmd === "limits_refresh") window.__asked++; return work(cmd, args); }, { shouldMockEvents: true });
     await import("/src/main.ts");
   })()`);
   await page.locator(".sidebar .new-task").waitFor({ timeout: 10000 });
@@ -87,6 +93,9 @@ async function start(browser, server) {
   await page.evaluate("document.activeElement?.blur()");
   return page;
 }
+
+/** Whether `browser` tells a test how often a page was restyled: only Chromium does. */
+const counts = (browser) => browser.browserType().name() === "chromium";
 
 /** Style recalcs a second over `ms`, read with the DevTools Protocol. */
 async function recalcsPerSecond(page, ms) {
@@ -127,7 +136,7 @@ it.skipIf(!connector)("endless animations do not restyle the page, and decoratio
     expect(running).toContain("dot-spin");
     expect(running).toContain("dot-pulse");
     // Before: the approval pulse grew a box-shadow, ~60 restyles a second for as long as one conversation waited.
-    expect(await recalcsPerSecond(page, 3000)).toBeLessThan(10);
+    if (counts(browser)) expect(await recalcsPerSecond(page, 3000)).toBeLessThan(10);
 
     // The window goes to the background, as WebKit reports it: the page loses focus and hears `blur`.
     await blur(page);
@@ -136,7 +145,7 @@ it.skipIf(!connector)("endless animations do not restyle the page, and decoratio
     expect(await endless(page)).toEqual(pulses);
     expect(await page.evaluate("document.documentElement.classList.contains('window-away')")).toBe(true);
     // A few a second remain from the page's own timers (the usage line turns every 4 s); a restyling animation is 60.
-    expect(await recalcsPerSecond(page, 3000)).toBeLessThan(6);
+    if (counts(browser)) expect(await recalcsPerSecond(page, 3000)).toBeLessThan(6);
 
     // Back in front: they go on.
     await focus(page);
@@ -202,3 +211,98 @@ it.skipIf(!connector)("the backend hears whether the window is shown, and the pa
     await server.close();
   }
 }, 40000);
+
+/** Per terminal on the page: which conversation (by the text it was sent), whether its tab is in front, and its rows. */
+const terminals = (page) => page.evaluate(`[...document.querySelectorAll(".term-host .xterm")].map((x) => ({
+  shown: getComputedStyle(x).visibility === "visible", text: x.querySelector(".xterm-rows").textContent }))`);
+
+it.skipIf(!connector)("a terminal behind another tab is not drawn, and shows its latest output when its tab is opened", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  try {
+    await server.listen();
+    const page = await start(browser, server);
+    // The task on screen has three conversations, one tab each in one group: PTYs 1 to 3.
+    await expect.poll(async () => (await terminals(page)).length).toBe(3);
+    await page.evaluate(`(async () => {
+      const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
+      const sent = {};
+      window.__out = (id, data) => { sent[id] = (sent[id] ?? 0) + data.length; return emit("pty-data", { id, data, seq: sent[id] }); };
+      // How many rows are rebuilt in terminals behind another tab, and in the one in front.
+      window.__drawn = { hidden: 0, shown: 0 };
+      new MutationObserver((changes) => { for (const { target } of changes) {
+        const rows = target.nodeType === 1 && target.closest(".xterm-rows");
+        if (rows) window.__drawn[getComputedStyle(rows).visibility === "visible" ? "shown" : "hidden"]++;
+      } }).observe(document.body, { childList: true, subtree: true });
+    })()`);
+    // What tmux sends for a working conversation: one line redrawn, the cursor put back.
+    const tick = async (n) => {
+      for (const id of [1, 2, 3]) await page.evaluate(`window.__out(${id}, "\\x1b[3;1HPTY${id} tick ${n} \\x1b[K\\x1b[6;3H")`);
+      await page.waitForTimeout(40);
+    };
+    // xterm.js hears a frame or two later that it is hidden: count from when that has settled.
+    const count = async () => { await page.waitForTimeout(300); await page.evaluate("window.__drawn = { hidden: 0, shown: 0 }"); };
+    await count();
+    for (let n = 1; n <= 20; n++) await tick(n);
+    await page.waitForTimeout(200);
+    const drawn = await page.evaluate("window.__drawn");
+    expect(drawn.shown).toBeGreaterThan(10);
+    // Before: as many for each of the two hidden ones as for the one in front.
+    expect(drawn.hidden).toBe(0);
+
+    // Each tab brought to the front shows the last tick, and the one it covered stops being drawn.
+    for (const id of [1, 2, 3]) {
+      await page.locator(".dv-tab", { hasText: `Task ${id - 1}` }).first().click();
+      await expect.poll(async () => (await terminals(page)).find((t) => t.shown)?.text).toContain(`PTY${id} tick 20`);
+    }
+    await count();
+    for (let n = 21; n <= 25; n++) await tick(n);
+    await expect.poll(async () => (await terminals(page)).find((t) => t.shown)?.text).toContain("PTY3 tick 25");
+    expect((await page.evaluate("window.__drawn")).hidden).toBe(0);
+
+    // The very first frame a tab is seen in has its latest output, not what was there when it was left: PTY 1 has drawn
+    // tick 20 only, and PTY 2's screen was cleared since. The look is registered last, so it runs after dockview has
+    // shown the tab and just before the frame is painted. The cursor is on neither row (xterm.js redraws its row at once).
+    const firstFrame = (id) => page.evaluate(`new Promise((done) => {
+      const tab = [...document.querySelectorAll(".dv-tab")].find((t) => t.textContent.includes("Task ${id - 1}"));
+      const own = [...document.querySelectorAll(".term-host .xterm")].find((t) => t.querySelector(".xterm-rows").textContent.includes("PTY${id}"));
+      const { x, y } = tab.getBoundingClientRect(), at = { bubbles: true, button: 0, clientX: x + 9, clientY: y + 9 };
+      for (const e of [new PointerEvent("pointerdown", at), new MouseEvent("mousedown", at), new PointerEvent("pointerup", at), new MouseEvent("mouseup", at), new MouseEvent("click", at)]) tab.dispatchEvent(e);
+      const look = () => requestAnimationFrame(() => getComputedStyle(own).visibility === "visible" ? done(own.querySelector(".xterm-rows").textContent) : look());
+      look();
+    })`);
+    await page.evaluate(`window.__out(2, "\\x1b[2J\\x1b[4;1HPTY2 cleared\\x1b[6;3H")`);
+    await page.waitForTimeout(100);
+    expect(await firstFrame(1)).toContain("PTY1 tick 25");
+    // What is typed right away goes to that terminal, and to no other.
+    await page.evaluate("window.__written = []");
+    await page.keyboard.type("k");
+    await expect.poll(() => page.evaluate("window.__written")).toEqual([{ id: 1, data: "k" }]);
+    const cleared = await firstFrame(2);
+    expect(cleared).toContain("PTY2 cleared");
+    expect(cleared).not.toContain("tick");
+    expect(await firstFrame(3)).toContain("PTY3 tick 25");
+
+    // The window changes size while PTY 1's tab is hidden, and output meant for the new size arrives. Shown again, the
+    // terminal has the columns and rows of the one that was in front, and only the new picture.
+    const size = () => page.evaluate(`(() => { const x = [...document.querySelectorAll(".term-host .xterm")].find((x) => getComputedStyle(x).visibility === "visible");
+      const rows = x.querySelectorAll(".xterm-rows > div"); return { rows: rows.length, width: rows[0].style.width, height: x.querySelector(".xterm-screen").style.height }; })()`);
+    const was = await size();
+    await page.setViewportSize({ width: 960, height: 620 });
+    await expect.poll(async () => (await size()).rows).toBeLessThan(was.rows);
+    const inFront = await size();
+    expect(inFront.width).not.toBe(was.width);
+    await page.evaluate(`window.__out(1, "\\x1b[2J\\x1b[2;1HPTY1 after the resize")`);
+    await page.locator(".dv-tab", { hasText: "Task 0" }).first().click();
+    await expect.poll(async () => (await terminals(page)).find((t) => t.shown)?.text).toContain("PTY1 after the resize");
+    expect((await terminals(page)).find((t) => t.shown).text).not.toContain("tick");
+    await expect.poll(size).toEqual(inFront);
+    // tmux was told the same size for both.
+    const told = await page.evaluate("Object.fromEntries(window.__resized.map((r) => [r.id, r.cols + 'x' + r.rows]))");
+    expect(told[3]).toMatch(/^\d+x\d+$/);
+    expect(told[1]).toBe(told[3]);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+}, 60000);

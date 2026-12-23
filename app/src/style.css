@@ -2261,8 +2261,24 @@ body.fullscreen.side-hidden .team-bar {
   inset: 0;
 }
 
+/* The bar's own two buttons, with room before them for the Computer Use button (.watch-spot). They give way only in
+   the narrowest window with the widest sidebar. */
+.team-end {
+  display: flex;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: calc(var(--watch-width, 24px) + 8px);
+}
+
+.team-end > button {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .team-reports {
-  flex: none;
   padding: 2px 8px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius);
@@ -2278,7 +2294,6 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 .team-only-lead {
-  flex: none;
   padding: 2px 8px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius);
@@ -2395,6 +2410,28 @@ body.fullscreen.side-hidden .team-bar {
   align-items: center;
   height: 100%;
   padding: 0 8px;
+}
+
+/* Without a team bar the Computer Use button sits in the strip of the group in the corner, right before Split and +
+   (.watch-spot). The tabs, and dockview's list of those that do not fit, end where it begins; with 2 px between them
+   and 3 px before Split all of it fits in the narrowest group (120 px). */
+.team-bar[hidden] ~ .dock-area .watch-corner .group-actions {
+  margin-left: calc(var(--watch-width, 24px) - 3px);
+}
+
+/* Open without a team bar (the lead ended meanwhile), the drawer covers that strip: its first row leaves the button
+   the corner instead, and is as high as the strip is. */
+.team-bar[hidden] ~ .dock-area .agent-drawer-head {
+  min-height: 44px;
+  padding-right: calc(var(--watch-width, 24px) + 16px);
+}
+
+.team-bar[hidden] ~ .dock-area .agent-drawer-tab {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .empty {
@@ -2581,6 +2618,15 @@ body.fullscreen.side-hidden .team-bar {
   padding: 10px 10px 8px 14px;
   /* Maple Mono's italic l is a cursive loop; Kimi prints its thinking in italic and 用户 read it as a broken L. */
   font-feature-settings: "cv35";
+}
+
+/* A terminal behind another tab is not drawn: dockview hides such a tab with `visibility: hidden`, which the browser
+   still lays out and xterm.js still counts as on screen, so every spinner tick of every working conversation in the
+   group rebuilt rows nobody could see. Skipped content does not intersect, so xterm.js pauses; `drawFromNextFrame`
+   (terminal.ts) has it repaint in the frame the tab is shown in. Its output is still read. The rule is on `.xterm`, inside the host whose size
+   `fitAndAttach` follows, so it changes nothing about when a terminal is resized. */
+.dv-render-overlay[style*="visibility: hidden"] .term-host .xterm {
+  content-visibility: hidden;
 }
 
 /* Text being composed (dictation, an input method) wraps instead of running past the terminal's edge (#374):
@@ -2961,18 +3007,20 @@ body.fullscreen.side-hidden .team-bar {
   color: var(--text);
 }
 
+/* The page's empty first 28 px are its border, so they stay when it scrolls: the Computer Use button is over them. */
 .progress-page {
   position: absolute;
   inset: 0;
   z-index: 10;
   overflow-y: auto;
+  border-top: 28px solid var(--bg);
   background: var(--bg);
 }
 
 .progress-body {
   max-width: 760px;
   margin: 0 auto;
-  padding: 28px 32px 48px;
+  padding: 0 32px 48px;
 }
 
 .progress-title {
@@ -4280,22 +4328,34 @@ body.fullscreen.side-hidden .team-bar {
   box-shadow: none;
 }
 
-/* The chip, in the team bar: a pill, lit while an agent acts, grey while stopped. */
-.team-watch {
-  display: flex;
+/* Where the button hangs (watchspot.ts): a point that takes no room, over the row on top. */
+.watch-spot {
+  position: relative;
   flex: none;
-  min-width: 0;
+  height: 0;
 }
 
+/* The bar and the Progress page begin at the dock's own top, whatever rows are between. */
+.watch-spot[data-place="bar"],
+.watch-spot[data-place="page"] {
+  position: static;
+}
+
+/* The button: a pill, lit while an agent acts, amber while a request waits, grey while stopped, and an icon like Split
+   and + the rest of the time. Its right end never moves; over the Progress page, and over the panel, it stays on top. */
 .watch-chip {
+  position: absolute;
+  top: 10px;
+  right: 8px;
+  z-index: 12;
   display: inline-flex;
   align-items: center;
   gap: 7px;
   max-width: 300px;
-  height: 22px;
+  height: 24px;
   padding: 0 10px 0 7px;
   border: 1px solid color-mix(in srgb, var(--blue) 38%, var(--line-strong));
-  border-radius: 11px;
+  border-radius: 12px;
   background: color-mix(in srgb, var(--blue) 10%, transparent);
   color: var(--text);
   font: inherit;
@@ -4304,9 +4364,67 @@ body.fullscreen.side-hidden .team-bar {
   transition: background var(--ease), border-color var(--ease);
 }
 
+.watch-spot[data-place="strip"] > .watch-chip {
+  right: calc(var(--row-end) - 5px);
+}
+
+.watch-spot[data-place="bar"] > .watch-chip {
+  top: 4px;
+  right: calc(var(--row-end) + 16px);
+  height: 21px;
+}
+
+.watch-spot[data-place="page"] > .watch-chip {
+  top: 4px;
+}
+
+/* A press begins on the button itself: its parts come and go with what it says, and WebKit sends no click when what
+   a press began on is gone by its release (#552). */
+.watch-chip > * {
+  pointer-events: none;
+}
+
 .watch-chip:hover,
 .watch-chip[aria-expanded="true"] {
   background: color-mix(in srgb, var(--blue) 17%, transparent);
+}
+
+.watch-chip-icon {
+  display: none;
+  flex: none;
+}
+
+/* Nothing happens: the icon alone, at the right end also while a press holds the button wide. */
+.watch-chip[data-state="idle"] {
+  justify-content: flex-end;
+  width: 24px;
+  padding: 0 4px;
+  border-color: transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+}
+
+.watch-chip[data-state="idle"]:hover,
+.watch-chip[data-state="idle"][aria-expanded="true"] {
+  background: var(--bg-active);
+  color: var(--text);
+}
+
+.watch-chip[data-state="idle"] > :not(.watch-chip-icon),
+.watch-chip.tight > :not(.watch-orb) {
+  display: none;
+}
+
+.watch-chip[data-state="idle"] > .watch-chip-icon {
+  display: block;
+}
+
+/* No room for words: the orb alone, as wide as the icon. */
+.watch-chip.tight {
+  justify-content: flex-end;
+  width: 24px;
+  padding: 0 6px;
 }
 
 .watch-chip:focus-visible {
@@ -4373,19 +4491,25 @@ body.fullscreen.side-hidden .team-bar {
   display: none;
 }
 
+/* The row leaves it less than its words: who acts is said before in which app. */
+.watch-chip.short > .watch-chip-app {
+  flex-shrink: 100;
+  min-width: 0;
+}
+
 .watch-chip-app::before {
   content: "·";
   margin-right: 6px;
   color: var(--text-3);
 }
 
-/* The panel: a card floating over the right of the task area. */
+/* The panel: a card floating over the right of the task area, below the button. */
 .watch-panel {
   position: absolute;
-  top: 8px;
+  top: 52px;
   right: 8px;
   bottom: 8px;
-  z-index: 9;
+  z-index: 11;
   display: flex;
   flex-direction: column;
   width: min(400px, calc(100% - 16px));
@@ -4397,6 +4521,10 @@ body.fullscreen.side-hidden .team-bar {
   opacity: 0;
   transform: translateX(10px);
   transition: opacity 160ms ease-out, transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.team-bar:not([hidden]) ~ .dock-area > .watch-panel {
+  top: 8px;
 }
 
 .watch-panel.open {
@@ -4582,7 +4710,8 @@ body.fullscreen.side-hidden .team-bar {
   100% { box-shadow: 0 0 0 0 transparent; }
 }
 
-.watch-stop-note {
+.watch-stop-note,
+.watch-answer-note {
   padding: 8px 10px;
   border-radius: 8px;
   background: var(--bg-active);
@@ -4591,15 +4720,22 @@ body.fullscreen.side-hidden .team-bar {
   line-height: 1.45;
 }
 
-.watch-stop-note.warn {
+.watch-stop-note.warn,
+.watch-answer-note {
   background: color-mix(in srgb, var(--amber) 14%, transparent);
   color: color-mix(in srgb, var(--amber) 75%, var(--text));
 }
 
 .watch-stop-note.fail {
   border: 1px solid color-mix(in srgb, var(--red) 40%, transparent);
+  /* What else is to be said has a line of its own. */
+  white-space: pre-line;
   background: color-mix(in srgb, var(--red) 11%, transparent);
   color: color-mix(in srgb, var(--red) 70%, var(--text));
+}
+
+.watch-answer-note {
+  margin-top: 8px;
 }
 
 .watch-hotkey {
@@ -4763,6 +4899,18 @@ body.fullscreen.side-hidden .team-bar {
   gap: 6px;
 }
 
+/* What a refused press says, beside the buttons. The margins keep its lines from making the card taller, which would
+   move the cards below under the pointer once more. */
+.watch-request-moved {
+  flex: 1 1 0;
+  min-width: 0;
+  align-self: center;
+  margin: -12px 0;
+  color: color-mix(in srgb, var(--amber) 45%, var(--text));
+  font-size: 11px;
+  line-height: 1.2;
+}
+
 .watch-approve,
 .watch-deny {
   padding: 3px 12px;
@@ -4915,6 +5063,20 @@ body.fullscreen.side-hidden .team-bar {
 .watch-item.o-refused .watch-node {
   border-radius: 1.5px;
   transform: rotate(45deg) scale(0.9);
+}
+
+/* What the person answered to a request, among what the agent did: read whole, on as many lines as it takes. */
+.watch-item.a-approved { --tone: var(--blue); }
+.watch-item.a-denied { --tone: var(--gray); }
+
+.watch-answer .watch-item-line {
+  align-items: baseline;
+}
+
+.watch-answer .watch-what {
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .watch-item-line {

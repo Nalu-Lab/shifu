@@ -129,16 +129,24 @@ function mouseMoved(data: string): boolean {
 /** A focus report (mode 1004, which Codex turns on): xterm saying the keyboard came or went, no input of the person's. */
 const focusReport = (data: string) => data === "\x1b[I" || data === "\x1b[O";
 
-/** A dockview panel holding one xterm.js bound to `tmux attach` for one agent. */
-/** Until then, a terminal that becomes the active one does not take the keyboard (`holdTerminalFocus`). */
-let focusHeldUntil = 0;
+/** While tabs close or open by themselves (`keepingKeyboard`). */
+let keyboardStays = false;
 
-/** A tab closed by an agent's `shifu move`, not by the person: the tab dockview brings forward in its place must not
- *  take the keyboard, or keys typed meanwhile would go to another conversation. Covers the activation that follows. */
-export function holdTerminalFocus(ms = 500): void {
-  focusHeldUntil = performance.now() + ms;
+/** Runs `change`, in which tabs close or open by themselves: something else ended their conversation (`shifu end`), an
+ *  agent moved it (`shifu move`), or it was started here and is ready only after the person opened something else. The
+ *  tab dockview then shows, the next one or one that opens as the only tab, must not take the keyboard, or keys typed
+ *  meanwhile would go to another conversation. It hears that it is active before this returns, so nothing that the
+ *  person opens before or after is held back. */
+export function keepingKeyboard(change: () => void): void {
+  keyboardStays = true;
+  try {
+    change();
+  } finally {
+    keyboardStays = false;
+  }
 }
 
+/** A dockview panel holding one xterm.js bound to `tmux attach` for one agent. */
 export class TerminalPanel implements IContentRenderer {
   readonly element = document.createElement("div");
   private readonly banner = document.createElement("div");
@@ -237,17 +245,28 @@ export class TerminalPanel implements IContentRenderer {
     params.api.onDidGroupChange(() => (this.group = params.api.group));
     if (!this.opened) this.open();
     params.api.onDidActiveChange(({ isActive }) => {
-      if (isActive) this.focusWhenShown(params.api);
+      if (isActive && !keyboardStays) this.focusWhenShown(params.api);
+    });
+    params.api.onDidVisibilityChange(({ isVisible }) => {
+      if (isVisible) this.drawFromNextFrame();
     });
     // A panel born active (a task switch rebuilds the dock) never gets the change event; focus it here.
-    if (params.api.isActive) this.focusWhenShown(params.api);
+    if (params.api.isActive && !keyboardStays) this.focusWhenShown(params.api);
+  }
+
+  /** A terminal behind another tab is not drawn (`.dv-render-overlay` in style.css): xterm.js pauses, and by itself
+   *  resumes only after the first frame it is seen in, which would show what was there when the tab was left, cleared
+   *  or not. Dockview shows the tab in the next animation frame; resumed now, xterm.js repaints in that same frame.
+   *  This is xterm.js's own handler but not its API: were it gone, that one old frame would be back, nothing else. */
+  private drawFromNextFrame(): void {
+    type Core = { _renderService?: { _handleIntersectionChange?(entry: { isIntersecting: boolean }): void } };
+    (this.term as unknown as { _core?: Core })._core?._renderService?._handleIntersectionChange?.({ isIntersecting: true });
   }
 
   /** Dockview schedules its overlay visibility after activation; queue behind that layout frame, otherwise focusing
    *  a still-hidden xterm does nothing. A newer selection, or a text field being typed in, keeps its focus. */
   private focusWhenShown(api: GroupPanelPartInitParameters["api"]): void {
     queueMicrotask(() => requestAnimationFrame(() => {
-      if (performance.now() < focusHeldUntil) return;
       if (api.isActive && this.element.isConnected && !(document.activeElement instanceof HTMLInputElement))
         this.term.focus();
     }));

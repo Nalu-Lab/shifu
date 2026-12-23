@@ -71,7 +71,7 @@ impl Destination {
 }
 
 /// Placement writes need the task list of a desktop app that shares the lock (`TaskFile::desktop_shares_lock`).
-fn require_desktop(file: &TaskFile) -> Res<()> {
+pub(crate) fn require_desktop(file: &TaskFile) -> Res<()> {
     if file.desktop_shares_lock { return Ok(()); }
     Err(crate::lang::tr(
         "Shifu 桌面版还没打开过，或正在运行旧版本：请打开或重启 Shifu 后再试。",

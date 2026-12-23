@@ -12,6 +12,7 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
   shifu task create            在指定目录下创建任务，见 shifu task --help
   shifu task rename <ID> <名称>  给任务改名
   shifu move [对话名] --task <ID>  移动指定对话或当前对话，也可从「我的 Bot」移出
+  shifu end <对话名>            结束对话并移出任务（同应用里的「结束」）；对话只能结束同任务的其他对话
   shifu ls                     列出所有 agent
   shifu agents [--json]        这台 Mac 上找到哪些 Agent CLI、是否登录、怎么回报状态（含 agents.json 里自己加的）
   shifu added [--context] [--json]  查看 Shifu 加入的配置、启动参数和会话说明
@@ -61,6 +62,7 @@ usage:
   shifu task create            create a task, see shifu task --help
   shifu task rename <ID> <name>  rename a task
   shifu move [chat] --task <ID>  move a named chat or this one, including from My Bots
+  shifu end <conversation>     end a chat and take it off its task, as End in the app; a chat can end only others in its task
   shifu ls                     list all agents
   shifu agents [--json]        which agent CLIs this Mac has, whether they are logged in, how they report status (including your own in agents.json)
   shifu added [--context] [--json]  show what Shifu adds to agent launches and conversations
@@ -111,6 +113,7 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
 fn subcommand_usage(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "tree" | "where" | "task" | "move" => shifu::placement::usage(),
+        "end" => shifu::end::usage(),
         "new" => shifu::lang::tr(commands::NEW_USAGE, commands::NEW_USAGE_EN),
         "tell" => shifu::lang::tr(
             "用法: shifu tell <对话名或话题里的几个字> [--from 谁] <要说的话>\n  加 --queue --id <ID> [--expires-at 秒] [--stop-file 路径] 可向原会话排队追加",
@@ -137,7 +140,7 @@ fn wants_help(args: &[String]) -> bool {
 /// Commands that work on the desktop app's conversations and settings. They choose its home before anything else,
 /// in particular before any text is put into a language: `shifu::lang` decides once, from the home in effect, so
 /// the app's own language choice counts.
-const APP_COMMANDS: [&str; 15] = ["tree", "where", "task", "move", "added", "agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "record", "remote"];
+const APP_COMMANDS: [&str; 16] = ["tree", "where", "task", "move", "end", "added", "agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "record", "remote"];
 
 /// Picks the home for this run, once, at the real entry point (it sets environment variables, which is only safe
 /// while the process is single-threaded; `dispatch` itself never does, so tests can call it). App commands use the
@@ -177,6 +180,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         None => commands::cmd_open(),
         Some("tree" | "where" | "task" | "move") => shifu::placement::run(args),
+        Some("end") => shifu::end::run(&args[1..]),
         Some("new") => commands::cmd_new(&args[1..]),
         Some("added") => shifu::added::run(&args[1..]),
         Some("ls") => commands::cmd_ls(),
@@ -242,7 +246,7 @@ mod tests {
 
     #[test]
     fn help_flag_is_usage_for_commands_that_create_or_send() {
-        for cmd in ["new", "tell", "resume", "inbox", "act", "status", "ask", "reply", "read", "record", "agents"] {
+        for cmd in ["new", "end", "tell", "resume", "inbox", "act", "status", "ask", "reply", "read", "record", "agents"] {
             assert!(subcommand_usage(cmd).is_some(), "{cmd}");
             assert!(wants_help(&s(&[cmd, "--help"])));
             assert!(wants_help(&s(&[cmd, "-h"])));
@@ -253,7 +257,7 @@ mod tests {
 
     #[test]
     fn help_dispatch_does_not_touch_sessions() {
-        for cmd in ["new", "tell", "resume", "inbox", "act", "status", "ask", "reply", "read", "record", "agents"] {
+        for cmd in ["new", "end", "tell", "resume", "inbox", "act", "status", "ask", "reply", "read", "record", "agents"] {
             assert_eq!(dispatch(&s(&[cmd, "--help"])), Ok(()), "{cmd}");
         }
     }

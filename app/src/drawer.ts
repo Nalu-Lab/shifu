@@ -19,6 +19,8 @@ export interface DrawerHooks {
   openAsTab(name: string): void;
   /** It was opened by the person (as a click on its row is): resume an ended one, mark a reply seen. */
   opened(name: string): void;
+  /** It has ended, or is in no task any more, by something other than an End in this window. */
+  endedOutside(name: string): boolean;
   /** It opened or closed. */
   changed(): void;
   /** It closed while the person was typing in it: give the keyboard back to the window under it. */
@@ -135,7 +137,7 @@ export class AgentDrawer {
     // The panel is dockview's; here it stands alone: always shown and active, in no group.
     panel.init({
       params: { agent: name },
-      api: { id: name, group: undefined, isVisible: true, isActive: true, onDidGroupChange: noop, onDidActiveChange: noop },
+      api: { id: name, group: undefined, isVisible: true, isActive: true, onDidGroupChange: noop, onDidActiveChange: noop, onDidVisibilityChange: noop },
     } as unknown as GroupPanelPartInitParameters);
     this.render();
     this.hooks.opened(name);
@@ -152,7 +154,9 @@ export class AgentDrawer {
     if (!name) return;
     const agent = this.hooks.find(name);
     if (!agent || !this.hooks.taskAgents().includes(name)) {
-      this.close();
+      // Ended by something else (`shifu end`, #548): the terminal under it does not take the keyboard. The task list
+      // and the conversations arrive apart, in either order, and each alone says so.
+      this.close(!this.hooks.endedOutside(name));
       return;
     }
     const now = Math.floor(Date.now() / 1000);
