@@ -4700,7 +4700,8 @@ body.fullscreen.side-hidden .team-bar {
   100% { box-shadow: 0 0 0 0 transparent; }
 }
 
-.watch-stop-note {
+.watch-stop-note,
+.watch-answer-note {
   padding: 8px 10px;
   border-radius: 8px;
   background: var(--bg-active);
@@ -4709,7 +4710,8 @@ body.fullscreen.side-hidden .team-bar {
   line-height: 1.45;
 }
 
-.watch-stop-note.warn {
+.watch-stop-note.warn,
+.watch-answer-note {
   background: color-mix(in srgb, var(--amber) 14%, transparent);
   color: color-mix(in srgb, var(--amber) 75%, var(--text));
 }

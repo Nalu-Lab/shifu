@@ -110,7 +110,7 @@ export class ComputerWatch {
   private readonly approvalsList = el("div", "watch-requests");
   /** The last answer took effect, but the record has no line of it: said here, where it was given, since the sidebar
    *  with its notices may be hidden. */
-  private readonly answerNote = el("div", "watch-stop-note warn watch-answer-note");
+  private readonly answerNote = el("div", "watch-answer-note");
   /** Requests for apps waiting for the person (PR D), oldest first. */
   private requests: GrantRequest[] = [];
   /** Requests whose answer is on its way: their buttons wait. */
@@ -546,6 +546,8 @@ export class ComputerWatch {
       if (snapshot?.recordError && this.panelOpen) {
         this.answerNote.textContent = snapshot.recordError;
         this.answerNote.hidden = false;
+        // The card's buttons may have been at the top of what shows, and this is where the card began.
+        this.answerNote.scrollIntoView({ block: "nearest" });
       } else if (snapshot?.recordError) this.hooks.report(snapshot.recordError);
     } catch (e) {
       this.hooks.report(e);

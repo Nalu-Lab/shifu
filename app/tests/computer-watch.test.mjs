@@ -806,7 +806,9 @@ const engine = (page) => page.context().browser().browserType().name();
 
 /** Where the button is, whether it is the topmost thing there, which controls and tabs it lies over (of the part of
  *  them that shows), and where the controls beside it are. */
-const place = (page) => page.evaluate(() => {
+const place = (page) => page.evaluate(async () => {
+  // As the next frame shows it: what a change does to the rows is applied with the frame, not at once.
+  await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
   const shown = (e) => {
     const b = e.getBoundingClientRect();
     const box = { left: b.left, top: b.top, right: b.right, bottom: b.bottom };
@@ -1167,7 +1169,7 @@ scene("what the person answered is in the panel with its time, and nobody acts b
 
   // The answer counts although its line could not be written, and the person is told, with the sidebar and its
   // notices hidden too.
-  const page = await open({ computer: quiet({ requests }) });
+  const page = await open({ computer: quiet({ requests: [requests[0]] }) });
   await page.getByRole("button", { name: "Hide Sidebar" }).click();
   await expect.poll(() => page.locator(".sidebar").isVisible()).toBe(false);
   const note = page.locator(".watch-answer-note");
@@ -1175,15 +1177,21 @@ scene("what the person answered is in the panel with its time, and nobody acts b
   await page.evaluate((text) => { window.__state.recordFails = text; }, failure);
   await chip(page).click();
   expect(await note.isVisible()).toBe(false);
-  await page.locator(".watch-approve").first().click();
+  // Scrolled until only the card's buttons show of it, the note comes into view all the same.
+  await page.locator(".watch-approve").evaluate((e) => e.scrollIntoView({ block: "start" }));
+  await page.locator(".watch-approve").click();
   await expect.poll(() => note.textContent()).toBe(failure);
-  expect(await note.isVisible()).toBe(true);
+  await expect.poll(() => note.evaluate((e) => {
+    const [own, body] = [e.getBoundingClientRect(), e.closest(".watch-body").getBoundingClientRect()];
+    return own.height > 0 && own.top >= body.top - 1 && own.bottom <= body.bottom + 1;
+  })).toBe(true);
   expect(await note.getAttribute("role")).toBe("status");
-  expect(await page.locator(".watch-request").count()).toBe(1);
+  expect(await page.locator(".watch-request").count()).toBe(0);
   expect(await page.locator(".watch-answer").count()).toBe(0);
   // Until the next answer, which is written.
   await page.evaluate(() => { window.__state.recordFails = null; });
-  await page.locator(".watch-deny").first().click();
+  await ask(page, requests[1]);
+  await page.locator(".watch-deny").click();
   await expect.poll(() => page.locator(".watch-answer").count()).toBe(1);
   expect(await note.isVisible()).toBe(false);
 });

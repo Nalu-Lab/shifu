@@ -219,15 +219,15 @@ before it stops. The rule
 - **Button** (#406; until then a chip that was there only while it had something to say): one element that stays in the
   window's top-right corner on every screen. It lies over whichever row is on top: the team bar, left of the bar's own
   two buttons; without a bar the tab strip of the group in the corner, left of its Split and +; the corner itself when
-  no tab is open; the corner over the Progress page. The row leaves it room, and it grows to the left, so nothing beside
-  it moves (`app/src/watchspot.ts`). It is an icon while nothing happens. While any conversation of the task on screen
-  has acted in the last few seconds (of any task, with none on screen): a small glowing orb, the conversation's name and
-  the app it is acting on. The orb gives off a few slow motes (a canvas, at most about 20 particles,
-  `requestAnimationFrame` only while visible, none when the system asks for reduced motion). It also says that requests
-  wait, that computer use is stopped, and that a Stop failed. Its words give way before the row's tabs do, down to the
-  orb alone; a waiting request and a failed Stop leave the tabs only room for one. A click opens the panel, another
-  closes it. The panel has two more ways in: a Computer item in the app menu and in the task's menu, with a badge while a
-  grant request waits or Stop is on.
+  no tab is open, or when a conversation's drawer covers that strip; the corner over the Progress page. The row leaves
+  it room, and it grows to the left, so nothing beside it moves (`app/src/watchspot.ts`). It is an icon while nothing
+  happens. While any conversation of the task on screen has acted in the last few seconds (of any task, with none on
+  screen): a small glowing orb, the conversation's name and the app it is acting on. The orb gives off a few slow motes
+  (a canvas, at most about 20 particles, `requestAnimationFrame` only while visible, none when the system asks for
+  reduced motion). It also says that requests wait, that computer use is stopped, and that a Stop failed. Its words
+  give way before the row's tabs do, the app's name first, down to the orb alone; a waiting request and a failed Stop
+  leave the tabs only room for one. A click opens the panel, another closes it. The panel has two more ways in: a
+  Computer item in the app menu and in the task's menu, with a badge while a grant request waits or Stop is on.
 - **Panel**: the action record as a timeline with before/after thumbnails, newest first, grouped by conversation, with
   what the person approved and denied among the actions; approval cards (PR D); a large Stop button. Stop sends a short
   burst of particles inward and the button turns grey until Resume. A global hotkey (Control-Option-Command-period)

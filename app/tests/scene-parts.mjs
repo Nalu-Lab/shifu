@@ -17,7 +17,8 @@ import { fileURLToPath } from "node:url";
 export const parts = [
   {
     "tests/sidebar-current-row.test.mjs": 76,
-    "tests/computer-watch.test.mjs": 48,
+    // With #406's scenes: from that pull request's CI run.
+    "tests/computer-watch.test.mjs": 91,
     "tests/preview-sandbox.test.mjs": 31,
     "tests/task-lead.test.mjs": 20,
     "tests/sleep-idle.test.mjs": 15,
