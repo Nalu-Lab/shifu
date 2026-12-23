@@ -47,7 +47,8 @@ async function start(browser, server, state, again) {
     const state = ${JSON.stringify({ layouts: {}, resumeFails: false, ...state })};
     // Scenes that exercise the sign-off rows start opted in. The startup regression uses an empty profile.
     if (state.signoffs && !state.freshProfile) localStorage.setItem("shifu.showSignoffs", "1");
-    if (state.hideRead) localStorage.setItem("shifu.hideReadQuestions", "1");
+    // The next start has the setting as the app kept it.
+    if (state.hideRead && ${!again}) localStorage.setItem("shifu.hideReadQuestions", "1");
     // The window starts behind another app's.
     if (state.behind) document.hasFocus = () => false;
     window.__state = state;
@@ -1025,7 +1026,7 @@ scene("an opened question keeps its look and its place in Waiting for you, with 
   const before = await drawn(page);
   await rows[0].locator(".wait-task").click();
   await inDrawer(page, "Review release PR");
-  expect(await openedKeys(page, "codex-r")).toHaveLength(1);
+  expect(await openedKeys(page, "codex-r")).toContain("asked:needs_reply:wait:wait-A");
   await away(page);
   await expect.poll(() => drawn(page), { timeout: 5000 }).toEqual(before);
 });
@@ -1222,6 +1223,23 @@ scene("with read questions hidden, a question that comes while the Progress page
   await staysListed(page, "Release plan");
   await waitRow(page, "Release plan").locator(".wait-task").click();
   await leavesOnceAway(page);
+  await open(await page.evaluate("window.__state"), page);
+  await frontIs(page, "Release plan");
+  await page.waitForTimeout(300);
+  expect([await waitRows(page), await badge(page)]).toEqual([[], 0]);
+});
+
+scene("with read questions hidden, a conversation that was read and collapsed opens from its own row in the sidebar", async (open) => {
+  const page = await open({ ...quietTeam(), file: { current: "t-solo", tasks: [release, { ...solo, mode: "simple" }] } });
+  await frontIs(page, "Login bug");
+  await asks(page, "claude-s", "Login bug");
+  await waitRow(page, "Login bug").locator(".wait-task").click();
+  await leavesOnceAway(page);
+  await tab(page, "Login bug").locator(".dv-default-tab-action").click();
+  await page.getByRole("menuitem", { name: /Collapse, Keep Running/ }).click();
+  await expect.poll(() => tabTitles(page)).toEqual([]);
+  await taskEl(page, "t-solo").locator(".row-task").click();
+  await frontIs(page, "Login bug");
 });
 
 for (const [how, press] of Object.entries({ "its row is clicked": ".wait-row .wait-task", "Open as tab is pressed": ".agent-drawer-tab" }))
@@ -3033,6 +3051,8 @@ scene("Show all from the keyboard takes it to the first sign-off it shows; Show 
   await page.setViewportSize({ width: 1200, height: 400 });
   const rows = page.locator(".signoff-row");
   await expect.poll(() => rows.count()).toBe(3);
+  // The terminal in front takes the keyboard once, as it starts: before that, the Enter below could go to it.
+  await expect.poll(() => page.evaluate("document.activeElement?.className")).toContain("xterm-helper-textarea");
   const more = page.locator(".signoff-more");
   await more.focus();
   await page.keyboard.press("Enter");

@@ -353,10 +353,12 @@ async function main() {
     if (task?.id !== id || workspace.shown !== id) return;
     // Team, one window per task (#369): it opens on its lead; what another conversation waits for shows in the
     // lead's window (the team bar's line). Opening is the user's own click, so an exited lead resumes below, as a
-    // click on its row would. Simple, as before: the active conversation if it works, else the first one working.
+    // click on its row would. Simple, as before: the active conversation if it works, else the first one working. The row
+    // of a task of one conversation is that conversation's own: collapsed, it opens from there, whatever it is doing.
+    const collapsed = task.agents.length === 1 && !workspace.api.getPanel(task.agents[0]) ? findAgent(task.agents[0]) : undefined;
     const door = isTeam(task)
       ? taskLead(task, getAgents(), getAgentOrder()[id])
-      : runningMember(task, getAgents(), workspace.activeAgent(), getAgentOrder()[id]);
+      : collapsed ?? runningMember(task, getAgents(), workspace.activeAgent(), getAgentOrder()[id]);
     if (door && door.name !== workspace.activeAgent()) workspace.open(door.name);
     const opened = workspace.activeAgent();
     // The drawer stays open over it: what it waits for was not seen.

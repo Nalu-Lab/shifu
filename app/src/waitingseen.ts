@@ -1,4 +1,4 @@
-import type { AgentView } from "./format";
+import { type AgentView, displayKey } from "./format";
 
 export interface WaitingSeenEntry {
   session: string | null;
@@ -23,9 +23,12 @@ export function waitingKeys(agent: AgentView): { state: string | null; ask: stri
   const questions = agent.kind === "codex" && !agent.exited && agent.status !== "exited"
     ? (agent.pending_questions ?? []).map((text, index) => `question:${agent.pending_question_ids?.[index] ?? textKey(text)}`)
     : [];
-  // A `shifu ask --you` question goes by its own id: it can come on a wait that was opened without it, and it still
-  // waits, with no wait id left, once its conversation is put to sleep.
-  const ask = agent.ask?.id && (agent.status === "needs_reply" || agent.asleep) ? `ask:${agent.ask.id}` : null;
+  // What it asks the person has a key of its own beside its wait's. A `shifu ask --you` question goes by its id: it can
+  // come on a wait that was opened without it, and it still waits, with no wait id left, once its conversation is put to
+  // sleep. One in its last line goes by the wait: up to 0.4.34 a wait was also recorded for being in front, which is no
+  // opening of a question.
+  const ask = agent.ask?.id && (agent.status === "needs_reply" || agent.asleep) ? `ask:${agent.ask.id}`
+    : agent.status === "needs_reply" && displayKey(agent) === "asked" ? `asked:${state}` : null;
   return { state, ask, questions };
 }
 

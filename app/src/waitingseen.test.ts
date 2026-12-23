@@ -147,6 +147,14 @@ describe("with the conversations that were read hidden (Appearance)", () => {
     for (const wait_id of ["A", undefined]) expect(rows({ ...question, wait_id, mark: "parked" }, {})).toEqual([false]);
   });
 
+  it("a wait marked by 0.4.34 or before, which took being in front for an opening, is no opened question; a finished turn stays read", () => {
+    const old = loadWaitingSeen({ getItem: () => JSON.stringify({ a: { session: "s1", keys: ["needs_reply:wait:A"] } }) });
+    const done = { ...question, last_message: "Done." };
+    const asked = { ...done, ask: { id: "ask-1", question: "Merge?", options: [] } };
+    expect([rows(question, old), rows(asked, old), rows(done, old)]).toEqual([[false], [false], []]);
+    for (const a of [question, asked]) expect(rows(a, recordWaitingOpened(old, a))).toEqual([]);
+  });
+
   it("an approval stays, by the agent's own status, whatever its row shows", () => {
     const codex = (over: Partial<AgentView>) => agent("a", { pending_questions: ["Which?"], pending_question_ids: ["q-1"], ...over });
     const approval = { status: "needs_approval", wait_id: "A", waiting_for: "Bash：git push" } as const;
