@@ -39,16 +39,17 @@ before the first review, not in review rounds.
   against the workspace at `origin/main`, and note its `file:line` as you write it. A figure about the running state
   points at the timestamped command that produced it. A sentence you can point at neither way is an estimate or is
   cut.
-- **A figure about Shifu, or an idea built on one.** Read what calls the rule you count by and what switches it off (a
-  mode, a setting, a snooze), write that switch's present value beside the figure, and try the count on a case it
-  must not count. Until then it goes to nobody, the Lead and Eddie included. In Eval 1 an idea ranked third needed a
+- **A count that follows one of Shifu's rules** (who waits, who leads, what is asleep), or an idea built on one. Read
+  what calls the rule and what switches it off (a mode, a setting, a snooze), write that switch's present value beside
+  the figure, and try the count on a case it must not count. Until then it goes to nobody, the Lead and Eddie
+  included. A direct measurement (a size, a time) needs only its command. In Eval 1 an idea ranked third needed a
   lead, and all 23 of Eddie's tasks were in the mode that has none.
 - **Claims about anything else** (another product, a library, a service). When you condense a research report, keep
   its qualifiers: exceptions, "only", versions, who may do what. Before the first Codex review, have a checker agent
   re-read every cited claim in the final text against its link, not only the claims behind the top rows.
 - **After the checkers, the text is frozen.** Every sentence you change later, review fixes included, goes as a diff to
-  a fresh checker, with its source, before you mark the pull request ready; your own second look does not count. What
-  you tell Eddie or the Lead says only what the checked text says.
+  a fresh checker, with its source, before you push it, also after the pull request is ready; your own second look does
+  not count. What you tell Eddie or the Lead says only what the checked text says.
 - A review finding that a fix of yours introduced counts against the plan, like any other.
 
 ## After each run: a Scout eval (#482)
