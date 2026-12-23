@@ -188,9 +188,11 @@ describe("with the conversations that were read hidden (Appearance)", () => {
 describe("a `shifu ask --you` question that outlives its turn, and what a later turn ended with (#563)", () => {
   const ask = { id: "ask-1", question: "Merge?", options: [] };
   const over = (extra: Partial<AgentView>) => agent("a", { kind: "claude", ask, ...extra });
+  /** What a turn closed with, as the hook records it. */
+  const said = (text: string) => ({ last_message: text, waiting_for: text });
   /** The wait of a turn that ended, each later than the one before it in the alphabet. */
   const waits = (wait_id: string, extra: Partial<AgentView> = {}) =>
-    over({ status: "needs_reply", status_since: wait_id.charCodeAt(0), wait_id, last_message: "Done.", ...extra });
+    over({ status: "needs_reply", status_since: wait_id.charCodeAt(0), wait_id, ...said("Done."), ...extra });
   const works = over({ status: "running", status_since: 2 });
   const approval = over({ status: "needs_approval", wait_id: "P", waiting_for: "Bash：git push" });
   /** The line of each row, and whether what it shows was read. */
@@ -202,7 +204,7 @@ describe("a `shifu ask --you` question that outlives its turn, and what a later 
     for (const a of [waits("A"), works]) expect([rows(a, read), rows(a, read, true)]).toEqual([[["Merge?", true]], []]);
     for (const hide of [false, true]) {
       expect(rows(waits("B"), read, hide)).toEqual([["Merge?\n做完了：Done.", false]]);
-      expect(rows(waits("B", { last_message: "Shall I tag it too?" }), read, hide)).toEqual([["Merge?\n待回复：Shall I tag it too?", false]]);
+      expect(rows(waits("B", said("Shall I tag it too?")), read, hide)).toEqual([["Merge?\n待回复：Shall I tag it too?", false]]);
     }
     const both = recordWaitingOpened(read, waits("B"));
     expect([rows(waits("B"), both), rows(waits("B"), both, true)]).toEqual([[["Merge?", true]], []]);
@@ -215,7 +217,8 @@ describe("a `shifu ask --you` question that outlives its turn, and what a later 
     const line = (extra: Partial<AgentView>) => (rows(waits("B", extra), read)[0][0] as string).split("\n")[1];
     const long = line({ last_message: null, waiting_for: `Built it. ${"x".repeat(200)}` });
     expect([long.startsWith("做完了：Built it. x"), long.endsWith("…"), [...long].length]).toEqual([true, true, 72]);
-    expect(line({ last_message: null, waiting_for: null })).toBe("做完了");
+    // It ended without a word: the record still has the reply before it, which is not what this turn said.
+    expect(line({ last_message: "Tests pass.", waiting_for: null })).toBe("做完了");
   });
 
   it("opened for an approval or a menu that covers it, it stays read or unread as it was", () => {
@@ -263,7 +266,7 @@ describe("a `shifu ask --you` question that outlives its turn, and what a later 
       store.setAgents([waits("D")]);
       expect(shown(store.getWaitingList())).toEqual([["Merge?\n做完了：Done.", false]]);
       // One that ended on a question in its last line is read by opening it only, as on a conversation without a question.
-      expect(inFront(waits("E", { last_message: "Tag it?" }))).toEqual([["Merge?\n待回复：Tag it?", false]]);
+      expect(inFront(waits("E", said("Tag it?")))).toEqual([["Merge?\n待回复：Tag it?", false]]);
     });
 
     it("put off with Not now, the whole question is back at its time: unread, and with no line under it", () => {

@@ -270,11 +270,12 @@ export function waitingPresentation(agent: WaitingAgent, nowSecs?: number): { st
   const questions = agent.kind === "codex" && !agent.exited && agent.status !== "exited" ? agent.pending_questions ?? [] : [];
   const approval = agent.status === "needs_approval" && !agent.waiting_state_seen;
   // An open `shifu ask --you` question (step 4) is the row, whatever its conversation does meanwhile: listed as a question
-  // until it is answered, with itself as the line. Once it was read, a turn that ended since has a line under it.
+  // until it is answered, with itself as the line. Once it was read, a turn that ended since has a line under it, with
+  // its own closing line only: after a turn without a word `last_message` is still the reply before it.
   const ask = shownAsk(agent);
   if (ask) {
     const lines = [ask.question];
-    if (agent.ask_seen) lines.push([statusLabel(displayKey(agent, nowSecs)), waitingFor(agent) || agent.last_message].filter(Boolean).join(tr("：", ": ")));
+    if (agent.ask_seen) lines.push([statusLabel(displayKey(agent, nowSecs)), agent.waiting_for].filter(Boolean).join(tr("：", ": ")));
     return { status: "asked", text: lines.map((line) => line.replace(/\s+/g, " ").trim()).join("\n") };
   }
   const status = questions.length > 0 && !approval ? "asked" : displayKey(agent, nowSecs);
