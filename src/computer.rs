@@ -14,6 +14,7 @@ pub mod grants;
 mod guide;
 mod mcp;
 mod observation;
+#[cfg(any(target_os = "macos", test))]
 mod shots;
 pub(crate) mod foreground;
 

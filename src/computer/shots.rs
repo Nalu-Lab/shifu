@@ -44,11 +44,18 @@ fn delete_old(folder: &Path, now: SystemTime) {
 
 /// The names Shifu gives screenshots (`unique_file` in runtime.rs): `<time>-<pid>-<counter>.png` or `.jpg`, and
 /// `<time>.png` or `.jpg` from versions before the counter. The time is in nanoseconds, 19 digits until the year 2286.
+/// Numbers only as `unique_file` prints them: no leading zeros, none too large for a process ID or the counter.
 fn is_screenshot_name(name: &str) -> bool {
+    fn printed<T: std::str::FromStr + ToString>(text: &str) -> bool {
+        text.parse::<T>().is_ok_and(|number| number.to_string() == text)
+    }
     let Some(stem) = name.strip_suffix(".png").or_else(|| name.strip_suffix(".jpg")) else { return false };
-    let parts: Vec<&str> = stem.split('-').collect();
-    matches!(parts.len(), 1 | 3) && parts[0].len() == 19
-        && parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    let time = |text: &str| text.len() == 19 && printed::<u64>(text);
+    match stem.split('-').collect::<Vec<_>>()[..] {
+        [stamp] => time(stamp),
+        [stamp, pid, counter] => time(stamp) && printed::<u32>(pid) && printed::<u64>(counter),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -105,7 +112,8 @@ mod tests {
         let names = ["1766400000123456789-4242-0-crop.png", "1766400000123456789-4242.png", "1766400000123456789-4242-.png",
             "1766400000123456789-4242-0.PNG", "1766400000123456789-4242-0.jpeg", "1766400000123456789-4242-0.png.txt",
             "1766400000123456789-4242-0", "-1766400000123456789-0.png", "176640000012345678.png", "2026.png", "receipt.png",
-            "abcdef0123456789abc.png", ".png", "notes.txt"];
+            "abcdef0123456789abc.png", "1766400000123456789-4242-01.png", "1766400000123456789-4294967296-1.jpg",
+            "1766400000123456789-+42-1.png", "0000000000000000001.jpg", ".png", "notes.txt"];
         for name in names { write(&shots.join(name), now() - 100 * DAY); }
         delete_old(&shots, now());
         for name in names { assert!(shots.join(name).exists(), "{name}"); }
