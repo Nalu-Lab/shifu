@@ -352,7 +352,7 @@ impl Options {
 }
 
 /// `v22.12.0` → (22, 12, 0); `None` for anything else (pre-releases included).
-fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+pub(crate) fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
     let mut parts = v.strip_prefix('v')?.split('.').map(|p| p.parse::<u32>().ok());
     let version = (parts.next()??, parts.next()??, parts.next()??);
     parts.next().is_none().then_some(version)

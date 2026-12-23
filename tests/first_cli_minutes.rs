@@ -255,6 +255,48 @@ fn the_pane_gets_the_path_that_was_checked() {
     assert_eq!(records, 1, "only the first old-agent has a record");
 }
 
+/// Claude is started with the hooks its own version knows (#561): `StopFailure` from 2.1.78 on, and not before, where
+/// a name it does not know stops every start on a settings window. The version is that of the `claude` the pane runs,
+/// installed here as the native installer does it. Real tmux on a private socket; `claude` is a stand-in that keeps a
+/// copy of the settings it was given.
+#[test]
+fn claude_gets_only_the_hooks_its_version_knows() {
+    let root = common::test_dir::root().join(format!("shifu-claude-hooks-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (home, project, seen) = (root.join("home"), root.join("project"), root.join("seen"));
+    for dir in [&home, &project, &seen] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let socket = format!("shifu-claude-hooks-{}", std::process::id());
+    let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+    let events = |version: &str| {
+        let (installed, bin, copy) = (root.join("share/claude/versions").join(version), root.join(format!("bin-{version}")), seen.join(version));
+        // Named whole at once, so the test never reads half a copy.
+        executable(&installed, &format!("#!/bin/sh\n[ \"$1\" = --settings ] && cp \"$2\" '{0}.new' && mv '{0}.new' '{0}'\nexec sleep 30\n", copy.display()));
+        fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(&installed, bin.join("claude")).unwrap();
+        let out = server.env(&mut Command::new(env!("CARGO_BIN_EXE_shifu"))).args(["new", "claude", project.to_str().unwrap()])
+            .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", &socket).env("HOME", &root)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env("SHELL", "/bin/sh")
+            .env_remove("SHIFU_TMUX").output().unwrap();
+        assert!(out.status.success(), "{version}: {}", String::from_utf8_lossy(&out.stderr));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !copy.exists() {
+            assert!(std::time::Instant::now() < end, "claude {version} never ran with settings");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(&copy).unwrap()).unwrap();
+        settings["hooks"].as_object().unwrap().keys().cloned().collect::<Vec<_>>()
+    };
+    let older = events("2.1.77");
+    assert!(older.contains(&"Stop".to_string()) && !older.contains(&"StopFailure".to_string()), "{older:?}");
+    let mut newer = events("2.1.78");
+    assert!(newer.contains(&"StopFailure".to_string()), "{newer:?}");
+    newer.retain(|event| event != "StopFailure");
+    assert_eq!(newer, older);
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// A relative `SHIFU_STEPFUN_RUNTIME` is the project's, as the pane starts there: checked and passed on as that one
 /// absolute path. Only in the project: launched with it. Only where `shifu new` was typed: refused, no record.
 /// Real tmux on a private socket; `node` is a stand-in that records what it was given.
