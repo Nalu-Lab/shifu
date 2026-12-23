@@ -317,8 +317,14 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     } else {
         agent.waiting_for.clone()
     };
-    // A finished turn of the conversation itself; any other event, a sub-agent's Stop included, clears it.
-    next.turn_done = status == Status::NeedsReply && matches!(event, "Stop" | "StopFailure") && !input.from_sub_agent && !input.background_work;
+    // A finished turn of the conversation itself; any other event, a sub-agent's Stop included, clears it. Only a
+    // compaction leaves it: Claude compacts a conversation that has been idle for a while, and it still waits on the
+    // same reply (#556).
+    let compacted = event == "SessionStart" && input.source.as_deref() == Some("compact") && next.session_id == agent.session_id;
+    next.turn_done = status == Status::NeedsReply && !input.from_sub_agent && match event {
+        "Stop" | "StopFailure" => !input.background_work,
+        _ => compacted && agent.turn_done,
+    };
     // What the conversation's own Stop says is still coming (#529), until its next Stop or a new turn; a sub-agent's
     // events and the others leave it as it was.
     if !input.from_sub_agent && event == "Stop" {
@@ -1567,6 +1573,26 @@ mod tests {
         assert_eq!((fresh.status, wait_of(&fresh)), (Status::NeedsReply, (WaitKind::None, None)));
         let reply = apply_event(&fresh, "Stop", &parse_input(r#"{"session_id":"s2","last_assistant_message":"Merge?"}"#), 302);
         assert!(wait_of(&reply).1.is_some_and(|id| Some(&id) != wait_of(&done).1.as_ref()));
+    }
+
+    #[test]
+    fn a_compaction_leaves_a_finished_turn_finished_and_finishes_none() {
+        // Claude compacts a conversation that has been idle for a while, and says so with this event alone (#556).
+        let compact = parse_input(r#"{"session_id":"s","source":"compact"}"#);
+        let done = apply_event(&agent(Status::Running), "Stop", &parse_input(r#"{"session_id":"s","last_assistant_message":"Merge?"}"#), 300);
+        let after = apply_event(&done, "SessionStart", &compact, 4000);
+        assert!(done.turn_done && after.turn_done);
+        assert_eq!((after.status, after.status_since, wait_of(&after)), (Status::NeedsReply, 300, wait_of(&done)));
+        // In the middle of a turn, or after one that was interrupted, there is no finished turn to keep.
+        assert!(!apply_event(&agent(Status::Running), "SessionStart", &compact, 301).turn_done);
+        let stopped = apply_event(&done, "Interrupt", &parse_input(r#"{"session_id":"s"}"#), 301);
+        assert!(!apply_event(&stopped, "SessionStart", &compact, 302).turn_done);
+        // Any other start, another conversation's compaction and a sub-agent's own still clear it.
+        for other in [r#"{"session_id":"s","source":"clear"}"#, r#"{"session_id":"s","source":"resume"}"#, r#"{"session_id":"s2","source":"compact"}"#] {
+            assert!(!apply_event(&done, "SessionStart", &parse_input(other), 301).turn_done, "{other}");
+        }
+        let sub = HookInput { from_sub_agent: true, ..parse_input(r#"{"session_id":"s","source":"compact"}"#) };
+        assert!(!apply_event(&done, "SessionStart", &sub, 301).turn_done);
     }
 
     #[test]
