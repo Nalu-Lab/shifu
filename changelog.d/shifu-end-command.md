@@ -4,3 +4,5 @@
 - For a day after a conversation ended, its name is not given to a new one (one started in the same folder gets the next number), so that whatever still goes by the name (**End** within its Undo seconds, a window on another Mac) cannot reach another conversation.
 - 最后一行只有一个 `❯` 的草稿不再被当成空输入框，闲置睡眠和 `shifu end` 都不会把它关掉。
 - A draft whose last line is a lone `❯` is no longer taken for an empty input box, so neither idle sleep nor `shifu end` closes it.
+- Agent 用 `shifu move` 把另一个分屏里正显示的对话移到别的任务时，键盘留在原处，不再跳到那个分屏里的下一个对话。
+- When an agent moves a conversation shown in another split to a different task (`shifu move`), the keyboard stays where it is; it no longer jumps to the next conversation in that split.

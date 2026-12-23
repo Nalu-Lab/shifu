@@ -17,7 +17,7 @@ import { setParts } from "./settext";
 import { setupNotes } from "./setupcheck";
 import { tr } from "./i18n";
 import { markFor, vendorIcon } from "./vendoricons";
-import { TerminalPanel, holdTerminalFocus } from "./terminal";
+import { TerminalPanel, keepingKeyboard } from "./terminal";
 import { FILE_PREFIX, FilePanel, isFilePanel, setFileOpener } from "./preview";
 import { findAgent, getAgentOrder, getAgents, getCurrentId, getCurrentTask, getPendingCliTabs, getTasks, reportError, subscribe } from "./store";
 import { isTeam, taskLead } from "./tasks";
@@ -260,9 +260,8 @@ export class Workspace {
       fromJSON: (json) => this.api.fromJSON(JSON.parse(json)),
       openAgents: (names, behind) => names.filter((n) => findAgent(n)).forEach((n) => this.open(n, undefined, behind)),
       closeAgents: (names, quiet) => {
-        // Only when the tab in front goes: that is when dockview activates another one in its place.
-        if (quiet && names.includes(this.api.activePanel?.id ?? "")) holdTerminalFocus();
-        names.forEach((n) => this.closePanel(n));
+        if (quiet) keepingKeyboard(() => this.closeKeepingFront(names));
+        else names.forEach((n) => this.closePanel(n));
       },
       // dockview delivers layout-change events in a microtask; one macrotask later they are all in.
       settled: () => new Promise((resolve) => setTimeout(resolve, 0)),
@@ -300,7 +299,7 @@ export class Workspace {
     // as a tab too: the placement asked for one, and it is acknowledged only once this layout is saved.
     const placed = present.filter((n) => getPendingCliTabs()[n] === task.id && n !== lead?.name);
     await this.taskDock.show(task.id, lead && present.length > 1 ? [lead.name, ...placed] : present);
-    this.reconcile();
+    this.reconcile(true);
     // The task now on screen may already have its lead in front, so no layout event says it changed.
     this.screenChanged?.();
   }
@@ -534,20 +533,27 @@ export class Workspace {
     return null;
   }
 
-  /** Conversations the person is ending in this window (End, Delete Task): the tab dockview shows next takes the front
-   *  and the keyboard, as always. */
+  /** Conversations the person is ending in this window: the tab dockview shows next takes the front and the keyboard,
+   *  as always. */
   readonly endingHere = new Set<string>();
 
   /** Close panels whose agent is gone from the list. When something else ended one (`shifu end`, #548), the tab in
    *  front and the keyboard stay where they are, whichever split its tab was in. If its tab was the one in front, the
-   *  next is shown in its place, and does not take the keyboard when a list that just arrived is the reason (`listed`);
-   *  in a task the person switches to it does, as always. */
-  reconcile(listed = false): void {
+   *  next is shown in its place without the keyboard, unless the person has just chosen this task (`chosen`). */
+  reconcile(chosen = false): void {
     for (const { id } of this.api.panels) if (findAgent(id)) this.pending.delete(id);
-    const gone = this.api.panels.filter(({ id }) => !isFilePanel(id) && !findAgent(id) && !this.pending.has(id));
-    if (gone.every(({ id }) => this.endingHere.has(id))) return gone.forEach((panel) => panel.api.close());
-    if (listed && gone.some((panel) => panel === this.api.activePanel)) holdTerminalFocus();
-    for (const panel of gone) this.api.removePanel(panel, KEEP_FRONT);
+    const gone = this.api.panels.map(({ id }) => id).filter((id) => !isFilePanel(id) && !findAgent(id) && !this.pending.has(id));
+    if (gone.every((id) => this.endingHere.has(id))) gone.forEach((id) => this.closePanel(id));
+    else if (chosen) this.closeKeepingFront(gone);
+    else keepingKeyboard(() => this.closeKeepingFront(gone));
+  }
+
+  /** Close the tabs of these conversations and leave the group in front as it is. */
+  private closeKeepingFront(names: readonly string[]): void {
+    for (const name of names) {
+      const panel = this.api.getPanel(name);
+      if (panel) this.api.removePanel(panel, KEEP_FRONT);
+    }
   }
 
   /** Keep the source conversation visible when there is room. Reuse only groups

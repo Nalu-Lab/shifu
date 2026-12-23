@@ -594,11 +594,6 @@ async function main() {
     const wasCurrent = getCurrentId() === id;
     const held = { focus: null as string | null, tabs: [] as string[] };
     deleting.set(id, held);
-    expected.forEach((name) => workspace.endingHere.add(name));
-    const settled = () => {
-      deleting.delete(id);
-      expected.forEach((name) => workspace.endingHere.delete(name));
-    };
     // From here its layout is not saved again, whatever happens on screen meanwhile: a save landing after the
     // backend removed the file would bring it back. Its panels go first when it is the task on screen.
     workspace.dropLayout(id);
@@ -613,7 +608,7 @@ async function main() {
       await taskDelete(id, expected);
     } catch (e) {
       reportError(e);
-      settled();
+      deleting.delete(id);
       workspace.keepLayout(id);
       // The task is still there. Its layout comes back only where the delete left a hole: it is still the selected
       // task and the dock is still empty. If the user picked another task meanwhile, that one stays (#317).
@@ -644,7 +639,7 @@ async function main() {
     } catch (e) {
       reportError(e);
     } finally {
-      settled();
+      deleting.delete(id);
     }
   };
 
@@ -1027,7 +1022,7 @@ async function main() {
   });
   // The tabs and End notices of conversations that are gone go with the list that says so.
   onAgentsReceived(() => {
-    workspace.reconcile(true);
+    workspace.reconcile();
     endNotices.forget((name) => !findAgent(name));
   });
   const reportOnScreen = onScreenReporter((names) => void onScreenSet(names).catch(reportError));
