@@ -1,0 +1,2 @@
+- 同一组里被别的标签挡住的终端不再绘制，切换过去时显示最新内容。多个对话同时干活时更省电，拖动窗口边缘时也快得多。
+- A terminal behind another tab is no longer drawn, and shows its latest output when you open it. Shifu uses less CPU while several conversations work, and follows a dragged window edge much faster.

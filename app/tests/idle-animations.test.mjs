@@ -44,7 +44,7 @@ async function start(browser, server) {
     const state = ${JSON.stringify({ agents, file: { current: "t0", tasks } })};
     const copy = (v) => JSON.parse(JSON.stringify(v));
     let seq = 0;
-    const work = (cmd) => {
+    const work = (cmd, args) => {
       switch (cmd) {
         case "agents_list": return { seq: ++seq, agents: copy(state.agents) };
         case "tasks_load": return copy(state.file);
@@ -61,9 +61,13 @@ async function start(browser, server) {
         case "goals_get": return { files: [], agents: {} }; case "task_goals_get": return {};
         case "computer_watch_get": return computer();
         case "search_conversations": case "bot_list": case "models_list": return [];
+        // claude-0 is PTY 1, and so on.
+        case "term_attach": return Number(args.name.split("-")[1]) + 1;
+        case "pty_resize": window.__resized.push(args); return null;
         default: return null;
       }
     };
+    window.__resized = [];
     const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
     // Computer use: nobody acting until a scene calls __act, which reports one action by claude-0 (in the task on
     // screen) just now; it counts as acting for 5 seconds (computerfeed.ts, ACTIVE_MS).
@@ -78,7 +82,7 @@ async function start(browser, server) {
     };
     window.__hidden = [];
     window.__asked = 0;
-    mockIPC(async (cmd, args) => { if (cmd === "window_hidden_set") window.__hidden.push(args.hidden); if (cmd === "limits_refresh") window.__asked++; return work(cmd); }, { shouldMockEvents: true });
+    mockIPC(async (cmd, args) => { if (cmd === "window_hidden_set") window.__hidden.push(args.hidden); if (cmd === "limits_refresh") window.__asked++; return work(cmd, args); }, { shouldMockEvents: true });
     await import("/src/main.ts");
   })()`);
   await page.locator(".sidebar .new-task").waitFor({ timeout: 10000 });
@@ -202,3 +206,71 @@ it.skipIf(!connector)("the backend hears whether the window is shown, and the pa
     await server.close();
   }
 }, 40000);
+
+/** Per terminal on the page: which conversation (by the text it was sent), whether its tab is in front, and its rows. */
+const terminals = (page) => page.evaluate(`[...document.querySelectorAll(".term-host .xterm")].map((x) => ({
+  shown: getComputedStyle(x).visibility === "visible", text: x.querySelector(".xterm-rows").textContent }))`);
+
+it.skipIf(!connector)("a terminal behind another tab is not drawn, and shows its latest output when its tab is opened", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  try {
+    await server.listen();
+    const page = await start(browser, server);
+    // The task on screen has three conversations, one tab each in one group: PTYs 1 to 3.
+    await expect.poll(async () => (await terminals(page)).length).toBe(3);
+    await page.evaluate(`(async () => {
+      const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
+      const sent = {};
+      window.__out = (id, data) => { sent[id] = (sent[id] ?? 0) + data.length; return emit("pty-data", { id, data, seq: sent[id] }); };
+      // How many rows are rebuilt in terminals behind another tab, and in the one in front.
+      window.__drawn = { hidden: 0, shown: 0 };
+      new MutationObserver((changes) => { for (const { target } of changes) {
+        const rows = target.nodeType === 1 && target.closest(".xterm-rows");
+        if (rows) window.__drawn[getComputedStyle(rows).visibility === "visible" ? "shown" : "hidden"]++;
+      } }).observe(document.body, { childList: true, subtree: true });
+    })()`);
+    // What tmux sends for a working conversation: one line redrawn, the cursor put back.
+    const tick = async (n) => {
+      for (const id of [1, 2, 3]) await page.evaluate(`window.__out(${id}, "\\x1b[3;1HPTY${id} tick ${n} \\x1b[K\\x1b[6;3H")`);
+      await page.waitForTimeout(40);
+    };
+    for (let n = 1; n <= 20; n++) await tick(n);
+    await page.waitForTimeout(200);
+    const drawn = await page.evaluate("window.__drawn");
+    expect(drawn.shown).toBeGreaterThan(10);
+    // Before: as many for each of the two hidden ones as for the one in front.
+    expect(drawn.hidden).toBe(0);
+
+    // Each tab brought to the front shows the last tick, and the one it covered stops being drawn.
+    for (const id of [1, 2, 3]) {
+      await page.locator(".dv-tab", { hasText: `Task ${id - 1}` }).first().click();
+      await expect.poll(async () => (await terminals(page)).find((t) => t.shown)?.text).toContain(`PTY${id} tick 20`);
+    }
+    await page.evaluate("window.__drawn = { hidden: 0, shown: 0 }");
+    for (let n = 21; n <= 25; n++) await tick(n);
+    await expect.poll(async () => (await terminals(page)).find((t) => t.shown)?.text).toContain("PTY3 tick 25");
+    expect((await page.evaluate("window.__drawn")).hidden).toBe(0);
+
+    // The window changes size while PTY 1's tab is hidden, and output meant for the new size arrives. Shown again, the
+    // terminal has the columns and rows of the one that was in front, and only the new picture.
+    const size = () => page.evaluate(`(() => { const x = [...document.querySelectorAll(".term-host .xterm")].find((x) => getComputedStyle(x).visibility === "visible");
+      const rows = x.querySelectorAll(".xterm-rows > div"); return { rows: rows.length, width: rows[0].style.width, height: x.querySelector(".xterm-screen").style.height }; })()`);
+    const was = await size();
+    await page.setViewportSize({ width: 960, height: 620 });
+    await expect.poll(async () => (await size()).rows).toBeLessThan(was.rows);
+    const inFront = await size();
+    expect(inFront.width).not.toBe(was.width);
+    await page.evaluate(`window.__out(1, "\\x1b[2J\\x1b[2;1HPTY1 after the resize")`);
+    await page.locator(".dv-tab", { hasText: "Task 0" }).first().click();
+    await expect.poll(async () => (await terminals(page)).find((t) => t.shown)?.text).toContain("PTY1 after the resize");
+    expect((await terminals(page)).find((t) => t.shown).text).not.toContain("tick");
+    await expect.poll(size).toEqual(inFront);
+    // tmux was told the same size for both.
+    const told = await page.evaluate("Object.fromEntries(window.__resized.map((r) => [r.id, r.cols + 'x' + r.rows]))");
+    expect(told[1]).toBe(told[3]);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+}, 60000);
