@@ -107,9 +107,10 @@ jobs:
       # macOS-only code is behind `cfg(target_os = "macos")` with a fallback elsewhere, so that code itself is not
       # compiled here. Tauri's Linux build needs WebKitGTK's headers. Checked, not built: nothing is linked.
       # A step of this job, not a job of its own: the four required checks stay four.
-      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev
+      # tmux is for the remote gateway's tests below.
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev tmux
       - run: cargo check --locked --all-targets --manifest-path src-tauri/Cargo.toml
-      # The phone server's own tests (remote/, a crate apart from the CLI's). Nothing ran them before (#564).
+      # The remote gateway's own tests (remote/, a crate apart from the CLI's). Nothing ran them before (#564).
       - run: cargo test --locked --manifest-path remote/Cargo.toml
         working-directory: .
 

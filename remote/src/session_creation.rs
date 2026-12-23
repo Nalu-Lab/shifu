@@ -129,12 +129,12 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
-    /// Started from the phone, a conversation died at once unless an up-to-date command was in `~/.cargo/bin` (#564).
+    /// `~/.cargo/bin/shifu` came first, so a conversation started from another Mac died at once where there was none, or
+    /// an old one (#564). The whole way there is tested in `tests/new_conversation.rs`.
     #[test]
-    fn a_conversation_starts_with_the_command_that_came_with_the_server() {
-        let made = std::env::temp_dir().join(format!("shifu-server-cli-{}", std::process::id()));
-        std::fs::create_dir_all(&made).unwrap();
-        let root = made.canonicalize().unwrap();
+    fn the_command_that_came_with_the_server_comes_before_a_separate_one() {
+        let made = crate::test_dir::TestDir::new("server-cli");
+        let root = made.path().canonicalize().unwrap();
         let program = |path: PathBuf| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "#!/bin/sh\n").unwrap();
@@ -168,6 +168,5 @@ mod tests {
         assert_eq!(chosen(Some(&over.to_string_lossy()), &link), is(&over));
         std::fs::remove_file(&in_app).unwrap();
         assert_eq!(chosen(None, &link), is(&old));
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
