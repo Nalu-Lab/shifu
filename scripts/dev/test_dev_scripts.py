@@ -77,7 +77,7 @@ class WebRuntimeParts(unittest.TestCase):
 
     def test_the_scenes_run_in_parts_on_runners_of_their_own(self):
         job = self.job("web")
-        self.assertRegex(job, r"(?m)^    strategy:\n      # .*\n      fail-fast: false\n      matrix:\n        part: \[1, 2, 3\]$")
+        self.assertRegex(job, r"(?m)^    strategy:\n      # .*\n      fail-fast: false\n      matrix:\n        part: \[1, 2, 3, 4\]$")
         # Each part asks app/tests/scene-parts.mjs for its files, which fails when the list and the matrix differ.
         self.assertIn('files=$(node tests/scene-parts.mjs "$PART" "$PARTS")', job)
         self.assertIn("npm test -- --no-file-parallelism $files", job)
@@ -85,7 +85,7 @@ class WebRuntimeParts(unittest.TestCase):
         self.assertRegex(job, r"(?m)^          PARTS: \$\{\{ strategy\.job-total \}\}$")
         # No part runs the scene files of another, and web/'s own tests run in one part only.
         self.assertNotRegex(job, r"tests/[a-z-]+\.test\.mjs")
-        self.assertRegex(job, r"(?m)^      - if: matrix\.part == 1\n        run: npm test$")
+        self.assertRegex(job, r"(?m)^      - if: matrix\.part == 4\n        run: npm test$")
 
     def test_each_part_reports_its_own_pass_after_its_tests(self):
         job = self.job("web")
