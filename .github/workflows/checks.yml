@@ -14,9 +14,11 @@ permissions:
 
 # Third-party actions are pinned to commits, with the release in a comment (docs/RELEASING.md, "Pinned actions").
 
+# A new push to a pull request cancels the run before it. On main a run finishes, and the newest merge's run follows it
+# (GitHub keeps one waiting): the macOS job is the slowest and runs only there, so it was the one that got lost (#571).
 concurrency:
   group: checks-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   supervision:

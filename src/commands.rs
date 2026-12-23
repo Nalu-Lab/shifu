@@ -332,7 +332,7 @@ pub(crate) fn agent_hook_path(kind: Kind) -> PathBuf {
 pub fn write_claude_hooks(kind: Kind, shifu: &str) -> Res<String> {
     let text = match kind {
         Kind::CodeBuddy => Some(pretty(&codebuddy_hooks_json(shifu))?),
-        Kind::Claude => Some(pretty(&claude_hooks_json(shifu))?),
+        Kind::Claude => Some(pretty(&claude_hooks_json(shifu, crate::clis::claude_version()))?),
         Kind::Kimi => return install_kimi_hooks(shifu),
         Kind::Antigravity => return install_antigravity_hooks(shifu),
         Kind::OpenCode => return write_status_script(kind, OPENCODE_PLUGIN, shifu),
