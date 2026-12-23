@@ -628,6 +628,40 @@ describe("the panel", () => {
     expect(panel.element.hidden).toBe(true);
   });
 
+  it("an answer cancelled before its question is listed again is told as an error, not lost with the panel", async () => {
+    const errors: string[] = [];
+    onError((text) => errors.push(String(text)));
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd !== "answer_ask") return "cancelled" as never;
+      return { phase: "written", input: "answer-ask-you-1-1" } as never;
+    });
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    option(panel, "Yes, merge").click();
+    live.agents = [{ ...agent, ask: null }];
+    panel.update(live.agents[0]);
+    await flush();
+    expect(errors.join()).toMatch(/did not go in/);
+  });
+
+  it("an answer that failed once its row had left the list is told as an error, not on the row", async () => {
+    const errors: string[] = [];
+    onError((text) => errors.push(String(text)));
+    vi.mocked(invoke).mockRejectedValue("stale_wait");
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    option(panel, "Yes, merge").click();
+    await flush();
+    expect(status(panel)).toMatch(/Nothing was sent/);
+    expect(errors).toEqual([]);
+    panel.update(agent);
+    option(panel, "Yes, merge").click();
+    // Its question was read: the row goes as the press ends (sidebar.ts).
+    Object.assign(panel.element, { isConnected: false });
+    await flush();
+    expect(errors.join()).toMatch(/Your answer to “a” was not sent/);
+  });
+
   it("an answer by button counts for the Answer drawer, and one that did not go in is taken back (#393)", async () => {
     const panel = new AskReply(() => {});
     panel.update(agent);
@@ -669,40 +703,6 @@ describe("the panel", () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it("an answer cancelled before its question is listed again is told as an error, not lost with the panel", async () => {
-    const errors: string[] = [];
-    onError((text) => errors.push(String(text)));
-    vi.mocked(invoke).mockImplementation(async (cmd) => {
-      if (cmd !== "answer_ask") return "cancelled" as never;
-      return { phase: "written", input: "answer-ask-you-1-1" } as never;
-    });
-    const panel = new AskReply(() => {});
-    panel.update(agent);
-    option(panel, "Yes, merge").click();
-    live.agents = [{ ...agent, ask: null }];
-    panel.update(live.agents[0]);
-    await flush();
-    expect(errors.join()).toMatch(/did not go in/);
-  });
-
-  it("an answer that failed once its row had left the list is told as an error, not on the row", async () => {
-    const errors: string[] = [];
-    onError((text) => errors.push(String(text)));
-    vi.mocked(invoke).mockRejectedValue("stale_wait");
-    const panel = new AskReply(() => {});
-    panel.update(agent);
-    option(panel, "Yes, merge").click();
-    await flush();
-    expect(status(panel)).toMatch(/Nothing was sent/);
-    expect(errors).toEqual([]);
-    panel.update(agent);
-    option(panel, "Yes, merge").click();
-    // Its question was read: the row goes as the press ends (sidebar.ts).
-    Object.assign(panel.element, { isConnected: false });
-    await flush();
-    expect(errors.join()).toMatch(/Your answer to “a” was not sent/);
   });
 
   it("a delivery the guard cancels gives the buttons back", async () => {
