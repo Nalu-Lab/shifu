@@ -247,6 +247,15 @@ impl Tmux {
         crate::app_session::FileStamp::read(&socket_path(&self.socket)).ok()
     }
 
+    /// Whether this server's socket is `socket`, by its folder's real path.
+    pub(crate) fn is_at(&self, socket: &Path) -> bool {
+        let real = |p: &Path| {
+            let dir = p.parent().unwrap_or(p);
+            (dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()), p.file_name().map(OsStr::to_os_string))
+        };
+        real(&socket_path(&self.socket)) == real(socket)
+    }
+
     /// Ensure the CLI workbench exists, starting tmux if needed. The caller holds `start_lock`.
     pub fn ensure_session(&self, cwd: &Path, shifu: &Path) -> Res<()> {
         let shifu_str = shifu.to_string_lossy();

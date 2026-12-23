@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, String>;
 
@@ -117,7 +117,7 @@ pub struct Agent {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitRecord {
     /// Random, drawn for this record at its first wait: a conversation started later under the same name (names are
-    /// reused once a record is gone, `make_name`) gets another, so its wait ids never repeat this one's.
+    /// reused a day after a record is gone, `recently_ended`) gets another, so its wait ids never repeat this one's.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub epoch: String,
     /// The last number handed out in this record. Numbers count up from 1 and are never reused, even within a second.
@@ -481,7 +481,7 @@ pub fn save_new(agent: &Agent) -> Res<bool> {
 /// Picks a free name and writes its record in one step under the agents lock, so two launches at the same moment
 /// (two app windows, the app and `shifu new`) cannot both take it: the second sees the first's file. The file
 /// itself is created exclusively, in case a writer that does not take the lock got there first. `also_taken`:
-/// names that are not free though no record has them.
+/// names that are not free though no record has them. Nor is that of a conversation that `recently_ended`.
 ///
 /// The returned `Launch` marks the launch as in progress until it is dropped, or its process dies (see
 /// `launching`): keep it until the new pane is on the record, or the record is released.
@@ -493,7 +493,8 @@ pub fn reserve(also_taken: &[String], command: &str, cwd: &Path, build: impl Fn(
         let record = build(make_name(command, cwd, &taken));
         // Taken before the record exists, so nobody sees the record without its launch marked. Only tried: the
         // agents lock is held here, and a Resume holding this launch takes the agents lock next.
-        if let Some(launch) = Launch::try_begin(&record.name)?
+        if !recently_ended(&record.name)
+            && let Some(launch) = Launch::try_begin(&record.name)?
             && save_new(&record)?
         {
             return Ok((record, launch));
@@ -508,6 +509,7 @@ pub fn reserve(also_taken: &[String], command: &str, cwd: &Path, build: impl Fn(
 ///
 /// The file stays: only the lock says a launch runs. Removed on release, a launch already waiting on it would
 /// get the old, unlinked file, invisible to `launching`, while a third launch locked a new one at the same path.
+/// Its time says when the last conversation of the name ended (`recently_ended`).
 pub struct Launch {
     _file: fs::File,
 }
@@ -545,6 +547,17 @@ impl Launch {
 
 fn launch_lock_path(name: &str) -> PathBuf {
     agents_dir().join(format!(".launch-{name}.lock"))
+}
+
+/// How long after its conversation ended a name may be given to a new one.
+const NAME_FREE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether the last conversation named `name` ended less than a day ago, by the date `remove` puts on its launch lock.
+/// Its name is not given out yet: whatever still goes by it (End while it can be undone, an open menu or question, a
+/// view on another Mac) finds no conversation, never a new one (#548). A date ahead of the clock counts as recent.
+fn recently_ended(name: &str) -> bool {
+    let ended = fs::metadata(launch_lock_path(name)).and_then(|file| file.modified());
+    ended.is_ok_and(|at| at.elapsed().unwrap_or_default() < NAME_FREE_AFTER)
 }
 
 /// Whether some process is launching the named agent right now (holds its `Launch`).
@@ -590,7 +603,11 @@ pub fn load(name: &str) -> Res<Option<Agent>> {
     }
 }
 
+/// Deletes the record. Its launch lock is dated first (`recently_ended`): when that fails, the record stays, and with
+/// it the name.
 pub fn remove(name: &str) -> Res<()> {
+    let (path, lock) = Launch::open(name)?;
+    lock.set_modified(SystemTime::now()).map_err(|e| crate::trf!("更新 {} 失败: {e}", "Updating {} failed: {e}", path.display()))?;
     match fs::remove_file(agent_path(name)?) {
         Ok(()) => { crate::computer::forget_launch(name); Ok(()) }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

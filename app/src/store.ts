@@ -35,6 +35,7 @@ const listeners = new Set<Listener>();
 const seenListeners = new Set<(seen: Seen) => void>();
 const attentionListeners = new Set<(count: number) => void>();
 const waitingOpenedListeners = new Set<(seen: WaitingSeen) => void>();
+const receivedListeners = new Set<() => void>();
 
 /** The Dock badge counts exactly the rows of Waiting for you, seen ones included (#422), so the two never disagree.
  *  Told on every change of agents, tasks or openings, and only when the count moves. */
@@ -141,8 +142,13 @@ export function receiveAgents(snapshot: AgentsSnapshot): boolean {
     agentsSeq = snapshot.seq;
   }
   setAgents(snapshot.agents);
+  receivedListeners.forEach((listener) => listener());
   return true;
 }
+
+/** Told of every list `receiveAgents` took, whichever way it came: once a command's list has brought a change, the
+ *  watcher has nothing new to say. */
+export const onAgentsReceived = (listener: () => void) => receivedListeners.add(listener);
 
 export function initWaitingOpened(initial: WaitingSeen): void {
   waitingOpened = initial;

@@ -358,6 +358,16 @@ pub(crate) fn current(home: &Path, open: &[Ask], agent: &Agent, status: Status) 
         .map(|a| Pending { id: a.id.clone(), question: a.question.clone(), options: a.options.clone() })
 }
 
+/// The question `agent` asked the person that is still open (`still_open`), whatever status it shows: what
+/// `shifu end` would leave without anyone to answer to. Also one whose turn is not counted as ended yet: the Stop hook
+/// writes the record first and counts the turn after.
+pub(crate) fn unanswered(home: &Path, agent: &Agent) -> Option<String> {
+    let session = agent.session_id.as_deref().filter(|s| !s.is_empty());
+    let ending = |a: &Ask| a.asker.as_deref() == Some(agent.name.as_str()) && a.session.as_deref() == session
+        && a.turns.is_some() && a.turns == inbox::turns_ended(home, &agent.name, session) && !started_since(home, a);
+    open_asks(home).into_iter().filter(|a| still_open(home, a, agent) || ending(a)).max_by_key(|a| (a.at, a.id.clone())).map(|a| a.id)
+}
+
 /// The open questions to the person, read once for a whole list, for readers outside this crate (the app's sidebar
 /// list, which must not offer a plain one-tap answer to a conversation waiting on one).
 pub struct OpenAsks {

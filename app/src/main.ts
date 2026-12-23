@@ -117,6 +117,7 @@ import {
   getPickedFolders,
   initWaitingOpened,
   initPinnedTasks,
+  onAgentsReceived,
   onWaitingOpenedChange,
   getAgents,
   getCurrentId,
@@ -890,9 +891,14 @@ async function main() {
   dismissUndo.setAttribute("aria-label", tr("关闭撤销提示", "Dismiss undo notice"));
   undoNotice.append(undoMessage, undoButton, dismissUndo);
   const endNotices = new EndNotices(async (name) => {
-    await agentKill(name);
-    await syncTasks();
-    workspace.closePanel(name);
+    workspace.endingHere.add(name);
+    try {
+      await agentKill(name);
+      await syncTasks();
+      workspace.closePanel(name);
+    } finally {
+      workspace.endingHere.delete(name);
+    }
   }, () => workspace.api.activePanel?.view.content.focus?.());
   function endAgent(name: string): void {
     const agent = findAgent(name);
@@ -1019,6 +1025,11 @@ async function main() {
       expireUndo();
     },
   });
+  // The tabs and End notices of conversations that are gone go with the list that says so.
+  onAgentsReceived(() => {
+    workspace.reconcile();
+    endNotices.forget((name) => !findAgent(name));
+  });
   const reportOnScreen = onScreenReporter((names) => void onScreenSet(names).catch(reportError));
   // Computer use (docs/design/computer-use.md, PR E): who acts on this Mac, the record, and Stop. Its button stays in
   // the window's top-right corner (`spot`, below), its panel opens over the right of the task area.
@@ -1097,6 +1108,7 @@ async function main() {
     },
     openAsTab: (name) => workspace.open(name),
     opened: openedByUser,
+    endedOutside: (name) => (!findAgent(name) || !taskOfAgent(getTasks(), name)) && !workspace.endingHere.has(name),
     changed: () => {
       renderDrawerAsk();
       inDrawerNow = drawer.showing;
@@ -1291,7 +1303,6 @@ async function main() {
     snapshot => {
       // An event older than a list a command already brought is dropped.
       if (!receiveAgents(snapshot)) return;
-      workspace.reconcile();
       // Remote sessions join their existing task. A slow membership read must not hold up status changes.
       if (snapshot.agents.some(agent => !taskOfAgent(getTasks(), agent.name))) void syncTasks();
     },

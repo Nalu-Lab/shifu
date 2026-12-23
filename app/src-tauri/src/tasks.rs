@@ -150,13 +150,6 @@ pub fn remove_task(mut file: TaskFile, id: &str) -> TaskFile {
     file
 }
 
-pub fn forget_agent(mut file: TaskFile, name: &str) -> TaskFile {
-    for t in &mut file.tasks {
-        t.agents.retain(|a| a != name);
-    }
-    file
-}
-
 /// A task in `project` named after its folder, holding `agent`, which leaves every other task.
 pub fn new_task_with_agent(mut file: TaskFile, project: &str, agent: &str, now_ms: u64, now_secs: u64) -> TaskFile {
     for t in &mut file.tasks {
@@ -434,14 +427,11 @@ impl Tasks {
         Ok(file)
     }
 
-    /// Ends one agent and takes its name off its task.
+    /// Ends one agent and takes its name off its task, as `shifu end` does. One that is gone counts as ended, as in
+    /// `delete`: that command may have ended it in the seconds End could be undone (#548).
     pub fn kill_agent(&self, cfg: &Config, name: &str) -> Res<TaskFile> {
-        agent::check_name(name)?;
-        let _held = lock(cfg)?;
-        session::kill_agent(name)?;
-        let file = forget_agent(Self::current_file(cfg)?, name);
-        write(cfg, &file)?;
-        Ok(file)
+        let end = || if agent::load(name)?.is_some() { session::kill_agent(name) } else { Ok(()) };
+        shifu::taskfile::end_agent(cfg, name, true, end).map(|(file, ())| file)
     }
 
     /// Dragging an agent's tab onto another task changes only its ownership: the agent keeps running and no
@@ -539,6 +529,7 @@ mod tests {
     }
 
     use super::*;
+    use shifu::taskfile::forget_agent;
 
     fn aref(name: &str, cwd: &str, created_at: u64) -> AgentRef {
         AgentRef { name: name.into(), cwd: cwd.into(), created_at }
@@ -776,6 +767,69 @@ mod tests {
         assert!(agent_order_file(file.clone(), "t-missing", &["p".into()]).agent_order.is_empty());
         let got: TaskFile = serde_json::from_str(&serde_json::to_string(&got).unwrap()).unwrap();
         assert!(remove_task(got, "t-1").agent_order.is_empty());
+    }
+
+    /// #548: whatever still goes by the name of a conversation ended here, by End or with its task, must not reach
+    /// another one: the next launches pass over it for a day. And End for one that ended meanwhile is no error. In a
+    /// child test process with a home and a tmux server issued to it.
+    #[test]
+    fn a_name_freed_by_end_or_delete_task_is_not_given_out_for_a_day() {
+        const CHILD: &str = "SHIFU_FREED_NAME_TEST";
+        const TEST: &str = "tasks::tests::a_name_freed_by_end_or_delete_task_is_not_given_out_for_a_day";
+        if std::env::var_os(CHILD).is_none() {
+            let tmux = shifu::tmux::find_tmux_bin();
+            let (home, server) = {
+                let name = format!("shifu-freed-name-{}", std::process::id());
+                let server = crate::test_dir::TmuxServer::new(tmux.clone(), name.clone());
+                (crate::test_dir::issue(&name, &server).unwrap(), server)
+            };
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = server.env(&mut command).args(["--exact", TEST, "--nocapture"]).env(CHILD, "1")
+                .env("SHIFU_HOME", &*home).env("SHIFU_SOCKET", server.name()).env("SHIFU_TMUX", &tmux).output().unwrap();
+            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        // SAFETY: getppid has no preconditions.
+        let (socket, home) = crate::test_dir::issued(unsafe { libc::getppid() }).unwrap_or_else(|why| panic!("refusing to run: {why}"));
+        let tmux = |args: &[&str]| {
+            let out = std::process::Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &socket, "-f", "/dev/null"]).args(args).output().unwrap();
+            assert!(out.status.success(), "tmux {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // Another session, so that the server goes on once the conversations are gone.
+        tmux(&["new-session", "-d", "-s", "keep", "sleep 600"]);
+        let panes = || tmux(&["list-panes", "-a", "-F", "#{pane_id}"]).lines().count();
+        // Stands for the CLI that starts each conversation's program.
+        let shifu_bin = home.join("stand-in");
+        std::fs::write(&shifu_bin, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&shifu_bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let project = home.join("proj");
+        std::fs::create_dir(&project).unwrap();
+        let cfg = Config { home: home.clone(), socket: socket.clone(), shifu_bin: shifu_bin.to_string_lossy().into_owned(), user_statusline: None };
+        let start = || session::create_agent(&cfg, "sh", project.to_str().unwrap(), None, None).unwrap();
+
+        let names = ["sh-proj", "sh-proj-2"];
+        assert_eq!((names.map(|_| start()), panes()), (names.map(String::from), 3));
+        let file = TaskFile { tasks: vec![task("t-1", "/w", 1, &names[..1]), task("t-2", "/w", 2, &names[1..])], ..Default::default() };
+        write(&cfg, &file).unwrap();
+        // Launched days ago: only their end can make the names recent.
+        let days_old = |name: &str| {
+            let lock = std::fs::File::options().write(true).open(home.join(format!("agents/.launch-{name}.lock"))).unwrap();
+            lock.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600)).unwrap();
+        };
+        names.map(days_old);
+        let tasks = Tasks::default();
+        assert!(tasks.kill_agent(&cfg, names[0]).unwrap().tasks[0].agents.is_empty());
+        // As when `shifu end` ended it in the seconds End could be undone.
+        tasks.kill_agent(&cfg, names[0]).unwrap();
+        assert_eq!(tasks.delete(&cfg, "t-2", Some(&[names[1].to_string()])).unwrap().tasks.len(), 1);
+        assert_eq!((agent::list().0.len(), panes()), (0, 1), "both have ended");
+
+        assert_eq!(start(), "sh-proj-3");
+        for name in names {
+            days_old(name);
+            assert_eq!(start(), name);
+        }
     }
 
     #[test]

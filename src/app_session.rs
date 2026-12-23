@@ -715,12 +715,32 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
 /// Keep the record until the conversation ends. A live workbench pane must be reclaimed before its session can
 /// be ended. An exited workbench pane has no process left to identify, so Close dismisses only the record.
 pub fn kill_agent(name: &str) -> Res<()> {
+    end_checked(name, None).map(|_| ())
+}
+
+/// Whether a conversation may be ended now, asked by `end_checked`.
+type MayEnd<'a> = &'a dyn Fn(&Tmux, &Agent) -> Res<()>;
+
+/// `kill_agent` for a command an agent may run (`shifu end`, #548): asks `may_end` first, refuses when the
+/// conversation's tmux session holds any other pane or window, and gives the record as it was ended.
+pub fn kill_agent_if(name: &str, may_end: MayEnd) -> Res<Agent> {
+    end_checked(name, Some(may_end))
+}
+
+/// `may_end` is asked of the record as it is under the record lock, which is held until the conversation has ended: a
+/// hook reporting a new turn, an approval or a question is either in that record already or waits until the record is
+/// gone.
+fn end_checked(name: &str, may_end: Option<MayEnd>) -> Res<Agent> {
     agent::check_name(name)?;
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     let _launch = agent::Launch::begin(&record.name)?;
     let tmux = Tmux::from_env();
     let _starting = tmux.start_lock()?;
+    let _reports = may_end.map(|_| agent::lock()).transpose()?;
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    if let Some(may_end) = may_end {
+        may_end(&tmux, &record)?;
+    }
     if let Some(pane) = &record.pane_id
         && let Some(info) = tmux.known_panes()?.get(pane)
     {
@@ -728,12 +748,13 @@ pub fn kill_agent(name: &str) -> Res<()> {
             && tmux.run(["display-message", "-p", "-t", pane, "#{pane_dead} #{session_name}"])?
                 == format!("1 {}", crate::tmux::SESSION);
         if !exited_workbench {
-            end_conversation_pane(&tmux, &record, pane)?;
+            end_conversation_pane(&tmux, &record, pane, may_end.is_some())?;
         }
     }
     // A hook that is already saving finishes first. Later hooks see that the record is gone.
     let _lock = agent::lock()?;
-    agent::remove(name)
+    agent::remove(name)?;
+    Ok(record)
 }
 
 /// Whether `record`'s conversation can be ended now and picked up again later (#285): its agent type resumes a
@@ -809,7 +830,7 @@ fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collec
 
 /// The pane's input box is positively empty (`inbox::box_surely_empty`, stricter than the queue's check): a sleep
 /// would lose a draft, so anything that might be one keeps the conversation awake.
-fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
+pub(crate) fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
     tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| crate::inbox::box_surely_empty(kind, &screen))
 }
 
@@ -1221,8 +1242,9 @@ fn end_own_agent(tmux: &Tmux, record: &Agent, confirmed: bool) -> Res<()> {
 }
 
 /// End a pane under the socket lock. Older records can point to the same pane, even when their names normalize
-/// to the same tmux session name. Check the record claim before relying on the session name.
-fn end_conversation_pane(tmux: &Tmux, record: &Agent, pane: &str) -> Res<()> {
+/// to the same tmux session name. Check the record claim before relying on the session name. `alone`: only while the
+/// session holds nothing else.
+fn end_conversation_pane(tmux: &Tmux, record: &Agent, pane: &str, alone: bool) -> Res<()> {
     let name = &record.name;
     if agent::list().0.iter().any(|other| other.name != *name && other.pane_id.as_deref() == Some(pane)) {
         return Err(format!("{name}: multiple conversations refer to pane {pane}; cannot close it safely"));
@@ -1233,10 +1255,20 @@ fn end_conversation_pane(tmux: &Tmux, record: &Agent, pane: &str) -> Res<()> {
         return Err(format!("{name} is not a name Shifu makes; nothing was closed"));
     }
     // tmux checks that the pane is still in the intended session when it ends the session.
-    let holds = format!("#{{==:#{{session_name}},{own}}}");
+    let mut holds = format!("#{{==:#{{session_name}},{own}}}");
+    if alone {
+        // Ending the session ends everything in it: tmux checks in the same step that this pane is all there is.
+        holds = format!("#{{&&:{holds},#{{==:#{{session_windows}}/#{{window_panes}},1/1}}}}");
+    }
     let ended = tmux.run(["if-shell", "-F", "-t", pane, &holds, &format!("kill-session -t ={own}"), ""]);
+    let in_own = || tmux.run(["display-message", "-p", "-t", pane, "#{session_name}"]).is_ok_and(|session| session.trim() == own);
     match ended {
         _ if !tmux.known_panes()?.contains_key(pane) => Ok(()),
+        // Not `alone`, as End in the app asks, these close with it.
+        Ok(_) if alone && in_own() => Err(crate::trf!(
+            "「{name}」的 tmux 会话里还有别的窗格或窗口，结束它会把它们一起关掉，所以没有结束；应用里的「结束」同样会关掉它们",
+            "{name}'s tmux session holds other panes or windows, which would close with it, so it was left open. End in the app closes those as well"
+        )),
         Ok(_) => Err(format!("{name}'s pane is not in its own session; nothing was closed")),
         Err(e) => Err(e),
     }
