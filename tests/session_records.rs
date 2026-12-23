@@ -361,6 +361,11 @@ fn concurrent_launches_pass_over_the_name_of_one_that_just_ended() {
     let fx = Fixture::new("launch-after-end");
     let home = fx.home("launch", "%0 0 @0 0");
     for (scenario, count) in [("launch", 1), ("end", 1), ("launch", 2)] {
+        if scenario == "end" {
+            // Launched days ago: only its end can make the name recent.
+            let lock = fs::File::options().write(true).open(home.join("agents/.launch-claude-proj.lock")).unwrap();
+            lock.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3600)).unwrap();
+        }
         let children: Vec<_> = (0..count).map(|_| {
             fx.child(scenario, &home).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
         }).collect();

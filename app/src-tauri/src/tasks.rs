@@ -812,6 +812,12 @@ mod tests {
         assert_eq!((names.map(|_| start()), panes()), (names.map(String::from), 3));
         let file = TaskFile { tasks: vec![task("t-1", "/w", 1, &names[..1]), task("t-2", "/w", 2, &names[1..])], ..Default::default() };
         write(&cfg, &file).unwrap();
+        // Launched days ago: only their end can make the names recent.
+        let days_old = |name: &str| {
+            let lock = std::fs::File::options().write(true).open(home.join(format!("agents/.launch-{name}.lock"))).unwrap();
+            lock.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600)).unwrap();
+        };
+        names.map(days_old);
         let tasks = Tasks::default();
         assert!(tasks.kill_agent(&cfg, names[0]).unwrap().tasks[0].agents.is_empty());
         // As when `shifu end` ended it in the seconds End could be undone.
@@ -821,9 +827,7 @@ mod tests {
 
         assert_eq!(start(), "sh-proj-3");
         for name in names {
-            // As if it had ended the day before.
-            let lock = std::fs::File::options().write(true).open(home.join(format!("agents/.launch-{name}.lock"))).unwrap();
-            lock.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600)).unwrap();
+            days_old(name);
             assert_eq!(start(), name);
         }
     }

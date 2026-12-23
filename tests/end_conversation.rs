@@ -225,14 +225,16 @@ fn its_name_is_not_given_to_a_new_one_for_a_day() {
         let said = wait_for(&desk.tell("lead", &["new", "sh", folder.to_str().unwrap()], &[])).expect("the command did not return");
         assert!(said.starts_with("true ") && said.contains(&format!("Started {name};")), "wanted {name}: {said}");
     };
+    // As if it had ended then. The file has been there since its launch.
+    let ended = |at: std::time::SystemTime| {
+        let lock = desk.home().join("agents/.launch-sh-w.lock");
+        fs::File::options().create(true).append(true).open(lock).unwrap().set_modified(at).unwrap();
+    };
+    let (now, hour) = (std::time::SystemTime::now(), Duration::from_secs(3600));
+    ended(now - 72 * hour);
     let said = desk.end("lead", "sh-w");
     assert!(said.starts_with("true "), "{said}");
     started("sh-w-2");
-    // As if it had ended then.
-    let ended = |at: std::time::SystemTime| {
-        fs::File::options().write(true).open(desk.home().join("agents/.launch-sh-w.lock")).unwrap().set_modified(at).unwrap();
-    };
-    let (now, hour) = (std::time::SystemTime::now(), Duration::from_secs(3600));
     ended(now - 23 * hour);
     started("sh-w-3");
     // The clock was set back since.
