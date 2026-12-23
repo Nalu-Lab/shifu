@@ -1157,10 +1157,9 @@ async function main() {
   // Search and hiding the sidebar leave drafts intact. Only removing the editor ends its protection.
   const replyEditors = new MutationObserver(reportSleepProtection);
   // Where replies are typed outside a terminal: the Waiting rows, and the question above the drawer's.
-  for (const place of [sidebar.element, drawer.top]) {
-    replyEditors.observe(place, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-agent"] });
-    place.addEventListener("input", reportSleepProtection);
-  }
+  for (const place of [sidebar.element, drawer.top]) replyEditors.observe(place, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-agent"] });
+  // A row's "Reply…" box is marked from when it opens, so text in it changes no mark.
+  sidebar.element.addEventListener("input", reportSleepProtection);
   // Text that is composed reaches the program a moment after that ends.
   dockArea.addEventListener("compositionstart", reportSleepProtection);
   dockArea.addEventListener("compositionend", () => window.setTimeout(reportSleepProtection, 1000));
