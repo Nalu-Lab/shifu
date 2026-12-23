@@ -511,8 +511,8 @@ pub fn cmd_jump() -> Res<()> {
     let snoozes = crate::snooze::Snoozes::load(&home);
     let rests = crate::rest::Rests::of(&home);
     let now = agent::now_secs();
-    let put_aside = |e: &agent::Entry| snoozes.of(&e.agent, e.status, rests.ask(&e.agent, e.status).map(|ask| ask.id).as_deref(), now).is_some();
-    match entries.iter().find(|e| e.status.is_waiting() && !put_aside(e) && !rests.has(&e.agent, e.status)) {
+    match entries.iter().find(|e| e.status.is_waiting() && snoozes.of(&e.agent, e.status, now).is_none()
+        && !rests.has(&e.agent, e.status)) {
         Some(entry) => actions::jump(&tmux, entry.window.as_deref(), &entry.agent),
         None => {
             let message = crate::lang::tr("没有在等你的 agent", "No agent is waiting for you");

@@ -177,17 +177,8 @@ pub fn build_view(
     }
 }
 
-/// Fills what the files of `home` say about the views of `agents`, whose `status` is already the effective one: first
-/// the question each has for the person, since a question put aside stays so through later turns; then what was put
-/// aside or let rest.
-fn apply_home(views: &mut [AgentView], agents: &[Agent], complete: bool, home: &Path, now: u64) {
-    attach_asks(views, agents, || shifu::ask_you::OpenAsks::load(home));
-    apply_snoozes(views, agents, complete, home, now);
-    apply_rests(views, agents, complete, home, now);
-}
-
-/// Fills `snoozed_until` on the views of `agents` and removes the snoozes that are stale: their wait ended or was
-/// replaced, or their time came (`shifu::snooze::prune`).
+/// Fills `snoozed_until` on the views of `agents` (whose `status` is already the effective one) and removes the snoozes
+/// that are stale: their wait ended or was replaced, or their time came (`shifu::snooze::prune`).
 /// `complete` says every record could be read: only then is a snooze whose wait no record is in stale, as a record that
 /// could not be read this time may still be in it.
 fn apply_snoozes(views: &mut [AgentView], agents: &[Agent], complete: bool, home: &Path, now: u64) {
@@ -195,7 +186,7 @@ fn apply_snoozes(views: &mut [AgentView], agents: &[Agent], complete: bool, home
     if snoozes.is_empty() { return; }
     for view in views.iter_mut() {
         let Some(agent) = agents.iter().find(|a| a.name == view.name) else { continue };
-        view.snoozed_until = snoozes.time_of(agent, agent.status, view.ask.as_ref().map(|ask| ask.id.as_str()));
+        view.snoozed_until = snoozes.time_of(agent, agent.status);
     }
     if complete && !agents.is_empty() {
         shifu::snooze::prune(home, &snoozes, agents, now);
@@ -566,7 +557,9 @@ fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages,
         agent.status = status;
     }
     views.sort_by(|a, b| a.name.cmp(&b.name));
-    apply_home(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
+    apply_snoozes(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
+    attach_asks(&mut views, &agents, || shifu::ask_you::OpenAsks::load(&agent::shifu_home()));
+    apply_rests(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
     pending.apply(&mut views);
     held.apply(&mut views, agent::now_secs(), !crate::ui_chinese());
     (agents, views)
@@ -1410,10 +1403,9 @@ mod tests {
             serde_json::json!({"id": "ask-you-1", "question": "Merge?", "options": ["Yes"]}));
     }
 
-    /// #563: the question of a conversation that goes on working stays on its row, can be answered and put aside there,
-    /// and is not new each time the agent ends another turn.
+    /// #563: the question of a conversation that goes on working stays on its row, and can be answered there.
     #[test]
-    fn a_question_stays_on_the_row_of_a_conversation_at_work_and_is_answered_and_put_aside_there() {
+    fn a_question_stays_on_the_row_of_a_conversation_at_work_and_is_answered_there() {
         let home = own_temp_dir("stays-view");
         std::fs::create_dir(home.join("agents")).unwrap();
         std::fs::create_dir(home.join("asks")).unwrap();
@@ -1428,24 +1420,18 @@ mod tests {
         let mut a = Agent { session_id: Some("s".into()), ..agent("a", Status::Running, Some("%1")) };
         a.wait = a.wait.begin(shifu::status::WaitKind::TurnDone, "Stop", "k".into(), None).ended();
         std::fs::write(home.join("agents/a.json"), serde_json::to_vec(&a).unwrap()).unwrap();
-        let view = |a: &Agent, now: u64| {
+        let view = |a: &Agent| {
             let mut views = vec![build_view(a, &panes(&[("%1", false)]), None, None)];
-            apply_home(&mut views, std::slice::from_ref(a), true, &home, now);
+            attach_asks(&mut views, std::slice::from_ref(a), || shifu::ask_you::OpenAsks::load(&home));
             views.remove(0)
         };
-        let seen = view(&a, 1000);
-        assert_eq!((seen.status, seen.ask.map(|ask| ask.id), seen.snoozed_until), (Status::Running, Some(id.to_string()), None));
-        // Put aside while it works, by the question's id: still so once this turn has ended too.
-        shifu::snooze::set(&home, &a, id, 5000, 1000).unwrap();
-        assert_eq!(view(&a, 1000).snoozed_until, Some(5000));
-        let mut ended = Agent { status: Status::NeedsReply, waiting_for: Some("Done.".into()), ..a.clone() };
-        ended.wait = ended.wait.begin(shifu::status::WaitKind::TurnDone, "Stop", "k2".into(), None);
-        assert_eq!(view(&ended, 1000).snoozed_until, Some(5000));
+        let seen = view(&a);
+        assert_eq!((seen.status, seen.ask.map(|ask| ask.id)), (Status::Running, Some(id.to_string())));
         // Answered from the row, which shows no pane and no wait: queued, and the page can follow it.
         let sent = answer_ask(&home, &a, id, "s", "", "", "Yes").unwrap();
         assert_eq!(sent.phase, shifu::inbox::Phase::Queued);
         assert_eq!(ask_answer_status(&home, "a", &sent.input), Ok(shifu::inbox::Phase::Queued));
-        assert!(view(&a, 1000).ask.is_none());
+        assert!(view(&a).ask.is_none());
         std::fs::remove_dir_all(home).unwrap();
     }
 

@@ -320,7 +320,7 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
             let rested = marked && ask.is_none();
             let shown = if rested { Status::Idle } else { status };
             let (wait_kind, wait_id) = a.wait_shown(shown);
-            let snoozed_until = snoozes.of(&a, shown, ask.as_ref().map(|ask| ask.id.as_str()), now);
+            let snoozed_until = snoozes.of(&a, shown, now);
             let queue = if include_queue { crate::inbox::queued(&home, &a, pane_pid) } else { Ok(None) };
             let ask = ask.filter(|_| include_queue);
             Row {
@@ -397,9 +397,8 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
     if rows.is_empty() {
         return crate::lang::tr("Shifu 里没有对话。", "No conversations in Shifu.").to_string();
     }
-    // A snoozed wait ("Not now", `snooze`) is listed on its own after the waits on the person, soonest back first. A
-    // conversation at work stays under Working, though the question it has for the person is put aside.
-    let snoozed = |r: &&Row| r.snoozed_until.is_some_and(|until| until > now) && (r.status.is_waiting() || r.asleep);
+    // A snoozed wait ("Not now", `snooze`) is listed on its own after the waits on the person, soonest back first.
+    let snoozed = |r: &&Row| r.snoozed_until.is_some_and(|until| until > now);
     let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
     for (status, zh, en) in GROUPS {
         let mut group: Vec<&Row> = rows.iter().filter(|r| r.status == status && !snoozed(r)).collect();
