@@ -45,6 +45,7 @@ async function start(browser, server, state) {
     const state = ${JSON.stringify({ layouts: {}, resumeFails: false, ...state })};
     // Scenes that exercise the sign-off rows start opted in. The startup regression uses an empty profile.
     if (state.signoffs && !state.freshProfile) localStorage.setItem("shifu.showSignoffs", "1");
+    if (state.keepRead) localStorage.setItem("shifu.keepReadQuestions", "1");
     window.__state = state;
     window.__calls = {};
     const copy = (v) => JSON.parse(JSON.stringify(v));
@@ -817,7 +818,8 @@ scene("a tab behind shows its peek from the keyboard too, and a tab low in a spl
 });
 
 // #386 made choosing a tab count as opening it, and an opened approval left Waiting for you. Since #422 (Eddie,
-// 2026-12-12) an approval or a question stays listed, dimmed, until it is answered; a finished reply still leaves.
+// 2026-12-12) an approval stays listed, dimmed, until it is answered; a finished reply still leaves. A question that was
+// read leaves too (Eddie, 2026-12-22), unless "Keep read questions in Waiting for you" is on in Appearance.
 const waitRow = (page, title) => page.locator(".wait-row", { has: page.locator(".wait-task", { hasText: title }) });
 const waitRows = (page) => page.evaluate("[...document.querySelectorAll('.wait-row')].map((r) => [r.querySelector('.wait-task').textContent, r.classList.contains('seen')])");
 const badge = (page) => page.evaluate("(window.__calls.set_attention ?? []).at(-1)?.count ?? null");
@@ -845,8 +847,8 @@ scene("choosing a tab counts as opening it: its approval stays in Waiting for yo
   expect(await badge(page)).toBe(0);
 });
 
-scene("Waiting for you keeps an opened question dimmed and drops an opened finished reply; the badge counts the list (#422)", async (open) => {
-  const page = await open(state());
+scene("with read questions kept, Waiting for you keeps an opened question dimmed and drops an opened finished reply; the badge counts the list (#422)", async (open) => {
+  const page = await open({ ...state(), keepRead: true });
   await chip(page, "Smoke tests").waitFor();
   // A finished reply waiting at start-up counts as seen on a first run; these two arrive afterwards.
   await emitAgents(page, `(a) => a.name === "qwen-r" ? { ...a, status: "needs_reply", status_since: 1001, last_message: "Smoke tests pass on macOS. Should I run them on Linux too?" }
@@ -889,10 +891,142 @@ scene("a question already waiting when Shifu first starts is not dimmed: nobody 
   await chip(page, "Smoke tests").waitFor();
   await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false], ["Smoke tests", false]]);
   await badgeMatches(page);
-  // Opened: now it is dimmed.
+  // Opened: now it is read, and leaves.
   await waitRow(page, "Smoke tests").click();
   await inDrawer(page, "Smoke tests");
-  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false], ["Smoke tests", true]]);
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
+  await badgeMatches(page);
+});
+
+const openAppearance = (page) => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "appearance"))`);
+const keepSwitch = (page) => page.getByRole("checkbox", { name: "Keep read questions in Waiting for you" });
+
+scene("a read question leaves Waiting for you, the badge and ⌘J; its own row and its card in the drawer still have it, and Appearance keeps it", async (open) => {
+  const sample = askState();
+  sample.agents = sample.agents.map((a) => ({ ...a, status_since: nowSecs() - 600 }));
+  sample.agents.push({ ...agentView("kimi-r", "Changelog", "needs_approval", "kimi"), status_since: nowSecs() - 900, waiting_for: "Bash：git push" });
+  sample.file.tasks = [{ ...release, agents: ["claude-r", "codex-r", "kimi-r"] }];
+  const page = await open(sample);
+  await expect.poll(() => waitRows(page)).toEqual([["Changelog", false], ["Review release PR", false]]);
+  await taskEl(page, "t-release").locator(".task-disclosure").click();
+  const own = taskEl(page, "t-release").locator('[data-agent="codex-r"]');
+  await shot(page, "read-1-before");
+  for (const title of ["Changelog", "Review release PR"]) {
+    await waitRow(page, title).locator(".wait-task").click();
+    await inDrawer(page, title);
+  }
+  // The approval stays, dimmed; the question is gone from the list and the badge.
+  await expect.poll(() => waitRows(page)).toEqual([["Changelog", true]]);
+  await badgeMatches(page);
+  expect(await badge(page)).toBe(1);
+  // Its own row says that it asks, also once it was in front long enough to count as read.
+  await page.waitForTimeout(2000);
+  expect(await own.locator(".dot").getAttribute("class")).toContain("s-asked");
+  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "jump"))`);
+  await inDrawer(page, "Changelog");
+  // Opened again from that row, it is answered above the drawer.
+  await own.click();
+  await inDrawer(page, "Review release PR");
+  const card = page.locator(".agent-drawer-top .ask-reply");
+  await expect.poll(() => card.isVisible()).toBe(true);
+  await shot(page, "read-2-after");
+  // The switch brings it back at once, dimmed, and is off by default.
+  await openAppearance(page);
+  expect(await keepSwitch(page).isChecked()).toBe(false);
+  await keepSwitch(page).check();
+  await expect.poll(() => waitRows(page)).toEqual([["Changelog", true], ["Review release PR", true]]);
+  await badgeMatches(page);
+  await page.waitForTimeout(300);
+  await shot(page, "read-3-kept");
+  expect(await page.evaluate("localStorage.getItem('shifu.keepReadQuestions')")).toBe("1");
+  await keepSwitch(page).uncheck();
+  await expect.poll(() => waitRows(page)).toEqual([["Changelog", true]]);
+  await badgeMatches(page);
+  await page.keyboard.press("Escape");
+  await settle(page);
+  await card.getByRole("button", { name: "Stable", exact: true }).click();
+  await expect.poll(() => answers(page)).toEqual(["ask-you-7"]);
+  // Its next question shows as usual.
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B", ask: { id: "ask-you-8", question: "And the notes?", options: [] } } : a`);
+  await page.evaluate("window.dispatchEvent(new Event('blur'))");
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-C", ask: { id: "ask-you-9", question: "And the date?", options: [] } } : a`);
+  await expect.poll(() => waitRows(page)).toEqual([["Changelog", true], ["Review release PR", false]]);
+});
+
+/** Opens with the conversation that asks in front, the window behind another app: looked at from `look` on, it counts
+ *  as read a moment later (store.ts VIEW_SETTLE_MS). */
+const askedInFront = async (open, overrides) => {
+  const sample = guardedState(overrides);
+  sample.file.tasks[0].agents = ["codex-r", "claude-r"];
+  const page = await open(sample);
+  await frontIs(page, "Review release PR");
+  await page.evaluate("window.dispatchEvent(new Event('blur'))");
+  // Left before it was read, or read already: either way a new question now is not.
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B"${overrides?.ask ? ', ask: { ...a.ask, id: "ask-you-8" }' : ""} } : a`);
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
+  await settle(page);
+  return { page, row: waitRow(page, "Review release PR"), look: () => page.evaluate("window.dispatchEvent(new Event('focus'))") };
+};
+const SETTLED = 2200;
+
+scene("a question read while its reply is being typed or is on its way keeps its row until that ends", async (open) => {
+  const { page, row, look } = await askedInFront(open);
+  await row.locator(".wait-reply-open").click();
+  await look();
+  await page.waitForTimeout(SETTLED);
+  // Read by now, with nothing typed yet: the box and the keyboard are still there.
+  expect(await waitRows(page)).toEqual([["Review release PR", true]]);
+  await page.keyboard.type("Build the");
+  // The keyboard elsewhere, the draft stays.
+  await page.locator(".sidebar .new-task").focus();
+  await page.waitForTimeout(200);
+  const box = row.getByRole("textbox", { name: "Reply text" });
+  expect(await box.inputValue()).toBe("Build the");
+  await badgeMatches(page);
+  // Cancelled: now it leaves.
+  await box.press("Escape");
+  await expect.poll(() => waitRows(page)).toEqual([]);
+  await badgeMatches(page);
+  expect(await replyCalls(page)).toHaveLength(0);
+});
+
+scene("a question answered in Other… keeps its row, with what became of the answer, while it is read", async (open) => {
+  const { page, row, look } = await askedInFront(open, { turn_done: true, wait_kind: "turn_done", ask: asked });
+  await row.getByRole("textbox", { name: "Other answer" }).click();
+  await look();
+  await page.waitForTimeout(SETTLED);
+  await page.keyboard.type("Neither");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => answers(page)).toEqual(["ask-you-8"]);
+  await page.waitForTimeout(300);
+  expect(await row.locator(".ask-status").textContent()).toMatch(/answer queued/i);
+  await emitAgents(page, working);
+  await expect.poll(() => waitRows(page)).toEqual([]);
+});
+
+scene("a question read while its row is under a press stays there until the press ends", async (open) => {
+  const { page, row, look } = await askedInFront(open, { turn_done: true });
+  await page.mouse.move(...centre(await row.getByRole("button", { name: "Continue", exact: true }).boundingBox()));
+  await page.mouse.down();
+  await look();
+  await page.waitForTimeout(SETTLED);
+  expect(await listed(page)).toEqual(["Review release PR"]);
+  await page.mouse.up();
+  await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  // Pressed elsewhere in the list and let go outside it: nothing is sent, and the row leaves.
+  await page.evaluate("window.dispatchEvent(new Event('blur'))");
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-D" } : a`);
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false]]);
+  await settle(page);
+  await page.mouse.move(...centre(await row.locator(".wait-task").boundingBox()));
+  await page.mouse.down();
+  await look();
+  await page.waitForTimeout(SETTLED);
+  expect(await listed(page)).toEqual(["Review release PR"]);
+  await page.mouse.move(700, 400);
+  await page.mouse.up();
+  await expect.poll(() => waitRows(page)).toEqual([]);
+  expect(await replyCalls(page)).toHaveLength(1);
 });
 
 scene("a Simple task's tabs are plain, as before 0.4.17: no lead mark, no bold, no peek; a Team task's tabs still have them", async (open) => {
@@ -1348,7 +1482,8 @@ scene("an ask's option or Other above the drawer answers it: the drawer closes o
 });
 
 scene("Continue on the same wait in Waiting for you answers the drawer's question: it closes once it goes to work (#393)", async (open) => {
-  const page = await open(guardedState({ turn_done: true, wait_kind: "turn_done" }));
+  // Its row is still there to press while read questions are kept.
+  const page = await open({ ...guardedState({ turn_done: true, wait_kind: "turn_done" }), keepRead: true });
   await page.locator(".team-ask-answer").click();
   await inDrawer(page, "Review release PR");
   const row = waitRow(page, "Review release PR");
@@ -2521,8 +2656,8 @@ scene("the daily nudge leaves Notification Center once no wait over a day old is
   await aMinuteOn(again);
   await expect.poll(() => again.evaluate("(window.__calls.nudge_claim ?? []).length")).toBe(1);
   expect(await nudgeSends(again)).toEqual([]);
-  // A window that sent it: both waits are answered, and it is taken out.
-  const third = await open(nudged("2026-12-15"));
+  // A window that sent it: both waits are answered, and it is taken out. (The one in front is read: kept, it counts.)
+  const third = await open({ ...nudged("2026-12-15"), keepRead: true });
   await aMinuteOn(third);
   await expect.poll(() => nudgeSends(third)).toHaveLength(1);
   await emitAgents(third, leaves("codex-r"));
@@ -2532,6 +2667,13 @@ scene("the daily nudge leaves Notification Center once no wait over a day old is
   expect(await nudgeRemoves(third)).toEqual([]);
   await emitAgents(third, leaves("claude-s"));
   await expect.poll(() => nudgeRemoves(third)).toEqual([{ agents: ["@nudge"] }]);
+  // Not kept, a question read counts no more than an answered one: with the other wait gone, it is taken out too.
+  const fourth = await open(nudged("2026-12-15"));
+  await aMinuteOn(fourth);
+  await expect.poll(() => nudgeSends(fourth)).toHaveLength(1);
+  await emitAgents(fourth, leaves("codex-r"));
+  await expect.poll(() => listed(fourth)).toEqual([]);
+  await expect.poll(() => nudgeRemoves(fourth)).toEqual([{ agents: ["@nudge"] }]);
 });
 
 // THE DECISION-QUEUE SCENE (#457). Future pull requests that touch Waiting for you, the one-tap answers (waitreply.ts,
@@ -2563,8 +2705,8 @@ scene("decision queue end to end: reports, a list change under the pointer and a
   const top = page.locator(".agent-drawer-top .ask-reply");
   await expect.poll(() => top.locator(".ask-option").allTextContents()).toEqual(asked.options);
   await expect.poll(inDrawerTerminal).toBe(true);
-  // Opened, its question is seen: listed after the ones not looked at yet (#422).
-  await expect.poll(() => listed(page)).toEqual(["Session refactor", "Login bug", "Review release PR"]);
+  // Opened, its question is read: it leaves the list, and stays above the drawer.
+  await expect.poll(() => listed(page)).toEqual(["Session refactor", "Login bug"]);
   const task = await current();
   const looked = await active();
 
@@ -2576,7 +2718,7 @@ scene("decision queue end to end: reports, a list change under the pointer and a
   const [x, y] = centre(await waitRow(page, "Session refactor").getByRole("button", { name: "Yes, go ahead", exact: true }).boundingBox());
   await page.mouse.move(x, y);
   await emitAgents(page, `(a) => a.name === "codex-s" ? { ...a, status: "running", status_since: 2001, wait_id: undefined, turn_done: false } : a`);
-  await expect.poll(() => listed(page)).toEqual(["Login bug", "Review release PR"]);
+  await expect.poll(() => listed(page)).toEqual(["Login bug"]);
   // Nothing moved: the drawer, its question, the task, the conversation looked at, the keyboard.
   expect(await drawerShows(page)).toBe("Review release PR");
   expect(await top.locator(".ask-option").allTextContents()).toEqual(asked.options);
