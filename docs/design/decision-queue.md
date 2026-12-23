@@ -110,6 +110,8 @@ conversation's message or a compaction begins a turn, and the question stays. At
 - **The answer** goes to the wait on screen, under the rule above. When there is none, or it is over before the answer
   is in, the answer goes in as an ordinary message, held at an approval and while the input box is in use. It says
   which question it answers (`Answer to <id>: …`), so it cannot be taken for an answer to something else.
+- **Place and age** of a row that shows the question go by when it was asked (`ask.at`), not by when the agent's last
+  turn ended: a question five days old says so, though its agent finished something a minute ago.
 
 ## The plan, ranked
 

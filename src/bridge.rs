@@ -392,6 +392,12 @@ fn one_line(text: &str, max: usize) -> String {
     if flat.chars().count() <= max { flat } else { format!("{}…", flat.chars().take(max).collect::<String>()) }
 }
 
+/// Since when `row` is as the text dates and orders it: its status, or, while it waits on the person with a question of
+/// `shifu ask --you`, that question, which has waited since it was asked, whatever turns ended since (#563).
+fn waiting_since(row: &Row) -> u64 {
+    row.ask.as_ref().map(|ask| ask.at).filter(|&at| at > 0 && row.status == Status::NeedsReply).unwrap_or(row.since)
+}
+
 /// 按急迫程度分组，组里等得最久的在前。
 pub fn status_text(rows: &[Row], now: u64) -> String {
     if rows.is_empty() {
@@ -402,7 +408,7 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
     let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
     for (status, zh, en) in GROUPS {
         let mut group: Vec<&Row> = rows.iter().filter(|r| r.status == status && !snoozed(r)).collect();
-        group.sort_by_key(|r| r.since);
+        group.sort_by_key(|r| waiting_since(r));
         groups.push((crate::lang::tr(zh, en), group));
         if status == Status::NeedsReply {
             let mut group: Vec<&Row> = rows.iter().filter(snoozed).collect();
@@ -426,7 +432,7 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
             };
             let memory = r.memory.map(|m| format!("  {}", crate::memory::format_bytes(m.bytes))).unwrap_or_default();
             let asleep = if r.asleep { crate::lang::tr("  睡着（发消息会叫醒）", "  asleep (a message wakes it)") } else { "" };
-            out.push_str(&format!("  {}{}  {}  {}{memory}{asleep}  [{}]\n", r.title, task, r.kind, format_age(now.saturating_sub(r.since)), r.name));
+            out.push_str(&format!("  {}{}  {}  {}{memory}{asleep}  [{}]\n", r.title, task, r.kind, format_age(now.saturating_sub(waiting_since(r))), r.name));
             if r.queue_unreadable {
                 out.push_str(crate::lang::tr("    无法读取消息队列。\n", "    Could not read the message queue.\n"));
             }
@@ -1229,6 +1235,31 @@ mod tests {
         // Its time has come: back under Needs reply, with no Snoozed group.
         let later = status_text(&[snoozed, other], 8200);
         assert!(later.contains(&heading("等你回复", "Needs reply", 2)) && !later.contains(crate::lang::tr("稍后再说", "Snoozed")), "{later}");
+    }
+
+    /// #563: the agent that asked goes on with other turns, so its last one ended just now.
+    #[test]
+    fn a_row_that_waits_on_a_question_is_ordered_and_dated_by_when_that_was_asked() {
+        let ask = |at| Some(crate::ask_you::Pending { id: "ask-you-1-2".into(), question: "Merge it?".into(), options: vec![], at });
+        let now = 1_000_000;
+        let hours = |n: u64| now - n * 3600;
+        let rows = [
+            row("c-hour", "Docs", None, Status::NeedsReply, hours(1), None),
+            Row { ask: ask(hours(48)), ..row("c-asks", "Lead", None, Status::NeedsReply, now, None) },
+            // Its age is how long it has worked, or waited for that approval; no time was kept in a record by hand.
+            Row { ask: ask(hours(48)), ..row("c-works", "Works", None, Status::Running, hours(2), None) },
+            Row { ask: ask(hours(48)), ..row("c-approval", "Approval", None, Status::NeedsApproval, hours(3), None) },
+            Row { ask: ask(0), ..row("c-undated", "Undated", None, Status::NeedsReply, hours(4), None) },
+        ];
+        let text = status_text(&rows, now);
+        let shown: Vec<(&str, bool)> = text.lines().filter(|l| l.ends_with(']')).map(|line| {
+            let name = line.rsplit_once('[').unwrap().1.trim_end_matches(']');
+            let hours = match name { "c-hour" => 1, "c-asks" => 48, "c-works" => 2, "c-approval" => 3, _ => 4 };
+            (name, line.contains(&format!("  {}  [", format_age(hours * 3600))))
+        }).collect();
+        assert_eq!(shown, [("c-approval", true), ("c-asks", true), ("c-undated", true), ("c-hour", true), ("c-works", true)], "{text}");
+        // The JSON still says when its status began.
+        assert_eq!(serde_json::to_value(&rows[1]).unwrap()["since"], now);
     }
 
     #[test]

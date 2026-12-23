@@ -139,7 +139,8 @@ fn a_question_stays_through_every_turn_the_person_did_not_begin_and_its_answer_g
     let told = home.deliver();
     let told = told.strip_suffix("\n<Enter>\n").unwrap();
     assert!(told.contains("PR 13 is ready too"), "{told}");
-    let asked = json!({"id": id, "question": "Merge PR 12?", "options": ["Yes", "Not yet"]});
+    let asked = home.row()["ask"].clone();
+    assert_eq!(asked, json!({"id": id, "question": "Merge PR 12?", "options": ["Yes", "Not yet"], "at": asked["at"].as_u64().unwrap()}));
     // A compaction, after which it goes on by itself with no prompt event; a job in the background can wake it so too.
     home.hook("SessionStart", json!({"source": "compact"}));
     home.hook("PreToolUse", json!({"tool_name": "Bash", "tool_input": {"command": "true"}}));

@@ -70,9 +70,10 @@ fn a_question_is_recorded_with_its_options_and_shown_only_while_its_turn_waits()
     assert!(queued(&home).is_empty());
     ends_turn(&home, &mut a, "A");
     let shown = current(&home, &open_asks(&home), &a, Status::NeedsReply).unwrap();
-    assert_eq!(shown, Pending { id: id.clone(), question: "Merge PR 12?".into(), options: vec!["Yes, merge".into(), "Not yet".into()] });
+    let at = open[0].at;
+    assert_eq!(shown, Pending { id: id.clone(), question: "Merge PR 12?".into(), options: vec!["Yes, merge".into(), "Not yet".into()], at });
     assert_eq!(serde_json::to_value(&shown).unwrap(),
-        serde_json::json!({"id": id, "question": "Merge PR 12?", "options": ["Yes, merge", "Not yet"]}));
+        serde_json::json!({"id": id, "question": "Merge PR 12?", "options": ["Yes, merge", "Not yet"], "at": at}));
     assert!(status_lines(&shown).contains("Yes, merge / Not yet") && status_lines(&shown).contains(&id));
     // The app's list reads the same question through `OpenAsks`.
     assert_eq!(OpenAsks::load(&home).of(&a, Status::NeedsReply), Some(shown.clone()));
@@ -754,6 +755,26 @@ fn a_question_stays_through_turns_the_person_did_not_begin_and_ends_with_one_the
     let refused = reply(&home, &id, "Yes, merge", &a).unwrap_err();
     assert!(refused.contains("你自己已经在「Demo」里说过话了"), "{refused}");
     assert!(!home.join(format!("asks/{id}.reply")).exists() && queued(&home).is_empty());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_question_is_as_old_as_when_it_was_asked_whatever_turns_ended_since() {
+    let home = fresh_home("age");
+    let mut a = counted(&home);
+    let id = asked(&home, &a);
+    let path = home.join(format!("asks/{id}.json"));
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let five_days_ago = now_secs() - 5 * 86400;
+    record["at"] = five_days_ago.into();
+    std::fs::write(&path, record.to_string()).unwrap();
+    for wait in ["A", "B"] {
+        ends_turn(&home, &mut a, wait);
+        assert!(a.status_since > five_days_ago);
+        assert_eq!(OpenAsks::load(&home).of(&a, a.status).unwrap().at, five_days_ago, "{wait}");
+        starts_turn(&home, &mut a, false);
+        assert_eq!(OpenAsks::load(&home).of(&a, a.status).unwrap().at, five_days_ago, "at work after {wait}");
+    }
     std::fs::remove_dir_all(&home).unwrap();
 }
 

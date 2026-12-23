@@ -39,12 +39,15 @@ const MAX_OPTIONS: usize = 9;
 const MAX_OPTION: usize = 200;
 const MAX_REASON: usize = 500;
 
-/// The question a conversation waits on the person for, as `shifu status` shows it.
+/// The question a conversation has for the person, as `shifu status` shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
     pub id: String,
     pub question: String,
     pub options: Vec<String>,
+    /// When it was asked (Unix seconds): how long it has waited, whatever turns ended since (#563).
+    #[serde(default)]
+    pub at: u64,
 }
 
 /// Which queued message carries the answer (`<id>.delivery`).
@@ -450,7 +453,7 @@ pub(crate) fn current(home: &Path, open: &[Ask], agent: &Agent, status: Status) 
     open.iter()
         .filter(|a| (waits || a.person.is_some()) && still_open(home, a, agent) && asking_turn_over(home, a, agent))
         .max_by_key(|a| (a.at, a.id.clone()))
-        .map(|a| Pending { id: a.id.clone(), question: a.question.clone(), options: a.options.clone() })
+        .map(|a| Pending { id: a.id.clone(), question: a.question.clone(), options: a.options.clone(), at: a.at })
 }
 
 /// The open questions to the person, read once for a whole list, for readers outside this crate (the app's sidebar

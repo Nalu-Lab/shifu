@@ -1398,9 +1398,9 @@ mod tests {
         assert_eq!((reads, views[0].ask.is_none()), (1, true));
         assert!(serde_json::to_value(&views[0]).unwrap().get("ask").is_none());
         // A question it waits on is sent to the page as `shifu status --json` shows it.
-        views[0].ask = Some(shifu::ask_you::Pending { id: "ask-you-1".into(), question: "Merge?".into(), options: vec!["Yes".into()] });
+        views[0].ask = Some(shifu::ask_you::Pending { id: "ask-you-1".into(), question: "Merge?".into(), options: vec!["Yes".into()], at: 900 });
         assert_eq!(serde_json::to_value(&views[0]).unwrap()["ask"],
-            serde_json::json!({"id": "ask-you-1", "question": "Merge?", "options": ["Yes"]}));
+            serde_json::json!({"id": "ask-you-1", "question": "Merge?", "options": ["Yes"], "at": 900}));
     }
 
     /// #563: the question of a conversation that goes on working stays on its row, and can be answered there.
@@ -1549,7 +1549,7 @@ mod tests {
         let views = |agents: &[Agent], ask: bool, complete: bool, now: u64| {
             let mut views: Vec<AgentView> = agents.iter().map(|x| build_view(x, &live, None, None)).collect();
             apply_snoozes(&mut views, agents, complete, &home, now);
-            if ask { views[0].ask = Some(shifu::ask_you::Pending { id: "ask-you-1".into(), question: "Merge it".into(), options: vec![] }); }
+            if ask { views[0].ask = Some(shifu::ask_you::Pending { id: "ask-you-1".into(), question: "Merge it".into(), options: vec![], at: 900 }); }
             apply_rests(&mut views, agents, complete, &home, now);
             views
         };

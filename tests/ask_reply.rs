@@ -416,7 +416,7 @@ fn a_question_to_the_person_is_shown_in_status_and_cannot_be_answered_from_a_con
     fs::write(home.root.join("inbox/claude-asker/.stopped"), json!({"session-claude-asker": {"turns": 1}}).to_string()).unwrap();
     let status: serde_json::Value = serde_json::from_str(&output("status", home.cli(&["status", "--json"]).spawn().unwrap())).unwrap();
     let row = status.as_array().unwrap().iter().find(|r| r["name"] == "claude-asker").unwrap();
-    assert_eq!(row["ask"], json!({"id": id, "question": "Merge PR 12?", "options": ["Yes, merge", "Not yet"]}));
+    assert_eq!(row["ask"], json!({"id": id, "question": "Merge PR 12?", "options": ["Yes, merge", "Not yet"], "at": record["at"]}));
     assert_eq!(row["wait_id"], "w-e-1");
     let text = output("status", home.cli(&["status"]).spawn().unwrap());
     assert!(text.contains(&id) && text.contains("Yes, merge / Not yet"), "{text}");
