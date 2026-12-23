@@ -1,0 +1,2 @@
+- 手动「检查更新…」失败时，不再丢掉启动时那次检查已经查到的新版本：更新卡会直接显示那个版本，可以马上更新。
+- A manual Check for Updates that fails no longer drops the new version the check after launch had found: the update card offers that version.

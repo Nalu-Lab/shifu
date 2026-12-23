@@ -70,6 +70,14 @@ fn user_home() -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// `user_home`, for the screenshot clean-up; `None` in test builds, which never see the person's real home.
+pub(super) fn system_home() -> Option<PathBuf> {
+    #[cfg(test)]
+    { None }
+    #[cfg(not(test))]
+    { user_home().ok() }
+}
+
 /// The default Shifu home (`.shifu` in the system's home directory): conversations of another home get a tag in
 /// their grant files (`grants::home_tag`).
 pub fn default_shifu_home() -> Option<PathBuf> {

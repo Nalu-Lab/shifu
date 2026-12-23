@@ -115,7 +115,7 @@ shifu task create Games --project ~/Workspace
 shifu new codex ~/Workspace/game --task Games --project ~/Workspace
 ```
 
-Creating the same named task again returns its ID. Use that ID with `--task` if names repeat. `shifu move <conversation> --task <ID>` changes membership without restarting the conversation or changing its directory. Verify with `shifu where <conversation>`. Without `--task`, desktop launches keep their usual folder-based grouping. These commands need the Shifu app to have been opened at least once, and refuse after an older version of the app has rewritten the task list (restart Shifu to fix that).
+Creating the same named task again returns its ID. Use that ID with `--task` if names repeat. `shifu move <conversation> --task <ID>` changes membership without restarting the conversation or changing its directory. Verify with `shifu where <conversation>`. `shifu task rename <ID> <name>` renames a task and prints the old and new names; the sidebar shows it within a moment, with no window opening. Without `--task`, desktop launches keep their usual folder-based grouping. These commands need the Shifu app to have been opened at least once, and refuse after an older version of the app has rewritten the task list (restart Shifu to fix that).
 
 In a Shifu conversation, including Codex in **My Bots**, run `shifu tree` to find a regular task, then `shifu move --task <ID>` to move just this tab. Verify with `shifu where`. The bot stays pinned and its other conversations stay put. If you move its last tab, opening the bot starts a new conversation. The moved process keeps its original working directory. Outside Shifu, specify the conversation name.
 
