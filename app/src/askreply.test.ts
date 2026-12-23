@@ -286,6 +286,27 @@ describe("the panel", () => {
     expect(option(panel, "Yes, merge").disabled).toBe(false);
   });
 
+  it("an Other answer outlives a pane that cannot be read or a Codex question, and goes to its own question after", () => {
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    const form = part(panel, "ask-other");
+    const [input, send] = form.children;
+    input.value = "Merge after the release";
+    input.fire("input");
+    for (const gone of [{ exited: true }, { pending_questions: ["Which branch?"] }]) {
+      live.agents = [{ ...agent, ...gone }];
+      panel.update(live.agents[0]);
+      expect([input.value, send.disabled, panel.draftOf, form.dataset.agent]).toEqual(["Merge after the release", true, "a", "a"]);
+      expect(status(panel)).toMatch(/draft is kept/i);
+      live.agents = [agent];
+      panel.update(agent);
+      expect([input.value, send.disabled, status(panel)]).toEqual(["Merge after the release", false, ""]);
+    }
+    input.value = "";
+    input.fire("input");
+    expect(panel.draftOf).toBeNull();
+  });
+
   it("a non-empty Other answer marks its conversation so it is not put to sleep", () => {
     const panel = new AskReply(() => {});
     panel.update(agent);

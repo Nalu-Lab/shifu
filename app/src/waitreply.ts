@@ -45,7 +45,24 @@ export function readyToSend(text: string, prefill?: string): boolean {
   return /[\p{L}\p{N}]/u.test(text.trim().replace(REFUSAL_START, ""));
 }
 
-const letRest = () => tr("这一轮已经让它歇着了。草稿留着，不会发出去", "This turn was let rest. Your draft is kept and will not be sent.");
+/** Why a typed reply cannot go to the wait it was typed for (`replyIdentity` then) as things are now; null when it can.
+ *  The text stays all the same, until the person sends or cancels it. */
+export function draftHeld(name: string, identity: string, agents: readonly AgentView[]): string | null {
+  const agent = agents.find((a) => a.name === name);
+  if (agent && replyIdentity(agent) === identity) {
+    // The person ended this wait, here or in another window: the backend refuses it too.
+    if (agent.rested) return tr("这一轮已经让它歇着了。草稿留着，不会发出去", "This turn was let rest. Your draft is kept and will not be sent.");
+    if (agent.ask) return tr("它在问你一个问题，先答那个。草稿留着", "It has a question for you. Answer that first. Your draft is kept.");
+    return null;
+  }
+  if (agent?.pending_questions?.length && replyIdentity({ ...agent, pending_questions: undefined }) === identity) {
+    return tr("它在对话里问了一个问题，先答那个。草稿留着", "It asks a question in the conversation. Answer that first. Your draft is kept.");
+  }
+  if (!agent || agent.exited || agent.asleep) return tr("现在联系不上这个对话。草稿留着，没有发送", "The conversation cannot be reached now. Your draft is kept and was not sent.");
+  return tr("对话已经往下走了，草稿留着，不会发给它", "The conversation moved on. Your draft is kept and will not be sent.");
+}
+
+const answered = () => tr("这一轮已回复，请打开对话查看", "This turn was already answered. Open the conversation to check.");
 const changed = () => tr("等待内容已变化，没有发送", "The wait changed. Nothing was sent.");
 
 export function validReply(text: string): boolean {
@@ -62,6 +79,20 @@ const message = (phase: string) => ({
   cancelled: tr("回复已取消，请打开对话查看", "Reply cancelled. Open the conversation to check."),
 }[phase] ?? tr("无法确认是否送达，请打开对话查看", "Delivery unconfirmed. Open the conversation to check."));
 
+/** Sent by a row when its open editor is closed: sent, or cancelled. */
+export const DRAFT_ENDED = "draft-ended";
+
+interface Typed {
+  input: HTMLInputElement;
+  send: HTMLButtonElement;
+  cancel: HTMLButtonElement;
+  close: () => void;
+  /** Send offered or not, and why not, as things are now; `moved`: the row was cleared, so the reason is said again. */
+  redraw: (moved?: boolean) => void;
+  /** The backend said that this wait was already answered. */
+  answered: boolean;
+}
+
 /** Each receipt reserves one exact wait before invoking; refresh only queries it, never sends it again. */
 export class WaitReply {
   readonly element = document.createElement("div");
@@ -74,6 +105,8 @@ export class WaitReply {
   private identity: string | null = null;
   private agent: AgentView | null = null;
   private form: HTMLFormElement | null = null;
+  /** The open editor: the wait it was opened for, which its text goes to or to none, and how it is drawn again. */
+  private typed: Typed | null = null;
   private epoch = 0;
 
   constructor() {
@@ -118,18 +151,19 @@ export class WaitReply {
     // An Esc keeps the wait id but ends the finished turn: its buttons go at once.
     this.quick.hidden = !quickReplies(agent);
     if (identity === this.identity) {
-      if (agent.rested && this.form && !this.button.disabled) this.feedback.textContent = letRest();
+      this.typed?.redraw();
       return;
     }
     this.epoch++;
     this.identity = identity;
-    this.form?.remove();
-    this.form = null;
+    // Text typed for the wait that went stays, whatever took it away; an empty editor goes with it.
+    if (!this.hasDraft) this.dropForm();
     this.feedback.textContent = "";
     if (this.staleTap && identity) this.feedback.textContent = changed();
     this.staleTap = false;
-    this.element.hidden = !identity;
+    this.element.hidden = !identity && !this.form;
     this.busy(false);
+    this.typed?.redraw(true);
     if (!identity) return;
     try {
       const saved = JSON.parse(localStorage.getItem(`shifu.wait-reply:${agent.name}`) ?? "null");
@@ -145,9 +179,14 @@ export class WaitReply {
     }
   }
 
-  /** A reply is being typed: its editor has the keyboard or text. */
+  /** The editor holds text not sent. */
   get hasDraft(): boolean {
-    return !!this.form && (this.form.contains(document.activeElement) || !!this.form.querySelector("input")?.value.trim());
+    return !!this.typed?.input.value.trim();
+  }
+
+  private dropForm(): void {
+    this.form?.remove();
+    this.form = this.typed = null;
   }
 
   private busy(on: boolean): void {
@@ -189,7 +228,6 @@ export class WaitReply {
     // Bind the editor to the original destination, even if a queued event outlives its form.
     const agent = { ...this.agent! };
     const identity = this.identity!;
-    const epoch = this.epoch;
     const form = document.createElement("form");
     form.className = "wait-reply-form";
     form.dataset.agent = agent.name;
@@ -202,9 +240,17 @@ export class WaitReply {
     send.type = "submit";
     send.textContent = tr("发送", "Send");
     send.disabled = true;
+    let held: string | null = null;
+    const redraw = (moved = false) => {
+      if (input.disabled) return; // on its way
+      const why = typed.answered ? answered() : draftHeld(agent.name, identity, getAgents());
+      send.disabled = why !== null || !readyToSend(input.value, prefill);
+      if (why !== held || (moved && why)) this.feedback.textContent = why ?? "";
+      held = why;
+    };
     input.addEventListener("input", () => {
-      send.disabled = !readyToSend(input.value, prefill);
-      this.feedback.textContent = !input.value.trim() || !send.disabled ? ""
+      redraw();
+      this.feedback.textContent = held !== null ? held : !input.value.trim() || !send.disabled ? ""
         : validReply(input.value) ? tr("请补上原因", "Add a reason.")
         : tr("请输入一行，不超过 200 字", "Enter one line of up to 200 characters.");
     });
@@ -213,11 +259,14 @@ export class WaitReply {
     cancel.textContent = tr("取消", "Cancel");
     const close = () => {
       if (this.form !== form) return;
-      form.remove();
-      this.form = null;
+      this.dropForm();
       this.feedback.textContent = "";
-      this.button.focus();
+      this.element.hidden = !this.identity;
+      if (this.identity === identity) this.button.focus();
+      // The row may have been kept for this text alone (sidebar.ts).
+      this.element.dispatchEvent(new Event(DRAFT_ENDED, { bubbles: true }));
     };
+    const typed: Typed = { input, send, cancel, close, redraw, answered: false };
     // A menu over the form (another row's times) that goes as a press begins, because its wait was replaced or its
     // row left the list, shows Send or Cancel under a click aimed at the menu: that press sends nothing and keeps the
     // draft (#457). Only that counts, not the row's own height changing as one types.
@@ -239,22 +288,15 @@ export class WaitReply {
     });
     form.addEventListener("submit", (e) => {
       e.preventDefault();
-      if (this.form !== form || !form.isConnected || epoch !== this.epoch || identity !== this.identity
-        || send.disabled || !readyToSend(input.value, prefill)) return;
-      if (!this.current()) {
-        close();
-        this.element.hidden = true;
-        return;
-      }
-      // The person ended this wait, here or in another window: the backend refuses it too.
-      if (getAgents().some((a) => a.name === agent.name && a.rested)) {
-        this.feedback.textContent = letRest();
-        return;
-      }
-      this.deliver(agent, identity, epoch, input.value.trim(), { input, send, cancel, close });
+      if (this.form !== form || !form.isConnected || send.disabled) return;
+      // The list may have heard more since this row was drawn.
+      redraw();
+      if (send.disabled || identity !== this.identity) return;
+      this.deliver(agent, identity, this.epoch, input.value.trim(), typed);
     });
     form.append(input, send, cancel);
     this.form = form;
+    this.typed = typed;
     this.element.append(form);
     input.focus();
     if (prefill) input.setSelectionRange(input.value.length, input.value.length);
@@ -262,7 +304,7 @@ export class WaitReply {
 
   /** Reserves the wait, then hands the text to the backend's guarded reply, which checks the wait again. */
   private deliver(agent: AgentView, identity: string, epoch: number, text: string,
-    typed: { input: HTMLInputElement; send: HTMLButtonElement; cancel: HTMLButtonElement; close: () => void } | null): void {
+    typed: Typed | null): void {
     const close = () => typed?.close();
     const setControls = (disabled: boolean) => {
       if (typed) typed.input.disabled = typed.send.disabled = typed.cancel.disabled = disabled;
@@ -296,22 +338,18 @@ export class WaitReply {
         if (reason.includes("stale_wait") && (epoch !== this.epoch || identity !== this.identity || !this.current())) {
           this.warn(agent.name, requestId, "cancelled");
         }
+        // Not sent: the text is a draft again, and says why if its wait has gone meanwhile.
+        setControls(false);
+        typed?.redraw(true);
         if (epoch !== this.epoch || identity !== this.identity) return;
+        this.busy(false);
         if (!this.current()) {
-          if (!typed) {
-            // A tap whose wait is gone: the row says so, also once it shows the next wait.
-            this.staleTap = true;
-            this.feedback.textContent = changed();
-            this.busy(false);
-            return;
-          }
-          this.form?.remove();
-          this.form = null;
-          this.element.hidden = true;
+          if (typed) return;
+          // A tap whose wait is gone: the row says so, also once it shows the next wait.
+          this.staleTap = true;
+          this.feedback.textContent = changed();
           return;
         }
-        this.busy(false);
-        setControls(false);
         if (!typed && reason.includes("stale_wait")) {
           // The backend saw a newer wait than this row: said here, and kept once the row shows that wait.
           this.staleTap = true;
@@ -323,10 +361,14 @@ export class WaitReply {
           : tr("回复未提交，请输入一行，不超过 200 字", "Reply not submitted. Enter one line of up to 200 characters.");
         return;
       }
-      close();
       if (reason.includes("already_answered")) {
-        if (epoch === this.epoch) this.feedback.textContent = tr("这一轮已回复，请打开对话查看", "This turn was already answered. Open the conversation to check.");
+        // Another reply won, from another window say: this one did not go, and cannot.
+        if (typed) typed.answered = true;
+        setControls(false);
+        typed?.redraw(true);
+        if (!typed && epoch === this.epoch) this.feedback.textContent = answered();
       } else {
+        close();
         this.showPhase("unknown", agent.name, requestId, epoch, identity);
       }
     });

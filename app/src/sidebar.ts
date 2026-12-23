@@ -1,7 +1,7 @@
 import { botPortraits, residentPortrait } from "./botportraits";
 import { tr } from "./i18n";
 import { AskReply } from "./askreply";
-import { WaitReply } from "./waitreply";
+import { DRAFT_ENDED, WaitReply } from "./waitreply";
 import { NotNow } from "./notnow";
 import { botNameError, type PickerRole, showBotPicker } from "./botpicker";
 import { progressSummary } from "./supervision";
@@ -13,7 +13,7 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, keepDraftRows, onError, reportError, subscribe } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, findAgent, onError, reportError, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -46,6 +46,8 @@ import {
   signoffText,
   SIGNOFFS_SHOWN,
   type WaitingGroup,
+  inWaitingOrder,
+  taskOfAgent,
   waitingGroup,
   waitingSummary,
 } from "./tasks";
@@ -430,8 +432,7 @@ class WaitingRow {
   private readonly ask: AskReply;
   /** "Not now" (decision queue step 5): last on the row's action line, after the answer buttons and Reply…, so the
    *  title does not share its line with it. Opening its times does not move the rows. */
-  private readonly notNow = new NotNow(() =>
-    Array.from(this.element.querySelectorAll<HTMLInputElement>(".wait-reply-form input, .ask-reply input")).some((i) => i.value.trim() !== ""));
+  private readonly notNow = new NotNow(() => this.hasDraft);
 
   constructor(actions: SidebarActions, private waiting: Waiting) {
     this.ageRoom.setAttribute("aria-hidden", "true");
@@ -467,9 +468,16 @@ class WaitingRow {
     if (!down && this.meta.parentElement !== this.head) this.head.append(this.meta);
   }
 
-  /** A reply or an answer is being typed in it. */
+  /** It holds a reply or an answer typed and not sent. */
   get hasDraft(): boolean {
-    return this.reply.hasDraft || this.ask.hasDraft;
+    return this.reply.hasDraft || this.ask.draftOf !== null;
+  }
+
+  /** The row once its conversation left the list, for the text typed in it: as the conversation is now, or as last
+   *  seen, and not to be reached, when it is in no list at all. */
+  kept(): Waiting {
+    const { agent, task } = this.waiting;
+    return { agent: findAgent(agent.name) ?? { ...agent, exited: true }, task: taskOfAgent(getTasks(), agent.name) ?? task, seen: true };
   }
 
   /** The row left the list for good. */
@@ -484,7 +492,7 @@ class WaitingRow {
     this.reply.update(waiting.agent);
     this.notNow.update(waiting.agent);
     // A question asked with options is answered by its own buttons, not by a plain Reply that would not answer it.
-    this.reply.element.classList.toggle("covered", this.ask.answering);
+    this.reply.element.classList.toggle("covered", this.ask.answering && !this.reply.hasDraft);
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
     // Opened but not answered yet (#422): still listed, drawn quieter than the ones not looked at.
@@ -1105,10 +1113,10 @@ export class Sidebar {
     scroll.append(this.results, this.botSection, this.progressRow, this.waitingBox, this.projectBox);
     // Its rows answer in one tap: a press right after they moved under the pointer sends nothing (#457).
     watchRows(this.waitingBox, [this.results, this.botSection, this.progressRow, scroll]);
-    const draftEnded = keepDraftRows((name) => !!this.waitingRows.get(name)?.hasDraft);
-    // Cancel and Esc put the focus on Reply…; the focus is nowhere until focusout is over.
-    for (const type of ["focusin", "focusout"] as const) this.waitingBox.addEventListener(type, () => setTimeout(() => {
-      if (getWaitingList().length !== this.waitingRows.size) draftEnded();
+    addDraftSource(() => [...this.waitingRows].filter(([, row]) => row.hasDraft).map(([name]) => name));
+    // A row kept only for its text goes when that was sent or cancelled, or left empty.
+    for (const type of [DRAFT_ENDED, "focusout"]) this.waitingBox.addEventListener(type, () => setTimeout(() => {
+      if (this.shownWaiting().length !== this.waitingRows.size) this.render();
     }));
     this.reveal = new CurrentRowReveal(scroll, (id) => {
       const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
@@ -1430,9 +1438,17 @@ export class Sidebar {
     this.render();
   }
 
+  /** The rows of Waiting for you: `getWaitingList`, and any row that left it while it holds text not sent, whatever
+   *  took it off. Such a row is not waiting, so the badge, ⌘J and the daily nudge, which read the list, leave it out. */
+  private shownWaiting(): Waiting[] {
+    const list = getWaitingList();
+    const kept = [...this.waitingRows].filter(([name, row]) => row.hasDraft && !list.some((w) => w.agent.name === name));
+    return kept.length ? inWaitingOrder([...list, ...kept.map(([, row]) => row.kept())]) : list;
+  }
+
   private render(): void {
-    const waiting = getWaitingList();
-    this.headerCat.dataset.state = waiting.length ? "waiting"
+    const waiting = this.shownWaiting();
+    this.headerCat.dataset.state = getWaitingList().length ? "waiting"
       : getAgents().some((agent) => agent.status === "running") ? "working" : "idle";
     const searching = this.query.trim() !== "";
     this.results.hidden = !searching;
@@ -1485,7 +1501,10 @@ export class Sidebar {
       this.signoffMore.setAttribute("aria-expanded", String(this.signoffsAll));
       children.push(this.signoffMore);
     }
+    // A row that moves up the list is put in again, which takes the keyboard from the text being typed in it.
+    const typing = this.waitingBox.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
     syncChildren(this.waitingBox, children);
+    if (typing?.isConnected && document.activeElement !== typing) typing.focus({ preventScroll: true });
 
     const projects = this.shownProjects();
     const views = cached(this.projectViews, projects.map((p) => p.path), (path) =>

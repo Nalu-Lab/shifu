@@ -7,7 +7,7 @@ import { currentlyNeeding, oldWaits, staleNotices } from "./notify";
 import type { Task } from "./tasks";
 import { waitingList } from "./tasks";
 import { recordWaitingOpened } from "./waitingseen";
-import { attentionCount, findAgent, getAgents, getWaitingList, initSeen, initWaitingOpened, keepDraftRows, setActiveAgent, setAgents, setTaskFile } from "./store";
+import { addDraftSource, attentionCount, conversationsWithDrafts, findAgent, getAgents, getWaitingList, initSeen, initWaitingOpened, setActiveAgent, setAgents, setTaskFile } from "./store";
 
 const agent = (name: string, overrides: Partial<AgentView> = {}): AgentView => ({
   name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title: name, status: "needs_reply", status_since: 100,
@@ -69,18 +69,17 @@ describe("Done, let it rest", () => {
     expect(rows({ snoozed_until: 2000 })).toEqual(seen);
   });
 
-  it("a row with a reply being typed stays, let rest or snoozed, and leaves when the draft ends", () => {
-    let draft = true;
-    const ended = keepDraftRows((name) => draft && name === "a");
-    setAgents([agent("a", { rested: true }), agent("b", { rested: true })]);
-    expect(getWaitingList().map((w) => w.agent.name)).toEqual(["a"]);
-    expect(attentionCount()).toBe(1);
-    setAgents([agent("a", { snoozed_until: Date.now() / 1000 + 3600 })]);
-    expect(getWaitingList().map((w) => w.agent.name)).toEqual(["a"]);
-    draft = false;
-    ended();
+  it("tells which conversations hold an unsent draft, from every place one is typed; a draft lists no wait", () => {
+    const typed = ["a"];
+    addDraftSource(() => typed);
+    addDraftSource(() => ["a", "c"]);
+    expect([...conversationsWithDrafts()]).toEqual(["a", "c"]);
+    typed.push("b");
+    expect([...conversationsWithDrafts()]).toEqual(["a", "b", "c"]);
+    // Kept in the sidebar for its text alone, it is not waiting: the badge, ⌘J and the nudge read this list.
+    setAgents([agent("a", { rested: true })]);
     expect(getWaitingList()).toEqual([]);
-    keepDraftRows(() => false);
+    expect(attentionCount()).toBe(0);
   });
 
   it("sleeps as any finished conversation does, with the same exceptions", () => {

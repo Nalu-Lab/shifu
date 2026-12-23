@@ -1489,17 +1489,21 @@ mod tests {
     fn a_rested_wait_is_marked_for_the_page_and_the_rest_of_the_view_stays_a_finished_turn() {
         let home = own_temp_dir("rest-view");
         let finished = |name: &str, pane: &str| {
-            let mut a = Agent { turn_done: true, ..agent(name, Status::NeedsReply, Some(pane)) };
+            let mut a = Agent { turn_done: true, session_id: Some("s".into()), ..agent(name, Status::NeedsReply, Some(pane)) };
             a.wait = a.wait.begin(shifu::status::WaitKind::TurnDone, "Stop", "k".into(), None);
             a
         };
         let (mut a, b) = (finished("a", "%1"), finished("b", "%2"));
         let wait = |x: &Agent| x.wait.current.as_ref().unwrap().id.clone();
+        // The very reply that is refused once the wait rests is taken before (in a home of its own: a wait takes one).
+        let before = own_temp_dir("rest-before");
+        let reply = |home: &Path| queue_reply(home, &a, "s", "%1", &wait(&a), "r1", "Yes");
+        assert_eq!(reply(&before).unwrap(), shifu::inbox::Phase::Queued);
+        std::fs::remove_dir_all(before).unwrap();
         std::fs::create_dir(home.join("rested")).unwrap();
         std::fs::write(home.join("rested").join(format!("{}.json", wait(&a))),
-            serde_json::json!({ "agent": "a", "wait_id": wait(&a), "at": 1 }).to_string()).unwrap();
-        // A reply typed for it before is not sent.
-        assert_eq!(queue_reply(&home, &a, "s", "%1", &wait(&a), "r1", "Yes").unwrap_err(), "stale_wait");
+            serde_json::json!({ "format": "shifu-rest-1", "agent": "a", "wait_id": wait(&a), "at": 1 }).to_string()).unwrap();
+        assert_eq!(reply(&home).unwrap_err(), "stale_wait");
         assert!(!home.join("inbox").exists());
         // Snoozed too, from a list drawn before: the rest wins, or the snooze would keep it from sleep.
         shifu::snooze::set(&home, &a, &wait(&a), 5000, 1000).unwrap();

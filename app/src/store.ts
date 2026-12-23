@@ -53,15 +53,15 @@ const emit = () => {
 let pendingCliTabs: Record<string, string> = {};
 export const getAgents = () => agents;
 export const getTasks = () => tasks;
-/** Whether the row of this conversation holds a reply being typed (sidebar.ts). */
-let draftIn: (name: string) => boolean = () => false;
-export const getWaitingList = () => waitingList(tasks, agents, waitingOpened, undefined, (name) => draftIn(name));
-/** `hasDraft`: a row whose wait was snoozed or let rest, here or in another window, stays while a reply is typed in it.
- *  The returned function says that a draft may have ended. */
-export function keepDraftRows(hasDraft: (name: string) => boolean): () => void {
-  draftIn = hasDraft;
-  return emit;
+export const getWaitingList = () => waitingList(tasks, agents, waitingOpened);
+const draftSources = new Set<() => Iterable<string>>();
+/** A part of the window where replies are typed says which conversations it holds text for. */
+export function addDraftSource(source: () => Iterable<string>): void {
+  draftSources.add(source);
 }
+/** The conversations that hold an unsent draft: text typed to them in this window and neither sent nor cleared, whatever
+ *  became of the wait it was typed for. Read as it is now; ask before anything that would drop it. */
+export const conversationsWithDrafts = (): ReadonlySet<string> => new Set([...draftSources].flatMap((names) => [...names()]));
 /** The read-only sign-off rows of Waiting for you; not counted in the Dock badge (tasks.ts `signoffRows`). */
 export const getSignoffRows = () => signoffRows(tasks, awaitingSignoffs);
 export const getProjectOrder = () => projectOrder;

@@ -1011,9 +1011,13 @@ scene("a replacement wait with the same timestamp cannot receive the old draft",
   await row.getByRole("textbox", { name: "Reply text" }).fill("Answer for wait A");
   await page.evaluate("window.__oldReplyForm = document.querySelector('.wait-reply-form')");
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B", last_message: "A different question?" } : a`);
-  await expect.poll(() => row.locator(".wait-reply-form").count()).toBe(0);
+  // The text stays, for the person to send elsewhere or cancel; it goes to no other wait.
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/moved on\. your draft is kept/i);
+  expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("Answer for wait A");
+  expect(await row.getByRole("button", { name: "Send", exact: true }).isDisabled()).toBe(true);
   await page.evaluate("window.__oldReplyForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))");
   expect(await replyCalls(page)).toHaveLength(0);
+  await row.getByRole("button", { name: "Cancel", exact: true }).click();
   await row.locator(".wait-reply-open").click();
   expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("");
   await row.getByRole("textbox", { name: "Reply text" }).fill("Answer for wait B");
@@ -1761,8 +1765,9 @@ scene("a reply being typed outlives its wait being let rest or snoozed, here or 
     await expect.poll(() => status(row)).toMatch(/let rest\. your draft is kept/i);
     expect(await box(row).inputValue()).toBe(text + "!");
     expect(await replyCalls(page)).toHaveLength(0);
-    // The draft holds the row, and the badge counts the rows shown; cancelled, both let go.
-    await expect.poll(() => badge(page)).toBe(2);
+    // The draft holds the row, which is not waiting: the badge does not count it.
+    await expect.poll(() => badge(page)).toBe(1);
+    expect(await listed(page)).toHaveLength(2);
     await settle(page);
     await row.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect.poll(() => listed(page)).toEqual(["Login bug"]);
@@ -1814,6 +1819,75 @@ scene("a reply being typed outlives its wait being let rest or snoozed, here or 
   await box(snoozedRow).press("Enter");
   await expect.poll(() => replyCalls(snoozed)).toHaveLength(1);
   expect((await replyCalls(snoozed))[0]).toMatchObject({ name: "codex-r", waitId: "wait-A", text });
+});
+
+scene("a typed reply stays with its row whatever takes the row off the list, says why it cannot go, and goes to its own wait once it can", async (open) => {
+  const text = "Build the beta first";
+  const start = async (lower) => {
+    const page = await openFinished(open, lower);
+    const row = waitRow(page, "Review release PR");
+    await row.getByRole("button", { name: "Reply…", exact: true }).click();
+    await row.getByRole("textbox", { name: "Reply text" }).fill(text);
+    return { page, row, box: row.getByRole("textbox", { name: "Reply text" }), send: row.getByRole("button", { name: "Send", exact: true }),
+      says: () => row.locator(".wait-reply-status").textContent(),
+      become: (change) => emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, ...${JSON.stringify(change)} } : a`) };
+  };
+
+  // Snoozed elsewhere with its conversation in front, then its time comes: looked at, it counts as read and is off the
+  // list, but not its text.
+  const back = await start();
+  await back.page.evaluate("document.querySelector('.wait-reply-form input').dataset.same = 'yes'");
+  const until = nowSecs() + 8;
+  await back.become({ snoozed_until: until });
+  await expect.poll(() => badge(back.page)).toBe(1);
+  await asTab(back.page, "Review release PR");
+  expect(nowSecs()).toBeLessThan(until);
+  // Past its time, and the moment a conversation in front takes to count as read.
+  await back.page.waitForTimeout((until - nowSecs()) * 1000 + 3000);
+  await emitAgents(back.page, "(a) => a");
+  expect(await badge(back.page)).toBe(1);
+  expect(await back.box.inputValue()).toBe(text);
+  expect(await back.box.getAttribute("data-same")).toBe("yes");
+  expect(await back.send.isDisabled()).toBe(false);
+  await back.box.press("Enter");
+  await expect.poll(() => replyCalls(back.page)).toHaveLength(1);
+  expect((await replyCalls(back.page))[0]).toMatchObject({ waitId: "wait-A", text });
+  await expect.poll(() => listed(back.page)).toEqual(["Login bug"]);
+
+  // A question Codex asked is read from its transcript after the reply was begun, and answered; then its pane cannot
+  // be read, it is in no list at all, and it is back.
+  const { page, row, box, send, says, become } = await start();
+  await box.focus();
+  for (const [change, why] of [
+    [{ pending_questions: ["Which branch?"], pending_question_ids: ["q-1"] }, /asks a question.*draft is kept/i],
+    [{ pending_questions: [], pending_question_ids: [], exited: true }, /cannot be reached.*draft is kept/i],
+  ]) {
+    await become(change);
+    await expect.poll(says).toMatch(why);
+    expect(await box.inputValue()).toBe(text);
+    expect(await send.isDisabled()).toBe(true);
+    await page.evaluate("document.querySelector('.wait-reply-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))");
+    // It goes on being typed, with the keyboard where it was.
+    expect(await box.evaluate((e) => e === document.activeElement)).toBe(true);
+  }
+  await page.evaluate(`window.__gone = window.__state.agents.find((a) => a.name === "codex-r"); window.__state.agents = window.__state.agents.filter((a) => a !== window.__gone)`);
+  await emitAgents(page, "(a) => a");
+  await page.waitForTimeout(100);
+  expect(await box.inputValue()).toBe(text);
+  expect(await send.isDisabled()).toBe(true);
+  await page.evaluate("window.__state.agents.push({ ...window.__gone, exited: false })");
+  await emitAgents(page, "(a) => a");
+  await expect.poll(() => send.isDisabled()).toBe(false);
+  expect(await says()).toBe("");
+  expect(await replyCalls(page)).toHaveLength(0);
+  // It went back to work: never sent, and gone from the sidebar once cancelled.
+  await become({ status: "running", wait_id: undefined, wait_kind: "none" });
+  await expect.poll(says).toMatch(/moved on\. your draft is kept/i);
+  await expect.poll(() => badge(page)).toBe(1);
+  await settle(page);
+  await row.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+  expect(await replyCalls(page)).toHaveLength(0);
 });
 
 scene("a task awaiting the master's sign-off is listed read-only: Open shows the task, signing is in one's own terminal", async (open) => {

@@ -22,20 +22,27 @@ const DIR: &str = "rested";
 /// (another Shifu window on the same home). One left behind for a while hides nothing.
 const PRUNE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// What `rested/<wait id>.json` holds. The agent and the time are for reading by hand; the wait id says it is ours.
+/// The `format` of every file `set` writes.
+const FORMAT: &str = "shifu-rest-1";
+
+/// What `rested/<wait id>.json` holds, and nothing else: a file with another format, or with a field more, is not ours.
+/// The agent and the time are for reading by hand.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Rest {
+    format: String,
     agent: String,
     wait_id: String,
     at: u64,
 }
 
-/// Whether `path` is a file `set` wrote for `wait_id`. Any other file of that name neither hides a wait nor is removed.
+/// Whether `path` is a file `set` wrote for `wait_id`. Any other file of that name neither hides a wait nor is replaced
+/// or removed.
 fn ours(path: &Path, wait_id: &str) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_file())
         && crate::app_session::read_bounded_record(path, 4096, "rest too large").ok()
             .and_then(|bytes| serde_json::from_slice::<Rest>(&bytes).ok())
-            .is_some_and(|rest| rest.wait_id == wait_id)
+            .is_some_and(|rest| rest.format == FORMAT && rest.wait_id == wait_id)
 }
 
 fn file(home: &Path, wait_id: &str) -> PathBuf {
@@ -93,9 +100,27 @@ fn set(home: &Path, agent: &Agent, status: Status, wait_id: &str, now: u64) -> R
         return Err("stale_wait".into());
     }
     own_dir(home, DIR)?;
-    let rest = Rest { agent: agent.name.clone(), wait_id: wait_id.to_string(), at: now };
+    let dest = file(home, wait_id);
+    if ours(&dest, wait_id) { return Ok(()); }
+    let rest = Rest { format: FORMAT.into(), agent: agent.name.clone(), wait_id: wait_id.to_string(), at: now };
     let text = serde_json::to_string(&rest).map_err(|e| e.to_string())?;
-    crate::app_session::write_atomic(&file(home, wait_id), &text)
+    publish(&dest, &text)
+}
+
+/// Writes `dest` whole, and only when nothing has that name: written aside, then hard-linked into place, which fails if
+/// the name is taken (`agent::save_new` does the same). Whatever is there is left as it is.
+fn publish(dest: &Path, text: &str) -> Res<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let failed = |e: std::io::Error| crate::trf!("写 {} 失败: {e}", "Writing {} failed: {e}", dest.display());
+    let tmp = dest.with_extension(format!("{}.{}.{seq}.tmp", std::process::id(), crate::agent::now_secs()));
+    let mut aside = std::fs::File::options().write(true).create_new(true).open(&tmp).map_err(failed)?;
+    let linked = std::io::Write::write_all(&mut aside, text.as_bytes()).and_then(|()| std::fs::hard_link(&tmp, dest));
+    let _ = std::fs::remove_file(&tmp);
+    linked.map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => crate::trf!("{} 已有别的文件，没有改动它", "{} is another file. It was left as it is.", dest.display()),
+        _ => failed(e),
+    })
 }
 
 /// "Done, let it rest" on wait `wait_id` of conversation `name`. The record is read and the file written under the
@@ -109,8 +134,7 @@ pub fn let_rest(name: &str, wait_id: &str, panes: &HashMap<String, PaneInfo>) ->
 }
 
 /// Removes the files, over `PRUNE_AFTER` old, whose wait no conversation of `agents` is in any more; returns how many
-/// went. `agents` must be
-/// every record there is. Only files `set` wrote (`ours`) are ever removed.
+/// went. `agents` must be every record there is. Only files `set` wrote (`ours`) are ever removed.
 pub fn prune(home: &Path, agents: &[Agent]) -> usize {
     if !real_dir(home) { return 0; }
     let Ok(entries) = std::fs::read_dir(home.join(DIR)) else { return 0 };
@@ -239,12 +263,31 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_is_not_ours_hides_nothing() {
+    fn a_file_that_is_not_ours_hides_nothing_and_survives_a_rest_and_a_clean_up() {
         let home = Home::new("foreign");
         let agent = waiting("claude-a", WaitKind::TurnDone);
+        let wait = id(&agent);
+        let path = file(&home.0, &wait);
         std::fs::create_dir(home.0.join(DIR)).unwrap();
-        std::fs::write(file(&home.0, &id(&agent)), "unrelated").unwrap();
-        assert!(!rested(&home.0, &agent, WAITS));
+        let with = |extra: &str| format!(r#"{{"agent":"claude-a","wait_id":"{wait}","at":1{extra}}}"#);
+        for text in ["unrelated".to_string(), String::new(), with(""), with(r#","format":"other""#),
+            with(r#","notes":"keep this""#), with(r#","format":"shifu-rest-1","notes":"keep this""#)] {
+            std::fs::write(&path, &text).unwrap();
+            assert!(!rested(&home.0, &agent, WAITS), "{text}");
+            let refused = set(&home.0, &agent, WAITS, &wait, 1000).unwrap_err();
+            assert!(refused.contains(&wait), "{refused}");
+            age(&home.0, &wait);
+            assert_eq!(prune(&home.0, &[]), 0, "{text}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            assert_eq!(home.files(), [format!("{wait}.json")], "nothing else left behind");
+        }
+        // Ours: a second press on the same wait changes nothing and is no error.
+        std::fs::remove_file(&path).unwrap();
+        set(&home.0, &agent, WAITS, &wait, 1000).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        set(&home.0, &agent, WAITS, &wait, 2000).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+        assert!(rested(&home.0, &agent, WAITS));
     }
 
     #[test]
@@ -254,7 +297,7 @@ mod tests {
         for x in [&a, &b] { set(&home.0, x, WAITS, &id(x), 1000).unwrap(); }
         std::fs::write(home.0.join(DIR).join("notes.txt"), "keep").unwrap();
         // Named like one of ours, old, for no wait there is: not JSON, someone else's JSON, or another wait's.
-        let other = serde_json::to_string(&Rest { agent: "x".into(), wait_id: "w-ab-1".into(), at: 1 }).unwrap();
+        let other = serde_json::to_string(&Rest { format: FORMAT.into(), agent: "x".into(), wait_id: "w-ab-1".into(), at: 1 }).unwrap();
         for (wait, text) in [("w-ab-7", "unrelated"), ("w-ab-8", "{}"), ("w-ab-9", &other)] {
             std::fs::write(file(&home.0, wait), text).unwrap();
             age(&home.0, wait);
@@ -279,7 +322,7 @@ mod tests {
         let agent = waiting("claude-a", WaitKind::TurnDone);
         assert!(set(&home.0, &agent, WAITS, &id(&agent), 1000).is_err());
         let there = elsewhere.0.join(format!("{}.json", id(&agent)));
-        std::fs::write(&there, serde_json::to_string(&Rest { agent: "claude-a".into(), wait_id: id(&agent), at: 1 }).unwrap()).unwrap();
+        std::fs::write(&there, serde_json::to_string(&Rest { format: FORMAT.into(), agent: "claude-a".into(), wait_id: id(&agent), at: 1 }).unwrap()).unwrap();
         age(&home.0, &id(&agent));
         assert!(!rested(&home.0, &agent, WAITS));
         assert_eq!(prune(&home.0, &[]), 0);

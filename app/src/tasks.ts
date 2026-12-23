@@ -317,22 +317,16 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
  *  was opened, so rows do not jump about between polls. An approval or a question that was opened, or a question
  *  that stayed in front long enough to count as read (`mark` "parked"), stays as a seen row until it is answered;
  *  a finished reply that asks nothing leaves once opened. A wait put aside with "Not now" is left out until its time
- *  (`nowSecs`; snooze.ts), and one let rest ("Done, let it rest") for good; `hasDraft` says which of those two rows
- *  still hold a reply being typed, and stay until it is sent or discarded. The Dock badge counts this list (store.ts). */
+ *  (`nowSecs`; snooze.ts), and one let rest ("Done, let it rest") for good. The Dock badge counts this list (store.ts);
+ *  a row the sidebar goes on showing only for the text typed in it (sidebar.ts `shownWaiting`) is not on it. */
 export function waitingList(tasks: readonly Task[], agents: readonly AgentView[], opened: WaitingSeen = {},
-  nowSecs = Date.now() / 1000, hasDraft: (name: string) => boolean = () => false): Waiting[] {
+  nowSecs = Date.now() / 1000): Waiting[] {
   const out: Waiting[] = [];
   for (const agent of agents) {
     const task = taskOfAgent(tasks, agent.name);
-    const ended = isSnoozed(agent, nowSecs) || !!agent.rested;
-    const drafting = ended && hasDraft(agent.name);
-    if (!task || (!drafting && !needsYou(agent) && waitingPresentation(agent).status !== "asked")) continue;
+    if (!task || (!needsYou(agent) && waitingPresentation(agent).status !== "asked")) continue;
     const unseen = unseenWaitingAgent(agent, opened);
-    if (drafting) {
-      out.push(unseen ? { agent: unseen, task } : { agent, task, seen: true });
-      continue;
-    }
-    if (ended) {
+    if (isSnoozed(agent, nowSecs) || agent.rested) {
       // Only the wait snoozed or let rest is left out: Codex questions read from the transcript, which have ids of their own,
       // are still listed, as questions.
       if (agent.kind !== "codex" || agent.exited || !agent.pending_questions?.length) continue;
@@ -351,8 +345,13 @@ export function waitingList(tasks: readonly Task[], agents: readonly AgentView[]
       out.push(read ? { agent, task, seen: true } : { agent: unseen, task });
     }
   }
+  return inWaitingOrder(out);
+}
+
+/** Sorts the rows of `waitingList` in place, in its order. */
+export function inWaitingOrder(rows: Waiting[]): Waiting[] {
   const rank = (w: Waiting) => WAITING_GROUPS.findIndex((g) => g.key === waitingGroup(w.agent));
-  return out.sort(
+  return rows.sort(
     (a, b) => rank(a) - rank(b) || Number(!!a.seen) - Number(!!b.seen) || a.agent.status_since - b.agent.status_since
       || a.agent.name.localeCompare(b.agent.name),
   );

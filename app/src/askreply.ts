@@ -160,9 +160,9 @@ export class AskReply {
     return !this.element.hidden && (this.identity !== null || this.settled !== null);
   }
 
-  /** An answer is being typed in Other. */
-  get hasDraft(): boolean {
-    return document.activeElement === this.input || !!this.input.value.trim();
+  /** The conversation an answer is typed for in Other and not sent; null with no text there. */
+  get draftOf(): string | null {
+    return this.input.value.trim() ? this.agent?.name ?? null : null;
   }
 
   update(agent: AgentView | null | undefined): void {
@@ -191,11 +191,14 @@ export class AskReply {
     const draftOf = this.identity ? JSON.parse(this.identity)[0] as string : this.keptFor;
     const keep = identity === null && !!agent && agent.name === draftOf
       && (document.activeElement === this.input || !!this.input.value.trim());
-    const dropKept = this.keptFor !== null && !keep;
+    // The very question it was typed for is back (a pane that could not be read for a moment, a Codex question
+    // answered): the draft is its answer again.
+    const back = identity !== null && identity === this.draftFor;
+    const dropKept = this.keptFor !== null && !keep && !back;
     this.keptFor = keep ? agent!.name : null;
     if (identity !== this.identity || dropKept) {
       this.identity = identity;
-      if (!keep) {
+      if (!keep && !back) {
         // Typing on cannot carry a half-written answer over to the next question.
         if (document.activeElement === this.input) this.input.blur();
         this.input.value = "";
@@ -356,7 +359,7 @@ export class AskReply {
 
   /** A non-empty free-text answer keeps its conversation from being put to sleep (main.ts `withReplyEditors`). */
   private markDraft(): void {
-    const name = this.input.value.trim() && this.identity ? this.agent?.name : undefined;
+    const name = this.draftOf;
     if (name) this.form.dataset.agent = name;
     else delete this.form.dataset.agent;
   }
