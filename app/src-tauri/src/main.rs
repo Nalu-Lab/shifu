@@ -52,6 +52,7 @@ use config::Config;
 use portable_pty::PtySize;
 use pty::Ptys;
 use tasks::{Changed, Pick, TaskFile, Tasks};
+use shifu::app_drafts::Publisher as Drafts;
 use shifu::menu::load_recent;
 use shifu::tmux::find_tmux_bin;
 use std::io::Write;
@@ -224,14 +225,11 @@ fn on_screen_set(names: Vec<String>) {
     session::set_on_screen(names);
 }
 
-/// Tells other processes that this app runs and which conversations have an unsent reply in it (`app_drafts`). `None`
-/// when that could not be started: an app of the same home already does.
-struct Drafts(Option<shifu::app_drafts::Publisher>);
-
-/// The conversations with an unsent reply in the window, sent by the page when they change and as it starts.
+/// The conversations with an unsent reply in the window, sent by the page as it starts and when they change, for
+/// commands outside the app.
 #[tauri::command]
 async fn drafts_set(app: AppHandle, names: Vec<String>) -> Result<(), String> {
-    off_main(move || app.state::<Drafts>().0.as_ref().map_or(Ok(()), |drafts| drafts.publish(names))).await?
+    off_main(move || app.state::<Drafts>().publish(&names)).await?
 }
 
 /// Ends one idle conversation the user confirmed, as they saw it, to free memory; it reopens exactly later
@@ -1147,7 +1145,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(update::Pending::default())
-        .manage(Drafts(shifu::app_drafts::Publisher::start(&cfg.home).inspect_err(|e| eprintln!("Shifu drafts: {e}")).ok()))
+        .manage(Drafts::new(&cfg.home))
         .manage(cfg)
         .manage(Ptys::default())
         .manage(Branches::default())
@@ -1375,8 +1373,7 @@ fn main() {
         .expect("error while building Shifu")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit)
-                && let Some(drafts) = &app.state::<Drafts>().0
-                && let Err(e) = drafts.publish(Vec::new()) {
+                && let Err(e) = app.state::<Drafts>().publish(&[]) {
                 eprintln!("Shifu drafts: {e}");
             }
             if matches!(event, tauri::RunEvent::Exit)
