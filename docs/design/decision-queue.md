@@ -109,16 +109,22 @@ conversation's message or a compaction begins a turn, and the question stays. At
 - **Who began a turn** is told by the prompt hook (`hook::by_person`): not Eddie when the agent's own program wrote the
   prompt (Claude Code's `source`, or its `<task-notification>`), or when Shifu typed in a message he did not write
   (its queue record). When it cannot be told, it was him.
-- **Shown** from the end of the turn that asked, also while the agent works on something else or waits for an approval,
-  which comes first; and asleep, but not once the conversation has ended.
+- **Shown** from the end of the turn that asked, also while the agent works on something else; and asleep, but not once
+  the conversation has ended. The conversation then has one row in Waiting for you, and that row is the question: its
+  text, its buttons, and its place and age by when it was asked (`ask.at`), read or not. A question five days old says
+  so, though its agent finished something a minute ago.
+- **Beside the question** the row says in one word that the agent works. When the question was read and a later turn has
+  ended since, what that turn ended with is a second line under it, and the row counts as not read until the
+  conversation is opened: with "Hide conversations I've read" on, it comes back for that.
+- **An approval, or the conversation's own menu, comes first.** While one is up the window shows only that, in the row,
+  in the drawer and under the tab: a "Yes" beside an approval would be taken for the approval. The question is back,
+  read or not as it was, once that is answered.
 - **The answer** goes to the wait on screen, under the rule above. When there is none, or it is over before the answer
   is in, the answer goes in as an ordinary message, held at an approval, at the menu of the agent's own question tool
   (by its record, whatever the screen shows: a menu takes digits, and the answer's id is full of them) and while the
   input box is in use. It says which question it answers (`Answer to <id>: …`), so it cannot be taken for an answer to
   something else. It is cancelled when Eddie writes there before it is in: the agent would read it after what he wrote
-  since.
-- **Place and age** of a row that shows the question go by when it was asked (`ask.at`), not by when the agent's last
-  turn ended: a question five days old says so, though its agent finished something a minute ago.
+  since. A press, and a draft in "Other…", belong to the question, not to a wait: they outlast turns that begin and end.
 
 ## The plan, ranked
 
