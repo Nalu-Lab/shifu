@@ -13,7 +13,6 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { setText } from "./settext";
 import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, onError, reportError, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
@@ -23,6 +22,7 @@ import { RoleSaves } from "./roles";
 import { showRecord } from "./record";
 import { CurrentRowReveal } from "./sidebarreveal";
 import { watchRows } from "./onetap";
+import { setText } from "./settext";
 import { whileShown } from "./visibility";
 import {
   isOwnedDir,
