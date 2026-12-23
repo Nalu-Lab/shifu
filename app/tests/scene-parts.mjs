@@ -17,8 +17,8 @@ import { fileURLToPath } from "node:url";
 export const parts = [
   {
     "tests/sidebar-current-row.test.mjs": 76,
-    // With #406's scenes: from that pull request's CI run.
-    "tests/computer-watch.test.mjs": 91,
+    // With #406's scenes: 114 s in that pull request's run, where the rest of this part took 9% longer than listed.
+    "tests/computer-watch.test.mjs": 105,
     "tests/preview-sandbox.test.mjs": 31,
     "tests/task-lead.test.mjs": 20,
     "tests/sleep-idle.test.mjs": 15,
