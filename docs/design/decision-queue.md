@@ -124,7 +124,8 @@ conversation's message or a compaction begins a turn, and the question stays. At
   (by its record, whatever the screen shows: a menu takes digits, and the answer's id is full of them) and while the
   input box is in use. It says which question it answers (`Answer to <id>: …`), so it cannot be taken for an answer to
   something else. It is cancelled when Eddie writes there before it is in: the agent would read it after what he wrote
-  since. A press, and a draft in "Other…", belong to the question, not to a wait: they outlast turns that begin and end.
+  since. A press, and a draft in "Other…", belong to the question and not to a wait: they outlast turns that begin and
+  end.
 
 ## The plan, ranked
 

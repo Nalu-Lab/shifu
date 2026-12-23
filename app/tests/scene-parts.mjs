@@ -45,7 +45,7 @@ export const parts = [
     "tests/guide-recorded.test.mjs": 5,
     // New with #548: nineteen of its scenes took 57 s on CI, and the other three take 6 s on a Mac.
     "tests/end-command.test.mjs": 63,
-    // New with #563: an estimate.
+    // New with #563. An estimate: 13 s in WebKit on a Mac.
     "tests/question-stays.test.mjs": 20,
   },
 ];
