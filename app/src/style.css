@@ -5223,6 +5223,9 @@ body.fullscreen.side-hidden .team-bar {
 .wait-row:has(.wait-snooze-open[aria-expanded="true"]) { position: relative; z-index: 21; opacity: 1; }
 .wait-snooze-choice { text-align: left; border: none; background: transparent; color: var(--text); padding: 4px 8px; border-radius: var(--radius); font: inherit; font-size: 12px; }
 .wait-snooze-choice:hover, .wait-snooze-choice:focus-visible { background: var(--bg-active); }
+/* "Done, let it rest" ends the wait, where the times above it put it off. */
+.wait-snooze-choice.wait-rest:not(:first-child) { margin-top: 4px; }
+.wait-snooze-choice.wait-rest:not(:first-child)::before { content: ""; display: block; margin: -6px -8px 5px; border-top: 0.5px solid var(--line-strong); }
 .wait-snooze-status { padding-left: 16px; font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
 .wait-snooze-status:empty { display: none; }
 

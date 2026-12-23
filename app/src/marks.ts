@@ -4,9 +4,9 @@ import { tr } from "./i18n";
 import type { MenuItem } from "./menu";
 import { getPinnedTasks, markUnread, setTaskPinned } from "./store";
 
-/** 标为未读: a reply already looked at counts as new again, back in 在等你. */
+/** 标为未读: a reply already looked at counts as new again, back in 在等你. Not for one let rest: its wait is over. */
 export function unreadItem(agent: AgentView | undefined): MenuItem[] {
-  return agent?.status === "needs_reply" && agent.mark === "parked" ? [{ label: tr("标为未读", "Mark as Unread"), run: () => markUnread(agent.name) }] : [];
+  return agent?.status === "needs_reply" && agent.mark === "parked" && !agent.rested ? [{ label: tr("标为未读", "Mark as Unread"), run: () => markUnread(agent.name) }] : [];
 }
 
 /** 置顶 keeps the task first in its project. */

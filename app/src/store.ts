@@ -54,6 +54,14 @@ let pendingCliTabs: Record<string, string> = {};
 export const getAgents = () => agents;
 export const getTasks = () => tasks;
 export const getWaitingList = () => waitingList(tasks, agents, waitingOpened);
+const draftSources = new Set<() => Iterable<string>>();
+/** A part of the window where replies are typed says which conversations it holds text for. */
+export function addDraftSource(source: () => Iterable<string>): void {
+  draftSources.add(source);
+}
+/** The conversations that hold an unsent draft: text typed to them in this window and neither sent nor cleared, whatever
+ *  became of the wait it was typed for. Read as it is now; ask before anything that would drop it. */
+export const conversationsWithDrafts = (): ReadonlySet<string> => new Set([...draftSources].flatMap((names) => [...names()]));
 /** The read-only sign-off rows of Waiting for you; not counted in the Dock badge (tasks.ts `signoffRows`). */
 export const getSignoffRows = () => signoffRows(tasks, awaitingSignoffs);
 export const getProjectOrder = () => projectOrder;
@@ -257,13 +265,17 @@ export const onAttentionChange = (l: (count: number) => void) => attentionListen
 export const attentionCount = () => Math.max(lastAttention, 0);
 
 /** Errors from backend commands show in the sidebar footer. */
-const errorListeners = new Set<(message: string) => void>();
-export const onError = (l: (message: string) => void) => errorListeners.add(l);
+const errorListeners = new Set<(message: string, keep?: boolean) => void>();
+export const onError = (l: (message: string, keep?: boolean) => void) => errorListeners.add(l);
 export function reportError(e: unknown): void {
   const raw = e instanceof Error ? e.message : String(e);
   // Close and other actions can meet a conversation only the workbench can move; say what to run.
   const message = workbenchOnlyText(raw) ?? raw;
   for (const l of errorListeners) l(message);
+}
+/** An error that quotes words the person typed, which are nowhere else: told as it is, until they close it. */
+export function reportKept(message: string): void {
+  for (const l of errorListeners) l(message, true);
 }
 /** Something the person should know that is not a failure, shown where errors are (the sidebar footer). */
 export function reportNotice(message: string): void {

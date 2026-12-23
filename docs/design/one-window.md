@@ -16,9 +16,10 @@ is one window, the lead's, and the others run behind it.
    has a tab still opens in its tab.
 3. **What needs you comes to the lead's window.** When another conversation of the task on screen needs you (an
    approval or a question), a line under the team bar says who and what, with "Answer". Answer opens the drawer;
-   once you answered it there and it went back to work, the drawer closes by itself (#393: a message Shifu delivers
-   to it, such as a report, is no answer and closes nothing; see report-back.md). Opening a task lands on the lead, and
-   the line shows what waits, instead of jumping to the conversation that needs you.
+   once you answered it there and it went back to work, the drawer closes by itself, unless text you typed and did not
+   send is still in Other… (#393: a message Shifu delivers to it, such as a report, is no answer and closes nothing; see
+   report-back.md). Opening a task lands on the lead, and the line shows what waits, instead of jumping to the
+   conversation that needs you.
 
 ## Not in this round
 

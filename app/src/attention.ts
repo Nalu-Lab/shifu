@@ -13,8 +13,10 @@ export function baselineSeen(agents: readonly AgentView[]): Seen {
   return Object.fromEntries(agents.filter((a) => !unread(a)).map((a) => [a.name, a.status_since]));
 }
 
-export function markOf(agent: Pick<AgentView, "name" | "status" | "status_since">, seen: Seen): Mark | undefined {
+/** A reply let rest ("Done, let it rest") is dealt with, looked at or not. */
+export function markOf(agent: Pick<AgentView, "name" | "status" | "status_since" | "rested">, seen: Seen): Mark | undefined {
   if (agent.status !== "needs_reply") return undefined;
+  if (agent.rested) return "parked";
   const at = seen[agent.name];
   return at !== undefined && at >= agent.status_since ? "parked" : "new";
 }

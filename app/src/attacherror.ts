@@ -57,16 +57,19 @@ export function attachErrorText(name: string, raw: string): string {
   return tr(`打不开「${name}」的终端：${raw}`, `Couldn't open ${name}'s terminal: ${english}`);
 }
 
-/** A notice on screen: its text, and the id that tells two notices with the same text apart in time. */
-export type Notice = { id: number; text: string };
+/** A notice on screen: its text, and the id that tells two notices with the same text apart in time. `keep`: it quotes
+ *  words of the person's that are nowhere else, and goes only when they close it. */
+export type Notice = { id: number; text: string; keep?: boolean };
 
-/** At most this many notices are shown at once; older ones give way. */
+/** At most this many notices are shown at once, besides those to keep; older ones give way. */
 export const MAX_NOTICES = 4;
 
 /**
  * The notices after `text` arrives: a new one is added at the end; the same text again replaces its earlier copy
  * (shown once, its timer restarted) instead of stacking up repeats; the oldest go beyond `MAX_NOTICES`.
  */
-export function withNotice(list: readonly Notice[], text: string, id: number): Notice[] {
-  return [...list.filter((n) => n.text !== text), { id, text }].slice(-MAX_NOTICES);
+export function withNotice(list: readonly Notice[], text: string, id: number, keep?: boolean): Notice[] {
+  const next = [...list.filter((n) => n.text !== text), { id, text, keep }];
+  const over = next.filter((n) => !n.keep).slice(0, -MAX_NOTICES);
+  return next.filter((n) => !over.includes(n));
 }
