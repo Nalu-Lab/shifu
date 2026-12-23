@@ -2,17 +2,25 @@
  *  answer buttons and Reply…, so the title has the first line) opens the times of snooze.ts over the rows (it does not
  *  change the row's height, so the list does not move under the pointer); a time puts the wait the row showed aside
  *  until then. Every press, the button's and each time's, is bound to the wait under the pointer when it began
- *  (onetap.ts), like the row's other buttons. A press refused closes the times, so what the row says is not under
+ *  (onetap.ts), like the row's other buttons. Under the times, a finished turn that asks nothing has "Done, let it
+ *  rest" (#542), which ends its wait instead of putting it off. A press refused closes the times, so what the row says is not under
  *  them. */
-import { agentsList, snoozeWait } from "./api";
-import type { AgentView } from "./format";
+import { agentsList, restWait, snoozeWait } from "./api";
+import { type AgentView, displayKey } from "./format";
 import { tr } from "./i18n";
 import { MOVED, bindPress, movedText, noteMovedAround, overRows, takePress } from "./onetap";
 import { snoozeChoices, snoozeIdentity } from "./snooze";
 import { getAgents, receiveAgents, reportError } from "./store";
 
 const changed = () => tr("等待内容已变化，没有推迟", "The wait changed. Nothing was snoozed.");
+const notRested = () => tr("等待内容已变化，它还在等你", "The wait changed. It was not let rest.");
 const draftFirst = () => tr("先发送或取消写了一半的回复", "Send or cancel the reply you started first.");
+
+/** Whether the wait `agent` shows can be let rest: a finished turn, by its recorded kind and by the row's own reading
+ *  of its last line, with no question to the person open. The backend checks the wait again (src/rest.rs). */
+export const canRest = (agent: AgentView): boolean =>
+  !!snoozeIdentity(agent) && agent.status === "needs_reply" && agent.wait_kind === "turn_done" && !agent.ask
+  && displayKey(agent) !== "asked";
 
 export class NotNow {
   readonly element = document.createElement("span");
@@ -22,14 +30,17 @@ export class NotNow {
   private readonly menu = document.createElement("div");
   private agent: AgentView | null = null;
   private identity: string | null = null;
+  /** The wait whose press was refused as stale and said so: the replacement of that wait, which comes with the next
+   *  list, leaves the words standing. */
+  private refused: string | null = null;
   private busy = false;
   private readonly outside = (e: PointerEvent) => {
     if (!this.element.contains(e.target as Node)) this.close();
   };
 
   /** `hasDraft` says whether the row holds an answer typed and not sent: the row leaves the list when snoozed, and its
-   *  editors with it, so it is not snoozed until the draft is sent or cancelled. */
-  constructor(private readonly hasDraft: () => boolean = () => false) {
+   *  editors with it, so it is not snoozed until the draft is sent or cancelled. `onClose`: its times closed. */
+  constructor(private readonly hasDraft: () => boolean = () => false, private readonly onClose: () => void = () => {}) {
     this.element.className = "wait-snooze";
     this.element.hidden = true;
     this.status.className = "wait-snooze-status";
@@ -68,14 +79,21 @@ export class NotNow {
     });
   }
 
+  /** Its times are open. */
+  get isOpen(): boolean {
+    return !this.menu.hidden;
+  }
+
   update(agent: AgentView): void {
     agent = getAgents().find((current) => current.name === agent.name) ?? agent;
     this.agent = agent;
     const identity = snoozeIdentity(agent);
     if (identity === this.identity) return;
+    const told = this.refused !== null && this.refused === this.identity;
+    this.refused = null;
     this.identity = identity;
     this.close();
-    this.say("");
+    if (!told) this.say("");
     this.element.hidden = !identity;
   }
 
@@ -91,34 +109,28 @@ export class NotNow {
   }
 
   /** Whether the row still shows the wait a press began on (null: a click with no press, onetap.ts). */
-  private sameWait(pressed: string | null): boolean {
+  private sameWait(pressed: string | null, text = changed()): boolean {
     if (pressed === null || pressed === this.identity) return true;
-    this.reveal(changed());
+    this.reveal(text);
     return false;
   }
 
   private show(): void {
     this.menu.replaceChildren();
     for (const choice of snoozeChoices(new Date())) {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "wait-snooze-choice";
-      b.setAttribute("role", "menuitem");
-      b.dataset.choice = choice.key;
-      b.textContent = choice.label;
-      // A time spares no scroll of its own: one that leaves it under the pointer may have put another time there.
-      bindPress(b, () => this.identity);
-      b.addEventListener("click", (e) => {
-        const pressed = takePress(b, e);
-        if (pressed === MOVED) { this.refuse(movedText()); return; }
-        if (!this.sameWait(pressed)) { this.refuse(); return; }
-        if (this.hasDraft()) { this.refuse(draftFirst()); return; }
+      this.item(choice.key, choice.label, changed, () => {
         // The time as of the press, not as of opening the menu; one no longer offered (evening passed) snoozes nothing.
         const now = snoozeChoices(new Date()).find((c) => c.key === choice.key);
         if (!now) { this.refuse(tr("这个时间已经过了，没有推迟", "That time has passed. Nothing was snoozed.")); return; }
-        void this.snooze(now.until);
+        void this.end((name, waitId) => snoozeWait(name, waitId, now.until), changed, tr("没能推迟", "Could not snooze it."));
       });
-      this.menu.append(b);
+    }
+    if (this.agent && canRest(this.agent)) {
+      this.item("rest", tr("做完了，让它歇着", "Done, let it rest"), notRested, () => {
+        // A question asked since the menu opened keeps the wait's id.
+        if (!this.agent || !canRest(this.agent)) { this.refuse(notRested()); return; }
+        void this.end(restWait, notRested, tr("没能让它歇着", "Could not let it rest."));
+      }).classList.add("wait-rest");
     }
     this.menu.classList.remove("up");
     this.menu.hidden = false;
@@ -152,6 +164,27 @@ export class NotNow {
     document.addEventListener("pointerdown", this.outside, true);
   }
 
+  /** One item of the menu; `run` is its press, once that is known to be meant for the wait shown. */
+  private item(key: string, label: string, stale: () => string, run: () => void): HTMLButtonElement {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "wait-snooze-choice";
+    b.setAttribute("role", "menuitem");
+    b.dataset.choice = key;
+    b.textContent = label;
+    // An item spares no scroll of its own: one that leaves it under the pointer may have put another item there.
+    bindPress(b, () => this.identity);
+    b.addEventListener("click", (e) => {
+      const pressed = takePress(b, e);
+      if (pressed === MOVED) { this.refuse(movedText()); return; }
+      if (!this.sameWait(pressed, stale())) { this.refuse(stale()); return; }
+      if (this.hasDraft()) { this.refuse(draftFirst()); return; }
+      run();
+    });
+    this.menu.append(b);
+    return b;
+  }
+
   /** A time's press sent nothing: the times close, so what the row says is seen, and the keyboard goes back to the
    *  button that opened them. */
   private refuse(text = changed()): void {
@@ -170,28 +203,36 @@ export class NotNow {
 
   private close(): void {
     // Closing shows the rows the menu covered: a click aimed at the menu must not land on an answer under it (#457).
-    if (!this.menu.hidden) noteMovedAround(this.element);
+    if (!this.menu.hidden) {
+      noteMovedAround(this.element);
+      this.onClose();
+    }
     overRows(this.menu, false);
     this.menu.hidden = true;
     this.open.setAttribute("aria-expanded", "false");
     document.removeEventListener("pointerdown", this.outside, true);
   }
 
-  /** Snoozes the wait this row shows; the backend refuses it if that is no longer the conversation's wait. The list is
-   *  read again at once, so the row leaves without waiting for the next poll. */
-  private async snooze(until: number): Promise<void> {
+  /** Takes the wait this row shows off the list (`call`: snoozed, or let rest); the backend refuses it if that is no
+   *  longer the conversation's wait, and the row says so (`stale`; `failed` for any other error). The list is read
+   *  again at once, so the row leaves without waiting for the next poll. */
+  private async end(call: (name: string, waitId: string) => Promise<void>, stale: () => string, failed: string): Promise<void> {
     const agent = this.agent;
     const identity = this.identity;
     if (this.busy || !agent?.wait_id || !identity || !this.element.isConnected) return;
     this.busy = true;
     this.close();
     try {
-      await snoozeWait(agent.name, agent.wait_id, until);
+      await call(agent.name, agent.wait_id);
       receiveAgents(await agentsList());
     } catch (e) {
       // The error's footer first: it takes room from the list, and the row's message is brought into view after it.
       if (String(e) !== "stale_wait") reportError(e);
-      if (identity === this.identity) this.reveal(String(e) === "stale_wait" ? changed() : tr("没能推迟", "Could not snooze it."));
+      if (String(e) === "stale_wait") {
+        // Said even when the replacement has come already, and kept when it comes just after.
+        if (identity === this.identity) this.refused = identity;
+        this.reveal(stale());
+      } else if (identity === this.identity) this.reveal(failed);
     } finally {
       this.busy = false;
     }

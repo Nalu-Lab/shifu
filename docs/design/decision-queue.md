@@ -152,7 +152,8 @@ Eddie took all ten recommendations as they stood ("take all ten recommendations 
 6. **Nudge:** one daily summary at 9:00 of waits over a day old, with a click to the oldest. (Step 6.)
 7. **Phone push:** later, not now. Step 8 stays unbuilt until he asks again. (Step 8.)
 8. **Native menus:** shown read-only only; Shifu does not answer them by button. (Step 9, first part only.)
-9. **"Done, let it rest"** ends the wait for `shifu status` too.
+9. **"Done, let it rest"** ends the wait for `shifu status` too. *(Built, #542: `src/rest.rs`; an item in the row's
+   Not now menu, on `turn_done` waits only.)*
 10. **Sleep** still applies to a conversation waiting on a question to him; his answer wakes it and is then
     delivered. (Step 3.)
 

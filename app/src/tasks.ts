@@ -259,9 +259,11 @@ export interface Waiting {
   agent: WaitingAgent;
   task: Task;
   /** Opened, or looked at, but not answered yet (#422): an approval stays listed, dimmed, after the unseen rows of
-   *  its group, until its state changes. A question does so only when it is kept (`waitingList`'s `keepRead`); it
-   *  leaves the list once read, as a finished reply does. */
+   *  its group, until its state changes. A question does so only with `waitingList`'s `keepRead`; it leaves the list
+   *  once read, as a finished reply does. */
   seen?: boolean;
+  /** Not waiting: the sidebar still shows the row for the person who is at it (sidebar.ts `shownWaiting`). */
+  kept?: true;
 }
 
 /** The waiting area's state can ask for an answer while the conversation itself continues working. */
@@ -322,24 +324,25 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
  *  then the longest wait first. The order depends only on each record (state, `status_since`, name) and on what
  *  was opened, so rows do not jump about between polls. An approval that was opened stays as a seen row until it is
  *  answered: the agent is blocked on it. A question that was opened, or stayed in front long enough to count as read
- *  (`mark` "parked"), leaves the list, unless `keepRead` says to keep it as a seen row (the switch in Appearance, or
- *  a row being answered; store.ts). A finished reply that asks nothing leaves once opened. A wait put aside with "Not now" is left out until its time
- *  (`nowSecs`; snooze.ts). The Dock badge counts this list (store.ts). */
+ *  (`mark` "parked"), leaves the list, unless `keepRead` (the switch in Appearance) keeps it as a seen row. A finished
+ *  reply that asks nothing leaves once opened. A wait put aside with "Not now" is left out until its time
+ *  (`nowSecs`; snooze.ts), and one let rest ("Done, let it rest") for good. The Dock badge counts this list (store.ts);
+ *  a row the sidebar goes on showing for the person who is at it (sidebar.ts `shownWaiting`) is not on it. */
 export function waitingList(tasks: readonly Task[], agents: readonly AgentView[], opened: WaitingSeen = {},
-  nowSecs = Date.now() / 1000, keepRead: (name: string) => boolean = () => false): Waiting[] {
+  nowSecs = Date.now() / 1000, keepRead = false): Waiting[] {
   const out: Waiting[] = [];
   for (const agent of agents) {
     const task = taskOfAgent(tasks, agent.name);
     if (!task || (!needsYou(agent) && waitingPresentation(agent).status !== "asked")) continue;
     const unseen = unseenWaitingAgent(agent, opened);
-    if (isSnoozed(agent, nowSecs)) {
-      // Only the snoozed wait is put aside: Codex questions read from the transcript, which have ids of their own,
+    if (isSnoozed(agent, nowSecs) || agent.rested) {
+      // Only the wait snoozed or let rest is left out: Codex questions read from the transcript, which have ids of their own,
       // are still listed, as questions.
-      const shown = unseen ?? agent;
-      const questions = agent.kind === "codex" && !agent.exited ? shown.pending_questions ?? [] : [];
-      if (!questions.length) continue;
-      const only: WaitingAgent = { ...shown, waiting_state_seen: true };
-      out.push(unseen ? { agent: only, task } : { agent: only, task, seen: true });
+      if (agent.kind !== "codex" || agent.exited || !agent.pending_questions?.length) continue;
+      // With no new question among them, those opened before are listed as any seen question is.
+      const fresh = unseen?.pending_questions?.length ? unseen : null;
+      const only: WaitingAgent = { ...(fresh ?? agent), waiting_state_seen: true };
+      out.push(fresh ? { agent: only, task } : { agent: only, task, seen: true });
       continue;
     }
     const unanswered = waitingGroup(agent) !== "new";
@@ -352,8 +355,13 @@ export function waitingList(tasks: readonly Task[], agents: readonly AgentView[]
       out.push(read ? { agent, task, seen: true } : { agent: unseen, task });
     }
   }
+  return inWaitingOrder(out.filter((w) => !w.seen || keepRead || waitingGroup(w.agent) === "needs_approval"));
+}
+
+/** Sorts the rows of `waitingList` in place, in its order. */
+export function inWaitingOrder(rows: Waiting[]): Waiting[] {
   const rank = (w: Waiting) => WAITING_GROUPS.findIndex((g) => g.key === waitingGroup(w.agent));
-  return out.filter((w) => !w.seen || waitingGroup(w.agent) === "needs_approval" || keepRead(w.agent.name)).sort(
+  return rows.sort(
     (a, b) => rank(a) - rank(b) || Number(!!a.seen) - Number(!!b.seen) || a.agent.status_since - b.agent.status_since
       || a.agent.name.localeCompare(b.agent.name),
   );

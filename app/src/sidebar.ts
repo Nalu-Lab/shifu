@@ -13,7 +13,7 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, keepRowsInUse, onError, reportError, rowUseEnded, subscribe } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, findAgent, onError, reportError, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -47,6 +47,8 @@ import {
   signoffText,
   SIGNOFFS_SHOWN,
   type WaitingGroup,
+  inWaitingOrder,
+  taskOfAgent,
   waitingGroup,
   waitingSummary,
 } from "./tasks";
@@ -406,7 +408,7 @@ const metaRoom = typeof ResizeObserver === "undefined" ? null : new ResizeObserv
 
 /** "在等你": one agent that needs the user, in whatever task it is. */
 class WaitingRow {
-  private readonly reply = new WaitReply();
+  private readonly reply: WaitReply;
   readonly element = el("div", "wait-row");
   private readonly dot = el("span", "dot");
   private readonly task = el("span", "wait-task");
@@ -431,15 +433,16 @@ class WaitingRow {
   private readonly ask: AskReply;
   /** "Not now" (decision queue step 5): last on the row's action line, after the answer buttons and Reply…, so the
    *  title does not share its line with it. Opening its times does not move the rows. */
-  private readonly notNow = new NotNow(() =>
-    Array.from(this.element.querySelectorAll<HTMLInputElement>(".wait-reply-form input, .ask-reply input")).some((i) => i.value.trim() !== ""));
+  private readonly notNow = new NotNow(() => this.hasDraft || this.sending, () => this.onDraft());
 
-  constructor(actions: SidebarActions, private waiting: Waiting) {
+  /** `onDraft`: text typed in it was sent or cancelled, or is a draft again, or its Not now times closed. */
+  constructor(actions: SidebarActions, private waiting: Waiting, private readonly onDraft: () => void) {
+    this.reply = new WaitReply(onDraft);
     this.ageRoom.setAttribute("aria-hidden", "true");
     this.age.append(this.ageNow, this.ageRoom);
     this.meta.append(this.kind, this.age);
     this.head.append(this.dot, this.task, this.meta);
-    this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false);
+    this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false, onDraft);
     // One line of actions, in reading and Tab order: the answers, then Not now, then what a press said.
     this.end.append(this.notNow.element);
     this.actionLine.append(this.ask.element, this.reply.element, this.end, this.notNow.status);
@@ -468,9 +471,42 @@ class WaitingRow {
     if (!down && this.meta.parentElement !== this.head) this.head.append(this.meta);
   }
 
-  /** Its reply box holds the keyboard, a draft, an answer on its way or one that failed, or Not now's times are open. */
-  get inUse(): boolean {
-    return this.reply.inUse || this.ask.inUse || !!this.notNow.element.querySelector('[role="menu"]:not([hidden])');
+  /** It holds a reply or an answer typed and not sent. */
+  get hasDraft(): boolean {
+    return this.reply.hasDraft || this.ask.draftOf !== null;
+  }
+
+  /** Text typed in it is on its way: no draft, but one again if its call fails. */
+  get sending(): boolean {
+    return this.reply.isSending || this.ask.isSending;
+  }
+
+  /** The row once its conversation left the list, for the text typed in it: as the conversation is now, or as last
+   *  seen, and not to be reached, when it is in no list at all. */
+  kept(): Waiting {
+    const { agent, task } = this.waiting;
+    return { agent: findAgent(agent.name) ?? { ...agent, exited: true }, task: taskOfAgent(getTasks(), agent.name) ?? task, seen: true, kept: true };
+  }
+
+  /** The row as it is, for its question (`read`) read under the person's hand: not dimmed and not moved for that. */
+  held(read: Waiting): Waiting {
+    return { ...read, seen: this.waiting.seen };
+  }
+
+  /** The keyboard is in one of its text fields. */
+  private get typing(): boolean {
+    const field = document.activeElement;
+    return field instanceof HTMLInputElement && !field.disabled && this.element.contains(field);
+  }
+
+  /** Already kept for its text, and the keyboard is still in it: emptied, to be typed in again. */
+  get retyping(): boolean {
+    return !!this.waiting.kept && this.typing;
+  }
+
+  /** The person is at it: its Not now times are open, or the keyboard is in one of its text fields. */
+  get inHand(): boolean {
+    return this.notNow.isOpen || this.typing;
   }
 
   /** The row left the list for good. */
@@ -485,7 +521,7 @@ class WaitingRow {
     this.reply.update(waiting.agent);
     this.notNow.update(waiting.agent);
     // A question asked with options is answered by its own buttons, not by a plain Reply that would not answer it.
-    this.reply.element.classList.toggle("covered", this.ask.answering);
+    this.reply.element.classList.toggle("covered", this.ask.answering && !this.reply.hasDraft && !this.reply.isSending);
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
     // Opened but not answered yet (#422): still listed, drawn quieter than the ones not looked at.
@@ -1004,7 +1040,7 @@ export class Sidebar {
   private nextErrorId = 0;
   private readonly noticeBox = el("div", "sidebar-error");
   private readonly waitingRows = new Map<string, WaitingRow>();
-  /** A press that began on Waiting for you, of the pointer or of Space or Enter, is still down. */
+  /** A press that began in Waiting for you, of the pointer or of Space on a button, has not ended. */
   private waitingPressed = false;
   private readonly signoffViews = new Map<string, SignoffRowView>();
   private readonly signoffLabel = el("div", "wait-group", tr("等你签字", "Awaiting your sign-off"));
@@ -1108,7 +1144,9 @@ export class Sidebar {
     scroll.append(this.results, this.botSection, this.progressRow, this.waitingBox, this.projectBox);
     // Its rows answer in one tap: a press right after they moved under the pointer sends nothing (#457).
     watchRows(this.waitingBox, [this.results, this.botSection, this.progressRow, scroll]);
-    this.keepWaitingRowsInUse();
+    addDraftSource(() => [...this.waitingRows].filter(([, row]) => row.hasDraft).map(([name]) => name));
+    this.waitingBox.addEventListener("focusout", this.draftMoved);
+    this.watchPresses();
     this.reveal = new CurrentRowReveal(scroll, (id) => {
       const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
       // A role's or a resident bot's task has its row up in 我的 Bot.
@@ -1127,7 +1165,7 @@ export class Sidebar {
 
     subscribe(() => this.render());
     this.render();
-    onError((m) => this.showError(m));
+    onError((m, keep) => this.showError(m, keep));
     // Wait times tick up without any event from the backend.
     whileShown(() => this.render(), REFRESH_AGE_MS);
   }
@@ -1404,34 +1442,20 @@ export class Sidebar {
     this.render();
   }
 
-  /** A question read (after a moment in front) while its row is under a press, or being answered, leaves the list when
-   *  that ends, not under the person's hand. Rows leave for any other reason as they always did. */
-  private keepWaitingRowsInUse(): void {
-    keepRowsInUse((name) => {
-      const row = this.waitingRows.get(name);
-      return !!row && (this.waitingPressed || row.inUse);
-    });
-    // After the event's own handlers: a click follows its pointerup, and the focus is nowhere until focusout is over.
-    const look = () => setTimeout(() => {
-      if (getWaitingList().length !== this.waitingRows.size) rowUseEnded();
-    });
-    window.addEventListener("pointerdown", (e) => {
-      this.waitingPressed = e.target instanceof Node && this.waitingBox.contains(e.target);
-    }, true);
-    // Space and Enter press a focused button when they come up, or as they go down.
-    this.waitingBox.addEventListener("keydown", (e) => {
-      if (e.key === " " || e.key === "Enter") this.waitingPressed = true;
-    }, true);
-    for (const type of ["pointerup", "keyup", "pointercancel", "dragend", "blur"] as const) {
-      window.addEventListener(type, (e) => {
-        // A blur inside the page passes here too; only the window's own ends a press.
-        if (type === "blur" && e.target !== window) return;
-        setTimeout(() => { this.waitingPressed = false; });
-        look();
-      }, true);
-    }
-    // Cancel and Esc remove the box and put the focus on its Reply… button.
-    for (const type of ["focusin", "focusout"] as const) this.waitingBox.addEventListener(type, look);
+  /** Tells `shownWaiting` of a press in Waiting for you, until it ends. */
+  private watchPresses(): void {
+    this.waitingBox.addEventListener("pointerdown", () => { this.waitingPressed = true; }, true);
+    // Space presses a focused button as it comes up; Enter does as it goes down, so nothing can happen in between.
+    this.waitingBox.addEventListener("keydown", (e) => { if (e.key === " ") this.waitingPressed = true; }, true);
+    const ended = () => {
+      if (!this.waitingPressed) return;
+      this.waitingPressed = false;
+      // Looks once the click is over, which comes right after the pointer or the key is up.
+      this.draftMoved();
+    };
+    for (const type of ["pointerup", "pointercancel"] as const) window.addEventListener(type, ended, true);
+    window.addEventListener("keyup", (e) => { if (e.key === " ") ended(); }, true);
+    window.addEventListener("blur", ended);
   }
 
   private renderPinned(currentId: string | null): void {
@@ -1459,9 +1483,32 @@ export class Sidebar {
     this.render();
   }
 
+  /** A row that is only kept (`shownWaiting`) goes once nothing keeps it: its text was sent or cancelled, or left empty,
+   *  or the press or the Not now times that held it are over. */
+  private readonly draftMoved = () => void setTimeout(() => {
+    if (this.shownWaiting().length !== this.waitingRows.size) this.render();
+  });
+
+  /** The rows of Waiting for you: `getWaitingList`, and any row that left it while it holds text not sent, whatever
+   *  took it off. One whose question was only read does not go, nor change, under the person's hand: while a press that
+   *  began in the list has not ended, its Not now times are open, or the keyboard is in its text field. Such rows are not
+   *  waiting, so the badge, ⌘J and the daily nudge, which read the list, leave them out. */
+  private shownWaiting(): Waiting[] {
+    const list = getWaitingList();
+    const off = [...this.waitingRows].filter(([name]) => !list.some((w) => w.agent.name === name));
+    if (!off.length) return list;
+    const unanswered = getWaitingList(true);
+    const kept = off.flatMap(([name, row]) => {
+      const read = this.waitingPressed || row.inHand ? unanswered.find((w) => w.agent.name === name) : undefined;
+      if (read) return row.held(read);
+      return row.hasDraft || row.sending || row.retyping ? row.kept() : [];
+    });
+    return kept.length ? inWaitingOrder([...list, ...kept]) : list;
+  }
+
   private render(): void {
-    const waiting = getWaitingList();
-    this.headerCat.dataset.state = waiting.length ? "waiting"
+    const waiting = this.shownWaiting();
+    this.headerCat.dataset.state = getWaitingList().length ? "waiting"
       : getAgents().some((agent) => agent.status === "running") ? "working" : "idle";
     const searching = this.query.trim() !== "";
     this.results.hidden = !searching;
@@ -1491,11 +1538,9 @@ export class Sidebar {
     const ctx: Ctx = { now: nowSecs(), currentId: getCurrentId(), activeAgent: this.activeName, fresh: this.fresh };
     this.renderPinned(ctx.currentId);
     const gone = [...this.waitingRows.values()];
-    const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.listActions, waiting.find((w) => w.agent.name === name)!));
+    const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.listActions, waiting.find((w) => w.agent.name === name)!, this.draftMoved));
     for (const row of gone) if (!rows.includes(row)) row.dispose();
     waiting.forEach((w, i) => rows[i].update(w, ctx.now));
-    // A row brought up to date can be done with its answer: the list is asked again once this is drawn.
-    if (getWaitingList().length !== waiting.length) setTimeout(rowUseEnded);
     const signoffs = this.signoffsAll ? allSignoffs : allSignoffs.slice(0, SIGNOFFS_SHOWN);
     const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.listActions, signoffs.find((s) => s.task.id === id)!));
     signoffs.forEach((s, i) => signoffViews[i].update(s, ctx.now));
@@ -1516,7 +1561,10 @@ export class Sidebar {
       this.signoffMore.setAttribute("aria-expanded", String(this.signoffsAll));
       children.push(this.signoffMore);
     }
+    // A row that moves up the list is put in again, which takes the keyboard from the text being typed in it.
+    const typing = this.waitingBox.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
     syncChildren(this.waitingBox, children);
+    if (typing?.isConnected && document.activeElement !== typing) typing.focus({ preventScroll: true });
 
     const projects = this.shownProjects();
     const views = cached(this.projectViews, projects.map((p) => p.path), (path) =>
@@ -1560,11 +1608,12 @@ export class Sidebar {
     this.noticeBox.hidden = false;
   }
 
-  /** Each error is its own notice, gone after `ERROR_SHOW_MS` or its ×; a later one no longer hides it. */
-  private showError(message: string): void {
+  /** Each error is its own notice, gone after `ERROR_SHOW_MS` or its ×, one to `keep` only with its ×; a later one no
+   *  longer hides it. */
+  private showError(message: string, keep?: boolean): void {
     const id = ++this.nextErrorId;
-    this.errors = withNotice(this.errors, message, id);
-    window.setTimeout(() => this.dropError(id), ERROR_SHOW_MS);
+    this.errors = withNotice(this.errors, message, id, keep);
+    if (!keep) window.setTimeout(() => this.dropError(id), ERROR_SHOW_MS);
     this.renderErrors();
   }
 

@@ -32,7 +32,7 @@ const clis = { agents: ["claude", "codex", "kimi", "qwen"].map((kind) => ({ kind
 /** Loads main.ts with a backend that keeps `state` like the native one: tasks, agents, saved layouts. A resume
  *  starts the conversation's process (it is no longer exited), or fails while `state.resumeFails`; one asked for a
  *  conversation that is running is refused, as the native one does. `__hold("agent_resume")` makes later resumes
- *  wait until `__unhold`; `__parked` counts the ones waiting. */
+ *  wait until `__unhold`; `__parked` counts the ones waiting. `cmd + ":return"` holds back only the answer. */
 async function start(browser, server, state) {
   const page = await browser.newPage();
   await page.setViewportSize({ width: 1200, height: 700 });
@@ -72,7 +72,7 @@ async function start(browser, server, state) {
         case "reply_to_wait": {
           if (state.replyError) throw state.replyError;
           const agent = state.agents.find((a) => a.name === args.name);
-          if (!agent || agent.wait_id !== args.waitId || agent.session_id !== args.sessionId || agent.pane_id !== args.paneId) throw "stale_wait";
+          if (!agent || agent.wait_id !== args.waitId || agent.session_id !== args.sessionId || agent.pane_id !== args.paneId || agent.rested) throw "stale_wait";
           if (state.replies?.[args.waitId]) throw "already_answered";
           if (state.replyStatus !== "cancelled") (state.replies ??= {})[args.waitId] = args;
           return state.replyStatus ?? "queued";
@@ -86,13 +86,24 @@ async function start(browser, server, state) {
           state.answers[args.askId] = args;
           return { phase: "queued", input: "answer-" + args.askId + "-1" };
         }
-        case "ask_answer_status": return "queued";
+        case "ask_answer_status": {
+          if (state.answerStatus === "cancelled") state.answers = {};
+          return state.answerStatus ?? "queued";
+        }
         // "Not now" (step 5): kept per wait, refused once the wait the row showed is gone, as src/snooze.rs does.
         case "snooze_wait": {
           if (state.snoozeError) throw state.snoozeError;
           const agent = state.agents.find((a) => a.name === args.name);
           if (!agent || agent.wait_id !== args.waitId) throw "stale_wait";
           agent.snoozed_until = args.until;
+          return null;
+        }
+        // "Done, let it rest" (#542): only the finished turn the row showed, as src/rest.rs does.
+        case "rest_wait": {
+          if (state.restError) throw state.restError;
+          const agent = state.agents.find((a) => a.name === args.name);
+          if (!agent || agent.wait_id !== args.waitId || agent.wait_kind !== "turn_done" || agent.ask) throw "stale_wait";
+          agent.rested = true;
           return null;
         }
         case "signoffs_awaiting": return copy(state.signoffs ?? []);
@@ -155,7 +166,14 @@ async function start(browser, server, state) {
     mockIPC(async (cmd, args) => {
       (window.__calls[cmd] ??= []).push(args);
       if (held[cmd]) await new Promise((go) => held[cmd].push(go));
-      return work(cmd, args);
+      // Done now, and its answer held back: what the list says of it can come first.
+      const late = held[cmd + ":return"];
+      if (!late) return work(cmd, args);
+      let result;
+      try { result = { ok: work(cmd, args) }; } catch (error) { result = { error }; }
+      await new Promise((go) => late.push(go));
+      if ("error" in result) throw result.error;
+      return result.ok;
     }, { shouldMockEvents: true });
     await import("/src/main.ts");
   })()`);
@@ -1100,6 +1118,8 @@ const guardedState = (overrides = {}) => {
   return sample;
 };
 const replyCalls = (page) => page.evaluate("window.__calls.reply_to_wait ?? []");
+/** The errors told in the sidebar's footer, oldest first. */
+const notices = (page) => page.locator(".sidebar-errors .sidebar-error > span").allTextContents();
 const listed = (page) => waitRows(page).then((rows) => rows.map(([title]) => title));
 /** One-tap buttons take no press that begins within onetap.ts SETTLE_MS of their rows moving (#457): a scene that has
  *  just drawn or changed them waits past it before pressing. */
@@ -1138,9 +1158,13 @@ scene("a replacement wait with the same timestamp cannot receive the old draft",
   await row.getByRole("textbox", { name: "Reply text" }).fill("Answer for wait A");
   await page.evaluate("window.__oldReplyForm = document.querySelector('.wait-reply-form')");
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B", last_message: "A different question?" } : a`);
-  await expect.poll(() => row.locator(".wait-reply-form").count()).toBe(0);
+  // The text stays, for the person to send elsewhere or cancel; it goes to no other wait.
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/moved on\. your draft is kept/i);
+  expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("Answer for wait A");
+  expect(await row.getByRole("button", { name: "Send", exact: true }).isDisabled()).toBe(true);
   await page.evaluate("window.__oldReplyForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))");
   expect(await replyCalls(page)).toHaveLength(0);
+  await row.getByRole("button", { name: "Cancel", exact: true }).click();
   await row.locator(".wait-reply-open").click();
   expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("");
   await row.getByRole("textbox", { name: "Reply text" }).fill("Answer for wait B");
@@ -1177,6 +1201,7 @@ scene("confirmed cancellation and stale rejection permit retry; unknown stays re
   await send("First attempt");
   await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/cancelled/i);
   await expect.poll(() => row.locator(".wait-reply-open").isDisabled()).toBe(false);
+  expect(await notices(page)).toEqual(["Your reply “First attempt” to “codex-r” was cancelled. Open the original conversation to check."]);
   await page.evaluate("window.__state.replyError = 'stale_wait'");
   await send("Explicit retry");
   await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/waiting turn changed/i);
@@ -1200,8 +1225,31 @@ scene("a cancelled queued reply still warns for its original conversation after 
   await expect.poll(() => page.evaluate("window.__parked('wait_reply_status')")).toBe(1);
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B" } : a`);
   await page.evaluate("window.__state.replyStatus = 'cancelled'; window.__unhold('wait_reply_status')");
-  await expect.poll(() => page.locator("body").textContent()).toMatch(/codex-r.*cancelled|cancelled.*codex-r/is);
+  await expect.poll(() => notices(page)).toEqual(["Your reply “Reply to A” to “codex-r” was cancelled. Open the original conversation to check."]);
   expect(await replyCalls(page)).toHaveLength(1);
+  // Not back in a field: B gets a reply of its own.
+  expect(await row.locator(".wait-reply-form").count()).toBe(0);
+  expect(await row.locator(".wait-reply-open").isDisabled()).toBe(false);
+});
+
+scene("a notice that quotes the person's own words outlives the time of an error and four later errors, and goes with its ×", async (open) => {
+  const page = await open({ ...guardedState(), replyStatus: "cancelled", clock: Date.now() });
+  const row = waitRow(page, "Review release PR");
+  await row.locator(".wait-reply-open").click();
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Build the beta first");
+  await row.getByRole("button", { name: "Send", exact: true }).click();
+  const kept = "Your reply “Build the beta first” to “codex-r” was cancelled. Open the original conversation to check.";
+  await expect.poll(() => notices(page)).toEqual([kept]);
+  await page.clock.fastForward(60_000);
+  expect(await notices(page)).toEqual([kept]);
+  await page.evaluate(`import("/src/store.ts").then((s) => { for (const e of ["one", "two", "three", "four", "five"]) s.reportError(e); })`);
+  expect(await notices(page)).toEqual([kept, "two", "three", "four", "five"]);
+  await shot(page, "kept-notice");
+  await page.clock.fastForward(60_000);
+  expect(await notices(page)).toEqual([kept]);
+  await page.locator(".sidebar-errors").getByRole("button", { name: "Close", exact: true }).click();
+  expect(await notices(page)).toEqual([]);
+  expect(await page.locator(".sidebar-errors").isVisible()).toBe(false);
 });
 
 scene("an inline reply editor keeps its conversation on screen until cancelled or its wait is replaced", async (open) => {
@@ -1649,6 +1697,40 @@ scene("a report delivered while someone types in Other above the drawer keeps th
   expect(await answerCalls(page)).toHaveLength(0);
 });
 
+for (const how of ["Other", "an option"]) scene(`an answer by ${how} that did not go in does not close the drawer on what is typed next, whether the list or the poll says so first (#393)`, async (open) => {
+  for (const listFirst of [true, false]) {
+    const label = listFirst ? "list first" : "poll first";
+    const page = await open(askState({ waiting_for: "Which release should I build?" }));
+    await page.locator(".team-ask-answer").click();
+    await inDrawer(page, "Review release PR");
+    const top = page.locator(".agent-drawer-top .ask-reply");
+    const other = top.getByRole("textbox", { name: "Other answer" });
+    await settle(page);
+    await page.evaluate(`window.__hold("ask_answer_status")`);
+    if (how === "Other") { await other.fill("Neither yet"); await other.press("Enter"); }
+    else await top.getByRole("button", { name: "Stable", exact: true }).click();
+    await expect.poll(() => page.evaluate(`window.__parked("ask_answer_status")`)).toBe(1);
+    const question = (on) => emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, ask: ${on ? JSON.stringify(asked) : null} } : a`);
+    const cancelled = async () => {
+      await page.evaluate(`window.__state.answerStatus = "cancelled"; window.__unhold("ask_answer_status")`);
+      if (how === "Other") await expect.poll(() => notices(page), label).toEqual(["Your answer “Neither yet” to “codex-r” did not go in. Open the conversation to check."]);
+      else await page.waitForTimeout(100);
+    };
+    await question(false);
+    if (!listFirst) await cancelled();
+    await question(true);
+    await expect.poll(() => other.isDisabled(), label).toBe(false);
+    await other.fill("Wait for the fix in #12");
+    // It goes to work on something else: a report, or a message in its terminal.
+    await emitAgents(page, working);
+    await page.waitForTimeout(2000);
+    if (listFirst) await cancelled();
+    expect(await drawerShows(page), label).toBe("Review release PR");
+    expect(await other.inputValue(), label).toBe("Wait for the fix in #12");
+    expect(await answerCalls(page), label).toHaveLength(1);
+  }
+});
+
 scene("an unsent Other draft does not follow the drawer to another conversation (#393)", async (open) => {
   const sample = askState({ waiting_for: "Which release should I build?" });
   // A third member with nothing asked, to open in the drawer next.
@@ -1909,6 +1991,427 @@ scene("Not now keeps a reply typed and not sent: the row is not snoozed until it
   await settle(page);
   await row.getByRole("menuitem", { name: "Tomorrow morning" }).click();
   await expect.poll(() => snoozeCalls(page)).toHaveLength(1);
+});
+
+// "Done, let it rest" (#542, Eddie 2026-12-16): ends the wait of a finished turn that asks nothing, from the row's own
+// Not now menu, so the row is as tall as before.
+const restCalls = (page) => page.evaluate("window.__calls.rest_wait ?? []");
+const REST = "Done, let it rest";
+/** `twoFinished` with turns that ask nothing; `lower` changes Login bug's. */
+const finishedAnd = (lower = {}) => twoFinished({ last_message: "The beta is built and checked.", lower: { last_message: "Fixed, with a test.", ...lower } });
+/** Opened on `finishedAnd`, with both turns ended just now: what had finished before the app's first start counts as
+ *  read (attention.ts `baselineSeen`) and is not listed. */
+const openFinished = async (open, lower) => {
+  const page = await open(finishedAnd(lower));
+  await emitAgents(page, `(a) => a.name === "claude-r" ? a : { ...a, status_since: a.status_since + ${nowSecs() - 600} }`);
+  await expect.poll(() => listed(page).then((l) => l.toSorted())).toEqual(["Login bug", "Review release PR"]);
+  return page;
+};
+
+scene("Done, let it rest ends a finished turn's wait: the row leaves the list and the badge, its next wait shows, and the list does not jump", async (open) => {
+  const page = await openFinished(open);
+  await page.setViewportSize({ width: 1200, height: 420 });
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Review release PR");
+  const top = () => page.evaluate(`document.querySelector(".side-scroll").scrollTop`);
+  await scrollTo(page, 10);
+  await settle(page);
+  const [height, scrolled] = [(await row.boundingBox()).height, await top()];
+  // By keyboard alone: Not now, then on past the times.
+  await row.getByRole("button", { name: "Not now", exact: true }).focus();
+  await page.keyboard.press("Enter");
+  const items = row.locator(".wait-snooze-menu [role=menuitem]");
+  expect((await items.allTextContents()).at(-1)).toBe(REST);
+  expect((await row.boundingBox()).height).toBe(height);
+  for (let i = await items.count(); i > 0; i--) await page.keyboard.press("Tab");
+  expect(await page.evaluate("document.activeElement?.textContent")).toBe(REST);
+  await shot(page, "rest-menu");
+  const at = await top();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => restCalls(page)).toEqual([{ name: "codex-r", waitId: "wait-A" }]);
+  await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+  await expect.poll(() => badge(page)).toBe(1);
+  // Opening the menu may bring it into view; the row leaving moves nothing but what the shorter list has to.
+  const most = await page.evaluate(`(() => { const s = document.querySelector(".side-scroll"); return s.scrollHeight - s.clientHeight; })()`);
+  expect(scrolled).toBeGreaterThan(0);
+  expect(await top()).toBe(Math.min(at, most));
+  await shot(page, "rested");
+  // Nothing was sent to it or put off.
+  expect(await replyCalls(page)).toHaveLength(0);
+  expect(await snoozeCalls(page)).toHaveLength(0);
+  // Its next turn ends: a new wait, with its own Done, let it rest.
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, rested: undefined, wait_id: "wait-A2", status_since: a.status_since + 5 } : a`);
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await expect.poll(() => badge(page)).toBe(2);
+});
+
+scene("Done, let it rest is not offered on a question, an approval or a shifu ask --you, and a wait replaced under the press stays", async (open) => {
+  for (const other of [
+    { wait_kind: "turn_question", waiting_for: "Ship it?", last_message: "Ship it?" },
+    { wait_kind: "approval", status: "needs_approval", waiting_for: "Bash：git push" },
+    { ask: { id: "ask-you-1", question: "Ship it", options: ["Yes"] } },
+  ]) {
+    const page = await openFinished(open, other);
+    const row = waitRow(page, "Login bug");
+    await row.waitFor();
+    await settle(page);
+    await row.getByRole("button", { name: "Not now", exact: true }).click();
+    await expect.poll(() => row.getByRole("menuitem", { name: "In an hour" }).isVisible()).toBe(true);
+    expect(await row.getByRole("menuitem", { name: REST }).count(), JSON.stringify(other)).toBe(0);
+    await page.close();
+  }
+  const page = await openFinished(open);
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Login bug");
+  await settle(page);
+  await row.getByRole("button", { name: "Not now", exact: true }).click();
+  await settle(page);
+  await page.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "claude-s" ? { ...a, wait_id: "wait-S2" } : a)`);
+  await row.getByRole("menuitem", { name: REST }).click();
+  await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toBe("The wait changed. It was not let rest.");
+  // The list with the new wait follows at once in the app: the row still says so.
+  await emitAgents(page, "(a) => a");
+  await page.waitForTimeout(100);
+  expect(await row.locator(".wait-snooze-status").textContent()).toBe("The wait changed. It was not let rest.");
+  expect(await page.evaluate("window.__state.agents.some((a) => a.rested)")).toBe(false);
+  expect(await listed(page)).toEqual(["Review release PR", "Login bug"]);
+  // The new list can also come before the refusal does.
+  await settle(page);
+  await row.getByRole("button", { name: "Not now", exact: true }).click();
+  await settle(page);
+  await page.evaluate(`window.__hold("rest_wait")`);
+  await row.getByRole("menuitem", { name: REST }).click();
+  await emitAgents(page, `(a) => a.name === "claude-s" ? { ...a, wait_id: "wait-S3" } : a`);
+  await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toBe("");
+  await page.evaluate(`window.__unhold("rest_wait")`);
+  await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toBe("The wait changed. It was not let rest.");
+  expect(await page.evaluate("window.__state.agents.some((a) => a.rested)")).toBe(false);
+});
+
+scene("a reply being typed outlives its wait being let rest or snoozed, here or in another window: kept, not sent to a rested turn, gone once cancelled", async (open) => {
+  const text = "Build the beta first";
+  const box = (row) => row.getByRole("textbox", { name: "Reply text" });
+  const status = (row) => row.locator(".wait-reply-status").textContent();
+  const refused = async (page, row) => {
+    await expect.poll(() => status(row)).toMatch(/let rest\. your draft is kept/i);
+    await box(row).press("End");
+    await box(row).pressSequentially("!");
+    await box(row).press("Enter");
+    await expect.poll(() => status(row)).toMatch(/let rest\. your draft is kept/i);
+    expect(await box(row).inputValue()).toBe(text + "!");
+    expect(await replyCalls(page)).toHaveLength(0);
+    // The draft holds the row, which is not waiting: the badge does not count it.
+    await expect.poll(() => badge(page)).toBe(1);
+    expect(await listed(page)).toHaveLength(2);
+    await settle(page);
+    await row.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+    await expect.poll(() => badge(page)).toBe(1);
+  };
+  // Let rest in another window while the reply is typed here.
+  const page = await openFinished(open);
+  const row = waitRow(page, "Review release PR");
+  await row.getByRole("button", { name: "Reply…", exact: true }).click();
+  await box(row).fill(text);
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, rested: true } : a`);
+  await refused(page, row);
+
+  // The reply is started here while this window's own rest is on its way.
+  const own = await openFinished(open);
+  const ownRow = waitRow(own, "Review release PR");
+  await settle(own);
+  await ownRow.getByRole("button", { name: "Not now", exact: true }).click();
+  await settle(own);
+  await own.evaluate(`window.__hold("rest_wait")`);
+  await ownRow.getByRole("menuitem", { name: REST }).click();
+  await expect.poll(() => own.evaluate(`window.__parked("rest_wait")`)).toBe(1);
+  await ownRow.getByRole("button", { name: "Reply…", exact: true }).click();
+  await box(ownRow).fill(text);
+  await own.evaluate(`window.__unhold("rest_wait")`);
+  await expect.poll(() => own.evaluate(`window.__state.agents.some((a) => a.rested)`)).toBe(true);
+  // The watcher's next list (`emitAgents` numbers its lists past the ones the fake `agents_list` answers with).
+  await emitAgents(own, "(a) => a");
+  await refused(own, ownRow);
+
+  // The rest is in the home, but this window has not heard: the backend refuses, and the text stays.
+  const late = await openFinished(open);
+  const lateRow = waitRow(late, "Review release PR");
+  await lateRow.getByRole("button", { name: "Reply…", exact: true }).click();
+  await box(lateRow).fill(text);
+  await late.evaluate(`window.__state.agents.find((a) => a.name === "codex-r").rested = true`);
+  await box(lateRow).press("Enter");
+  await expect.poll(() => status(lateRow)).toMatch(/the waiting turn changed/i);
+  expect(await box(lateRow).inputValue()).toBe(text);
+
+  // Snoozed in another window: the wait is still on, so the reply can go to it.
+  const snoozed = await openFinished(open);
+  const snoozedRow = waitRow(snoozed, "Review release PR");
+  await snoozedRow.getByRole("button", { name: "Reply…", exact: true }).click();
+  await box(snoozedRow).fill(text);
+  await emitAgents(snoozed, `(a) => a.name === "codex-r" ? { ...a, snoozed_until: ${nowSecs() + 3600} } : a`);
+  await snoozed.waitForTimeout(100);
+  expect(await box(snoozedRow).inputValue()).toBe(text);
+  await box(snoozedRow).press("Enter");
+  await expect.poll(() => replyCalls(snoozed)).toHaveLength(1);
+  expect((await replyCalls(snoozed))[0]).toMatchObject({ name: "codex-r", waitId: "wait-A", text });
+});
+
+scene("a typed reply stays with its row whatever takes the row off the list, says why it cannot go, and goes to its own wait once it can", async (open) => {
+  const text = "Build the beta first";
+  const start = async (lower) => {
+    const page = await openFinished(open, lower);
+    const row = waitRow(page, "Review release PR");
+    await row.getByRole("button", { name: "Reply…", exact: true }).click();
+    await row.getByRole("textbox", { name: "Reply text" }).fill(text);
+    return { page, row, box: row.getByRole("textbox", { name: "Reply text" }), send: row.getByRole("button", { name: "Send", exact: true }),
+      says: () => row.locator(".wait-reply-status").textContent(),
+      become: (change) => emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, ...${JSON.stringify(change)} } : a`) };
+  };
+
+  // Snoozed elsewhere with its conversation in front, then its time comes: looked at, it counts as read and is off the
+  // list, but not its text.
+  const back = await start();
+  await back.page.evaluate("document.querySelector('.wait-reply-form input').dataset.same = 'yes'");
+  const until = nowSecs() + 8;
+  await back.become({ snoozed_until: until });
+  await expect.poll(() => badge(back.page)).toBe(1);
+  await asTab(back.page, "Review release PR");
+  expect(nowSecs()).toBeLessThan(until);
+  // Past its time, and the moment a conversation in front takes to count as read.
+  await back.page.waitForTimeout((until - nowSecs()) * 1000 + 3000);
+  await emitAgents(back.page, "(a) => a");
+  expect(await badge(back.page)).toBe(1);
+  expect(await back.box.inputValue()).toBe(text);
+  expect(await back.box.getAttribute("data-same")).toBe("yes");
+  expect(await back.send.isDisabled()).toBe(false);
+  await back.box.press("Enter");
+  await expect.poll(() => replyCalls(back.page)).toHaveLength(1);
+  expect((await replyCalls(back.page))[0]).toMatchObject({ waitId: "wait-A", text });
+  await expect.poll(() => listed(back.page)).toEqual(["Login bug"]);
+
+  // A question Codex asked is read from its transcript after the reply was begun, and answered; then its pane cannot
+  // be read, it is in no list at all, and it is back.
+  const { page, row, box, send, says, become } = await start();
+  await box.focus();
+  for (const [change, why] of [
+    [{ pending_questions: ["Which branch?"], pending_question_ids: ["q-1"] }, /asks a question.*draft is kept/i],
+    [{ pending_questions: [], pending_question_ids: [], exited: true }, /cannot be reached.*draft is kept/i],
+  ]) {
+    await become(change);
+    await expect.poll(says).toMatch(why);
+    expect(await box.inputValue()).toBe(text);
+    expect(await send.isDisabled()).toBe(true);
+    await page.evaluate("document.querySelector('.wait-reply-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))");
+    // It goes on being typed, with the keyboard where it was.
+    expect(await box.evaluate((e) => e === document.activeElement)).toBe(true);
+  }
+  await page.evaluate(`window.__gone = window.__state.agents.find((a) => a.name === "codex-r"); window.__state.agents = window.__state.agents.filter((a) => a !== window.__gone)`);
+  await emitAgents(page, "(a) => a");
+  await page.waitForTimeout(100);
+  expect(await box.inputValue()).toBe(text);
+  expect(await send.isDisabled()).toBe(true);
+  await page.evaluate("window.__state.agents.push({ ...window.__gone, exited: false })");
+  await emitAgents(page, "(a) => a");
+  await expect.poll(() => send.isDisabled()).toBe(false);
+  expect(await says()).toBe("");
+  expect(await replyCalls(page)).toHaveLength(0);
+  // It went back to work: never sent, and gone from the sidebar once cancelled.
+  await become({ status: "running", wait_id: undefined, wait_kind: "none" });
+  await expect.poll(says).toMatch(/moved on\. your draft is kept/i);
+  await expect.poll(() => badge(page)).toBe(1);
+  await settle(page);
+  await row.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+  expect(await replyCalls(page)).toHaveLength(0);
+});
+
+scene("a kept editor emptied and typed in again, with new lists in between, is still for its own wait; left empty, its row goes", async (open) => {
+  const ask = { id: "ask-you-1", question: "Merge PR 12?", options: ["Yes, merge", "Not yet"] };
+  for (const [label, over] of [["Reply text", {}], ["Other answer", { ask }]]) {
+    const page = await openFinished(open);
+    await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, ...${JSON.stringify(over)} } : a`);
+    const row = waitRow(page, "Review release PR");
+    const box = row.getByRole("textbox", { name: label });
+    if (label === "Reply text") await row.getByRole("button", { name: "Reply…", exact: true }).click();
+    await box.fill("Yes");
+    const away = (on) => emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, exited: ${on}, status: "${on ? "exited" : "needs_reply"}" } : a`);
+    const again = async () => { await emitAgents(page, "(a) => a"); await page.waitForTimeout(100); };
+    await away(true);
+    await expect.poll(() => badge(page)).toBe(1);
+    // Emptied, and a new list comes before the next key.
+    await box.press("ControlOrMeta+a");
+    await page.keyboard.press("Backspace");
+    await again();
+    await page.keyboard.type("No, wait");
+    await again();
+    expect(await box.inputValue(), label).toBe("No, wait");
+    // Emptied as its wait comes back.
+    await box.press("ControlOrMeta+a");
+    await page.keyboard.press("Backspace");
+    await away(false);
+    await expect.poll(() => badge(page)).toBe(2);
+    await page.keyboard.type("No, wait for CI");
+    await again();
+    expect(await box.inputValue(), label).toBe("No, wait for CI");
+    expect(await row.getByRole("button", { name: "Send", exact: true }).isDisabled(), label).toBe(false);
+    // Left empty while away, it holds nothing.
+    await away(true);
+    await expect.poll(() => badge(page)).toBe(1);
+    await box.press("ControlOrMeta+a");
+    await page.keyboard.press("Backspace");
+    await box.evaluate((e) => e.blur());
+    await expect.poll(() => listed(page), label).toEqual(["Login bug"]);
+    expect(await page.evaluate("[window.__calls.reply_to_wait, window.__calls.answer_ask].flatMap((c) => c ?? [])")).toEqual([]);
+  }
+});
+
+const drafts = (page) => page.evaluate(`import("/src/store.ts").then((s) => [...s.conversationsWithDrafts()])`);
+/** The three fields a text is typed in, each with its call, and how its panel looks when it holds nothing. */
+const typedFields = {
+  "the sidebar's Reply": { cmd: "reply_to_wait", poll: "wait_reply_status", error: "replyError", status: "replyStatus", over: {}, name: "Reply text",
+    at: (page) => waitRow(page, "Review release PR").locator(".wait-reply") },
+  "the sidebar's Other": { cmd: "answer_ask", poll: "ask_answer_status", error: "answerError", status: "answerStatus", over: { ask: { id: "ask-you-1", question: "Merge PR 12?", options: ["Yes, merge"] } }, name: "Other answer",
+    at: (page) => waitRow(page, "Review release PR").locator(".ask-reply") },
+  "the drawer's Other": { cmd: "answer_ask", poll: "ask_answer_status", error: "answerError", status: "answerStatus", over: { ask: { id: "ask-you-1", question: "Merge PR 12?", options: ["Yes, merge"] } }, name: "Other answer", drawer: true,
+    at: (page) => page.locator(".agent-drawer-top .ask-reply") },
+};
+/** Opens `field` on codex-r's finished turn, and sends `text` from it (`send`) while the call's return or its poll is held back. */
+const openField = async (open, field) => {
+  const page = await openFinished(open);
+  const become = async (change) => { await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, ask: null, ...${JSON.stringify(change)} } : a`); await page.waitForTimeout(100); };
+  const waits = { status: "needs_reply", wait_id: "wait-A", wait_kind: "turn_done", turn_done: true, ...field.over };
+  await become(waits);
+  const row = waitRow(page, "Review release PR");
+  if (field.drawer) {
+    await chip(page, "Review release PR").click();
+    // It gives the keyboard to its terminal as it opens: typed in the field after that.
+    await expect.poll(() => page.evaluate(`!!document.activeElement?.closest(".agent-drawer-body")`)).toBe(true);
+  } else if (field.cmd === "reply_to_wait") await row.getByRole("button", { name: "Reply…", exact: true }).click();
+  const panel = field.at(page);
+  const box = panel.getByRole("textbox", { name: field.name });
+  return { page, row, panel, box, become, waits,
+    send: async (text, held = field.poll) => {
+      await box.fill(text);
+      expect(await drafts(page)).toEqual(["codex-r"]);
+      await page.evaluate(`window.__hold("${field.poll}"); window.__hold("${held}")`);
+      await box.press("Enter");
+      await expect.poll(() => page.evaluate(`window.__parked("${held}")`)).toBe(1);
+    },
+    works: () => become({ status: "running", wait_id: null, wait_kind: "none", turn_done: false }),
+    another: () => become({ ...waits, ...field.over.ask ? { ask: { ...field.over.ask, id: "ask-you-2", question: "Merge PR 13?" } } : { wait_id: "wait-B" } }),
+    calls: () => page.evaluate(`(window.__calls.${field.cmd} ?? []).length`),
+    shown: () => field.drawer ? panel.isVisible() : listed(page).then((l) => l.includes("Review release PR")),
+    sendOff: () => panel.getByRole("button", { name: "Send", exact: true }).isDisabled() };
+};
+for (const [where, field] of Object.entries(typedFields)) scene(`text sent from ${where} is no draft whichever comes first, the list or the call's return, and is one again when it was refused`, async (open) => {
+  const text = "Build the beta first";
+  for (const taken of [true, false]) for (const listFirst of [true, false]) {
+    const label = `${taken ? "taken" : "refused"}, ${listFirst ? "list" : "return"} first`;
+    const { page, panel, box, become, waits, send, works, calls, shown, sendOff } = await openField(open, field);
+    if (!taken) await page.evaluate(`window.__state.${field.error} = "stale_wait"`);
+    await send(text, field.cmd + ":return");
+    // On its way: no draft, and not to be sent twice.
+    if (listFirst) await works();
+    expect(await drafts(page), label).toEqual([]);
+    expect([await box.inputValue(), await box.isDisabled()], label).toEqual([text, true]);
+    await box.evaluate((e) => e.form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(await calls(), label).toBe(1);
+    await page.evaluate(`window.__unhold("${field.cmd}:return")`);
+    if (!listFirst) { await page.waitForTimeout(100); await works(); }
+    await expect.poll(() => badge(page)).toBe(1);
+    await expect.poll(shown, label).toBe(!taken);
+    expect(await drafts(page), label).toEqual(taken ? [] : ["codex-r"]);
+    if (taken) continue;
+    expect(await box.inputValue(), label).toBe(text);
+    expect(await panel.locator(".wait-reply-status, .ask-status").textContent(), label).toMatch(/draft is kept/i);
+    expect(await sendOff(), label).toBe(true);
+    // Its wait is back: it can be sent, once more.
+    await page.evaluate(`window.__state.${field.error} = null`);
+    await become(waits);
+    await expect.poll(sendOff, label).toBe(false);
+    expect(await box.inputValue(), label).toBe(text);
+    await box.press("Enter");
+    await expect.poll(calls, label).toBe(2);
+    await expect.poll(() => drafts(page), label).toEqual([]);
+  }
+});
+/** What the screen may show by the time the backend says what became of a text sent from there. */
+const byThen = {
+  "its panel as it was": async () => {},
+  "another question in its place": ({ another }) => another(),
+  "its row or panel gone": ({ works }) => works(),
+  "a sidebar search on, and another question": async ({ page, another }) => { await page.locator(".side-search-input").fill("Login"); await another(); },
+};
+for (const [where, field] of Object.entries(typedFields)) scene(`text sent from ${where}, queued and then cancelled is quoted in a notice whatever the screen shows by then, and never comes back into a field`, async (open) => {
+  const text = "Build the beta first";
+  for (const [label, change] of Object.entries(byThen)) {
+    const on = await openField(open, field);
+    const { page, row, box, become, waits, send } = on;
+    await send(text);
+    await change(on);
+    expect(await notices(page), label).toEqual([]);
+    await page.evaluate(`window.__state.${field.status} = "cancelled"; window.__unhold("${field.poll}")`);
+    await expect.poll(() => notices(page), label).toEqual([expect.stringContaining(`“${text}” to “codex-r”`)]);
+    expect(await drafts(page), label).toEqual([]);
+    await page.locator(".side-search-input").fill("");
+    // Asked again: answered with an empty field, as on a new wait.
+    await become(waits);
+    if (field.cmd === "reply_to_wait") {
+      expect(await row.locator(".wait-reply-form").count(), label).toBe(0);
+      await row.getByRole("button", { name: "Reply…", exact: true }).click();
+    }
+    expect([await box.inputValue(), await box.isDisabled()], label).toEqual(["", false]);
+    expect(await notices(page), label).toHaveLength(1);
+  }
+});
+
+scene("a queued reply whose row left and came back is quoted all the same when the new row hears that it was cancelled", async (open) => {
+  const { page, row, box, become, waits, works } = await openField(open, typedFields["the sidebar's Reply"]);
+  await box.fill("Build the beta first");
+  await box.press("Enter");
+  // Its row has asked once, and would ask again in ten seconds.
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/queued/i);
+  await works();
+  await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+  await page.evaluate(`window.__state.replyStatus = "cancelled"`);
+  await become(waits);
+  await expect.poll(() => notices(page)).toEqual([expect.stringContaining("“Build the beta first” to “codex-r”")]);
+  await expect.poll(() => row.locator(".wait-reply-open").isDisabled()).toBe(false);
+});
+
+for (const where of ["the sidebar's Other", "the drawer's Other"]) scene(`text sent from ${where} whose field another question took before the call failed is quoted in a notice`, async (open) => {
+  const text = "Build the beta first";
+  for (const [label, change] of Object.entries({
+    "another question, then its row or panel gone": async ({ another, works }) => { await another(); await works(); },
+    "a sidebar search on, and another question": byThen["a sidebar search on, and another question"],
+  })) {
+    const on = await openField(open, typedFields[where]);
+    const { page, send, become, waits, box } = on;
+    await page.evaluate(`window.__state.answerError = "no route"`);
+    await send(text, "answer_ask:return");
+    await change(on);
+    await page.evaluate(`window.__unhold("answer_ask:return")`);
+    await expect.poll(() => notices(page), label).toEqual([`Your answer “${text}” to “codex-r” was not sent (no route). Open the conversation to check.`]);
+    await page.locator(".side-search-input").fill("");
+    await become(waits);
+    expect([await box.inputValue(), await box.isDisabled()], label).toEqual(["", false]);
+  }
+});
+
+scene("a reply whose editor was closed before its call failed is quoted in a notice", async (open) => {
+  for (const [error, said] of [["stale_wait", "was cancelled"], ["already_answered", "was cancelled"], ["no route", "is unconfirmed"]]) {
+    const { page, row, send, another } = await openField(open, typedFields["the sidebar's Reply"]);
+    await page.evaluate(`window.__state.replyError = "${error}"`);
+    await send("Build the beta first", "reply_to_wait:return");
+    // Escape in the instant before the field, now off, loses the keyboard.
+    await page.evaluate(`document.querySelector(".wait-reply-form").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    await another();
+    await page.evaluate(`window.__unhold("reply_to_wait:return")`);
+    await expect.poll(() => notices(page), error).toEqual([expect.stringMatching(new RegExp(`your reply “Build the beta first” to “codex-r” ${said}`, "i"))]);
+    // Nothing of it under the next wait.
+    expect([await row.locator(".wait-reply-status").textContent(), await row.locator(".wait-reply-form").count()], error).toEqual(["", 0]);
+    expect(await row.locator(".wait-reply-open").isDisabled(), error).toBe(false);
+  }
 });
 
 scene("a task awaiting the master's sign-off is listed read-only: Open shows the task, signing is in one's own terminal", async (open) => {

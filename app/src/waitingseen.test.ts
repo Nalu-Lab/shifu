@@ -10,7 +10,7 @@ const agent = (name: string, overrides: Partial<AgentView> = {}): AgentView => (
 const task: Task = { id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a", "b"] };
 
 /** "Keep read questions in Waiting for you" (Appearance). */
-const keep = () => true;
+const keep = true;
 
 describe("opening a waiting conversation", () => {
   it("takes an opened question off the list, or keeps it as seen, and leaves the other conversation unseen", () => {
@@ -226,13 +226,6 @@ describe("seen rows stay until answered (#422)", () => {
     expect(rows(store.getWaitingList())).toEqual([["a", true], ["b", true]]);
     expect(badge).toBe(2);
     store.setKeepReadQuestions(false);
-    expect(badge).toBe(1);
-    // A row in use stays until that ends.
-    store.keepRowsInUse((name) => name === "b");
-    store.rowUseEnded();
-    expect(badge).toBe(2);
-    store.keepRowsInUse(() => false);
-    store.rowUseEnded();
     expect(badge).toBe(1);
     store.setKeepReadQuestions(true);
     // Approved: gone from both.

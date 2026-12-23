@@ -111,6 +111,7 @@ import {
   getActiveAgent,
   getAgentOrder,
   getPendingCliTabs,
+  addDraftSource,
   getWaitingList,
   dismissWaitingFor,
   dropPickedFolder,
@@ -1115,6 +1116,7 @@ async function main() {
   });
   // Above the drawer's terminal: the `shifu ask --you` question it waits on, with its buttons (decision queue step 4).
   const drawerAsk = new AskReply(() => { if (drawer.showing) drawer.show(drawer.showing); });
+  addDraftSource(() => drawerAsk.draftOf ? [drawerAsk.draftOf] : []);
   drawer.top.append(drawerAsk.element);
   // The drawer fills the area under the team bar: a line appearing there moves its buttons too.
   watchRows(drawer.top, [drawer.element]);

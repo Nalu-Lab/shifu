@@ -179,7 +179,7 @@ describe("taskStatus", () => {
     expect(taskNeedsYou(t, [followup])).toBe(false);
     expect(rowKey(followup)).toBe("asked");
     expect(waitingList([t], [followup])).toEqual([]);
-    expect(waitingList([t], [followup], {}, undefined, () => true).map(w => w.agent.name)).toEqual(["a"]);
+    expect(waitingList([t], [followup], {}, undefined, true).map(w => w.agent.name)).toEqual(["a"]);
     expect(taskStatus(t, [followup, agent("b", "running")])).toBe("running");
     expect(taskStatus(t, [followup, agent("b", "needs_approval")])).toBe("needs_approval");
   });
@@ -194,7 +194,7 @@ describe("taskStatus", () => {
           expect(taskNeedsYou(t, members)).toBe(mark === "new");
           // The question comes first whichever waited longer: it blocks on the user, the result can wait.
           const expected = mark === "new" ? [followup, completed] : [followup];
-          expect(waitingList([t], members, {}, undefined, () => true).map(w => w.agent.name)).toEqual(expected.map(a => a.name));
+          expect(waitingList([t], members, {}, undefined, true).map(w => w.agent.name)).toEqual(expected.map(a => a.name));
         }
       }
     }
@@ -233,7 +233,7 @@ describe("waitingList", () => {
     expect(waitingList(tasks, [question]).map(w => w.agent.name)).toEqual(["a1"]);
     const read = { ...question, mark: "parked" as const };
     expect(waitingList(tasks, [read])).toEqual([]);
-    const kept = (agents: AgentView[]) => waitingList(tasks, agents, {}, undefined, () => true);
+    const kept = (agents: AgentView[]) => waitingList(tasks, agents, {}, undefined, true);
     expect(kept([read]).map(w => [w.agent.name, w.seen])).toEqual([["a1", true]]);
     expect(taskNeedsYou(tasks[0], [read])).toBe(false);
     expect(kept([{ ...read, status: "running" as const, waiting_for: null }])).toEqual([]);
@@ -245,7 +245,7 @@ describe("waitingList", () => {
       const question = { ...agent("a1", "needs_reply", 30, "parked"), kind, waiting_for: "请回答“要用哪份？”" };
       const completed = { ...agent("a2", "needs_reply", 1, "parked"), kind, last_message: "完成了。" };
       const example = { ...agent("b1", "needs_reply", 1, "parked"), kind, last_message: "可以这样问：\n“设备编号是多少？”" };
-      expect(waitingList(tasks, [example, completed, question], {}, undefined, () => true).map(w => w.agent.name)).toEqual(["a1"]);
+      expect(waitingList(tasks, [example, completed, question], {}, undefined, true).map(w => w.agent.name)).toEqual(["a1"]);
     }
   });
 

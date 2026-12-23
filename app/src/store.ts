@@ -40,8 +40,6 @@ const waitingOpenedListeners = new Set<(seen: WaitingSeen) => void>();
 
 /** The switch in Appearance: a question that was read stays in Waiting for you, dimmed, until it is answered. */
 let keepReadQuestions = false;
-/** Whether the sidebar still needs the row of this conversation, though its question was read (sidebar.ts). */
-let rowInUse: (name: string) => boolean = () => false;
 
 /** The Dock badge counts exactly the rows of Waiting for you, seen ones included (#422), so the two never disagree.
  *  Told on every change of agents, tasks or openings, and only when the count moves. */
@@ -60,7 +58,16 @@ const emit = () => {
 let pendingCliTabs: Record<string, string> = {};
 export const getAgents = () => agents;
 export const getTasks = () => tasks;
-export const getWaitingList = () => waitingList(tasks, agents, waitingOpened, undefined, (name) => keepReadQuestions || rowInUse(name));
+/** `keepRead`: with the questions that were read, as the switch in Appearance has it. */
+export const getWaitingList = (keepRead = keepReadQuestions) => waitingList(tasks, agents, waitingOpened, undefined, keepRead);
+const draftSources = new Set<() => Iterable<string>>();
+/** A part of the window where replies are typed says which conversations it holds text for. */
+export function addDraftSource(source: () => Iterable<string>): void {
+  draftSources.add(source);
+}
+/** The conversations that hold an unsent draft: text typed to them in this window and neither sent nor cleared, whatever
+ *  became of the wait it was typed for. Read as it is now; ask before anything that would drop it. */
+export const conversationsWithDrafts = (): ReadonlySet<string> => new Set([...draftSources].flatMap((names) => [...names()]));
 /** The read-only sign-off rows of Waiting for you; not counted in the Dock badge (tasks.ts `signoffRows`). */
 export const getSignoffRows = () => signoffRows(tasks, awaitingSignoffs);
 export const getProjectOrder = () => projectOrder;
@@ -136,14 +143,6 @@ export function setKeepReadQuestions(keep: boolean): void {
   keepReadQuestions = keep;
   emit();
 }
-
-/** `inUse`: a row under a press, or being answered, does not leave because its question was read. */
-export function keepRowsInUse(inUse: (name: string) => boolean): void {
-  rowInUse = inUse;
-}
-
-/** A row's use ended with no news from the backend: the list, the Dock badge and ⌘J look again, together. */
-export const rowUseEnded = (): void => emit();
 
 let agentsSeq = -1;
 
@@ -292,13 +291,17 @@ export const onAttentionChange = (l: (count: number) => void) => attentionListen
 export const attentionCount = () => Math.max(lastAttention, 0);
 
 /** Errors from backend commands show in the sidebar footer. */
-const errorListeners = new Set<(message: string) => void>();
-export const onError = (l: (message: string) => void) => errorListeners.add(l);
+const errorListeners = new Set<(message: string, keep?: boolean) => void>();
+export const onError = (l: (message: string, keep?: boolean) => void) => errorListeners.add(l);
 export function reportError(e: unknown): void {
   const raw = e instanceof Error ? e.message : String(e);
   // Close and other actions can meet a conversation only the workbench can move; say what to run.
   const message = workbenchOnlyText(raw) ?? raw;
   for (const l of errorListeners) l(message);
+}
+/** An error that quotes words the person typed, which are nowhere else: told as it is, until they close it. */
+export function reportKept(message: string): void {
+  for (const l of errorListeners) l(message, true);
 }
 /** Something the person should know that is not a failure, shown where errors are (the sidebar footer). */
 export function reportNotice(message: string): void {
