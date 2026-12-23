@@ -108,6 +108,9 @@ export class ComputerWatch {
   private readonly approvals = el("section", "watch-approvals");
   private readonly approvalsEmpty = el("div", "watch-approvals-empty");
   private readonly approvalsList = el("div", "watch-requests");
+  /** The last answer took effect, but the record has no line of it: said here, where it was given, since the sidebar
+   *  with its notices may be hidden. */
+  private readonly answerNote = el("div", "watch-stop-note warn watch-answer-note");
   /** Requests for apps waiting for the person (PR D), oldest first. */
   private requests: GrantRequest[] = [];
   /** Requests whose answer is on its way: their buttons wait. */
@@ -348,7 +351,9 @@ export class ComputerWatch {
     // The requests agents make for apps (shifu computer request), each a card to approve or deny.
     this.approvals.dataset.slot = "approvals";
     this.approvalsEmpty.textContent = tr("没有等你批准的请求", "No requests waiting for you");
-    this.approvals.append(el("h3", "watch-section-title", tr("待批准", "Requests")), this.approvalsEmpty, this.approvalsList);
+    this.approvals.append(el("h3", "watch-section-title", tr("待批准", "Requests")), this.approvalsEmpty, this.approvalsList, this.answerNote);
+    this.answerNote.setAttribute("role", "status");
+    this.answerNote.hidden = true;
 
     const record = el("section", "watch-record");
     record.append(el("h3", "watch-section-title", tr("记录", "Activity")), this.empty, this.timeline, this.skippedNote);
@@ -403,6 +408,7 @@ export class ComputerWatch {
     this.zoomSeq++;
     this.zoomedFrom = null;
     this.timeline.replaceChildren();
+    this.answerNote.hidden = true;
     this.chip.setAttribute("aria-expanded", "false");
     if (hadFocus) this.chip.focus({ preventScroll: true });
   }
@@ -533,11 +539,14 @@ export class ComputerWatch {
   private async answer(id: string, approve: boolean): Promise<void> {
     if (this.answering.has(id)) return;
     this.answering.add(id);
+    this.answerNote.hidden = true;
     this.renderApprovals();
     try {
       const snapshot = await this.fetchApply(computerGrantAnswer(id, approve));
-      // The answer counts; only its line is missing from the record.
-      if (snapshot?.recordError) this.hooks.report(snapshot.recordError);
+      if (snapshot?.recordError && this.panelOpen) {
+        this.answerNote.textContent = snapshot.recordError;
+        this.answerNote.hidden = false;
+      } else if (snapshot?.recordError) this.hooks.report(snapshot.recordError);
     } catch (e) {
       this.hooks.report(e);
     } finally {

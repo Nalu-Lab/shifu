@@ -793,6 +793,12 @@ const team = { ...release, mode: "team" };
 /** Nobody acted for a while. */
 const quiet = (overrides = {}) => computer({ actions: record(10 * 60000), ...overrides });
 const finderAndNotes = (overrides = {}) => waiting(5000, { apps: ["com.apple.finder", "com.apple.Notes"], durationSeconds: 3600, ...overrides });
+/** An agent of the task `t-release` acts in `app` now. */
+const act = (page, app) => page.evaluate((name) => {
+  window.__state.computer.actions.push({ v: 1, id: `act ${name}`, at: new Date().toISOString(), conversation: "claude-r", task: "t-release", app: name,
+    kind: "click", summary: 'click "Run"', ok: true, verification: "verified", before: null, after: null, error: null });
+  return window.__push();
+}, app);
 const progress = (page) => page.locator(".sidebar .nav-row", { hasText: "Progress" });
 /** Requests reach the page as the backend's watcher sends them. */
 const ask = (page, ...requests) => page.evaluate((all) => { window.__state.computer.requests = all; return window.__push(); }, requests);
@@ -822,6 +828,8 @@ const place = (page) => page.evaluate(() => {
     return b.right - b.left > 0.5 && b.bottom - b.top > 0.5 && Math.min(b.right, box.right) - Math.max(b.left, box.left) > 0.1
       && Math.min(b.bottom, box.bottom) - Math.max(b.top, box.top) > 0.1;
   }).map((e) => e.className);
+  // Its own words end inside it.
+  for (const e of button.children) if (e.getClientRects().length && e.getBoundingClientRect().right > box.right) over.push(`beside it: ${e.className}`);
   const left = (e) => Math.round(e.getBoundingClientRect().left);
   return { ...box, width: box.right - box.left, onTop: document.elementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2) === button, over,
     beside: [...document.querySelectorAll(".team-end:not([hidden]) button, .group-actions button")].map(left), tabsTop: document.querySelector(".dock-area").getBoundingClientRect().top,
@@ -922,7 +930,8 @@ scene("in the narrowest window and with split groups it covers no tab and no but
   const three = task("t-release", "Ship the release", 1, ["claude-r", "codex-r", "kimi-s"]);
   const small = { width: 720, height: 480 };
   const widestSidebar = { "shifu.fontSizes": { sidebarWidth: 520 } };
-  // [what, the groups, options, whether a request is said in words, and whether Stop is: it leaves two tabs their names]
+  // [what, the groups, options, whether a request is said in words, and whether the rest is: that leaves two tabs their
+  //  names]
   const cases = [
     ["one group of three tabs", [["claude-r", "codex-r", "kimi-s"]], {}, true, false],
     ["one tab", [["claude-r"]], {}, true, true],
@@ -932,9 +941,10 @@ scene("in the narrowest window and with split groups it covers no tab and no but
     ["two groups beside the widest sidebar", [["claude-r"], ["codex-r", "kimi-s"]], { stored: widestSidebar }, false, false],
     ["a team's bar", [["claude-r"]], { mode: "team" }, true, true],
     ["a team's bar beside the widest sidebar", [["claude-r"]], { mode: "team", stored: widestSidebar }, false, false],
+    ["two groups in a window between", [["claude-r"], ["codex-r"]], { size: { width: 950, height: 640 } }, true, true],
     ["two groups in a wide window", [["claude-r"], ["codex-r"]], { size: { width: 1280, height: 780 } }, true, true],
   ];
-  for (const [what, groups, { vertical, mode, ...opts }, asks, stops] of cases) {
+  for (const [what, groups, { vertical, mode, ...opts }, asks, rest] of cases) {
     const page = await open({ computer: quiet(), tasks: [{ ...three, ...(mode ? { mode } : {}) }], size: small, layouts: { "t-release": groupsOf(groups, vertical) }, ...opts });
     await expect.poll(() => page.locator(".dv-groupview").count(), what).toBe(groups.length);
     await page.waitForTimeout(300);
@@ -942,16 +952,19 @@ scene("in the narrowest window and with split groups it covers no tab and no but
     expect(quietly, what).toMatchObject({ width: 24, onTop: true, over: [] });
     for (const [says, words, name] of [
       ["asking", asks, "Computer use: 1 request waiting"],
-      ["stopped", stops, "Computer use stopped: no agent can act on this Mac until you resume; 1 request waiting"],
+      ["acting", rest, 'Release notes is acting on Visual Studio Code: click "Run"; 1 request waiting'],
+      ["stopped", rest, "Computer use stopped: no agent can act on this Mac until you resume; 1 request waiting"],
     ]) {
       if (says === "asking") await ask(page, finderAndNotes());
+      else if (says === "acting") await act(page, "Visual Studio Code");
       else await page.evaluate(() => { Object.assign(window.__state.computer.control, { stopped: true, stopGeneration: 7 }); return window.__push(); });
       const at = `${what}, ${says}`;
       await expect.poll(() => state(page), at).toBe(says);
       await page.waitForTimeout(100);
       const now = await place(page);
       expect(now, at).toMatchObject({ onTop: true, over: [], right: quietly.right, top: quietly.top, beside: quietly.beside });
-      expect(await chip(page).locator(".watch-chip-name").isVisible(), at).toBe(words);
+      // Who acts keeps its room before the app does.
+      expect(await chip(page).locator(".watch-chip-name").evaluate((e) => e.clientWidth > 40), at).toBe(words);
       // Without words the orb still says it, and so does the name.
       expect(await chip(page).locator(".watch-orb").isVisible(), at).toBe(true);
       expect(now.width > 24, at).toBe(words);
@@ -1042,8 +1055,9 @@ scene("while the window's edge is dragged, nothing is written that does not chan
 });
 
 scene("with a conversation's drawer open and the lead gone, it takes the corner beside the drawer's own buttons", async (open) => {
-  for (const size of [undefined, { width: 720, height: 480 }]) {
-    const page = await open({ computer: quiet(), tasks: [team, solo], ...(size ? { size, stored: { "shifu.fontSizes": { sidebarWidth: 520 } } } : {}) });
+  // In an ordinary window, and in the narrowest beside a wide sidebar and the widest.
+  for (const sidebarWidth of [undefined, 370, 520]) {
+    const page = await open({ computer: quiet(), tasks: [team, solo], ...(sidebarWidth ? { size: { width: 720, height: 480 }, stored: { "shifu.fontSizes": { sidebarWidth } } } : {}) });
     // Not with the mouse: in the narrowest window beside the widest sidebar the bar shows none of its chips.
     await page.locator(".team-chip").first().evaluate((e) => e.click());
     await page.locator(".agent-drawer").waitFor();
@@ -1061,6 +1075,7 @@ scene("with a conversation's drawer open and the lead gone, it takes the corner 
     await ask(page, finderAndNotes());
     await expect.poll(() => state(page)).toBe("asking");
     expect(await place(page)).toMatchObject({ onTop: true, over: [] });
+    expect(await chip(page).locator(".watch-chip-name").isVisible()).toBe(!sidebarWidth);
     await page.locator(".agent-drawer-close").click();
     await expect.poll(() => page.locator(".agent-drawer").isVisible()).toBe(false);
     expect(await place(page)).toMatchObject({ onTop: true, over: [] });
@@ -1150,14 +1165,27 @@ scene("what the person answered is in the panel with its time, and nobody acts b
     expect(await page.locator(".watch-skipped").textContent()).toMatch(/^2 /);
   }
 
-  // The answer counts although its line could not be written, and the person is told.
-  const page = await open({ computer: quiet({ requests: [finderAndNotes()] }) });
-  await page.evaluate(() => { window.__state.recordFails = "Your answer counts, but it could not be written to the record: No space left on device"; });
+  // The answer counts although its line could not be written, and the person is told, with the sidebar and its
+  // notices hidden too.
+  const page = await open({ computer: quiet({ requests }) });
+  await page.getByRole("button", { name: "Hide Sidebar" }).click();
+  await expect.poll(() => page.locator(".sidebar").isVisible()).toBe(false);
+  const note = page.locator(".watch-answer-note");
+  const failure = "Your answer counts, but it could not be written to the record: No space left on device";
+  await page.evaluate((text) => { window.__state.recordFails = text; }, failure);
   await chip(page).click();
-  await page.locator(".watch-approve").click();
-  await expect.poll(() => state(page)).toBe("idle");
-  await expect.poll(() => page.locator(".sidebar-errors > .sidebar-error").allTextContents()).toEqual([expect.stringContaining("could not be written to the record")]);
+  expect(await note.isVisible()).toBe(false);
+  await page.locator(".watch-approve").first().click();
+  await expect.poll(() => note.textContent()).toBe(failure);
+  expect(await note.isVisible()).toBe(true);
+  expect(await note.getAttribute("role")).toBe("status");
+  expect(await page.locator(".watch-request").count()).toBe(1);
   expect(await page.locator(".watch-answer").count()).toBe(0);
+  // Until the next answer, which is written.
+  await page.evaluate(() => { window.__state.recordFails = null; });
+  await page.locator(".watch-deny").first().click();
+  await expect.poll(() => page.locator(".watch-answer").count()).toBe(1);
+  expect(await note.isVisible()).toBe(false);
 });
 
 scene("an approval older than the steps on show is there all the same, below the button for the earlier ones", async (open) => {

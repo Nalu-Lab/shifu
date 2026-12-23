@@ -16,10 +16,12 @@ const ICON = 24;
 /** Any narrower, its words say nothing: it is only the orb then. */
 const WORDS = 96;
 /** What the words leave alone, in pixels: the tabs of the strip, two of them where there are more, and room for one
- *  at least; a look at the bar's chips, which scroll; on the page, its title. */
+ *  at least; a look at the bar's chips, which scroll; on the page, its title; in the drawer's first row, a name and
+ *  its two buttons. */
 const TABS = { least: 140, most: 320 };
 const BAR_CHIPS = 40;
 const TITLE = 140;
+const DRAWER = 220;
 
 export class WatchSpot {
   readonly element = document.createElement("div");
@@ -113,16 +115,19 @@ export class WatchSpot {
       const tabs = strip.querySelector(".dv-tabs-container")?.scrollWidth ?? 0;
       room = strip.clientWidth - end - Math.min(Math.max(tabs, TABS.least), most);
     } else if (place === "corner" && this.drawerOpen) {
-      row = this.dock.querySelector(".agent-drawer-head");
+      row = this.dock.querySelector<HTMLElement>(".agent-drawer-head");
+      room = (row?.clientWidth ?? 0) - DRAWER;
     }
     const tight = state !== "idle" && room < WORDS;
     const small = tight || state === "idle";
+    const short = !small && this.words > room;
     const width = Math.max(this.held, small ? ICON : Math.min(this.words, room));
 
     if (this.element.dataset.place !== place) this.element.dataset.place = place;
     this.element.style.setProperty("--row-end", `${end}px`);
     this.button.classList.toggle("tight", tight);
-    this.button.style.maxWidth = small || this.words <= room ? "" : `${room}px`;
+    this.button.classList.toggle("short", short);
+    this.button.style.maxWidth = short ? `${room}px` : "";
     if (row !== this.row) this.row?.style.removeProperty("--watch-width");
     this.row = row;
     row?.style.setProperty("--watch-width", `${width}px`);

@@ -4481,6 +4481,12 @@ body.fullscreen.side-hidden .team-bar {
   display: none;
 }
 
+/* The row leaves it less than its words: who acts is said before in which app. */
+.watch-chip.short > .watch-chip-app {
+  flex-shrink: 100;
+  min-width: 0;
+}
+
 .watch-chip-app::before {
   content: "·";
   margin-right: 6px;
@@ -4712,6 +4718,10 @@ body.fullscreen.side-hidden .team-bar {
   border: 1px solid color-mix(in srgb, var(--red) 40%, transparent);
   background: color-mix(in srgb, var(--red) 11%, transparent);
   color: color-mix(in srgb, var(--red) 70%, var(--text));
+}
+
+.watch-answer-note {
+  margin-top: 8px;
 }
 
 .watch-hotkey {
