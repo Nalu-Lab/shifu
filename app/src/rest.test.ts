@@ -57,13 +57,16 @@ describe("Done, let it rest", () => {
     expect(waitingList([task], [codex]).map((w) => [w.agent.name, w.agent.pending_questions])).toEqual([["c", ["Which branch?"]]]);
   });
 
-  it("a Codex question opened before the later turn was let rest is still listed, as a seen one", () => {
-    const working = agent("c", { kind: "codex", status: "running", wait_id: undefined, wait_kind: "question_tool", pending_questions: ["Which branch?"], pending_question_ids: ["q-1"] });
+  it("a Codex question opened before the later turn was let rest is listed by the rule for seen questions", () => {
+    const question = { kind: "codex", pending_questions: ["Which branch?"], pending_question_ids: ["q-1"] };
+    const working = agent("c", { ...question, status: "running", wait_id: undefined, wait_kind: "question_tool" });
     const opened = recordWaitingOpened({}, working);
-    const rested = agent("c", { kind: "codex", rested: true, pending_questions: ["Which branch?"], pending_question_ids: ["q-1"] });
-    expect(waitingList([task], [rested], opened).map((w) => [w.agent.name, w.agent.pending_questions, w.seen])).toEqual([["c", ["Which branch?"], true]]);
-    // Snoozed takes the same way.
-    expect(waitingList([task], [{ ...rested, rested: undefined, snoozed_until: 2000 }], opened, 1000).map((w) => w.seen)).toEqual([true]);
+    const rows = (over: Partial<AgentView>) => waitingList([task], [agent("c", { ...question, ...over })], opened, 1000)
+      .map((w) => [w.agent.name, w.agent.pending_questions, w.seen]);
+    // The same as while it worked, before the turn that was let rest or snoozed.
+    const seen = waitingList([task], [working], opened, 1000).map((w) => [w.agent.name, w.agent.pending_questions, w.seen]);
+    expect(rows({ rested: true })).toEqual(seen);
+    expect(rows({ snoozed_until: 2000 })).toEqual(seen);
   });
 
   it("a row with a reply being typed stays, let rest or snoozed, and leaves when the draft ends", () => {
