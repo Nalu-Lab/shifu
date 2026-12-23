@@ -2590,8 +2590,8 @@ body.fullscreen.side-hidden .team-bar {
 
 /* A terminal behind another tab is not drawn: dockview hides such a tab with `visibility: hidden`, which the browser
    still lays out and xterm.js still counts as on screen, so every spinner tick of every working conversation in the
-   group rebuilt rows nobody could see. Skipped content does not intersect, so xterm.js pauses, and it repaints what it
-   missed when the tab is shown. Its output is still read. The rule is on `.xterm`, inside the host whose size
+   group rebuilt rows nobody could see. Skipped content does not intersect, so xterm.js pauses; `drawFromNextFrame`
+   (terminal.ts) has it repaint in the frame the tab is shown in. Its output is still read. The rule is on `.xterm`, inside the host whose size
    `fitAndAttach` follows, so it changes nothing about when a terminal is resized. */
 .dv-render-overlay[style*="visibility: hidden"] .term-host .xterm {
   content-visibility: hidden;

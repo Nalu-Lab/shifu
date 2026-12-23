@@ -64,10 +64,12 @@ async function start(browser, server) {
         // claude-0 is PTY 1, and so on.
         case "term_attach": return Number(args.name.split("-")[1]) + 1;
         case "pty_resize": window.__resized.push(args); return null;
+        case "pty_write": window.__written.push(args); return null;
         default: return null;
       }
     };
     window.__resized = [];
+    window.__written = [];
     const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
     // Computer use: nobody acting until a scene calls __act, which reports one action by claude-0 (in the task on
     // screen) just now; it counts as acting for 5 seconds (computerfeed.ts, ACTIVE_MS).
@@ -235,6 +237,9 @@ it.skipIf(!connector)("a terminal behind another tab is not drawn, and shows its
       for (const id of [1, 2, 3]) await page.evaluate(`window.__out(${id}, "\\x1b[3;1HPTY${id} tick ${n} \\x1b[K\\x1b[6;3H")`);
       await page.waitForTimeout(40);
     };
+    // xterm.js hears a frame or two later that it is hidden: count from when that has settled.
+    const count = async () => { await page.waitForTimeout(300); await page.evaluate("window.__drawn = { hidden: 0, shown: 0 }"); };
+    await count();
     for (let n = 1; n <= 20; n++) await tick(n);
     await page.waitForTimeout(200);
     const drawn = await page.evaluate("window.__drawn");
@@ -247,10 +252,35 @@ it.skipIf(!connector)("a terminal behind another tab is not drawn, and shows its
       await page.locator(".dv-tab", { hasText: `Task ${id - 1}` }).first().click();
       await expect.poll(async () => (await terminals(page)).find((t) => t.shown)?.text).toContain(`PTY${id} tick 20`);
     }
-    await page.evaluate("window.__drawn = { hidden: 0, shown: 0 }");
+    await count();
     for (let n = 21; n <= 25; n++) await tick(n);
     await expect.poll(async () => (await terminals(page)).find((t) => t.shown)?.text).toContain("PTY3 tick 25");
     expect((await page.evaluate("window.__drawn")).hidden).toBe(0);
+
+    // The very first frame a tab is seen in has its latest output, not what was there when it was left: PTY 1 has drawn
+    // tick 20 only, and PTY 2's screen was cleared since. The look is registered last, so it runs after dockview has
+    // shown the tab and just before the frame is painted. The cursor is on neither row (xterm.js redraws its row at once).
+    const firstFrame = (id) => page.evaluate(`new Promise((done) => {
+      const tab = [...document.querySelectorAll(".dv-tab")].find((t) => t.textContent.includes("Task ${id - 1}"));
+      const { x, y } = tab.getBoundingClientRect(), at = { bubbles: true, button: 0, clientX: x + 9, clientY: y + 9 };
+      for (const e of [new PointerEvent("pointerdown", at), new MouseEvent("mousedown", at), new PointerEvent("pointerup", at), new MouseEvent("mouseup", at), new MouseEvent("click", at)]) tab.dispatchEvent(e);
+      const look = () => requestAnimationFrame(() => {
+        const text = [...document.querySelectorAll(".term-host .xterm")].filter((t) => getComputedStyle(t).visibility === "visible").map((t) => t.querySelector(".xterm-rows").textContent).find((t) => t.includes("PTY${id}"));
+        text === undefined ? look() : done(text);
+      });
+      look();
+    })`);
+    await page.evaluate(`window.__out(2, "\\x1b[2J\\x1b[4;1HPTY2 cleared\\x1b[6;3H")`);
+    await page.waitForTimeout(100);
+    expect(await firstFrame(1)).toContain("PTY1 tick 25");
+    // What is typed right away goes to that terminal, and to no other.
+    await page.evaluate("window.__written = []");
+    await page.keyboard.type("k");
+    await expect.poll(() => page.evaluate("window.__written")).toEqual([{ id: 1, data: "k" }]);
+    const cleared = await firstFrame(2);
+    expect(cleared).toContain("PTY2 cleared");
+    expect(cleared).not.toContain("tick");
+    expect(await firstFrame(3)).toContain("PTY3 tick 25");
 
     // The window changes size while PTY 1's tab is hidden, and output meant for the new size arrives. Shown again, the
     // terminal has the columns and rows of the one that was in front, and only the new picture.
