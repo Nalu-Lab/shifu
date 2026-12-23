@@ -508,6 +508,54 @@ describe("the panel", () => {
     }
   });
 
+  /** What takes the field from the text in it, without the person's word. */
+  const takes: Record<string, (s: ReturnType<typeof send>) => void> = {
+    "another question": ({ list }) => list(another),
+    "another question after some work": ({ list }) => { list(working); list({ ...another, wait_id: "B" }); },
+    "another conversation in the drawer": ({ panel }) => { live.agents = [agent, { ...agent, name: "b" }]; panel.update(live.agents[1]); },
+    "the drawer closed": ({ panel }) => panel.update(null),
+    "the drawer closed after some work": ({ list, panel }) => { list(working); panel.update(null); },
+    "the conversation gone": ({ panel }) => { live.agents = []; panel.update(undefined); },
+  };
+
+  it("text not sent, or refused, is quoted in a notice when the panel takes its field away, once", async () => {
+    for (const refused of [false, true]) for (const [how, take] of Object.entries(takes)) {
+      const label = `${refused ? "refused" : "a draft"}, ${how}`;
+      const sending = send(refused ? "Later" : "");
+      const { input, fail, list, held } = sending;
+      if (refused) await fail("stale_wait");
+      else { input.value = " Later "; input.fire("input"); }
+      expect([held()[1], told], label).toEqual(["a", []]);
+      take(sending);
+      expect(told, label).toEqual([["Your draft “Later” for “a” was not sent.", true]]);
+      expect(held(), label).toEqual(["", null, true]);
+      list(another);
+      list({});
+      sending.panel.update(null);
+      expect(told, label).toHaveLength(1);
+    }
+  });
+
+  it("text the person dropped, or that was on its way and went in, gives no notice whatever takes its field", async () => {
+    for (const [how, take] of Object.entries(takes)) {
+      const dropped = send("");
+      dropped.input.value = "Later";
+      dropped.input.fire("input");
+      dropped.panel.dropDraft();
+      take(dropped);
+      expect([told, dropped.held()], how).toEqual([[], ["", null, true]]);
+      const delivered = send();
+      // On its way it is no draft to drop: only its outcome tells.
+      delivered.panel.dropDraft();
+      expect(delivered.held()[0], how).toBe("Later");
+      take(delivered);
+      await delivered.take();
+      delivered.list(another);
+      delivered.panel.update(null);
+      expect([told, delivered.held()], how).toEqual([[], ["", null, true]]);
+    }
+  });
+
   it("text refused because another answer won can be sent again once the question is asked again, also when that came first", async () => {
     for (const againFirst of [true, false]) {
       const { panel, fail, input, list, held } = send();
@@ -649,6 +697,49 @@ describe("the panel", () => {
       expect(status(panel)).toBe("Answer queued");
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("an answer has the panel from its press on: an older one that is cancelled or fails meanwhile does not free the question, nor its mark for the drawer", async () => {
+    // Each answer's call and poll are settled by hand, in the order they were made.
+    const calls: { take: (v: unknown) => void; fail: (e: unknown) => void }[] = [];
+    const polls: ((phase: string) => void)[] = [];
+    const press = (panel: AskReply, how: string) => {
+      const [input] = part(panel, "ask-other").children;
+      if (how === "option") return option(panel, "Yes, merge").click();
+      input.value = how;
+      input.fire("input");
+      part(panel, "ask-other").fire("submit");
+    };
+    for (const first of ["Later", "option"]) for (const second of ["Now", "option"]) for (const order of ["poll", "return", "failure"]) {
+      const label = `${first}, ${second}, ${order}`;
+      calls.length = polls.length = told.length = 0;
+      vi.mocked(invoke).mockImplementation(((cmd: string) => new Promise((take, fail) => {
+        if (cmd === "answer_ask") calls.push({ take, fail });
+        else polls.push(take);
+      })) as never);
+      const list = (over: Partial<AgentView>) => { live.agents = [{ ...agent, ...over }]; panel.update(live.agents[0]); };
+      const panel = new AskReply(() => {});
+      list({});
+      press(panel, first);
+      // Asked again: the first was taken and queued. Or the same turn's next question: the first's call is still out.
+      if (order === "poll") calls[0].take({ phase: "queued", input: "answer-1" });
+      await flush();
+      list({ ask: null });
+      list(order === "poll" ? {} : another);
+      press(panel, second);
+      expect(calls, label).toHaveLength(2);
+      if (order === "poll") polls[0]("cancelled");
+      else if (order === "return") calls[0].take({ phase: "cancelled", input: "answer-1" });
+      else calls[0].fail("no route");
+      await flush();
+      expect([option(panel, "Yes, merge").disabled, status(panel)], label).toEqual([true, "Submitting answer"]);
+      calls[1].take({ phase: "queued", input: "answer-2" });
+      await flush();
+      expect([option(panel, "Yes, merge").disabled, status(panel)], label).toEqual([true, "Answer queued"]);
+      expect(buttonAnswerAt("a", "A"), label).toBeGreaterThan(0);
+      // The older one is told all the same where main tells it, and always when it was typed.
+      expect(told.map(([message]) => message), label).toEqual(first === "option" && order === "poll" ? [] : [expect.stringMatching(first === "option" ? /^Your answer to “a”/ : /^Your answer “Later” to “a”/)]);
     }
   });
 

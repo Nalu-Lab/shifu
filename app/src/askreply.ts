@@ -82,8 +82,9 @@ export class AskReply {
   /** The question left the list while its answer was settled, or on its way: if it comes back on the same wait, that
    *  answer was given back (cancelled), and the buttons are offered again. */
   private sawGone = false;
-  /** The inbox message of the latest answer sent from here: an older one's outcome does not touch the panel. */
-  private attempt = "";
+  /** Counts the answers sent from here. The latest has the panel from its press on, not only once its call returns: an
+   *  older one's outcome does not touch it. */
+  private attempt = 0;
   /** The question an answer in progress (or given) went to, and the option it was, when a button gave it: marked
    *  while the others are out of use, as long as that question's options are the ones drawn (they stay once it is
    *  claimed and leaves the list; the same turn may ask another on the same wait, whose options are not ticked). */
@@ -179,6 +180,11 @@ export class AskReply {
     return this.sending !== null;
   }
 
+  /** The person drops the text not sent (the drawer's ×): it goes without a word. */
+  dropDraft(): void {
+    if (this.draftOf !== null) this.clearField();
+  }
+
   /** The field holds text for another question than the one shown, or for one that is away. */
   private get elsewhere(): boolean {
     return this.draftFor !== null && this.draftFor !== this.identity && !!this.input.value.trim();
@@ -195,6 +201,7 @@ export class AskReply {
     this.agent = agent ?? null;
     const ask = shownAsk(agent);
     const identity = askIdentity(agent);
+    const onItsWay = this.isSending;
     // Another question, or another conversation, takes the field from an answer on its way as from a draft; if that
     // answer then fails, a notice has its text.
     if (this.sending && (agent?.name !== JSON.parse(this.sending)[0] || (identity !== null && identity !== this.sending))) this.sending = null;
@@ -234,6 +241,9 @@ export class AskReply {
       if (!keep && !back) {
         // Typing on cannot carry a half-written answer over to the next question.
         if (document.activeElement === this.input) this.input.blur();
+        // The person did not drop it: a notice has it. An answer on its way is told by its own outcome.
+        const text = this.input.value.trim();
+        if (text && !onItsWay) reportKept(tr(`写给「${draftOf}」的草稿${quoted(text)}没有发送。`, `Your draft${quoted(text)} for “${draftOf}” was not sent.`));
         this.clearField();
       }
       if (!this.settled) this.feedback.textContent = this.said();
@@ -333,6 +343,7 @@ export class AskReply {
     this.settled = wait;
     this.chosen = typed ? null : { ask: agent.ask.id, text };
     const words = typed ? text : undefined;
+    const attempt = ++this.attempt;
     if (typed) this.sending = this.draftFor = identity;
     this.outstanding.add(identity);
     this.stale = this.why = "";
@@ -352,22 +363,21 @@ export class AskReply {
         this.sawGone = false;
         this.clearField();
       }
-      this.attempt = input;
       this.update(this.agent);
-      this.settle(agent.name, wait, phase, words);
-      if (pending(phase)) void this.poll(agent.name, input, wait, words);
-      if (phase === "cancelled") dropButtonAnswer(agent.name, waitId);
+      this.settle(agent.name, attempt === this.attempt ? wait : null, phase, words);
+      if (pending(phase)) void this.poll(agent.name, input, attempt, wait, words);
       this.onDraft();
     }).catch((error: unknown) => {
       const reason = String(error);
       const lost = reason.includes("already_answered");
+      const latest = attempt === this.attempt;
       this.outstanding.delete(identity);
-      dropButtonAnswer(agent.name, waitId);
+      if (latest) dropButtonAnswer(agent.name, waitId);
       // As the list is now: another question may have taken the field while a search kept the row from being drawn.
       this.update(this.agent);
       // Another answer won: the buttons stay out of use, and this one is not marked as the answer.
       if (lost && identity === this.identity) this.chosen = null;
-      else if (this.settled === wait) {
+      else if (latest && this.settled === wait) {
         this.settled = null;
         this.feedback.textContent = this.said();
       }
@@ -424,7 +434,7 @@ export class AskReply {
     else delete this.form.dataset.agent;
   }
 
-  private async poll(name: string, input: string, wait: string | null, words?: string): Promise<void> {
+  private async poll(name: string, input: string, attempt: number, wait: string | null, words?: string): Promise<void> {
     for (;;) {
       let phase: Phase;
       try {
@@ -434,7 +444,7 @@ export class AskReply {
       }
       // A later answer from here replaced this one: its outcome is that one's to show, but typed words that did not go
       // in are still told.
-      if (input === this.attempt) this.settle(name, wait, phase, words);
+      if (attempt === this.attempt) this.settle(name, wait, phase, words);
       else if (words === undefined) return;
       else if (phase === "cancelled") this.settle(name, null, phase, words);
       if (!pending(phase)) return;
