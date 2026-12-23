@@ -354,9 +354,9 @@ fn one_that_works_waits_or_holds_something_is_left_open() {
 /// Ending a conversation ends its whole tmux session: nothing else may be in it.
 #[test]
 fn one_whose_session_holds_another_pane_or_window_is_left_open() {
-    let desk = Desk::new("shared-session", &["helper"]);
+    let desk = Desk::new("shared-session", &["helper", "moved"]);
     desk.conversation("lead");
-    let helper = desk.conversation("helper");
+    let (helper, moved) = (desk.conversation("helper"), desk.conversation("moved"));
     let session = shifu::app_session::session_name("helper");
     let tmux = |args: &[&str]| {
         let out = desk.server.tmux().args(args).output().unwrap();
@@ -365,10 +365,15 @@ fn one_whose_session_holds_another_pane_or_window_is_left_open() {
     };
     for (add, target) in [("split-window", helper["pane_id"].as_str().unwrap().to_string()), ("new-window", format!("={session}:"))] {
         let other = tmux(&[add, "-d", "-P", "-F", "#{pane_id}", "-t", &target, "sleep 600"]);
-        desk.refused(&helper, "other panes or windows", || desk.end("lead", "helper"));
+        // Said plainly, as End in the app does not refuse.
+        desk.refused(&helper, "other panes or windows, which would close with it, so it was left open. End in the app closes those as well", || desk.end("lead", "helper"));
         assert!(tmux(&["list-panes", "-a", "-F", "#{pane_id}"]).lines().any(|p| p == other), "the other pane ended");
         tmux(&["kill-pane", "-t", &other]);
     }
+    // One whose pane is in another session: End in the app refuses that as well, so it is another reason.
+    tmux(&["new-session", "-d", "-s", "elsewhere", "sleep 600"]);
+    tmux(&["join-pane", "-d", "-s", moved["pane_id"].as_str().unwrap(), "-t", "=elsewhere:"]);
+    desk.refused(&moved, "not in its own session; nothing was closed", || desk.end("lead", "moved"));
     let said = desk.end("lead", "helper");
     assert!(said.starts_with("true "), "{said}");
 }

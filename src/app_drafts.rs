@@ -5,12 +5,23 @@
 use crate::agent::Res;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Seek, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 fn list(home: &Path, n: u32) -> PathBuf {
     home.join(format!("app-drafts-{n}.json"))
+}
+
+/// Opens list `n` with `how`, only when it is a file with no other name: whatever a link in its place leads to would be
+/// emptied for it. A pipe is refused as well, not waited on (`O_NONBLOCK`).
+fn open(home: &Path, n: u32, how: &mut OpenOptions) -> std::io::Result<File> {
+    let file = how.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(list(home, n))?;
+    let found = file.metadata()?;
+    if !found.is_file() || found.nlink() != 1 {
+        return Err(std::io::Error::other("it is not a regular file, or the file has another name as well"));
+    }
+    Ok(file)
 }
 
 /// The app's side, kept until it quits.
@@ -43,7 +54,7 @@ impl Publisher {
         loop {
             let path = list(&self.home, n);
             let failed = |e: std::io::Error| format!("{}: {e}", path.display());
-            let file = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path).map_err(failed)?;
+            let file = open(&self.home, n, OpenOptions::new().create(true).truncate(false).write(true).mode(0o600)).map_err(failed)?;
             match file.try_lock() {
                 Ok(()) => return Ok(file),
                 Err(TryLockError::WouldBlock) => n += 1,
@@ -63,13 +74,13 @@ impl Drop for Publisher {
 }
 
 /// Whether a running app holds an unsent reply to conversation `name`; false when none runs. An error when one runs
-/// and its list cannot be read.
+/// and its list cannot be read, or something no app writes to is in a list's place (`open`).
 pub fn holds(home: &Path, name: &str) -> Res<bool> {
     let mut n = 1;
     loop {
         let path = list(home, n);
         let failed = |e: std::io::Error| format!("{}: {e}", path.display());
-        let file = match File::open(&path) {
+        let file = match open(home, n, OpenOptions::new().read(true)) {
             Ok(file) => file,
             // They are numbered without a gap, and none is ever removed.
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
@@ -143,5 +154,44 @@ mod tests {
         assert_eq!((holds("a"), holds("b")), (Ok(false), Ok(true)), "the second still runs");
         std::fs::write(list(home.path(), 2), "").unwrap();
         assert!(holds("a").is_err(), "and its list is the one that counts");
+    }
+
+    /// Something else in a list's place, made before the app first wrote there: it is left as it is, the app says that
+    /// it could not write, and a command does not take it for the list of an app that is gone.
+    #[test]
+    fn a_link_in_a_lists_place_is_refused_and_what_it_leads_to_keeps_its_text() {
+        let home = TestDir::new("app-drafts-links");
+        let (at, notes) = (list(home.path(), 1), home.path().join("notes"));
+        let refused = |what: &str| {
+            let (path, (tell, told)) = (home.path().to_path_buf(), std::sync::mpsc::channel());
+            std::thread::spawn(move || {
+                let app = Publisher::new(&path);
+                tell.send([app.publish(&["a".into()]).is_err(), app.publish(&[]).is_err(), holds(&path, "b").is_err()])
+            });
+            // With a limit, as opening a pipe can wait for good.
+            assert_eq!(told.recv_timeout(std::time::Duration::from_secs(10)), Ok([true; 3]), "{what}");
+            assert!(!list(home.path(), 2).exists(), "{what}: and it does not go on to the next");
+        };
+        std::os::unix::fs::symlink(&notes, &at).unwrap();
+        refused("a symbolic link to nothing");
+        assert!(!notes.exists(), "nothing was made at its other end");
+        std::fs::write(&notes, "kept").unwrap();
+        refused("a symbolic link");
+        std::fs::remove_file(&at).unwrap();
+        std::fs::hard_link(&notes, &at).unwrap();
+        refused("a hard link");
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "kept");
+        std::fs::remove_file(&at).unwrap();
+        std::fs::create_dir(&at).unwrap();
+        refused("a folder");
+        std::fs::remove_dir(&at).unwrap();
+        let pipe = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo only reads the path.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        refused("a pipe");
+        std::fs::remove_file(&at).unwrap();
+        // With the way clear, the app that was refused writes its list.
+        Publisher::new(home.path()).publish(&["a".into()]).unwrap();
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), "[\"a\"]");
     }
 }

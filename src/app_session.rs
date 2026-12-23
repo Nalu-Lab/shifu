@@ -1287,11 +1287,13 @@ fn end_conversation_pane(tmux: &Tmux, record: &Agent, pane: &str, alone: bool) -
         holds = format!("#{{&&:{holds},#{{==:#{{session_windows}}/#{{window_panes}},1/1}}}}");
     }
     let ended = tmux.run(["if-shell", "-F", "-t", pane, &holds, &format!("kill-session -t ={own}"), ""]);
+    let in_own = || tmux.run(["display-message", "-p", "-t", pane, "#{session_name}"]).is_ok_and(|session| session.trim() == own);
     match ended {
         _ if !tmux.known_panes()?.contains_key(pane) => Ok(()),
-        Ok(_) if alone => Err(crate::trf!(
-            "「{name}」的 tmux 会话里还有别的窗格或窗口（或它的窗格不在自己的会话里），没有结束；请在应用里结束它",
-            "{name}'s tmux session holds other panes or windows (or its pane is not in its own session); it was left open. Use End in the app"
+        // Not `alone`, as End in the app asks, these close with it.
+        Ok(_) if alone && in_own() => Err(crate::trf!(
+            "「{name}」的 tmux 会话里还有别的窗格或窗口，结束它会把它们一起关掉，所以没有结束；应用里的「结束」同样会关掉它们",
+            "{name}'s tmux session holds other panes or windows, which would close with it, so it was left open. End in the app closes those as well"
         )),
         Ok(_) => Err(format!("{name}'s pane is not in its own session; nothing was closed")),
         Err(e) => Err(e),

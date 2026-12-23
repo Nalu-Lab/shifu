@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 
 pub fn usage() -> &'static str {
     crate::lang::tr(
-        "用法: shifu end <对话名>\n  结束一个对话并把它移出任务，和应用里的「结束」一样；会话记录、文件夹和工作区都保留。\n  对话只能结束同一个任务里的其他对话；本人在自己的终端里可以结束任何对话。\n  对方在干活、在等你、有授权、后台任务、排队消息或草稿时会拒绝；输入框 Shifu 读不了的（Claude、Codex 以外），请在应用里结束。\n  它启动的进程会跟着结束，包括它没有报告的后台进程。名字用 shifu status 方括号里的。",
-        "usage: shifu end <conversation>\n  ends a conversation and takes it off its task, as End does in the app; its transcript, folder and workspace are kept.\n  A conversation can end only others in its own task; a person can end any from a terminal of their own.\n  Refused while it works, waits on the person, or holds an approval, background work, queued messages or a draft, and for a live agent whose input box Shifu cannot read (other than Claude and Codex): use End in the app.\n  Processes it started end with it, background ones it did not report included. Use the name in brackets in shifu status.",
+        "用法: shifu end <对话名>\n  结束 Shifu 应用里的一个对话并把它移出任务，和在应用里点「结束」一样；会话记录、文件夹和工作区都保留。\n  对话只能结束同一个任务里的其他对话；本人在自己的终端里可以结束应用里的任何对话。\n  对方在干活、在等你、有授权、后台任务、排队消息或草稿时会拒绝；输入框 Shifu 读不了的（Claude、Codex 以外），请在应用里结束。\n  它启动的进程会跟着结束，包括它没有报告的后台进程。名字用 shifu status 方括号里的。",
+        "usage: shifu end <conversation>\n  ends a conversation of the Shifu app and takes it off its task, as End does there; its transcript, folder and workspace are kept.\n  A conversation can end only others in its own task; a person can end any of the app's from a terminal of their own.\n  Refused while it works, waits on the person, or holds an approval, background work, queued messages or a draft, and for a live agent whose input box Shifu cannot read (other than Claude and Codex): use End in the app.\n  Processes it started end with it, background ones it did not report included. Use the name in brackets in shifu status.",
     )
 }
 
@@ -192,7 +192,8 @@ impl QuestionScan {
 #[cfg(target_os = "macos")]
 fn asks_for_grant(home: &Path, name: &str) -> bool {
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    crate::computer::record::fixed_dir().is_ok_and(|dir| {
+    let absolute = std::path::absolute(home).unwrap_or_else(|_| home.to_path_buf());
+    crate::computer::launch_registry(&absolute).is_some_and(|dir| {
         crate::computer::grants::list_requests(&dir, std::time::SystemTime::now()).iter().any(|r| {
             r["conversation"] == name && r["home"].as_str().is_some_and(|h| real(Path::new(h)) == real(home))
         })
