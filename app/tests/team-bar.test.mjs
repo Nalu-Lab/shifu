@@ -449,6 +449,59 @@ const typeInDrawer = async (page, text) => {
 };
 const emitAgents = (page, change) => page.evaluate(`window.__state.agents = window.__state.agents.map(${change}); import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: Date.now(), agents: window.__state.agents }))`);
 
+/** The parts whose nodes one update of `name` alone replaces (its age changes): a press that began on one of those is
+ *  lost in WebKit, the app's engine, though Chromium still sends some of the clicks (#552). A timer's redraw can fall in
+ *  it, so callers poll. */
+const replacedByUpdate = (page, name) => page.evaluate(`(async () => {
+  const replaced = new Set();
+  const watch = new MutationObserver((list) => {
+    for (const { target, removedNodes } of list) if (removedNodes.length) replaced.add(target.tagName.toLowerCase() + "." + target.className);
+  });
+  const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
+  window.__state.agents = window.__state.agents.map((a) => a.name === "${name}" ? { ...a, status_since: a.status_since - 3600 } : a);
+  watch.observe(document.body, { childList: true, subtree: true });
+  await emit("agents", { seq: Date.now(), agents: window.__state.agents });
+  await new Promise((done) => setTimeout(done, 100));
+  watch.disconnect();
+  return [...replaced].sort();
+})()`);
+
+scene("an update replaces nothing on screen, so a press it lands in keeps its target (#552)", async (open) => {
+  const sample = state();
+  const asking = askState().agents.find((a) => a.name === "codex-r");
+  sample.agents = sample.agents.map((a) => a.name === "codex-r" ? asking : a.name === "claude-s" ? { ...a, status_since: nowSecs() - 60 } : a);
+  sample.signoffs = [{ task_id: "t-release", task: "Ship the release", at: nowSecs() - 7200, by: "claude-r", checked: "Built it" }];
+  sample.file.tasks.push(task("t-empty", "Plan the trip", 4, []));
+  const page = await open(sample);
+  // The question's row, a sign-off, the tabs, the team bar with its Answer line, a drawer and the usage meter.
+  await expect.poll(() => page.locator(".waiting .ask-option:visible").count()).toBe(3);
+  await expect.poll(() => page.locator(".signoff-row").count()).toBe(1);
+  await chip(page, "Smoke tests").click();
+  await inDrawer(page, "Smoke tests");
+  await expect.poll(() => page.locator(".team-asks").isVisible()).toBe(true);
+  expect(await page.locator(".limits").isVisible()).toBe(true);
+  const age = taskEl(page, "t-solo").locator(".row-state:visible").first();
+  const before = await age.textContent();
+  await expect.poll(() => replacedByUpdate(page, "claude-s")).toEqual([]);
+  // The one thing that changed is drawn all the same.
+  expect(await age.textContent()).not.toBe(before);
+  // A task with nothing open yet: its buttons stay too.
+  await taskEl(page, "t-empty").locator(".task-row").click();
+  await expect.poll(() => page.locator(".empty-buttons").isVisible()).toBe(true);
+  await expect.poll(() => replacedByUpdate(page, "claude-s")).toEqual([]);
+  // Two agents of one's own that trade names look the same as before: the buttons are drawn anew all the same, and
+  // open the agent that has the name now.
+  const own = async (first, second) => {
+    const agents = [[first, "Reviewer"], [second, "Writer"]].map(([kind, name]) => ({ kind, name, path: `/bin/${kind}`, install_url: "" }));
+    await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("clis", ${JSON.stringify({ ...clis, agents: [...clis.agents, ...agents] })}))`);
+    await expect.poll(() => page.locator(".empty-buttons button", { hasText: "Reviewer" }).getAttribute("data-kind")).toBe(first);
+  };
+  await own("mine-a", "mine-b");
+  await own("mine-b", "mine-a");
+  await page.locator(".empty-buttons button", { hasText: "Reviewer" }).click();
+  await expect.poll(() => page.evaluate(() => (window.__calls.task_add_agent ?? []).map((c) => c.kind))).toEqual(["mine-b"]);
+});
+
 scene("choosing a tab over an open drawer closes it and types into that tab; closing the drawer gives the keyboard back", async (open) => {
   const page = await open(state());
   // The tab in front, chosen with the keyboard elsewhere: the keys go to its terminal, not its header (#386).
@@ -495,7 +548,13 @@ scene("choosing a tab over an open drawer closes it and types into that tab; clo
   expect(await page.evaluate(`import("/src/store.ts").then((m) => m.getActiveAgent())`)).toBe("claude-r");
   await tab(page, "Smoke tests").click();
   await frontIs(page, "Smoke tests");
-  // Closed with its button: the keyboard is back in the tab in front, without a click.
+  // Closed with its button: the keyboard is back in the tab in front, without a click. A press on a button takes it
+  // out of the terminal in WebKit, the app's engine; done here in Chromium too.
+  await page.evaluate(() => document.addEventListener("mousedown", (e) => {
+    if (e.defaultPrevented || !e.target.closest("button")) return;
+    document.activeElement.blur();
+    e.preventDefault();
+  }));
   await chip(page, "Changelog").click();
   await inDrawer(page, "Changelog");
   await page.waitForTimeout(300);

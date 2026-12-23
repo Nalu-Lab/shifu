@@ -555,6 +555,145 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
   });
 }
 
+scene("a snapshot that lands during a press costs no click, and one that changes what is pressed lets none through (#552)", async (open) => {
+  const requests = [waiting(60000), waiting(30000, { id: "1796637900000-ffffffff", conversation: "codex-r", title: "Merge the PR" })];
+  const page = await open({ computer: computer({ requests }) });
+  await chip(page).click();
+  await expect.poll(() => panel(page).isVisible()).toBe(true);
+  await page.waitForTimeout(400);
+  /** Presses `button`; before the release `change` happens to the record, and a snapshot of it arrives. */
+  const press = async (button, change = "") => {
+    const box = await button.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.evaluate(`${change}; window.__push()`);
+    await page.waitForTimeout(50);
+    await page.mouse.up();
+    await page.waitForTimeout(100);
+  };
+  const answers = () => page.evaluate(() => window.__calls.computer_grant_answer ?? []);
+  const switches = () => page.evaluate(() => window.__calls.computer_control_set ?? []);
+  const cards = page.locator(".watch-approvals .watch-request");
+  // Another request, for the same or for another app, has taken its place by the release: not the one pressed on.
+  const asks = (change) => `Object.assign(window.__state.computer.requests[0], ${JSON.stringify(change)})`;
+  await press(cards.first().locator(".watch-approve"), asks({ id: "1796637845000-00000001" }));
+  await press(cards.first().locator(".watch-deny"), asks({ id: "1796637845000-00000002" }));
+  await press(cards.first().locator(".watch-approve"), asks({ id: "1796637845000-0a1b2c3d", apps: ["com.apple.Terminal"] }));
+  await expect.poll(() => cards.first().locator(".watch-request-app").allTextContents()).toEqual(["com.apple.Terminal"]);
+  expect(await answers()).toEqual([]);
+  // WebKit, the app's engine, sends no click when the text pressed on is replaced, even by the same one. Chromium does,
+  // so for the words this looks at whether they stay.
+  const words = [".watch-stop-label", ".watch-chip-name"];
+  await page.evaluate((all) => { window.__words = all.map((s) => document.querySelector(s).firstChild); }, words);
+  await press(cards.first().locator(".watch-approve"));
+  await expect.poll(() => cards.count()).toBe(1);
+  await press(cards.first().locator(".watch-deny"));
+  await expect.poll(() => cards.count()).toBe(0);
+  expect(await answers()).toEqual([{ id: "1796637845000-0a1b2c3d", approve: true }, { id: "1796637900000-ffffffff", approve: false }]);
+  expect(await page.evaluate((all) => all.map((s, i) => document.querySelector(s).firstChild === window.__words[i]), words)).toEqual([true, true]);
+});
+
+scene("Stop always stops, and only a press that began on Resume resumes (#552)", async (open) => {
+  const waits = { ...agentView("claude-r", "Release notes", "needs_reply"), turn_done: true, wait_kind: "turn_question", wait_id: "w-1",
+    session_id: "s", pane_id: "%1", waiting_for: "Merge it?" };
+  const page = await open({ computer: computer(), agents: [waits, ...agents().slice(1)] });
+  // As WebKit on a Mac does: a mouse going down on a button takes the keyboard out of what had it.
+  await page.evaluate(() => document.addEventListener("mousedown", (e) => {
+    if (e.target.closest?.("button")) { e.preventDefault(); document.activeElement?.blur(); }
+  }));
+  // Without the burst, which keeps the button busy for a while, Resume stands there as soon as Stop is done.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await chip(page).click();
+  await expect.poll(() => panel(page).isVisible()).toBe(true);
+  const button = page.locator(".watch-stop");
+  const says = (label) => expect.poll(() => button.locator(".watch-stop-label").textContent()).toBe(label);
+  const settle = () => page.waitForTimeout(700);
+  const stops = "Object.assign(window.__state.computer.control, { stopped: true, stopGeneration: window.__state.computer.control.stopGeneration + 1 }); window.__push()";
+  /** What was sent since the last look. */
+  let seen = 0;
+  const sent = async () => {
+    const all = await page.evaluate(() => window.__calls.computer_control_set ?? []);
+    const news = all.slice(seen);
+    seen = all.length;
+    return news;
+  };
+  const stop = { stopped: true };
+  /** Stopped by the hotkey, nothing was sent from here: then resumed as an assistive tool does it, with a bare click. */
+  const resume = async () => {
+    await says("Resume computer use");
+    await settle();
+    expect(await sent()).toEqual([]);
+    await page.evaluate(() => document.querySelector(".watch-stop").click());
+    await says("Stop computer use");
+    expect((await sent()).map((c) => c.stopped)).toEqual([false]);
+  };
+  await says("Stop computer use");
+  // The first press after the panel opened: the button has the keyboard, and loses it to this press.
+  await expect.poll(() => button.evaluate((b) => document.activeElement === b)).toBe(true);
+  await button.hover();
+  await page.mouse.down();
+  expect(await button.evaluate((b) => document.activeElement === b)).toBe(false);
+  await page.evaluate(stops);
+  await page.mouse.up();
+  await resume();
+  await settle();
+  // A double click on Stop.
+  await button.dblclick();
+  await says("Resume computer use");
+  await settle();
+  expect(await sent()).toEqual([stop]);
+  // Another Stop comes while Resume is pressed; then a press of its own.
+  await button.hover();
+  await page.mouse.down();
+  await page.evaluate(stops);
+  await page.mouse.up();
+  await settle();
+  expect(await sent()).toEqual([]);
+  await button.click();
+  await says("Stop computer use");
+  expect(await sent()).toEqual([{ stopped: false, generation: 3 }]);
+  // Space held down on Stop, the hotkey pressed and let go meanwhile.
+  await button.focus();
+  await page.keyboard.down("Space");
+  await page.keyboard.down("Control");
+  await page.keyboard.down("Alt");
+  await page.evaluate(stops);
+  await page.keyboard.up("Alt");
+  await page.keyboard.up("Control");
+  await page.waitForTimeout(50);
+  await page.keyboard.up("Space");
+  await resume();
+  // Enter held down on Stop.
+  await button.focus();
+  for (let i = 0; i < 4; i++) {
+    await page.keyboard.down("Enter");
+    await page.waitForTimeout(60);
+  }
+  await page.keyboard.up("Enter");
+  await says("Resume computer use");
+  await settle();
+  expect(await sent()).toEqual([stop]);
+  await page.evaluate(() => document.querySelector(".watch-stop").click());
+  await says("Stop computer use");
+  await sent();
+  // Presses let go elsewhere, on this button and on a one-tap reply, leave the next click of an assistive tool alone.
+  for (const pressed of [button, page.locator(".waiting .wait-reply-quick button").first()]) {
+    await pressed.focus();
+    await page.keyboard.down("Space");
+    await page.locator(".watch-close").focus();
+    await page.keyboard.up("Space");
+  }
+  await button.hover();
+  await page.mouse.down();
+  await page.mouse.move(5, 5);
+  await page.mouse.up();
+  await page.waitForTimeout(50);
+  expect(await sent()).toEqual([]);
+  await page.evaluate(() => document.querySelector(".watch-stop").click());
+  await says("Resume computer use");
+  expect(await sent()).toEqual([stop]);
+});
+
 scene("same-named conversations of two Shifu homes each show their own launch's title, and only the other home is named", async (open) => {
   // The workbench's claude-r (another home) and this window's claude-r, whose title here is "Release notes".
   const requests = [waiting(9000, { id: "1796637800000-00000001", title: "Workbench chat", task: "t-work", otherHome: "~/.shifu" }),

@@ -7,6 +7,7 @@
 import { agentPeek } from "./api";
 import { type AgentView, type ViewKey, agentLabel, displayKey, needsYou, statusLine, waitingFor } from "./format";
 import { tr } from "./i18n";
+import { setText } from "./settext";
 import { type Task, isTeam, leadFirst, taskLead } from "./tasks";
 
 export interface TeamChip {
@@ -165,7 +166,7 @@ export class TeamBar {
     // Off for a task made since #393 (stored `quiet_reports: true`) until the person turns it on here; on for an older
     // task, which stores no switch. When on, work handed over with shifu tell comes back by itself (#366).
     const reports = !current?.task.quiet_reports;
-    this.reportsButton.textContent = reports ? tr("自动汇报：开", "Reports back: on") : tr("自动汇报：关", "Reports back: off");
+    setText(this.reportsButton, reports ? tr("自动汇报：开", "Reports back: on") : tr("自动汇报：关", "Reports back: off"));
     this.reportsButton.setAttribute("aria-pressed", String(reports));
     this.reportsButton.title = reports
       ? tr("一个对话做完别的对话用 shifu tell 交给它的事，会把最后一段话自动发回去。点一下关掉",
@@ -190,7 +191,7 @@ export class TeamBar {
       // Moved only when out of place: moving the node under the pointer would end its hover.
       if (this.list.children[index] !== view.button) this.list.insertBefore(view.button, this.list.children[index] ?? null);
       view.dot.className = `dot s-${chip.key}`;
-      view.label.textContent = chip.label;
+      setText(view.label, chip.label);
       view.lead.hidden = !chip.lead;
       view.button.classList.toggle("needs-you", chip.needsYou);
       view.button.classList.toggle("on-screen", chip.onScreen);
@@ -211,8 +212,8 @@ export class TeamBar {
       (this.asks.firstChild as HTMLElement).className = `dot s-${first.key}`;
       const more = waiting.length > 1 ? tr(`（还有 ${waiting.length - 1} 个）`, ` (+${waiting.length - 1} more)`) : "";
       // What it waits for when that is known, else its state ("Needs your approval 3m").
-      this.askText.textContent = `${first.label}${tr("：", ": ")}${first.waiting || first.line}${more}`;
-      this.askText.title = this.askText.textContent;
+      setText(this.askText, `${first.label}${tr("：", ": ")}${first.waiting || first.line}${more}`);
+      this.askText.title = this.askText.textContent ?? "";
     }
     if (this.peek) this.paintHead(this.peek.name);
   }

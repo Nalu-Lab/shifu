@@ -17,6 +17,8 @@ import {
 } from "./computerfeed";
 import { tr } from "./i18n";
 import { MoteCanvas } from "./motes";
+import { SETTLE_MS } from "./onetap";
+import { setParts, setText } from "./settext";
 
 /** The combination the backend registers (computerwatch.rs `register_hotkey`). */
 export const HOTKEY = "⌃⌥⌘.";
@@ -115,6 +117,8 @@ export class ComputerWatch {
   private revokeError: string | null = null;
   /** The last Stop (button or hotkey) could not write the switch: said in the chip and the panel until a Stop works. */
   private stopFailure: string | null = null;
+  /** When Stop turned to Resume in front of the person (`performance.now()`). */
+  private turnedAt = -Infinity;
   private panelExpiry: number | undefined;
   private controlError: string | null = null;
   private hotkey: Hotkey = { registered: false, error: null };
@@ -230,25 +234,25 @@ export class ComputerWatch {
     const visible = stopped || failed || acting !== null || asking;
     this.chip.dataset.state = failed ? "failed" : stopped ? "stopped" : asking ? "asking" : "acting";
     if (failed) {
-      this.chipName.textContent = tr("没能停止", "Stop failed");
-      this.chipApp.textContent = "";
+      setText(this.chipName, tr("没能停止", "Stop failed"));
+      setText(this.chipApp, "");
       this.chip.title = tr(`停止没有生效：${this.stopFailure}\n点开再试`, `Stop did not take effect: ${this.stopFailure}\nClick to try again`);
     } else if (stopped) {
-      this.chipName.textContent = tr("电脑操作已停止", "Computer use stopped");
-      this.chipApp.textContent = "";
+      setText(this.chipName, tr("电脑操作已停止", "Computer use stopped"));
+      setText(this.chipApp, "");
       this.chip.title = tr("所有 agent 都不能操作这台 Mac，直到你恢复。点开看记录", "No agent can act on this Mac until you resume. Click for the record");
     } else if (acting) {
       const more = acting.conversations > 1 ? tr(` 等 ${acting.conversations} 个`, ` +${acting.conversations - 1}`) : "";
-      this.chipName.textContent = `${this.hooks.label(acting.latest.conversation)}${more}`;
-      this.chipApp.textContent = acting.latest.app;
+      setText(this.chipName, `${this.hooks.label(acting.latest.conversation)}${more}`);
+      setText(this.chipApp, acting.latest.app);
       this.chip.title = tr(`正在操作 ${acting.latest.app}：${acting.latest.summary}\n点开看记录和停止`,
         `Acting on ${acting.latest.app}: ${acting.latest.summary}\nClick for the record and Stop`);
       // Gone once it has been quiet for the window, unless something newer comes first.
       this.expiry = window.setTimeout(() => this.render(), Math.max(50, acting.until - now + 20));
     } else if (asking) {
       const waiting = this.requests.length;
-      this.chipName.textContent = tr(`${waiting} 个请求待批准`, waiting === 1 ? "1 request waiting" : `${waiting} requests waiting`);
-      this.chipApp.textContent = "";
+      setText(this.chipName, tr(`${waiting} 个请求待批准`, waiting === 1 ? "1 request waiting" : `${waiting} requests waiting`));
+      setText(this.chipApp, "");
       this.chip.title = tr("有 agent 在等你批准它操作某些 App。点开看并批准或拒绝", "An agent is waiting for you to let it operate some apps. Click to approve or deny");
     }
     this.chip.setAttribute("aria-label", this.chip.title.split("\n")[0]);
@@ -280,7 +284,30 @@ export class ComputerWatch {
 
     this.stopButton.type = "button";
     this.stopButton.append(this.stopCanvas, el("span", "watch-stop-icon"), this.stopLabel, this.stopKeys);
-    this.stopButton.addEventListener("click", () => void this.toggleStop());
+    // Stop always stops. Resume needs a press that began on this same Resume, once it had been there for a moment: the
+    // hotkey can stop everything under a press on Stop, another Stop can come under one on Resume, and the second
+    // click of a double click on Stop lands on Resume. A click with no press and no click count comes from assistive
+    // technology (WebKit until October 2026; since then it sends a mouse's events), and counts.
+    let press: { by: string; on: string } | null = null;
+    const begin = (by: string) => {
+      press = { by, on: performance.now() - this.turnedAt < SETTLE_MS ? "just turned" : this.switchTo() };
+    };
+    // After the click it ends in, if any; a press begun since is another one.
+    const end = (by: string) => {
+      const ended = press;
+      if (ended?.by === by) window.setTimeout(() => { if (press === ended) press = null; });
+    };
+    this.stopButton.addEventListener("pointerdown", () => begin("pointer"));
+    for (const over of ["pointerup", "pointercancel"]) window.addEventListener(over, () => end("pointer"), true);
+    // Only the keys that press a button: the hotkey's own come and go while one of them is held.
+    this.stopButton.addEventListener("keydown", (e) => { if ((e.key === " " || e.key === "Enter") && !e.repeat) begin(e.key); });
+    this.stopButton.addEventListener("keyup", (e) => end(e.key));
+    // Not a press of the mouse: WebKit takes the keyboard from a button as the mouse goes down on it.
+    this.stopButton.addEventListener("blur", () => { if (press?.by !== "pointer") press = null; });
+    this.stopButton.addEventListener("click", (e) => {
+      const now = this.switchTo();
+      if (now === "stop" || (press ? press.on === now : !e.detail)) void this.toggleStop();
+    });
     this.stopCanvas.setAttribute("aria-hidden", "true");
 
     const overlayRow = el("div", "watch-row");
@@ -327,6 +354,8 @@ export class ComputerWatch {
     this.panel.hidden = false;
     this.rendered = false;
     this.renderPanel();
+    // A Resume it opens with did not turn in front of anyone.
+    this.turnedAt = -Infinity;
     this.chip.setAttribute("aria-expanded", "true");
     requestAnimationFrame(() => {
       this.panel.classList.add("open");
@@ -384,9 +413,10 @@ export class ComputerWatch {
     if (acting) this.panelExpiry = window.setTimeout(() => this.render(), Math.max(50, acting.until - this.now() + 20));
     // An unreadable switch counts as stopped, but only Stop can rewrite it: the button stays Stop until then.
     const resume = stopped && this.control.readable;
+    if (resume && this.panelOpen && !this.stopButton.classList.contains("resume")) this.turnedAt = performance.now();
     this.stopButton.classList.toggle("resume", resume);
     this.stopButton.disabled = this.busy;
-    this.stopLabel.textContent = resume ? tr("恢复电脑操作", "Resume computer use") : tr("停止电脑操作", "Stop computer use");
+    setText(this.stopLabel, resume ? tr("恢复电脑操作", "Resume computer use") : tr("停止电脑操作", "Stop computer use"));
     this.stopKeys.hidden = resume || !this.hotkey.registered;
     this.stopButton.title = resume
       ? tr("agent 又能操作这台 Mac；之前批准的权限不会回来，每个任务要重新申请", "Agents may act on this Mac again; earlier permissions stay withdrawn, so each task asks again")
@@ -427,7 +457,7 @@ export class ComputerWatch {
   private renderApprovals(): void {
     this.approvalsEmpty.hidden = this.requests.length > 0;
     const stopped = this.control.stopped;
-    this.approvalsList.replaceChildren(...this.requests.map((request) => {
+    setParts(this.approvalsList, this.requests.map((request) => {
       const card = el("div", "watch-request");
       card.dataset.id = request.id;
       const head = el("div", "watch-request-head");
@@ -673,6 +703,11 @@ export class ComputerWatch {
     this.stopButton.classList.remove("pulse");
     void this.stopButton.offsetWidth;
     this.stopButton.classList.add("pulse");
+  }
+
+  /** What the button does now: stop, or resume from the Stop it shows. */
+  private switchTo(): string {
+    return this.control.stopped && this.control.readable ? `resume ${this.control.stopGeneration}` : "stop";
   }
 
   private async toggleStop(): Promise<void> {
