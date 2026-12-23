@@ -314,7 +314,8 @@ scene("× on a working conversation requires confirmation and ends only that age
   expect(await page.locator(".end-notices .undo-close").count()).toBe(0);
   await page.getByRole("menuitem", { name: /Confirm End/ }).click();
   expect(await page.evaluate("window.__calls.agent_kill ?? []")).toEqual([]);
-  await expect.poll(() => page.evaluate("window.__calls.agent_kill ?? []"), { timeout: 9000 }).toEqual([{ name: "claude-r" }]);
+  // `chosen` tells it from a later one of its name (end-command.test.mjs); the views here have no launch time or session.
+  await expect.poll(() => page.evaluate("window.__calls.agent_kill ?? []"), { timeout: 9000 }).toEqual([{ name: "claude-r", chosen: {} }]);
 });
 
 scene("× offers End with a grace period and Collapse with Undo on the chosen tab", async (open) => {
