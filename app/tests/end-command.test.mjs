@@ -99,6 +99,8 @@ async function start(browser, server, mode) {
     await import("/src/main.ts");
   })()`);
   await page.locator(".sidebar .new-task").waitFor({ timeout: 5000 });
+  // The lead's terminal takes the keyboard a frame after it is shown; coming later, that would close a drawer.
+  await expect.poll(() => typing(page), { timeout: 5000 }).toBe(true);
   return page;
 }
 
@@ -241,6 +243,8 @@ scene("a reply typed above the drawer's terminal is published until it is erased
   const show = async (title) => {
     await page.locator(".team-chip", { hasText: title }).click();
     await expect.poll(() => page.locator(".agent-drawer-name").textContent()).toBe(title);
+    // Its terminal takes the keyboard a frame later: text put in a field before that could land in the terminal.
+    await expect.poll(() => page.evaluate("!!document.activeElement?.closest('.agent-drawer .xterm')"), { timeout: 5000 }).toBe(true);
   };
   const other = page.locator(".agent-drawer-top").getByRole("textbox", { name: "Other answer" });
   await show("Helper");
@@ -297,9 +301,14 @@ scene("text dictation is still composing in a terminal is published until the pr
   await compose("compositionstart", "");
   await compose("compositionupdate", "half a secret");
   await published(page, ["claude-helper"]);
-  // Ended here, xterm.js has yet to hand it to the program.
-  await compose("compositionend", "half a secret");
-  expect(await page.evaluate("window.__drafts.at(-1)")).toEqual({ names: ["claude-helper"] });
+  // Ended here, xterm.js has yet to hand it to the program. Looked at inside the page, whose timers keep their order
+  // however slow the machine is.
+  const soonAfter = await page.evaluate(async () => {
+    document.activeElement.dispatchEvent(new CompositionEvent("compositionend", { data: "half a secret", bubbles: true }));
+    await new Promise((done) => setTimeout(done, 100));
+    return window.__drafts.at(-1);
+  });
+  expect(soonAfter).toEqual({ names: ["claude-helper"] });
   await published(page, []);
   await onlyNames(page);
 });
