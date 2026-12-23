@@ -224,6 +224,16 @@ fn on_screen_set(names: Vec<String>) {
     session::set_on_screen(names);
 }
 
+/// Tells other processes that this app runs and which conversations have an unsent reply in it (`app_drafts`). `None`
+/// when that could not be started: an app of the same home already does.
+struct Drafts(Option<shifu::app_drafts::Publisher>);
+
+/// The conversations with an unsent reply in the window, sent by the page when they change and as it starts.
+#[tauri::command]
+async fn drafts_set(app: AppHandle, names: Vec<String>) -> Result<(), String> {
+    off_main(move || app.state::<Drafts>().0.as_ref().map_or(Ok(()), |drafts| drafts.publish(names))).await?
+}
+
 /// Ends one idle conversation the user confirmed, as they saw it, to free memory; it reopens exactly later
 /// (`app_session::close_idle`). The page sends one at a time, each right after checking it is not on screen. Before
 /// every step of the close, a Codex conversation's whole transcript is read again for unanswered question tools (not
@@ -1137,6 +1147,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(update::Pending::default())
+        .manage(Drafts(shifu::app_drafts::Publisher::start(&cfg.home).inspect_err(|e| eprintln!("Shifu drafts: {e}")).ok()))
         .manage(cfg)
         .manage(Ptys::default())
         .manage(Branches::default())
@@ -1265,6 +1276,7 @@ fn main() {
             resources_get,
             agent_close_idle,
             on_screen_set,
+            drafts_set,
             hidden::window_hidden_set,
             pm_open,
             daily_dir,
@@ -1362,6 +1374,11 @@ fn main() {
         .build(context)
         .expect("error while building Shifu")
         .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit)
+                && let Some(drafts) = &app.state::<Drafts>().0
+                && let Err(e) = drafts.publish(Vec::new()) {
+                eprintln!("Shifu drafts: {e}");
+            }
             if matches!(event, tauri::RunEvent::Exit)
                 && let Err(e) = app.state::<power::Power>().shutdown() {
                 eprintln!("Shifu 合盖恢复：{e}");

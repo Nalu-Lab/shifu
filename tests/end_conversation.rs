@@ -328,6 +328,16 @@ fn one_that_works_waits_or_holds_something_is_left_open() {
         "name":"request_user_input","call_id":"c-1","arguments":json!({"questions":[{"id":"q","question":"Which one?"}]}).to_string()}}))).unwrap();
     desk.refused(&codex, "an answer to its question", || desk.end("lead", "helper"));
 
+    // A reply typed in the app: only the app knows of it, and only while it runs.
+    let app = shifu::app_drafts::Publisher::start(&desk.home()).unwrap();
+    let helper = with(json!({}));
+    app.publish(vec!["helper".into()]).unwrap();
+    desk.refused(&helper, "was not sent", || desk.end("lead", "helper"));
+    fs::write(desk.home().join("app-drafts.json"), "{").unwrap();
+    desk.refused(&helper, "no unsent reply in the app", || desk.end("lead", "helper"));
+    app.publish(vec!["helper".into()]).unwrap();
+    drop(app);
+
     // Kinds whose input box Shifu cannot read, one it does not know included.
     for kind in ["kimi", "codebuddy", "antigravity", "stepfun", "qwen", "opencode", "pi"] {
         desk.refused(&with(json!({"kind":kind,"command":kind})), "use End in the app", || desk.end("lead", "helper"));

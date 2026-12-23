@@ -16,6 +16,7 @@ import { EndNotices } from "./endnotices";
 import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, setClis, specOf, usableKind } from "./models";
 import {
   agentKill,
+  draftsSet,
   agentsList,
   botList,
   botJoin,
@@ -1019,6 +1020,9 @@ async function main() {
       expireUndo();
     },
   });
+  // One at a time, so that an older list never lands after a newer one.
+  let draftsSent: Promise<void> = Promise.resolve();
+  const reportDrafts = onScreenReporter((names) => { draftsSent = draftsSent.then(() => draftsSet(names)).catch(reportError); });
   const reportOnScreen = onScreenReporter((names) => void onScreenSet(names).catch(reportError));
   // Computer use (docs/design/computer-use.md, PR E): who acts on this Mac, the record, and Stop. Its chip sits in
   // the team bar, its panel over the right of the task area.
@@ -1126,15 +1130,20 @@ async function main() {
     const names = workspace.visibleAgents();
     return drawer.showing && !names.includes(drawer.showing) ? [...names, drawer.showing] : names;
   }
-  function withReplyEditors(visible: readonly string[]): string[] {
-    const names = new Set(visible);
+  /** The conversations with an unsent reply here, or a box open for one: not put to sleep, nor ended by `shifu end`. */
+  function replying(): string[] {
+    const names = new Set<string>();
     sidebar.element.querySelectorAll<HTMLElement>(".wait-reply-form[data-agent], .ask-other[data-agent]").forEach((form) => {
       if (form.dataset.agent) names.add(form.dataset.agent);
     });
     return [...names];
   }
+  function withReplyEditors(visible: readonly string[]): string[] {
+    return [...new Set([...visible, ...replying()])];
+  }
   function reportSleepProtection(): void {
     reportOnScreen(withReplyEditors(onScreenNow()));
+    reportDrafts(replying());
   }
   // Search and hiding the sidebar leave drafts intact. Only removing the editor ends its protection.
   const replyEditors = new MutationObserver(reportSleepProtection);

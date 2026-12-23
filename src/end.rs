@@ -140,6 +140,12 @@ fn at_rest(home: &Path, tmux: &Tmux, record: &Agent, scan: Option<&QuestionScan>
         Ok(_) => return left("有消息还没送到", "has messages that have not reached it yet"),
         Err(_) => return left("的排队消息读不了", "has queued messages that could not be read"),
     }
+    // A reply typed in the app and not sent goes with the conversation's row, whether its process runs or not.
+    match crate::app_drafts::holds(home, name) {
+        Ok(false) => {}
+        Ok(true) => return left("在应用里有没发出的回复", "has a reply open in the app that was not sent"),
+        Err(_) => return left("在应用里有没有没发出的回复，没能确认", "could not be confirmed to have no unsent reply in the app"),
+    }
     // Shifu reads the input box of these two only: any other kind may hold unsent text it cannot see.
     if live && !matches!(record.kind, Kind::Claude | Kind::Codex) {
         return left(

@@ -36,6 +36,8 @@ const relaunching = (name: string, cmd: string, more: Record<string, unknown> = 
   beforeRelaunch(name).then(() => starting<void>(undefined, cmd, { name, ...more }));
 
 export const agentNew = (kind: string, cwd: string) => starting<string>(kind, "agent_new", { kind, cwd });
+/** The conversations with a reply here that was not sent: names only, for commands outside the app (`shifu end`). */
+export const draftsSet = (names: readonly string[]) => invoke<void>("drafts_set", { names });
 /** Takes `agent` off its task and ends it, the conversation as it was when End was chosen; the backend refuses once its name is another's. */
 export const agentKill = (agent: AgentView) =>
   invoke<TaskFile>("agent_kill", { name: agent.name, createdAt: agent.created_at, sessionId: agent.session_id, paneId: agent.pane_id });

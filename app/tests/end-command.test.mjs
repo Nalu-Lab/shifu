@@ -54,11 +54,17 @@ async function start(browser, server, mode) {
     window.__replaceOutside = async (agent) => { state.agents = state.agents.map((a) => (a.name === agent.name ? agent : a)); await emit("agents", listed()); };
     window.__startOutside = async (agent) => { state.agents.push(agent); state.file.tasks[0].agents.push(agent.name); await emit("agents", listed()); await emit("tasks-changed", null); };
     window.__killed = [];
+    window.__drafts = [];
+    window.__asks = async (name) => {
+      Object.assign(state.agents.find((a) => a.name === name), { status: "needs_reply", turn_done: true, wait_kind: "turn_question", wait_id: "w-1", waiting_for: "Which one?", last_message: "Which one?" });
+      await emit("agents", listed());
+    };
     mockIPC(async (cmd, args) => {
       switch (cmd) {
         case "agents_list": return listed();
         case "tasks_load": return copy(state.file);
         case "agent_kill": window.__killed.push(args); end(args.name); await emit("agents", listed()); return copy(state.file);
+        case "drafts_set": window.__drafts.push(args); return null;
         case "term_attach": return 1;
         case "roles_get": return { shown: [], present: [] };
         case "projects_scan": return { projects: [], protected_left: [], partial: false };
@@ -159,4 +165,16 @@ scene("End here, and the next list has another conversation of that name: it is 
   await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(false);
   await page.waitForTimeout(5500);
   expect(await page.evaluate("window.__killed")).toEqual([]);
+});
+
+scene("a reply typed here is reported by its conversation's name, never its text, until it is gone", async (page) => {
+  // Said as the window starts, so that a list from before it is replaced.
+  await expect.poll(() => page.evaluate("window.__drafts")).toEqual([{ names: [] }]);
+  await page.evaluate("window.__asks('claude-helper')");
+  await page.locator(".waiting, .sidebar").getByText("Reply…").first().click();
+  await page.locator(".wait-reply-form input, .wait-reply-form textarea").first().fill("half a secret");
+  await expect.poll(() => page.evaluate("window.__drafts.at(-1)")).toEqual({ names: ["claude-helper"] });
+  await page.keyboard.press("Escape");
+  await expect.poll(() => page.evaluate("window.__drafts.at(-1)")).toEqual({ names: [] });
+  expect(await page.evaluate("JSON.stringify(window.__drafts)")).not.toContain("secret");
 });
