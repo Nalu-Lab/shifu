@@ -1,0 +1,2 @@
+- 新增 `shifu task rename <任务ID> <新名称>`：从命令行给侧栏里的任务改名，和在侧栏里改名效果相同（不再显示自动名称），并打印旧名和新名；空名称、含换行或控制字符的名称、不存在的任务 ID 会被拒绝且不写入。侧栏会自动更新。需要同时更新 App 和 `shifu` 命令行。
+- Added `shifu task rename <task-id> <new-name>`: renames a sidebar task from the command line, the same change as renaming it in the sidebar (it stops showing the automatic name), and prints the old and new names. An empty name, a name with line breaks or control characters, or an unknown task ID is refused and nothing is written. The sidebar updates by itself. Needs both the app and the `shifu` CLI updated.
