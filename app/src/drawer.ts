@@ -19,6 +19,8 @@ export interface DrawerHooks {
   openAsTab(name: string): void;
   /** It was opened by the person (as a click on its row is): resume an ended one, mark a reply seen. */
   opened(name: string): void;
+  /** It has ended, or is in no task any more, by something other than an End in this window. */
+  endedOutside(name: string): boolean;
   /** It opened or closed. */
   changed(): void;
   /** It closed while the person was typing in it: give the keyboard back to the window under it. */
@@ -108,7 +110,8 @@ export class AgentDrawer {
   /** Shows `name` in the drawer, replacing whatever was there. `answer`: opened to answer what it waits for. */
   show(name: string, answer = false): void {
     if (this.agent === name) {
-      // Chosen again: a close already on its way after an answer stays on its way.
+      // Chosen again: a close already on its way after an answer stays on its way. What it asked since counts as opened,
+      // as a click on the row of the tab in front does.
       if (answer && !this.answering) {
         this.answeringFrom = this.hooks.find(name)?.status ?? null;
         this.askedAt = Date.now();
@@ -117,6 +120,7 @@ export class AgentDrawer {
       this.answering ||= answer;
       this.panel?.focus();
       this.render();
+      this.hooks.opened(name);
       return;
     }
     this.close(false);
@@ -150,7 +154,9 @@ export class AgentDrawer {
     if (!name) return;
     const agent = this.hooks.find(name);
     if (!agent || !this.hooks.taskAgents().includes(name)) {
-      this.close();
+      // Ended by something else (`shifu end`, #548): the terminal under it does not take the keyboard. The task list
+      // and the conversations arrive apart, in either order, and each alone says so.
+      this.close(!this.hooks.endedOutside(name));
       return;
     }
     const now = Math.floor(Date.now() / 1000);

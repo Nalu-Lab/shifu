@@ -17,7 +17,7 @@ import { setParts } from "./settext";
 import { setupNotes } from "./setupcheck";
 import { tr } from "./i18n";
 import { markFor, vendorIcon } from "./vendoricons";
-import { TerminalPanel, holdTerminalFocus } from "./terminal";
+import { TerminalPanel, keepingKeyboard } from "./terminal";
 import { FILE_PREFIX, FilePanel, isFilePanel, setFileOpener } from "./preview";
 import { findAgent, getAgentOrder, getAgents, getCurrentId, getCurrentTask, getPendingCliTabs, getTasks, reportError, subscribe } from "./store";
 import { isTeam, taskLead } from "./tasks";
@@ -70,6 +70,11 @@ const HISTORY = 20;
 
 /** A just-opened panel's agent may not be in the list yet; give the list this long to catch up. */
 const GRACE_MS = 5000;
+
+/** How to close a tab and leave the group in front as it is: when the tab shown in another split is closed, dockview
+ *  otherwise makes that split the active one with the tab it shows next. `skipSetActiveGroup` is its own option, which
+ *  its API takes but does not declare. */
+const KEEP_FRONT: { removeEmptyGroup: boolean; skipSetActiveGroup: boolean } = { removeEmptyGroup: true, skipSetActiveGroup: true };
 
 const POSITION_TO_DIRECTION: Record<Position, Direction> = {
   center: "within",
@@ -255,9 +260,8 @@ export class Workspace {
       fromJSON: (json) => this.api.fromJSON(JSON.parse(json)),
       openAgents: (names, behind) => names.filter((n) => findAgent(n)).forEach((n) => this.open(n, undefined, behind)),
       closeAgents: (names, quiet) => {
-        // Only when the tab in front goes: that is when dockview activates another one in its place.
-        if (quiet && names.includes(this.api.activePanel?.id ?? "")) holdTerminalFocus();
-        names.forEach((n) => this.closePanel(n));
+        if (quiet) keepingKeyboard(() => this.closeKeepingFront(names));
+        else names.forEach((n) => this.closePanel(n));
       },
       // dockview delivers layout-change events in a microtask; one macrotask later they are all in.
       settled: () => new Promise((resolve) => setTimeout(resolve, 0)),
@@ -295,7 +299,7 @@ export class Workspace {
     // as a tab too: the placement asked for one, and it is acknowledged only once this layout is saved.
     const placed = present.filter((n) => getPendingCliTabs()[n] === task.id && n !== lead?.name);
     await this.taskDock.show(task.id, lead && present.length > 1 ? [lead.name, ...placed] : present);
-    this.reconcile();
+    this.reconcile(true);
     // The task now on screen may already have its lead in front, so no layout event says it changed.
     this.screenChanged?.();
   }
@@ -373,7 +377,8 @@ export class Workspace {
   }
 
   /** No `place`: focus the agent's panel, or open it in the active group. With `place`: open or move it there.
-   *  `behind`: the tab opens without taking the front from the one the user is on; one already open stays put. */
+   *  `behind`: the tab opens without taking the front from the one the user is on, and never takes the keyboard, also
+   *  when it is the only tab; one already open stays put. */
   open(name: string, place?: Place, behind = false): void {
     const existing = this.api.getPanel(name);
     const group = place?.group ?? this.api.activeGroup;
@@ -393,7 +398,7 @@ export class Workspace {
       if (this.pending.get(name) === opened) this.pending.delete(name);
       this.reconcile();
     }, GRACE_MS);
-    this.api.addPanel({
+    const add = () => this.api.addPanel({
       id: name,
       title: name,
       component: "terminal",
@@ -404,6 +409,8 @@ export class Workspace {
       inactive: behind && this.api.panels.length > 0,
       ...(group ? { position: { referenceGroup: group, direction, index: place?.index } } : {}),
     });
+    if (behind) keepingKeyboard(add);
+    else add();
   }
 
   /** Splitting a group's only panel against its own group would leave nothing to split from. */
@@ -529,12 +536,26 @@ export class Workspace {
     return null;
   }
 
-  /** Close panels whose agent is gone from the list. */
-  reconcile(): void {
-    for (const panel of [...this.api.panels]) {
-      if (isFilePanel(panel.id)) continue;
-      if (findAgent(panel.id)) this.pending.delete(panel.id);
-      else if (!this.pending.has(panel.id)) panel.api.close();
+  /** Conversations the person is ending in this window: the tab dockview shows next takes the front and the keyboard,
+   *  as always. */
+  readonly endingHere = new Set<string>();
+
+  /** Close panels whose agent is gone from the list. When something else ended one (`shifu end`, #548), the tab in
+   *  front and the keyboard stay where they are, whichever split its tab was in. If its tab was the one in front, the
+   *  next is shown in its place without the keyboard, unless the person has just chosen this task (`chosen`). */
+  reconcile(chosen = false): void {
+    for (const { id } of this.api.panels) if (findAgent(id)) this.pending.delete(id);
+    const gone = this.api.panels.map(({ id }) => id).filter((id) => !isFilePanel(id) && !findAgent(id) && !this.pending.has(id));
+    if (gone.every((id) => this.endingHere.has(id))) gone.forEach((id) => this.closePanel(id));
+    else if (chosen) this.closeKeepingFront(gone);
+    else keepingKeyboard(() => this.closeKeepingFront(gone));
+  }
+
+  /** Close the tabs of these conversations and leave the group in front as it is. */
+  private closeKeepingFront(names: readonly string[]): void {
+    for (const name of names) {
+      const panel = this.api.getPanel(name);
+      if (panel) this.api.removePanel(panel, KEEP_FRONT);
     }
   }
 

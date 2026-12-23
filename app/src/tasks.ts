@@ -215,11 +215,11 @@ export function folded(task: Task, agents: readonly AgentView[], order: readonly
   if (!lead || !others.length) return null;
   const byKey = new Map<ViewKey, number>();
   for (const agent of others) {
-    const key = displayKey(agent, nowSecs);
+    const key = rowKey(agent, nowSecs);
     byKey.set(key, (byKey.get(key) ?? 0) + 1);
   }
   const counts = [...byKey].sort(([a], [b]) => FOLD_RANK.indexOf(a) - FOLD_RANK.indexOf(b));
-  const leadKey = displayKey(lead, nowSecs);
+  const leadKey = rowKey(lead, nowSecs);
   const parts = counts.map(([key, n]) => `${n} ${statusLabel(key).toLowerCase()}`);
   return { lead, leadKey, counts, text: `${statusLabel(leadKey)}  +${others.length}${tr("：", ": ")}${parts.join(tr("，", ", "))}` };
 }
@@ -235,7 +235,7 @@ export function taskStatus(task: Task, agents: readonly AgentView[], nowSecs = M
   if (starting.length) return starting.some((agent) => displayKey(agent, nowSecs) === "starting") ? "starting" : "unready";
   if (mine.some((agent) => agent.status === "needs_approval")) return "needs_approval";
   // Reading a question does not answer it, even when a completion comes first in unread ordering.
-  if (mine.some((agent) => displayKey(agent, nowSecs) === "asked")) return "asked";
+  if (mine.some((agent) => rowKey(agent, nowSecs) === "asked")) return "asked";
   const first = mine[0];
   return first ? displayKey(first, nowSecs) : null;
 }
@@ -258,8 +258,8 @@ export const taskNeedsYou = (task: Task, agents: readonly AgentView[]): boolean 
 export interface Waiting {
   agent: WaitingAgent;
   task: Task;
-  /** Opened, or looked at, but not answered yet (#422): an approval or a question stays listed, dimmed, after the
-   *  unseen rows of its group, until its state changes. A finished reply leaves the list once opened instead. */
+  /** Opened by the person, but not answered yet (#422): an approval or a question stays listed, in its place, until its
+   *  state changes; a question not with `hideRead` (`waitingList`). A finished reply leaves the list once opened. */
   seen?: boolean;
   /** Not waiting: the sidebar still shows the row for the text typed in it (sidebar.ts `shownWaiting`). */
   kept?: true;
@@ -280,6 +280,11 @@ export function waitingPresentation(agent: WaitingAgent, nowSecs?: number): { st
     : what;
   return { status, text };
 }
+
+/** The state a conversation's own row shows: `displayKey`, or that it asks the user something, also while it works or
+ *  sleeps: hidden from Waiting for you once read, its question is found again there. */
+export const rowKey = (agent: AgentView, nowSecs?: number): ViewKey =>
+  waitingPresentation(agent, nowSecs).status === "asked" ? "asked" : displayKey(agent, nowSecs);
 
 /** How urgent a waiting row is, most urgent first: blocked on an approval, asking the user something, finished
  *  with a result to look at. `label` is the quiet heading the sidebar shows over each group. */
@@ -314,15 +319,16 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
   return { status, line, full: items.join("\n") };
 }
 
-/** "在等你": approvals first, then questions, then finished replies; in each, the unseen before the seen (#422),
- *  then the longest wait first. The order depends only on each record (state, `status_since`, name) and on what
- *  was opened, so rows do not jump about between polls. An approval or a question that was opened, or a question
- *  that stayed in front long enough to count as read (`mark` "parked"), stays as a seen row until it is answered;
- *  a finished reply that asks nothing leaves once opened. A wait put aside with "Not now" is left out until its time
- *  (`nowSecs`; snooze.ts), and one let rest ("Done, let it rest") for good. The Dock badge counts this list (store.ts);
- *  a row the sidebar goes on showing only for the text typed in it (sidebar.ts `shownWaiting`) is not on it. */
+/** "在等你": approvals first, then questions, then finished replies; in each, the longest wait first. The order depends
+ *  only on each record (state, `status_since`, name), so rows do not jump about between polls or as one is opened. An
+ *  approval or a question that the person opened while it waited (`opened`) stays as a seen row until it is answered;
+ *  one that was only in front of them (`mark` "parked") is not a seen row. With `hideRead` (the switch in Appearance) an
+ *  opened question leaves; an approval, which its agent is blocked on, stays all the same.
+ *  A finished reply that asks nothing leaves once opened, or in front. A wait put aside with "Not now" is left out until
+ *  its time (`nowSecs`; snooze.ts), and one let rest ("Done, let it rest") for good. The Dock badge counts this list
+ *  (store.ts); a row the sidebar only keeps in place (sidebar.ts `shownWaiting`) is not on it. */
 export function waitingList(tasks: readonly Task[], agents: readonly AgentView[], opened: WaitingSeen = {},
-  nowSecs = Date.now() / 1000): Waiting[] {
+  nowSecs = Date.now() / 1000, hideRead = false): Waiting[] {
   const out: Waiting[] = [];
   for (const agent of agents) {
     const task = taskOfAgent(tasks, agent.name);
@@ -341,21 +347,16 @@ export function waitingList(tasks: readonly Task[], agents: readonly AgentView[]
     const unanswered = waitingGroup(agent) !== "new";
     if (!unseen) {
       if (unanswered) out.push({ agent, task, seen: true });
-    } else {
-      // A question read in place (in front for a moment, not opened from the list) counts as seen too.
-      const read = !agent.wait_id && unseen === agent && agent.mark === "parked" && waitingGroup(agent) === "asked" && !agent.pending_questions?.length;
-      out.push(read ? { agent, task, seen: true } : { agent: unseen, task });
-    }
+    } else out.push({ agent: unseen, task });
   }
-  return inWaitingOrder(out);
+  return inWaitingOrder(hideRead ? out.filter((w) => !w.seen || w.agent.status === "needs_approval") : out);
 }
 
 /** Sorts the rows of `waitingList` in place, in its order. */
 export function inWaitingOrder(rows: Waiting[]): Waiting[] {
   const rank = (w: Waiting) => WAITING_GROUPS.findIndex((g) => g.key === waitingGroup(w.agent));
   return rows.sort(
-    (a, b) => rank(a) - rank(b) || Number(!!a.seen) - Number(!!b.seen) || a.agent.status_since - b.agent.status_since
-      || a.agent.name.localeCompare(b.agent.name),
+    (a, b) => rank(a) - rank(b) || a.agent.status_since - b.agent.status_since || a.agent.name.localeCompare(b.agent.name),
   );
 }
 

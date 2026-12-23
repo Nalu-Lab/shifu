@@ -46,11 +46,12 @@ pub fn with_launch_token(shifu: &str, launch: &str, conversation: &str, title: O
     with_launch_token_in(&home, fixed.as_deref(), shifu, launch, conversation, title)
 }
 
-/// Where launches of agents of Shifu home `home` are registered: the computer folder (`record::fixed_dir`). A test's
-/// temporary home never reaches the person's: a debug build keeps a computer folder beside it, and a release build
-/// (which honours no test override) registers nothing for it, so such an agent's requests are refused.
+/// Where launches of agents of Shifu home `home` are registered, and what they ask for is kept: the computer folder
+/// (`record::fixed_dir`). A test's temporary home never reaches the person's: a debug build keeps a computer folder
+/// beside it, and a release build (which honours no test override) registers nothing for it, so such an agent's
+/// requests are refused.
 #[cfg(target_os = "macos")]
-fn launch_registry(home: &std::path::Path) -> Option<std::path::PathBuf> {
+pub(crate) fn launch_registry(home: &std::path::Path) -> Option<std::path::PathBuf> {
     if !cfg!(debug_assertions) && !cfg!(test) && record::temporary(home) { return None; }
     record::fixed_dir().ok()
 }

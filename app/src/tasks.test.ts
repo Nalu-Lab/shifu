@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentView, Mark, Status } from "./format";
 import { setChinese } from "./i18n";
-import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, folded, leadFirst, leadOrder, runningMember, taskDoor, taskLead, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
+import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, folded, leadFirst, leadOrder, rowKey, runningMember, taskDoor, taskLead, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
 
 function agent(name: string, status: Status, since = 1, mark?: Mark, title: string | null = null): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title, status, status_since: since, last_message: null, exited: status === "exited", mark };
@@ -175,6 +175,7 @@ describe("taskStatus", () => {
   it("keeps a read follow-up in the waiting area without adding unread attention", () => {
     const followup = { ...agent("a", "needs_reply", 1, "parked"), last_message: "继续吗？" };
     expect(taskStatus(t, [followup])).toBe("asked");
+    expect(rowKey(followup)).toBe("asked");
     expect(taskNeedsYou(t, [followup])).toBe(false);
     expect(waitingList([t], [followup]).map(w => w.agent.name)).toEqual(["a"]);
     expect(taskStatus(t, [followup, agent("b", "running")])).toBe("running");
@@ -249,6 +250,7 @@ describe("waitingList", () => {
     expect(waitingList(tasks, [running]).map(w => w.agent.name)).toEqual(["a1"]);
     expect(waitingPresentation(running)).toEqual({ status: "asked", text: "先做哪个版本？\n要合并吗？" });
     expect(taskStatus(tasks[0], [running])).toBe("running");
+    expect(rowKey(running)).toBe("asked");
     expect(taskNeedsYou(tasks[0], [running])).toBe(false);
     const partlyAnswered = { ...running, pending_questions: ["要合并吗？"] };
     expect(waitingPresentation(partlyAnswered)).toEqual({ status: "asked", text: "要合并吗？" });

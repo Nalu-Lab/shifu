@@ -1,7 +1,7 @@
 import { workbenchOnlyText } from "./attacherror";
 import { markAgents, recordViewed, type Seen } from "./attention";
 import type { AgentView, AgentsSnapshot } from "./format";
-import { type AwaitingSignoff, type Task, type TaskFile, signoffRows, waitingList } from "./tasks";
+import { type AwaitingSignoff, type Task, type TaskFile, signoffRows, waitingGroup, waitingList } from "./tasks";
 import { type WaitingSeen, forgetWaitingOpened, recordWaitingOpened } from "./waitingseen";
 import { isSnoozed } from "./snooze";
 
@@ -25,7 +25,7 @@ let windowFocused = true;
  *  its task's layout, whose front panel may be another conversation waiting for the user (Eddie 11-22). */
 const VIEW_SETTLE_MS = 1500;
 let viewSettled = false;
-/** Marked unread while in front: stays unread until the user switches away and back. */
+/** Marked unread while in front: stays unread until the user switches away and back, or opens it again. */
 let unreadHold: string | null = null;
 let pinnedTasks: ReadonlySet<string> = new Set();
 let savePinned: (ids: string[]) => void = () => {};
@@ -35,6 +35,9 @@ const listeners = new Set<Listener>();
 const seenListeners = new Set<(seen: Seen) => void>();
 const attentionListeners = new Set<(count: number) => void>();
 const waitingOpenedListeners = new Set<(seen: WaitingSeen) => void>();
+const receivedListeners = new Set<() => void>();
+/** "Hide conversations I've read from Waiting for you" (Appearance, hideread.ts). */
+let hideRead = false;
 
 /** The Dock badge counts exactly the rows of Waiting for you, seen ones included (#422), so the two never disagree.
  *  Told on every change of agents, tasks or openings, and only when the count moves. */
@@ -53,7 +56,15 @@ const emit = () => {
 let pendingCliTabs: Record<string, string> = {};
 export const getAgents = () => agents;
 export const getTasks = () => tasks;
-export const getWaitingList = () => waitingList(tasks, agents, waitingOpened);
+/** `hide`: without the questions that were read, as the switch in Appearance has it. */
+export const getWaitingList = (hide = hideRead) => waitingList(tasks, agents, waitingOpened, undefined, hide);
+export const getHideRead = () => hideRead;
+/** Applied at once: the list, the Dock badge, ⌘J and the daily nudge all read `getWaitingList`. */
+export function setHideRead(hide: boolean): void {
+  if (hide === hideRead) return;
+  hideRead = hide;
+  emit();
+}
 const draftSources = new Set<() => Iterable<string>>();
 /** A part of the window where replies are typed says which conversations it holds text for. */
 export function addDraftSource(source: () => Iterable<string>): void {
@@ -80,9 +91,10 @@ function refresh(): void {
   const waiting = windowFocused && viewed ? rawAgents.find((agent) => agent.name === viewed) : undefined;
   const now = Date.now() / 1000;
   let opened = waitingOpened;
-  // A timestamp alone cannot tell two consecutive questions in the same second apart. A snoozed wait is not marked
-  // opened by being looked at: it comes back unseen when its time comes.
-  if (waiting?.status === "needs_reply" && waiting.wait_id && !waiting.pending_questions?.length && !isSnoozed(waiting, now)) {
+  // A finished turn in front is recorded as opened, by its wait: a timestamp alone cannot tell two in the same second
+  // apart. A question is not: it may be covered there or scrolled away, and once opened it can leave the list, so only
+  // the person's own opening counts (`dismissWaitingFor`). Nor is a snoozed wait: it comes back unseen at its time.
+  if (waiting?.status === "needs_reply" && waitingGroup(waiting) === "new" && waiting.wait_id && !waiting.pending_questions?.length && !isSnoozed(waiting, now)) {
     opened = recordWaitingOpened(opened, waiting);
   }
   // Snoozed here, from the CLI or from the phone: whatever said it was opened before is forgotten (step 5).
@@ -141,8 +153,13 @@ export function receiveAgents(snapshot: AgentsSnapshot): boolean {
     agentsSeq = snapshot.seq;
   }
   setAgents(snapshot.agents);
+  receivedListeners.forEach((listener) => listener());
   return true;
 }
+
+/** Told of every list `receiveAgents` took, whichever way it came: once a command's list has brought a change, the
+ *  watcher has nothing new to say. */
+export const onAgentsReceived = (listener: () => void) => receivedListeners.add(listener);
 
 export function initWaitingOpened(initial: WaitingSeen): void {
   waitingOpened = initial;
@@ -152,11 +169,13 @@ export function initWaitingOpened(initial: WaitingSeen): void {
 export function dismissWaitingFor(name: string): void {
   const agent = agents.find((a) => a.name === name);
   if (!agent || isSnoozed(agent, Date.now() / 1000)) return;
+  // Opened again, it is no longer held unread.
+  if (name === unreadHold) unreadHold = null;
   const next = recordWaitingOpened(waitingOpened, agent);
   if (next === waitingOpened) return;
   waitingOpened = next;
   waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
-  emit();
+  refresh();
 }
 
 /** 标为未读: the reply counts as new again and returns to 在等你. */
@@ -218,6 +237,7 @@ export function setActiveAgent(name: string | null): void {
   refresh();
 }
 
+export const isWindowFocused = () => windowFocused;
 export function setWindowFocused(focused: boolean): void {
   if (focused && !windowFocused) settle();
   windowFocused = focused;

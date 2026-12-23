@@ -13,7 +13,7 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, findAgent, onError, reportError, subscribe } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, findAgent, isWindowFocused, onError, reportError, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -40,6 +40,7 @@ import {
   inDraggedOrder,
   isTeam,
   leadFirst,
+  rowKey,
   WAITING_GROUPS,
   type Waiting,
   type SignoffRow,
@@ -369,7 +370,7 @@ class Row {
    *  `lead`: it leads a task of several conversations. */
   update(agent: AgentView, highlight: boolean, now: number, label: string, lead = false): void {
     this.leadTag.hidden = !lead;
-    const status = displayKey(agent, now);
+    const status = rowKey(agent, now);
     this.dot.className = `dot s-${status}`;
     paintMark(this.mark, agent);
     this.element.classList.toggle("active", highlight);
@@ -394,7 +395,7 @@ class Row {
     setText(this.stateRight, ageText(now - agent.status_since));
     const text = agent.last_message?.replace(/\s+/g, " ").trim() ?? "";
     setText(this.message, text);
-    this.message.hidden = status === "asked" || !text || (!!this.taskHooks && !highlight);
+    this.message.hidden = displayKey(agent, now) === "asked" || !text || (!!this.taskHooks && !highlight);
   }
 }
 
@@ -485,7 +486,7 @@ class WaitingRow {
    *  seen, and not to be reached, when it is in no list at all. */
   kept(): Waiting {
     const { agent, task } = this.waiting;
-    return { agent: findAgent(agent.name) ?? { ...agent, exited: true }, task: taskOfAgent(getTasks(), agent.name) ?? task, seen: true, kept: true };
+    return { agent: findAgent(agent.name) ?? { ...agent, exited: true }, task: taskOfAgent(getTasks(), agent.name) ?? task, kept: true };
   }
 
   /** Already kept for its text, and the keyboard is still in it: emptied, to be typed in again. */
@@ -509,8 +510,6 @@ class WaitingRow {
     this.reply.element.classList.toggle("covered", this.ask.answering && !this.reply.hasDraft && !this.reply.isSending);
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
-    // Opened but not answered yet (#422): still listed, drawn quieter than the ones not looked at.
-    this.element.classList.toggle("seen", !!waiting.seen);
     setText(this.task, agentLabel(waiting.agent));
     paintMark(this.kind, waiting.agent);
     // A background question can arrive long after the agent entered its current state.
@@ -1025,6 +1024,8 @@ export class Sidebar {
   private nextErrorId = 0;
   private readonly noticeBox = el("div", "sidebar-error");
   private readonly waitingRows = new Map<string, WaitingRow>();
+  /** The pointer is over the list, where everything below a row of Waiting for you moves up when that one leaves. */
+  private pointed = false;
   private readonly signoffViews = new Map<string, SignoffRowView>();
   private readonly signoffLabel = el("div", "wait-group", tr("等你签字", "Awaiting your sign-off"));
   /** Where and how the master signs, said once for all the sign-off rows. */
@@ -1129,6 +1130,8 @@ export class Sidebar {
     watchRows(this.waitingBox, [this.results, this.botSection, this.progressRow, scroll]);
     addDraftSource(() => [...this.waitingRows].filter(([, row]) => row.hasDraft).map(([name]) => name));
     this.waitingBox.addEventListener("focusout", this.draftMoved);
+    scroll.addEventListener("pointerenter", () => { this.pointed = true; });
+    scroll.addEventListener("pointerleave", () => { this.pointed = false; this.draftMoved(); });
     this.reveal = new CurrentRowReveal(scroll, (id) => {
       const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
       // A role's or a resident bot's task has its row up in 我的 Bot.
@@ -1165,11 +1168,8 @@ export class Sidebar {
     input.addEventListener("input", () => this.setQuery(input.value));
     input.addEventListener("keydown", (e) => {
       if (e.isComposing) return;
-      if (e.key === "Escape") {
-        input.value = "";
-        this.setQuery("");
-        input.blur();
-      } else if (e.key === "Enter") {
+      if (e.key === "Escape") this.clearSearch();
+      else if (e.key === "Enter") {
         (this.results.querySelector(".search-row") as HTMLElement | null)?.click();
       }
     });
@@ -1180,6 +1180,13 @@ export class Sidebar {
   focusSearch(): void {
     this.searchInput.focus();
     this.searchInput.select();
+  }
+
+  /** The lists again, in place of what was found. */
+  clearSearch(): void {
+    this.searchInput.value = "";
+    this.setQuery("");
+    this.searchInput.blur();
   }
 
   private setQuery(query: string): void {
@@ -1449,17 +1456,27 @@ export class Sidebar {
     this.render();
   }
 
-  /** A row kept only for its text goes when that was sent or cancelled, or left empty. */
+  /** A row that is only kept goes once nothing keeps it: its text was sent or cancelled, or left empty, or the pointer
+   *  and the keyboard have left. */
   private readonly draftMoved = () => void setTimeout(() => {
     if (this.shownWaiting().length !== this.waitingRows.size) this.render();
   });
 
   /** The rows of Waiting for you: `getWaitingList`, and any row that left it while it holds text not sent, whatever
-   *  took it off. Such a row is not waiting, so the badge, ⌘J and the daily nudge, which read the list, leave it out. */
+   *  took it off. A question that is hidden as it was read keeps its row too, so that reading moves nothing under the
+   *  person's hand: while the pointer is over the sidebar's list and the window is in front, or while the keyboard is in
+   *  Waiting for you, on a button (not where a click left the focus) or in a text field. Such rows are not waiting, so
+   *  the badge, ⌘J and the daily nudge, which read the list, leave them out. */
   private shownWaiting(): Waiting[] {
     const list = getWaitingList();
-    const kept = [...this.waitingRows].filter(([name, row]) => (row.hasDraft || row.sending || row.retyping) && !list.some((w) => w.agent.name === name));
-    return kept.length ? inWaitingOrder([...list, ...kept.map(([, row]) => row.kept())]) : list;
+    const off = [...this.waitingRows].filter(([name]) => !list.some((w) => w.agent.name === name));
+    if (!off.length) return list;
+    const focused = document.activeElement;
+    const held = (this.pointed && isWindowFocused()) || (this.waitingBox.contains(focused) && focused!.matches("input, :focus-visible"));
+    const read = held ? getWaitingList(false) : [];
+    const kept = off.flatMap(([name, row]) => read.find((w) => w.agent.name === name)
+      ?? (row.hasDraft || row.sending || row.retyping ? row.kept() : []));
+    return kept.length ? inWaitingOrder([...list, ...kept]) : list;
   }
 
   private render(): void {

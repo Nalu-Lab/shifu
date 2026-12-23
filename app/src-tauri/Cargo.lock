@@ -3860,6 +3860,7 @@ version = "0.4.34"
 dependencies = [
  "cc",
  "libc",
+ "memchr",
  "ratatui",
  "serde",
  "serde_json",

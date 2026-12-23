@@ -1,4 +1,4 @@
-import type { AgentView } from "./format";
+import { type AgentView, displayKey } from "./format";
 
 export interface WaitingSeenEntry {
   session: string | null;
@@ -16,19 +16,25 @@ function textKey(text: string): string {
   return (hash >>> 0).toString(36);
 }
 
-export function waitingKeys(agent: AgentView): { state: string | null; questions: string[] } {
+export function waitingKeys(agent: AgentView): { state: string | null; ask: string | null; questions: string[] } {
   const state = agent.status === "needs_reply" || agent.status === "needs_approval"
     ? agent.wait_id ? `${agent.status}:wait:${agent.wait_id}` : `${agent.status}:${agent.status_since}:${textKey(`${agent.waiting_for ?? ""}\n${agent.last_message ?? ""}`)}`
     : null;
   const questions = agent.kind === "codex" && !agent.exited && agent.status !== "exited"
     ? (agent.pending_questions ?? []).map((text, index) => `question:${agent.pending_question_ids?.[index] ?? textKey(text)}`)
     : [];
-  return { state, questions };
+  // What it asks the person has a key of its own beside its wait's. A `shifu ask --you` question goes by its id: it can
+  // come on a wait that was opened without it, and it still waits, with no wait id left, once its conversation is put to
+  // sleep. One in its last line goes by the wait: up to 0.4.34 a wait was also recorded for being in front, which is no
+  // opening of a question.
+  const ask = agent.ask?.id && (agent.status === "needs_reply" || agent.asleep) ? `ask:${agent.ask.id}`
+    : agent.status === "needs_reply" && displayKey(agent) === "asked" ? `asked:${state}` : null;
+  return { state, ask, questions };
 }
 
 export function recordWaitingOpened(seen: WaitingSeen, agent: AgentView): WaitingSeen {
-  const { state, questions } = waitingKeys(agent);
-  const keys = [...(state ? [state] : []), ...questions];
+  const { state, ask, questions } = waitingKeys(agent);
+  const keys = [...(state ? [state] : []), ...(ask ? [ask] : []), ...questions];
   if (keys.length === 0) return seen;
   const previous = seen[agent.name];
   const session = agent.session_id ?? null;
@@ -52,7 +58,7 @@ export function unseenWaitingAgent(agent: AgentView, seen: WaitingSeen): Waiting
   if (!entry || entry.session !== (agent.session_id ?? null)) return agent;
   const keys = waitingKeys(agent);
   const remaining = keys.questions.map((key, index) => ({ key, index })).filter(({ key }) => !entry.keys.includes(key));
-  const stateUnseen = keys.state !== null && !entry.keys.includes(keys.state);
+  const stateUnseen = [keys.state, keys.ask].some((key) => key !== null && !entry.keys.includes(key));
   if (!stateUnseen && remaining.length === 0) return null;
   if (remaining.length === keys.questions.length && stateUnseen) return agent;
   return {
