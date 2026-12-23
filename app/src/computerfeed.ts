@@ -1,6 +1,7 @@
 /** What agents did on this Mac through Shifu computer use, as the watch view shows it (docs/design/computer-use.md,
- *  PR E). The backend (computerwatch.rs) hands over the relay's newest action lines as they are; this turns them
- *  into actions, drops what is not one, groups them by conversation and says who is acting right now. No DOM. */
+ *  PR E). The backend (computerwatch.rs) hands over the record's newest lines as they are; this turns them into
+ *  actions and the person's answers, drops what is neither, groups them by conversation and says who is acting right
+ *  now. No DOM. */
 
 import { tr } from "./i18n";
 
@@ -27,6 +28,26 @@ export interface ComputerAction {
   outcome: Outcome;
   before: string | null;
   after: string | null;
+}
+
+/** What the person said to a request for apps, as the record keeps it (src/computer/record.rs `answered`). Not an
+ *  action: nothing reached the screen, and nobody acts because of it. */
+export interface Answer {
+  /** The request's. */
+  id: string;
+  /** When it was given, in milliseconds since 1970. */
+  at: number;
+  /** Who had asked. */
+  conversation: string;
+  approved: boolean;
+  /** The apps asked for, by the name macOS had for each then, when it had one; empty only for the menu bar alone. */
+  apps: { bundleId: string; name: string | null }[];
+  foreground: boolean;
+  menubar: boolean;
+  /** How long an approval lasts from `at`; in a denial, how long was asked for. */
+  durationSeconds: number;
+  /** The person gave it in the app, the only place that can today (`answeredBy: "app"`). */
+  inApp: boolean;
 }
 
 export interface Control {
@@ -103,6 +124,30 @@ export function toRequests(raw: unknown): GrantRequest[] {
   return raw.map(toRequest).filter((r): r is GrantRequest => r !== null).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 }
 
+/** "60 minutes", "2 hours": how long an approval lasts, in a sentence. */
+function lasting(seconds: number): string {
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 120) return tr(`${minutes} 分钟`, minutes === 1 ? "1 minute" : `${minutes} minutes`);
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? tr(`${hours} 小时 ${rest} 分钟`, `${hours} hours ${rest} ${rest === 1 ? "minute" : "minutes"}`) : tr(`${hours} 小时`, `${hours} hours`);
+}
+
+/** Two pieces of a Chinese sentence: a space between them where Chinese meets Latin letters. */
+const beside = (left: string, right: string) => `${left}${/[!-~]$/.test(left) === /^[!-~]/.test(right) ? "" : " "}${right}`;
+
+/** "You approved Finder and Notes for 60 minutes", "You denied Finder". */
+export function answerText(answer: Answer): string {
+  const names = answer.apps.map((app) => app.name ?? app.bundleId);
+  if (answer.menubar) names.push(tr("菜单栏", "the menu bar"));
+  const last = names[names.length - 1];
+  const others = names.slice(0, -1);
+  const what = others.length ? tr(beside(beside(others.join("、"), "和"), last), `${others.join(", ")} and ${last}`) : last;
+  return answer.approved
+    ? tr(`${beside("你批准了", what)}，${lasting(answer.durationSeconds)}`, `You approved ${what} for ${lasting(answer.durationSeconds)}`)
+    : tr(beside("你拒绝了", what), `You denied ${what}`);
+}
+
 /** "2 h", "30 min": how long a grant lasts. */
 export function durationText(seconds: number): string {
   const minutes = Math.round(seconds / 60);
@@ -118,6 +163,8 @@ export interface WatchSnapshot {
   hotkey: Hotkey;
   /** Only in Stop's answer: Stop is on, but these permissions could not be withdrawn. */
   revokeError?: string | null;
+  /** Only after an answer to a request: it counts, but its line could not be written to the record. */
+  recordError?: string | null;
   /** Requests for apps waiting for the person (PR D). */
   requests?: unknown[];
 }
@@ -237,20 +284,54 @@ export function toAction(raw: unknown): ComputerAction | null {
   };
 }
 
-/** The record's lines as actions, oldest first; `dropped` counts lines that were not actions. A repeated id keeps
- *  its last line. */
-export function toActions(lines: readonly unknown[]): { actions: ComputerAction[]; dropped: number } {
-  const byId = new Map<string, ComputerAction>();
+/** Whether a line says that it is the person's answer to a request, not an action. */
+const isAnswer = (raw: unknown): boolean => {
+  const kind = raw && typeof raw === "object" ? (raw as Record<string, unknown>).kind : null;
+  return kind === "approved" || kind === "denied";
+};
+
+/** Such a line as an answer, or null when it does not say what was answered. */
+export function toAnswer(raw: unknown): Answer | null {
+  const o = raw as Record<string, unknown>;
+  if (!isAnswer(raw) || (o.v !== undefined && o.v !== 1)) return null;
+  const id = text(o.id);
+  const at = parseTime(o.at);
+  const conversation = text(o.conversation);
+  const menubar = o.menubar === true;
+  const seconds = o.durationSeconds;
+  if (!id || at === null || !conversation || typeof seconds !== "number" || !(seconds > 0)) return null;
+  const apps = (Array.isArray(o.apps) ? o.apps : []).flatMap((app: unknown) => {
+    const { bundleId, name } = (app ?? {}) as Record<string, unknown>;
+    const known = text(bundleId);
+    return known ? [{ bundleId: known, name: text(name) }] : [];
+  });
+  if (!apps.length && !menubar) return null;
+  return {
+    id, at, conversation, apps, menubar,
+    approved: o.kind === "approved",
+    foreground: o.foreground === true,
+    durationSeconds: seconds,
+    inApp: o.answeredBy === "app",
+  };
+}
+
+/** The record's lines as actions and the person's answers, each oldest first; `dropped` counts lines that were
+ *  neither. A repeated id keeps its last line. */
+export function toActions(lines: readonly unknown[]): { actions: ComputerAction[]; answers: Answer[]; dropped: number } {
+  const actions = new Map<string, ComputerAction>();
+  const answers = new Map<string, Answer>();
   let dropped = 0;
+  const keep = <T extends { id: string }>(kept: Map<string, T>, entry: T | null) => {
+    if (!entry) return void dropped++;
+    kept.delete(entry.id);
+    kept.set(entry.id, entry);
+  };
   for (const line of lines) {
-    const action = toAction(line);
-    if (!action) dropped++;
-    else {
-      byId.delete(action.id);
-      byId.set(action.id, action);
-    }
+    if (isAnswer(line)) keep(answers, toAnswer(line));
+    else keep(actions, toAction(line));
   }
-  return { actions: [...byId.values()].sort((a, b) => a.at - b.at), dropped };
+  const oldestFirst = <T extends { at: number }>(kept: Map<string, T>) => [...kept.values()].sort((a, b) => a.at - b.at);
+  return { actions: oldestFirst(actions), answers: oldestFirst(answers), dropped };
 }
 
 /** The switch as the relay (src/computer/record.rs) reads it: `stopped` must be true or false and `stopGeneration`,
@@ -273,21 +354,28 @@ export interface ActionGroup {
   conversation: string;
   /** Newest first. */
   actions: ComputerAction[];
+  /** What the person answered this conversation, newest first. */
+  answers: Answer[];
   newest: number;
 }
 
-/** The record by conversation: the one that acted last first, each one's actions newest first. */
-export function groupByConversation(actions: readonly ComputerAction[]): ActionGroup[] {
-  const groups = new Map<string, ComputerAction[]>();
-  for (const action of actions) {
-    const list = groups.get(action.conversation) ?? [];
-    list.push(action);
-    groups.set(action.conversation, list);
+/** The record by conversation: the one with the latest entry first, each one's actions and answers newest first. One
+ *  with an answer and no action, such as a denial, is listed too. */
+export function groupByConversation(actions: readonly ComputerAction[], answers: readonly Answer[] = []): ActionGroup[] {
+  const groups = new Map<string, ActionGroup>();
+  const group = (entry: { conversation: string; at: number }) => {
+    const found = groups.get(entry.conversation) ?? { conversation: entry.conversation, actions: [], answers: [], newest: entry.at };
+    groups.set(entry.conversation, found);
+    found.newest = Math.max(found.newest, entry.at);
+    return found;
+  };
+  for (const action of actions) group(action).actions.push(action);
+  for (const answer of answers) group(answer).answers.push(answer);
+  for (const { actions: own, answers: given } of groups.values()) {
+    own.sort((a, b) => b.at - a.at);
+    given.sort((a, b) => b.at - a.at);
   }
-  return [...groups].map(([conversation, list]) => {
-    const sorted = [...list].sort((a, b) => b.at - a.at);
-    return { conversation, actions: sorted, newest: sorted[0].at };
-  }).sort((a, b) => b.newest - a.newest);
+  return [...groups.values()].sort((a, b) => b.newest - a.newest);
 }
 
 /** Whether `action` belongs to the task on screen: named for it, or done by one of its conversations. */
@@ -295,21 +383,21 @@ export const ofTask = (action: ComputerAction, task: { id: string; agents: reado
   action.task === task.id || task.agents.includes(action.conversation);
 
 export interface Acting {
-  /** The newest action of the task within `ACTIVE_MS`. */
+  /** The newest action within `ACTIVE_MS`. */
   latest: ComputerAction;
-  /** How many of the task's conversations acted in that window. */
+  /** How many conversations acted in that window. */
   conversations: number;
   /** When this stops being true, unless something newer comes. */
   until: number;
 }
 
-/** Who of the task on screen is acting on the Mac now: something it did within the last `ACTIVE_MS`. A clock that
- *  runs a little behind the relay's still counts a fresh action as fresh. A refusal is not acting (nothing reached
- *  the screen): it stays in the record but never lights the chip. */
+/** Who of the task on screen is acting on the Mac now, or who at all when `task` is null, since no task is on screen
+ *  then: something it did within the last `ACTIVE_MS`. A clock that runs a little behind the relay's still counts a
+ *  fresh action as fresh. A refusal is not acting (nothing reached the screen), and neither is the person's answer to
+ *  a request: they stay in the record but never light the button. */
 export function actingNow(actions: readonly ComputerAction[], task: { id: string; agents: readonly string[] } | null,
   now: number): Acting | null {
-  if (!task) return null;
-  const recent = actions.filter((a) => a.outcome !== "refused" && ofTask(a, task) && now - a.at < ACTIVE_MS && a.at - now < ACTIVE_MS);
+  const recent = actions.filter((a) => a.outcome !== "refused" && (!task || ofTask(a, task)) && now - a.at < ACTIVE_MS && a.at - now < ACTIVE_MS);
   if (!recent.length) return null;
   const latest = recent.reduce((a, b) => (b.at >= a.at ? b : a));
   return { latest, conversations: new Set(recent.map((a) => a.conversation)).size, until: latest.at + ACTIVE_MS };

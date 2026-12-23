@@ -153,6 +153,7 @@ import { type Place, Workspace } from "./workspace";
 import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
+import { WatchSpot } from "./watchspot";
 import { AgentDrawer } from "./drawer";
 import { AskReply } from "./askreply";
 import { watchRows } from "./onetap";
@@ -853,6 +854,8 @@ async function main() {
   };
   function showProgress(): void {
     progress.element.hidden = false;
+    spot.cover(true);
+    watch.render();
     progress.setAgents(getAgents());
     sidebar.setProgressActive(true);
     refreshGoals();
@@ -866,6 +869,8 @@ async function main() {
   function hideProgress(): void {
     if (progress.element.hidden) return;
     progress.element.hidden = true;
+    spot.cover(false);
+    watch.render();
     sidebar.setProgressActive(false);
     window.clearInterval(progressTimer);
   }
@@ -1014,18 +1019,18 @@ async function main() {
     },
   });
   const reportOnScreen = onScreenReporter((names) => void onScreenSet(names).catch(reportError));
-  // Computer use (docs/design/computer-use.md, PR E): who acts on this Mac, the record, and Stop. Its chip sits in
-  // the team bar, its panel over the right of the task area.
+  // Computer use (docs/design/computer-use.md, PR E): who acts on this Mac, the record, and Stop. Its button stays in
+  // the window's top-right corner (`spot`, below), its panel opens over the right of the task area.
   const watch = new ComputerWatch({
     currentTask: () => {
-      const task = getCurrentTask();
-      return task && workspace.shown === task.id ? { id: task.id, agents: task.agents } : null;
+      const task = progress.element.hidden ? getCurrentTask() : undefined;
+      return task ? { id: task.id, agents: task.agents } : null;
     },
     label: (name) => {
       const agent = findAgent(name);
       return agent ? agentLabel(agent) : name;
     },
-    chipChanged: () => teamBar.render(),
+    chipChanged: () => spot.fit(),
     report: reportError,
   });
   // Glass walls (#364): the task on screen's conversations, the lead first, each one look away.
@@ -1053,9 +1058,7 @@ async function main() {
       } else drawer.show(name, true);
     },
     drawerShowing: () => drawer.showing,
-    watching: () => watch.chipShown,
   });
-  teamBar.watchSlot.append(watch.chip);
   dock.prepend(teamBar.element);
   // A conversation with a tab has no chip (#386): hovering its tab, when another is in front, shows its last lines.
   teamBar.watchTabs(dockArea);
@@ -1075,6 +1078,10 @@ async function main() {
     report: reportError,
   });
   teamBar.asks.after(since.element);
+  // The Computer Use button, over whichever row is on top (#406).
+  const spot = new WatchSpot(watch.chip, dock, teamBar.element, teamBar.end);
+  dockArea.before(spot.element);
+  watch.render();
   window.addEventListener("focus", () => since?.look());
   window.addEventListener("blur", () => since?.away());
   document.addEventListener("visibilitychange", () => document.hidden ? since?.away() : since?.look());
@@ -1200,6 +1207,7 @@ async function main() {
     dock.querySelectorAll(".under-lights").forEach((g) => g.classList.remove("under-lights"));
     dock.querySelector(".dv-groupview")?.classList.add("under-lights");
     markTitleBar();
+    spot.mark(dockArea);
   };
   // The window has no title bar, so the empty part of the tab bars along its top edge moves the window (and a
   // double click zooms it), like a title bar. Lower groups keep that space for dragging the whole group elsewhere.

@@ -1,8 +1,9 @@
-// Run with SHIFU_TEST_CONNECTOR. Computer use, the watch view (docs/design/computer-use.md, PR E): while a
-// conversation of the task on screen acts on the Mac, a chip with a glowing orb in the team bar; its panel shows the
-// record (newest first, by conversation, before/after screenshots), Stop and Resume, the agent-cursor switch, the
-// hotkey's state and an empty place for approvals. The real main.ts in a headless browser, against a small backend
-// that serves tests/fixtures/computer-actions.jsonl. SHIFU_SHOTS=<dir> saves pictures, in the dark and light themes.
+// Run with SHIFU_TEST_CONNECTOR. Computer use, the watch view (docs/design/computer-use.md, PR E): a button that stays
+// in the window's top-right corner (#406), an icon until a conversation of the task on screen acts on the Mac, a
+// request waits or computer use is stopped; its panel shows the record (newest first, by conversation, before/after
+// screenshots, and what the person answered), Stop and Resume, the agent-cursor switch, the hotkey's state and the
+// requests. The real main.ts in a headless browser, against a small backend that serves
+// tests/fixtures/computer-actions.jsonl. SHIFU_SHOTS=<dir> saves pictures, in the dark and light themes.
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
@@ -44,18 +45,24 @@ function record(agoMs, keep = () => true) {
   return parsed.map((l) => ({ ...l, at: `ago:${agoMs + last - Date.parse(l.at)}` }));
 }
 
+/** What macOS calls the apps of these scenes' requests; the backend looks it up when the person answers. */
+const names = { "com.apple.finder": "Finder", "com.apple.TextEdit": "TextEdit", "com.apple.Notes": "Notes" };
+
 const LIGHT = { bg: "#f6f5f2", text: "#26272b", accent: "#2f6fd6" };
 
-/** Loads main.ts against a backend whose computer use is `computer` (actions, control, hotkey). */
-async function start(browser, server, { computer, theme, reducedMotion = "no-preference", current = "t-release", agents: people = agents(), tasks = [release, solo], chinese = false }) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 780 }, deviceScaleFactor: 2, reducedMotion });
+/** Loads main.ts against a backend whose computer use is `computer` (actions, control, hotkey), in a window of `size`.
+ *  `layouts` holds a task's saved tabs, `stored` what the window remembers, `unread` a task's news. */
+async function start(browser, server, { computer, theme, reducedMotion = "no-preference", current = "t-release", agents: people = agents(), tasks = [release, solo], chinese = false,
+  size = { width: 1280, height: 780 }, layouts = {}, stored = {}, unread = {} }) {
+  const context = await browser.newContext({ viewport: size, deviceScaleFactor: 2, reducedMotion });
   const page = await context.newPage();
   page.on("pageerror", (e) => console.error("page error:", e.message));
   await page.route("**/computer-watch-fixture", route => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
   await page.goto(server.resolvedUrls.local[0] + "computer-watch-fixture");
-  if (theme) await page.evaluate((t) => localStorage.setItem("shifu.theme", JSON.stringify(t)), theme);
+  const remembered = { ...stored, ...(theme ? { "shifu.theme": theme } : {}) };
+  await page.evaluate((all) => { for (const [key, value] of Object.entries(all)) localStorage.setItem(key, JSON.stringify(value)); }, remembered);
   await page.evaluate(`(async () => {
-    const state = ${JSON.stringify({ agents: people, file: { current, tasks }, computer })};
+    const state = ${JSON.stringify({ agents: people, file: { current, tasks }, computer, layouts, unread })};
     window.__state = state;
     const loaded = Date.now();
     for (const a of state.computer.actions ?? []) {
@@ -96,7 +103,7 @@ async function start(browser, server, { computer, theme, reducedMotion = "no-pre
       switch (cmd) {
         case "agents_list": return { seq: ++seq, agents: copy(state.agents) };
         case "tasks_load": return copy(state.file);
-        case "layout_load": return null;
+        case "layout_load": return state.layouts[args.taskId] ?? null;
         case "task_set_current": state.file.current = args.id; return copy(state.file);
         case "term_attach": return { "claude-r": 1, "codex-r": 2, "kimi-s": 3 }[args.name] ?? 9;
         case "computer_watch_get": return snapshot();
@@ -114,9 +121,15 @@ async function start(browser, server, { computer, theme, reducedMotion = "no-pre
           return snapshot();
         }
         case "computer_grant_answer": {
-          // As computerwatch.rs: approving is refused while stopped; either answer takes the request off the list.
+          // As computerwatch.rs: approving is refused while stopped; either answer takes the request off the list, and
+          // is a line of the record, unless that cannot be written.
           if (args.approve && state.computer.control.stopped) throw "Computer use is stopped";
-          state.computer.requests = (state.computer.requests ?? []).filter((r) => r.id !== args.id);
+          const asked = (state.computer.requests ?? []).find((r) => r.id === args.id);
+          state.computer.requests = (state.computer.requests ?? []).filter((r) => r !== asked);
+          if (state.recordFails) return { ...snapshot(), recordError: state.recordFails };
+          if (asked) state.computer.actions = [...(state.computer.actions ?? []), { v: 1, id: asked.id, at: new Date().toISOString(), conversation: asked.conversation,
+            kind: args.approve ? "approved" : "denied", answeredBy: "app", apps: asked.apps.map((bundleId) => ({ bundleId, name: ${JSON.stringify(names)}[bundleId] ?? null })),
+            foreground: asked.foreground, menubar: asked.menubar === true, durationSeconds: asked.durationSeconds }];
           return snapshot();
         }
         case "computer_shot": return shot(args.name);
@@ -137,6 +150,9 @@ async function start(browser, server, { computer, theme, reducedMotion = "no-pre
         case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
         case "goals_get": return { files: [], agents: {} };
         case "task_goals_get": return {};
+        case "task_record_new": return {};
+        case "task_record_unread": return state.unread[args.id] ?? { total: 0, events: [] };
+        case "remote_macs_load": return [];
         case "search_conversations": case "bot_list": case "models_list": return [];
         default: return null;
       }
@@ -183,6 +199,8 @@ const computer = (overrides = {}) => ({
   ...overrides,
 });
 const chip = (page) => page.locator(".watch-chip");
+/** What the button says now: idle, acting, asking, stopped or failed. */
+const state = (page) => chip(page).getAttribute("data-state");
 const panel = (page) => page.locator(".watch-panel");
 /** Whether anything is drawn on a canvas. */
 const inked = (page, selector) => page.evaluate((s) => {
@@ -199,11 +217,10 @@ const barClip = { x: 300, y: 0, width: 980, height: 64 };
 for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
   scene(`(${tone}) an acting conversation lights the chip; its panel shows the record by conversation, newest first`, async (open) => {
     const page = await open({ computer: computer(), theme });
-    await expect.poll(() => chip(page).isVisible()).toBe(true);
+    await expect.poll(() => state(page)).toBe("acting");
     // b2 is the newest action; a3, newer, was refused and does not count.
     expect(await chip(page).locator(".watch-chip-name").textContent()).toBe("Merge the PR");
     expect(await chip(page).locator(".watch-chip-app").textContent()).toBe("Safari");
-    expect(await chip(page).getAttribute("data-state")).toBe("acting");
     // The orb gives off motes, drawn at the screen's density.
     await expect.poll(() => inked(page, ".watch-chip .watch-motes"), { timeout: 3000 }).toBeGreaterThan(0);
     expect(await page.evaluate(() => { const c = document.querySelector(".watch-chip .watch-motes"); return c.width / c.clientWidth; })).toBe(2);
@@ -291,34 +308,43 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
     await page.waitForTimeout(900);
     expect(await inked(page, ".watch-burst")).toBe(0);
     await shot(page, `watch-${tone}-5-stopped`);
-    // Stopped shows whatever task is on screen, a task of one conversation too, and long after the last action.
+    // Stopped shows whatever task is on screen, long after the last action, and no row appears for it.
     await page.locator('.task[data-task-id="t-solo"] .row-task').click();
-    await expect.poll(() => chip(page).isVisible()).toBe(true);
-    await expect.poll(() => page.locator(".team-bar").isVisible()).toBe(true);
-    expect(await page.locator(".team-reports").isVisible()).toBe(false);
+    await expect.poll(() => page.locator(".agent-tab").allTextContents()).toEqual(["Downloads"]);
+    expect(await state(page)).toBe("stopped");
+    expect(await page.locator(".team-bar").isVisible()).toBe(false);
     await shot(page, `watch-${tone}-6-stopped-chip`, barClip);
-    // Resume: the person's, here; the chip goes once nothing acts.
+    // Resume: the person's, here; the button is an icon again once nothing acts.
     await page.locator(".watch-stop").click();
     await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Stop computer use");
     expect(await page.locator(".watch-stop-note").textContent()).toBe("Resumed. Earlier permissions stay withdrawn; each task has to ask again.");
     expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ stopped: true }, { stopped: false, generation: 1 }]);
-    await expect.poll(() => chip(page).isVisible(), { timeout: 8000 }).toBe(false);
+    await expect.poll(() => state(page), { timeout: 8000 }).toBe("idle");
   });
 }
 
-scene("the chip goes after a few quiet seconds, and only the task on screen lights it", async (open) => {
+scene("the button is an icon again after a few quiet seconds, and only the task on screen lights it", async (open) => {
   const page = await open({ computer: computer() });
-  await expect.poll(() => chip(page).isVisible()).toBe(true);
+  await expect.poll(() => state(page)).toBe("acting");
   const shown = Date.now();
-  await expect.poll(() => chip(page).isVisible(), { timeout: 7000 }).toBe(false);
+  await expect.poll(() => state(page), { timeout: 7000 }).toBe("idle");
   expect(Date.now() - shown).toBeGreaterThan(2500);
-  // kimi-s acted in another task: not this one's chip.
-  const other = await open({ computer: computer({ actions: record(800, (a) => a.conversation === "kimi-s") }) });
+  expect(await chip(page).isVisible()).toBe(true);
+  // kimi-s acted in another task: it does not light this one's button.
+  const kimi = computer({ actions: record(800, (a) => a.conversation === "kimi-s") });
+  const other = await open({ computer: kimi });
   await other.waitForTimeout(600);
-  expect(await chip(other).isVisible()).toBe(false);
-  await other.locator('.task[data-task-id="t-solo"] .row-task').click();
-  await expect.poll(() => chip(other).isVisible()).toBe(true);
+  expect(await state(other)).toBe("idle");
+  // Over the Progress page no task is on screen: whoever acts lights it.
+  await other.locator(".sidebar .nav-row", { hasText: "Progress" }).click();
+  expect(await state(other)).toBe("acting");
   expect(await chip(other).locator(".watch-chip-name").textContent()).toBe("Downloads");
+  await other.locator('.row[data-agent="claude-r"]').click();
+  await expect.poll(() => state(other)).toBe("idle");
+  await other.locator('.task[data-task-id="t-solo"] .row-task').click();
+  await expect.poll(() => state(other)).toBe("acting");
+  const none = await open({ computer: kimi, current: null });
+  await expect.poll(() => state(none)).toBe("acting");
 });
 
 scene("the switch writes overlay; a hotkey that could not be registered is said so", async (open) => {
@@ -351,7 +377,7 @@ scene("the task menu always offers Computer Use, marked while Stop is on", async
 
 scene("under reduced motion nothing moves: no motes, no burst", async (open) => {
   const page = await open({ computer: computer(), reducedMotion: "reduce" });
-  await expect.poll(() => chip(page).isVisible()).toBe(true);
+  await expect.poll(() => state(page)).toBe("acting");
   await page.waitForTimeout(800);
   expect(await inked(page, ".watch-chip .watch-motes")).toBe(0);
   await chip(page).click();
@@ -524,10 +550,9 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
   scene(`(${tone}) a request for apps shows in the chip and as a card the person approves or denies`, async (open) => {
     const requests = [waiting(60000), waiting(30000, { id: "1796637900000-ffffffff", conversation: "codex-r", title: "Merge the PR", apps: ["com.apple.Safari"],
       foreground: true, durationSeconds: 1800, reason: "Merge the PR in the browser" })];
-    // Nobody acts (the last action is old): the chip is there only for the requests.
+    // Nobody acts (the last action is old): the button speaks only of the requests.
     const page = await open({ computer: computer({ actions: record(10 * 60000), requests }), theme });
-    await expect.poll(() => chip(page).isVisible()).toBe(true);
-    expect(await chip(page).getAttribute("data-state")).toBe("asking");
+    await expect.poll(() => state(page)).toBe("asking");
     expect(await chip(page).locator(".watch-chip-name").textContent()).toBe("2 requests waiting");
     await shot(page, `watch-${tone}-requests-chip`, barClip);
 
@@ -699,7 +724,7 @@ scene("same-named conversations of two Shifu homes each show their own launch's 
   const requests = [waiting(9000, { id: "1796637800000-00000001", title: "Workbench chat", task: "t-work", otherHome: "~/.shifu" }),
     waiting(5000, { id: "1796637845000-0a1b2c3d", title: "Desktop chat" })];
   const page = await open({ computer: computer({ actions: record(10 * 60000), requests }) });
-  await expect.poll(() => chip(page).isVisible()).toBe(true);
+  await expect.poll(() => state(page)).toBe("asking");
   await chip(page).click();
   const cards = page.locator(".watch-approvals .watch-request");
   await expect.poll(() => cards.count()).toBe(2);
@@ -716,7 +741,7 @@ scene("a request for the menu bar says plainly what the strip shows, in English 
     [true, "拍屏幕最上面菜单栏这一条：这一条里有什么都会拍到，包括所有 App 的菜单栏图标、时钟、通知提示，以及伸进这一条的任何窗口的顶边（拍不到这一条以下的内容）", "只允许它做上面写的这些（App 和菜单栏截图），到期自动收回；你随时可以按停止"],
   ]) {
     const page = await open({ computer: computer({ actions: record(10 * 60000), requests }), chinese });
-    await expect.poll(() => chip(page).isVisible()).toBe(true);
+    await expect.poll(() => state(page)).toBe("asking");
     await chip(page).click();
     const cards = page.locator(".watch-approvals .watch-request");
     await expect.poll(() => cards.count()).toBe(2);
@@ -732,7 +757,7 @@ scene("a request for the menu bar says plainly what the strip shows, in English 
   }
   // A request for apps only has no such line.
   const page = await open({ computer: computer({ actions: record(10 * 60000), requests: [waiting(5000)] }) });
-  await expect.poll(() => chip(page).isVisible()).toBe(true);
+  await expect.poll(() => state(page)).toBe("asking");
   await chip(page).click();
   await expect.poll(() => page.locator(".watch-approvals .watch-request").count()).toBe(1);
   expect(await page.locator(".watch-request-menubar").count()).toBe(0);
@@ -741,7 +766,7 @@ scene("a request for the menu bar says plainly what the strip shows, in English 
 scene("a request from an MCP client Shifu did not start says so and names no task", async (open) => {
   const requests = [waiting(5000, { conversation: "mcp-client", title: null, task: null, standalone: true })];
   const page = await open({ computer: computer({ actions: record(10 * 60000), requests }) });
-  await expect.poll(() => chip(page).isVisible()).toBe(true);
+  await expect.poll(() => state(page)).toBe("asking");
   await chip(page).click();
   const card = page.locator(".watch-approvals .watch-request");
   await expect.poll(() => card.count()).toBe(1);
@@ -752,11 +777,328 @@ scene("a request from an MCP client Shifu did not start says so and names no tas
 scene("while stopped a request can be denied but not approved", async (open) => {
   const page = await open({ computer: computer({ actions: record(10 * 60000), requests: [waiting(5000)],
     control: { v: 1, stopped: true, stoppedAt: new Date().toISOString(), stopGeneration: 2, overlay: true } }) });
-  await expect.poll(() => chip(page).isVisible()).toBe(true);
-  expect(await chip(page).getAttribute("data-state")).toBe("stopped");
+  await expect.poll(() => state(page)).toBe("stopped");
+  // The button says that it is stopped; its name, that a request waits all the same.
+  expect(await chip(page).getAttribute("aria-label")).toBe("Computer use stopped: no agent can act on this Mac until you resume; 1 request waiting");
   await chip(page).click();
   const card = page.locator(".watch-approvals .watch-request");
   await expect.poll(() => card.count()).toBe(1);
   expect(await card.locator(".watch-approve").isDisabled()).toBe(true);
   expect(await card.locator(".watch-deny").isDisabled()).toBe(false);
+});
+
+// ---------- the button in the corner, and what the person answered (#406) ----------
+
+const team = { ...release, mode: "team" };
+/** Nobody acted for a while. */
+const quiet = (overrides = {}) => computer({ actions: record(10 * 60000), ...overrides });
+const finderAndNotes = (overrides = {}) => waiting(5000, { apps: ["com.apple.finder", "com.apple.Notes"], durationSeconds: 3600, ...overrides });
+const progress = (page) => page.locator(".sidebar .nav-row", { hasText: "Progress" });
+/** Requests reach the page as the backend's watcher sends them. */
+const ask = (page, ...requests) => page.evaluate((all) => { window.__state.computer.requests = all; return window.__push(); }, requests);
+const engine = (page) => page.context().browser().browserType().name();
+
+/** Where the button is, whether it is the topmost thing there, which controls and tabs it lies over (of the part of
+ *  them that shows), and where the controls beside it are. */
+const place = (page) => page.evaluate(() => {
+  const shown = (e) => {
+    const b = e.getBoundingClientRect();
+    const box = { left: b.left, top: b.top, right: b.right, bottom: b.bottom };
+    for (let p = e.parentElement; p; p = p.parentElement) {
+      if (getComputedStyle(p).overflow === "visible") continue;
+      const clip = p.getBoundingClientRect();
+      Object.assign(box, { left: Math.max(box.left, clip.left), top: Math.max(box.top, clip.top), right: Math.min(box.right, clip.right), bottom: Math.min(box.bottom, clip.bottom) });
+    }
+    return box;
+  };
+  const button = document.querySelector(".watch-chip");
+  const box = shown(button);
+  const covered = !document.querySelector(".progress-page").hidden;
+  const around = covered ? ".sidebar, .progress-page > *"
+    : ".sidebar, .dv-tab, .dv-tabs-overflow-dropdown-default, .group-actions button, .team-bar button, .since-looked, .empty > *";
+  const over = [...document.querySelectorAll(around)].filter((e) => {
+    const b = shown(e);
+    return b.right - b.left > 0.5 && b.bottom - b.top > 0.5 && Math.min(b.right, box.right) - Math.max(b.left, box.left) > 0.1
+      && Math.min(b.bottom, box.bottom) - Math.max(b.top, box.top) > 0.1;
+  }).map((e) => e.className);
+  const left = (e) => Math.round(e.getBoundingClientRect().left);
+  return { ...box, width: box.right - box.left, onTop: document.elementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2) === button, over,
+    beside: [...document.querySelectorAll(".team-end:not([hidden]) button, .group-actions button")].map(left), tabsTop: document.querySelector(".dock-area").getBoundingClientRect().top,
+    scrollsUnder: covered && document.querySelector(".progress-page").getBoundingClientRect().top + document.querySelector(".progress-page").clientTop < box.bottom };
+});
+
+scene("the button stays in the corner of all four screens: a request comes, is approved, and the panel shows the answer", async (open) => {
+  const screens = {
+    "several conversations": { tasks: [team, solo] },
+    "one conversation": { current: "t-solo" },
+    "no task": { current: null },
+    "the Progress page": { current: "t-solo" },
+  };
+  for (const [screen, opts] of Object.entries(screens)) {
+    const page = await open({ computer: quiet(), ...opts });
+    if (opts.current !== null) await page.locator(".agent-tab").first().waitFor();
+    if (screen === "the Progress page") await progress(page).click();
+    // Nothing happens: an icon as wide as Split and + are, on no row of its own, over nothing.
+    await expect.poll(() => state(page), screen).toBe("idle");
+    expect(await chip(page).locator(".watch-chip-icon").isVisible(), screen).toBe(true);
+    expect(await chip(page).locator(".watch-orb").isVisible(), screen).toBe(false);
+    expect(await page.locator(".team-bar").isVisible(), screen).toBe(screen === "several conversations");
+    const quietly = await place(page);
+    expect(quietly, screen).toMatchObject({ width: 24, onTop: true, over: [], scrollsUnder: false });
+    expect(quietly.top, screen).toBeLessThan(12);
+    await page.evaluate(() => { window.__button = document.querySelector(".watch-chip"); });
+
+    // A request: the button says so. It grows to the left; its right end and the buttons beside it stay put, and so do
+    // the tabs under it.
+    await ask(page, finderAndNotes());
+    await expect.poll(() => state(page), screen).toBe("asking");
+    expect(await chip(page).locator(".watch-chip-name").isVisible(), screen).toBe(true);
+    expect(await chip(page).getAttribute("aria-label"), screen).toBe("Computer use: 1 request waiting");
+    const asking = await place(page);
+    expect(asking, screen).toMatchObject({ onTop: true, over: [], scrollsUnder: false, right: quietly.right, top: quietly.top, beside: quietly.beside, tabsTop: quietly.tabsTop });
+    expect(asking.width, screen).toBeGreaterThan(100);
+
+    // A click opens the panel, below the button, over the Progress page too.
+    await chip(page).click();
+    await expect.poll(() => panel(page).isVisible(), screen).toBe(true);
+    await page.waitForTimeout(300);
+    expect(await chip(page).getAttribute("aria-expanded"), screen).toBe("true");
+    expect((await panel(page).boundingBox()).y, screen).toBeGreaterThan(asking.bottom);
+    await page.locator(".watch-approve").click();
+    // Answered: the same button in the same place, an icon again, and the panel shows what was approved.
+    await expect.poll(() => state(page), screen).toBe("idle");
+    expect(await place(page), screen).toEqual(quietly);
+    expect(await page.evaluate(() => window.__button === document.querySelector(".watch-chip")), screen).toBe(true);
+    await expect.poll(() => page.locator(".watch-answer .watch-what").allTextContents(), screen).toEqual(["You approved Finder and Notes for 60 minutes"]);
+    // Another click closes the panel, a third opens it again on the same record.
+    await chip(page).click();
+    await expect.poll(() => panel(page).isVisible(), screen).toBe(false);
+    expect(await chip(page).getAttribute("aria-expanded"), screen).toBe("false");
+    await chip(page).click();
+    await expect.poll(() => page.locator(".watch-answer .watch-what").count(), screen).toBe(1);
+    expect(await page.locator(".progress-page").isVisible(), screen).toBe(screen === "the Progress page");
+  }
+});
+
+scene("the row over the tabs takes the button along: what came in since you looked, and a second conversation's bar", async (open) => {
+  const news = { total: 1, events: [{ at: Math.floor(Date.now() / 1000) - 20, kind: "reported", from: "kimi-s", to: null, text: "Sorted" }] };
+  const page = await open({ computer: quiet(), current: "t-solo", stored: { "shifu.seenTasks": { "t-solo": 1000 } }, unread: { "t-solo": news } });
+  const level = () => page.evaluate(() => {
+    const middle = (s) => { const b = document.querySelector(s).getBoundingClientRect(); return (b.top + b.bottom) / 2; };
+    return middle(".watch-chip") - middle(document.querySelector(".team-bar").hidden ? ".group-actions button" : ".team-end button");
+  });
+  await page.locator(".since-looked").waitFor();
+  // In the tab strip, wherever the strip is.
+  await expect.poll(async () => (await place(page)).tabsTop).toBeGreaterThan(20);
+  expect(await level()).toBe(0);
+  expect(await place(page)).toMatchObject({ onTop: true, over: [] });
+  await page.locator(".since-looked-close").click();
+  await expect.poll(async () => (await place(page)).tabsTop).toBe(0);
+  expect(await level()).toBe(0);
+  // The task gets a second conversation, and with it a bar: the button is in the bar, and the strip needs no room for it.
+  await page.evaluate(`Object.assign(window.__state.file.tasks[1], { agents: ["kimi-s", "codex-r"], mode: "team" });
+    import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("tasks-changed"))`);
+  await page.locator(".team-bar").waitFor();
+  await expect.poll(async () => Math.abs(await level())).toBeLessThan(1);
+  expect(await place(page)).toMatchObject({ onTop: true, over: [] });
+  expect(await page.evaluate(() => getComputedStyle(document.querySelector(".group-actions")).marginLeft)).toBe("0px");
+});
+
+/** A saved layout of groups side by side, or one over the other. */
+const groupsOf = (groups, vertical = false) => JSON.stringify({
+  grid: { root: { type: "branch", data: groups.map((views, i) => ({ type: "leaf", data: { views, activeView: views[0], id: String(i + 1) }, size: 300 })), size: 660 },
+    width: 900, height: 660, orientation: vertical ? "VERTICAL" : "HORIZONTAL" },
+  panels: Object.fromEntries(groups.flat().map((n) => [n, { id: n, contentComponent: "terminal", tabComponent: "agent", params: { agent: n }, title: n, renderer: "always" }])),
+  activeGroup: "1",
+});
+
+scene("in the narrowest window and with split groups it covers no tab and no button, and its words give way first", async (open) => {
+  const three = task("t-release", "Ship the release", 1, ["claude-r", "codex-r", "kimi-s"]);
+  const small = { width: 720, height: 480 };
+  const widestSidebar = { "shifu.fontSizes": { sidebarWidth: 520 } };
+  // [what, the groups, options, whether a request is said in words]
+  const cases = [
+    ["one group of three tabs", [["claude-r", "codex-r", "kimi-s"]], {}, false],
+    ["one tab", [["claude-r"]], {}, true],
+    ["two groups", [["claude-r"], ["codex-r", "kimi-s"]], {}, false],
+    ["three groups", [["claude-r"], ["codex-r"], ["kimi-s"]], {}, false],
+    ["one over the other", [["claude-r"], ["codex-r", "kimi-s"]], { vertical: true }, true],
+    ["two groups beside the widest sidebar", [["claude-r"], ["codex-r", "kimi-s"]], { stored: widestSidebar }, false],
+    ["a team's bar", [["claude-r"]], { mode: "team" }, true],
+    ["a team's bar beside the widest sidebar", [["claude-r"]], { mode: "team", stored: widestSidebar }, false],
+    ["two groups in a wide window", [["claude-r"], ["codex-r"]], { size: { width: 1280, height: 780 } }, true],
+  ];
+  for (const [what, groups, { vertical, mode, ...opts }, words] of cases) {
+    const page = await open({ computer: quiet(), tasks: [{ ...three, ...(mode ? { mode } : {}) }], size: small, layouts: { "t-release": groupsOf(groups, vertical) }, ...opts });
+    await expect.poll(() => page.locator(".dv-groupview").count(), what).toBe(groups.length);
+    await page.waitForTimeout(300);
+    const quietly = await place(page);
+    expect(quietly, what).toMatchObject({ width: 24, onTop: true, over: [] });
+    await ask(page, finderAndNotes());
+    await expect.poll(() => state(page), what).toBe("asking");
+    await page.waitForTimeout(100);
+    const asking = await place(page);
+    expect(asking, what).toMatchObject({ onTop: true, over: [], right: quietly.right, top: quietly.top, beside: quietly.beside });
+    expect(await chip(page).locator(".watch-chip-name").isVisible(), what).toBe(words);
+    // Without words the orb still says it, and so does the name.
+    expect(await chip(page).locator(".watch-orb").isVisible(), what).toBe(true);
+    expect(asking.width > 24, what).toBe(words);
+    expect(await chip(page).getAttribute("aria-label"), what).toBe("Computer use: 1 request waiting");
+    // Every button beside it can still be pressed, the list of tabs that do not fit too.
+    const pressable = await page.evaluate(() => [...document.querySelectorAll(".group-actions button, .team-end button, .dv-tabs-overflow-dropdown-default")]
+      .filter((e) => e.getClientRects().length).map((e) => {
+        const b = e.getBoundingClientRect();
+        const top = document.elementFromPoint((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+        return e === top || e.contains(top);
+      }));
+    expect(pressable.length, what).toBeGreaterThan(1);
+    expect(pressable.every(Boolean), what).toBe(true);
+    if (what === "two groups") await shot(page, "watch-dark-narrow-orb");
+  }
+  // Dragged wider, a group has room for the words again.
+  const page = await open({ computer: quiet({ requests: [finderAndNotes()] }), tasks: [three], size: small, layouts: { "t-release": groupsOf([["claude-r"], ["codex-r"]]) } });
+  await expect.poll(() => state(page)).toBe("asking");
+  expect(await chip(page).locator(".watch-chip-name").isVisible()).toBe(false);
+  await page.setViewportSize({ width: 1280, height: 780 });
+  await expect.poll(() => chip(page).locator(".watch-chip-name").isVisible()).toBe(true);
+  expect(await place(page)).toMatchObject({ onTop: true, over: [] });
+});
+
+scene("a press on the button counts although the last request is answered meanwhile, and nothing but a press opens the panel", async (open) => {
+  const page = await open({ computer: quiet({ requests: [finderAndNotes()] }), current: "t-solo" });
+  await expect.poll(() => state(page)).toBe("asking");
+  const box = await chip(page).boundingBox();
+  // On the first of its words, where the icon does not reach.
+  await page.mouse.move(box.x + 30, box.y + box.height / 2);
+  await page.mouse.down();
+  await ask(page);
+  await expect.poll(() => state(page)).toBe("idle");
+  await page.waitForTimeout(50);
+  await page.mouse.up();
+  await expect.poll(() => panel(page).isVisible()).toBe(true);
+  // The press over, it is as narrow as the icon.
+  await expect.poll(async () => (await chip(page).boundingBox()).width).toBe(24);
+  await page.locator(".watch-close").click();
+
+  // A request, a Stop and a failed Stop leave the keyboard where it is, and the panel closed.
+  await page.locator(".side-search input").focus();
+  const typing = () => page.evaluate(() => document.activeElement?.matches(".side-search input"));
+  for (const [says, change] of [
+    ["asking", () => ask(page, finderAndNotes())],
+    ["stopped", () => page.evaluate(() => { Object.assign(window.__state.computer.control, { stopped: true, stopGeneration: 7 }); return window.__push(); })],
+  ]) {
+    await change();
+    await expect.poll(() => state(page)).toBe(says);
+    expect(await typing()).toBe(true);
+    expect(await panel(page).isVisible()).toBe(false);
+  }
+});
+
+scene("the keyboard reaches the button, opens the panel and comes back to the button", async (open) => {
+  for (const opts of [{ tasks: [team, solo] }, { current: "t-solo" }, { current: null }]) {
+    const page = await open({ computer: quiet({ requests: [finderAndNotes()] }), ...opts });
+    await expect.poll(() => state(page)).toBe("asking");
+    // From the sidebar on. In WebKit Tab passes over buttons, as on a Mac by default, and Option+Tab does not.
+    const next = engine(page) === "webkit" ? "Alt+Tab" : "Tab";
+    const reached = () => page.evaluate(() => document.activeElement === document.querySelector(".watch-chip"));
+    await page.locator(".side-search input").focus();
+    for (let i = 0; i < 60 && !(await reached()); i++) await page.keyboard.press(next);
+    expect(await reached()).toBe(true);
+    await page.keyboard.press("Enter");
+    await expect.poll(() => panel(page).isVisible()).toBe(true);
+    await expect.poll(() => page.locator(".watch-stop").evaluate((e) => e === document.activeElement)).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect.poll(() => panel(page).isVisible()).toBe(false);
+    expect(await reached()).toBe(true);
+  }
+});
+
+scene("what the person answered is in the panel with its time, and nobody acts because of it", async (open) => {
+  // mail-x has done nothing here, and its request is denied: that denial is all the record has of it.
+  const requests = [finderAndNotes(), finderAndNotes({ id: "1796637900000-ffffffff", conversation: "mail-x", title: "Mail", apps: ["com.example.unknown"], menubar: true, foreground: true })];
+  for (const [chinese, waits, approved, denied] of [
+    [false, "Computer use: 2 requests waiting", "You approved Finder and Notes for 60 minutes", "You denied com.example.unknown and the menu bar"],
+    [true, "电脑操作：2 个请求待批准", "你批准了 Finder 和 Notes，60 分钟", "你拒绝了 com.example.unknown 和菜单栏"],
+  ]) {
+    const page = await open({ computer: quiet({ requests }), chinese });
+    await expect.poll(() => state(page)).toBe("asking");
+    expect(await chip(page).getAttribute("aria-label")).toBe(waits);
+    await chip(page).click();
+    const cards = page.locator(".watch-approvals .watch-request");
+    await cards.first().locator(".watch-approve").click();
+    await expect.poll(() => cards.count()).toBe(1);
+    await cards.first().locator(".watch-deny").click();
+    await expect.poll(() => cards.count()).toBe(0);
+    const groups = page.locator(".watch-group");
+    await expect.poll(() => groups.first().locator(".watch-what").allTextContents()).toEqual([denied]);
+    expect(await page.locator(".watch-group-name").allTextContents()).toEqual(["mail-x", "Release notes", "Downloads", "Merge the PR"]);
+    // Newest first among its steps, of which the number beside the name counts only the steps.
+    expect(await groups.nth(1).locator(".watch-what").allTextContents()).toEqual([approved, "press ⌘S", "type 42 characters", 'click "New Document"']);
+    expect(await groups.nth(1).locator(".watch-group-count").textContent()).toBe("3");
+    expect(await groups.first().locator(".watch-group-count").count()).toBe(0);
+    const answer = groups.nth(1).locator(".watch-answer");
+    expect(await answer.locator(".watch-when").textContent()).toMatch(/^\d\d:\d\d:\d\d$/);
+    expect(await answer.locator(".watch-badge, .watch-shots").count()).toBe(0);
+    expect((await answer.locator(".watch-what").getAttribute("title")).split("\n").slice(0, 2)).toEqual(["com.apple.finder", "com.apple.Notes"]);
+    // Just answered, and nobody acts.
+    expect(await state(page)).toBe("idle");
+    expect(await panel(page).getAttribute("data-state")).toBe("idle");
+    // The unreadable lines are the fixture's two: an answer is not one.
+    expect(await page.locator(".watch-skipped").textContent()).toMatch(/^2 /);
+  }
+
+  // The answer counts although its line could not be written, and the person is told.
+  const page = await open({ computer: quiet({ requests: [finderAndNotes()] }) });
+  await page.evaluate(() => { window.__state.recordFails = "Your answer counts, but it could not be written to the record: No space left on device"; });
+  await chip(page).click();
+  await page.locator(".watch-approve").click();
+  await expect.poll(() => state(page)).toBe("idle");
+  await expect.poll(() => page.locator(".sidebar-errors > .sidebar-error").allTextContents()).toEqual([expect.stringContaining("could not be written to the record")]);
+  expect(await page.locator(".watch-answer").count()).toBe(0);
+});
+
+scene("an approval older than the steps on show is there all the same, below the button for the earlier ones", async (open) => {
+  const answer = (id, ago, kind) => ({ v: 1, id, at: `ago:${ago}`, conversation: "claude-r", kind, answeredBy: "app",
+    apps: [{ bundleId: "com.apple.TextEdit", name: "TextEdit" }], foreground: false, menubar: false, durationSeconds: 7200 });
+  // Seventy steps, one a second; denied before all of them, approved between the 40th newest and the 41st.
+  const page = await open({ computer: computer({ actions: [answer("before", 90000, "denied"), ...longRecord(70, 0), answer("between", 40500, "approved")] }) });
+  await chip(page).click();
+  const group = page.locator(".watch-group").first();
+  const all = () => group.locator(".watch-item, .watch-more").evaluateAll((items) => items.map((e) => e.dataset.id ?? "more"));
+  await expect.poll(async () => (await all()).length).toBe(33);
+  expect((await all()).slice(29)).toEqual(["long-30", "more", "between", "before"]);
+  await page.locator(".watch-more").click();
+  expect((await all()).slice(39, 42)).toEqual(["long-40", "between", "long-41"]);
+  expect((await all()).slice(60)).toEqual(["long-60", "more", "before"]);
+  await page.locator(".watch-more").click();
+  expect((await all()).slice(70)).toEqual(["long-70", "before"]);
+  expect(await group.locator(".watch-group-count").textContent()).toBe("70");
+});
+
+scene("the second click of a slow double click on Stop does not resume", async (open) => {
+  const page = await open({ computer: computer(), reducedMotion: "reduce" });
+  await chip(page).click();
+  const button = page.locator(".watch-stop");
+  const label = () => button.locator(".watch-stop-label").textContent();
+  const sent = () => page.evaluate(() => window.__calls.computer_control_set ?? []);
+  /** The `count`-th click of a series, as the system counts them however slow they are set to be. */
+  const click = async (count) => {
+    await page.mouse.down({ clickCount: count });
+    await page.mouse.up({ clickCount: count });
+  };
+  await button.hover();
+  await click(1);
+  await expect.poll(label).toBe("Resume computer use");
+  // Resume has long settled: the pause alone does not tell this click from one meant for Resume.
+  await page.waitForTimeout(900);
+  await click(2);
+  await page.waitForTimeout(300);
+  expect(await sent()).toEqual([{ stopped: true }]);
+  // A click of its own resumes; and Stop takes every click, a second one too.
+  await click(1);
+  await expect.poll(label).toBe("Stop computer use");
+  await page.waitForTimeout(900);
+  await click(2);
+  await expect.poll(label).toBe("Resume computer use");
+  expect(await sent()).toEqual([{ stopped: true }, { stopped: false, generation: 1 }, { stopped: true }]);
 });

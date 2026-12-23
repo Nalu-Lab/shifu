@@ -1,19 +1,21 @@
 /** The watch view of Shifu computer use (docs/design/computer-use.md, PR E): who is acting on this Mac, what they
  *  did, and Stop.
  *
- *  - The chip, in the team bar: while a conversation of the task on screen acted in the last few seconds, a glowing
- *    orb giving off a few motes, the conversation's name and the app. While computer use is stopped, a grey orb and
- *    "Stopped", whatever task is on screen. A click opens the panel.
+ *  - The button, in the window's top-right corner on every screen (watchspot.ts): a quiet icon while nothing happens.
+ *    While a conversation of the task on screen (of any task, when none is on screen) acted in the last few seconds, a
+ *    glowing orb giving off a few motes, the conversation's name and the app. An amber orb while requests wait, a grey
+ *    one and "Stopped" while computer use is stopped, a red one when a Stop failed, whatever is on screen. A click
+ *    opens the panel, another closes it.
  *  - The panel, over the right of the task area: a large Stop (and Resume), whether ⌃⌥⌘. works, the agent-cursor
- *    switch, a place for approval requests (PR D) and the record: newest first, by conversation, with the
- *    screenshots from before and after each action.
+ *    switch, the requests for apps that wait for the person (PR D) and the record: newest first, by conversation, with
+ *    the screenshots from before and after each action, and what the person approved and denied.
  *
  *  Everything comes from the backend (computerwatch.rs), pushed as `computer` whenever the files change. */
 import { listen } from "@tauri-apps/api/event";
 import { computerControlSet, computerGrantAnswer, computerShot, computerWatchGet } from "./api";
 import {
-  type ComputerAction, type Control, type GrantRequest, type Hotkey, type WatchSnapshot, actingNow, durationText, groupByConversation, reasonOf,
-  toActions, toControl, toRequests,
+  type Answer, type ComputerAction, type Control, type GrantRequest, type Hotkey, type WatchSnapshot, actingNow, answerText, durationText,
+  groupByConversation, reasonOf, toActions, toControl, toRequests,
 } from "./computerfeed";
 import { tr } from "./i18n";
 import { MoteCanvas } from "./motes";
@@ -34,11 +36,11 @@ const BURST_MS = 640;
 const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 export interface WatchHooks {
-  /** The task on screen: its id and its conversations; null when none is. */
+  /** The task on screen: its id and its conversations; null when none is (nor under the Progress page). */
   currentTask(): { id: string; agents: readonly string[] } | null;
   /** A conversation's name as the sidebar shows it (its own name when it is gone). */
   label(name: string): string;
-  /** The chip appeared or went: the team bar shows or hides around it. */
+  /** The button says something else: the row it sits in has to leave it another width. */
   chipChanged(): void;
   /** Something went wrong that the person should hear about. */
   report(error: unknown): void;
@@ -80,8 +82,13 @@ class Orb {
   }
 }
 
+/** The button's icon while nothing happens: a pointer, drawn like Split and + beside it. */
+const pointerIcon =
+  '<svg class="watch-chip-icon" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M3 2.5l8.5 3.4-3.7 1.4-1.4 3.7z"/></svg>';
+
 export class ComputerWatch {
-  /** The chip, for the team bar. */
+  /** The button, for the window's top-right corner. It stays in the page and is never hidden or replaced, whatever it
+   *  says: a press on it always ends in a click (#406, #552). */
   readonly chip = el("button", "watch-chip");
   private readonly chipOrb = new Orb();
   private readonly chipName = el("span", "watch-chip-name");
@@ -110,6 +117,8 @@ export class ComputerWatch {
   private readonly skippedNote = el("div", "watch-skipped");
   private readonly lightbox = el("div", "watch-lightbox");
   private actions: ComputerAction[] = [];
+  /** What the person answered to requests: listed with the actions, never counted as one. */
+  private answers: Answer[] = [];
   private control: Control = { stopped: false, readable: true, stopGeneration: 0, stoppedAt: null, overlay: false };
   /** Every snapshot applied counts one: a command's answer older than a pushed snapshot is not applied over it. */
   private applied = 0;
@@ -123,7 +132,8 @@ export class ComputerWatch {
   private controlError: string | null = null;
   private hotkey: Hotkey = { registered: false, error: null };
   private skipped = 0;
-  private chipVisible = false;
+  /** What the button said at the last look. */
+  private chipSaid = "";
   private expiry: number | undefined;
   /** A Stop or Resume under way: its button waits for the answer. */
   private busy = false;
@@ -168,11 +178,12 @@ export class ComputerWatch {
 
   /** Applies a command's answer unless a pushed snapshot came while it was under way: the push is newer, since the
    *  backend pushes only after the files changed. */
-  private async fetchApply(request: Promise<WatchSnapshot>): Promise<void> {
+  private async fetchApply(request: Promise<WatchSnapshot>): Promise<WatchSnapshot> {
     const before = this.applied;
     const snapshot = await request;
     if (this.applied === before) this.apply(snapshot);
     else this.render();
+    return snapshot;
   }
 
   /** What the permanent ways in (the task menu; the app menu says the same from computerwatch.rs) show beside
@@ -183,10 +194,6 @@ export class ComputerWatch {
     return waiting ? tr(`${waiting} 个待批准`, `${waiting} waiting`) : null;
   }
 
-  get chipShown(): boolean {
-    return this.chipVisible;
-  }
-
   get panelOpen(): boolean {
     return !this.panel.hidden;
   }
@@ -195,8 +202,9 @@ export class ComputerWatch {
     // A backend without computer use (an older one, a test's) answers nothing: nothing to show.
     if (!snapshot || typeof snapshot !== "object") return;
     this.applied++;
-    const { actions, dropped } = toActions(snapshot.actions ?? []);
+    const { actions, answers, dropped } = toActions(snapshot.actions ?? []);
     this.actions = actions;
+    this.answers = answers;
     this.skipped = (snapshot.skipped ?? 0) + dropped;
     const control = toControl(snapshot.control, snapshot.controlError);
     if (control.stopped) this.resumed = false;
@@ -209,17 +217,17 @@ export class ComputerWatch {
     this.render();
   }
 
-  /** Brings chip and panel up to date; cheap enough for every change of the task on screen. */
+  /** Brings button and panel up to date; cheap enough for every change of the task on screen. */
   render(): void {
     this.renderChip();
     if (this.panelOpen) this.renderPanel();
   }
 
-  // ---------- chip ----------
+  // ---------- the button ----------
 
   private buildChip(): void {
     this.chip.type = "button";
-    this.chip.hidden = true;
+    this.chip.innerHTML = pointerIcon;
     this.chip.append(this.chipOrb.element, this.chipName, this.chipApp);
     this.chip.addEventListener("click", () => (this.panelOpen ? this.close() : this.open()));
   }
@@ -227,43 +235,55 @@ export class ComputerWatch {
   private renderChip(): void {
     window.clearTimeout(this.expiry);
     const now = this.now();
-    const acting = this.control.stopped ? null : actingNow(this.actions, this.hooks.currentTask(), now);
     const stopped = this.control.stopped;
     const failed = this.stopFailure !== null && !(stopped && this.control.readable);
-    const asking = !stopped && !failed && acting === null && this.requests.length > 0;
-    const visible = stopped || failed || acting !== null || asking;
-    this.chip.dataset.state = failed ? "failed" : stopped ? "stopped" : asking ? "asking" : "acting";
+    const acting = stopped ? null : actingNow(this.actions, this.hooks.currentTask(), now);
+    const waiting = this.requests.length;
+    const waits = waiting ? tr(`${waiting} 个请求待批准`, waiting === 1 ? "1 request waiting" : `${waiting} requests waiting`) : "";
+    let state = "idle";
+    let name = "";
+    let app = "";
+    // The title's first line is also the button's name for assistive technology.
+    let title = tr("电脑操作\n点开看记录和停止", "Computer use\nClick for the record and Stop");
     if (failed) {
-      setText(this.chipName, tr("没能停止", "Stop failed"));
-      setText(this.chipApp, "");
-      this.chip.title = tr(`停止没有生效：${this.stopFailure}\n点开再试`, `Stop did not take effect: ${this.stopFailure}\nClick to try again`);
+      state = "failed";
+      name = tr("没能停止", "Stop failed");
+      title = tr(`停止没有生效：${this.stopFailure}\n点开再试`, `Stop did not take effect: ${this.stopFailure}\nClick to try again`);
     } else if (stopped) {
-      setText(this.chipName, tr("电脑操作已停止", "Computer use stopped"));
-      setText(this.chipApp, "");
-      this.chip.title = tr("所有 agent 都不能操作这台 Mac，直到你恢复。点开看记录", "No agent can act on this Mac until you resume. Click for the record");
+      state = "stopped";
+      name = tr("电脑操作已停止", "Computer use stopped");
+      title = tr("电脑操作已停止：所有 agent 都不能操作这台 Mac，直到你恢复\n点开看记录和恢复",
+        "Computer use stopped: no agent can act on this Mac until you resume\nClick for the record and Resume");
     } else if (acting) {
+      state = "acting";
       const more = acting.conversations > 1 ? tr(` 等 ${acting.conversations} 个`, ` +${acting.conversations - 1}`) : "";
-      setText(this.chipName, `${this.hooks.label(acting.latest.conversation)}${more}`);
-      setText(this.chipApp, acting.latest.app);
-      this.chip.title = tr(`正在操作 ${acting.latest.app}：${acting.latest.summary}\n点开看记录和停止`,
-        `Acting on ${acting.latest.app}: ${acting.latest.summary}\nClick for the record and Stop`);
-      // Gone once it has been quiet for the window, unless something newer comes first.
+      name = `${this.hooks.label(acting.latest.conversation)}${more}`;
+      app = acting.latest.app;
+      title = tr(`${name} 正在操作 ${app}：${acting.latest.summary}\n点开看记录和停止`,
+        `${name} is acting on ${app}: ${acting.latest.summary}\nClick for the record and Stop`);
+      // The icon again once it has been quiet for the window, unless something newer comes first.
       this.expiry = window.setTimeout(() => this.render(), Math.max(50, acting.until - now + 20));
-    } else if (asking) {
-      const waiting = this.requests.length;
-      setText(this.chipName, tr(`${waiting} 个请求待批准`, waiting === 1 ? "1 request waiting" : `${waiting} requests waiting`));
-      setText(this.chipApp, "");
-      this.chip.title = tr("有 agent 在等你批准它操作某些 App。点开看并批准或拒绝", "An agent is waiting for you to let it operate some apps. Click to approve or deny");
+    } else if (waiting) {
+      state = "asking";
+      name = waits;
+      title = tr(`电脑操作：${waits}\n有 agent 在等你批准它操作某些 App。点开批准或拒绝`,
+        `Computer use: ${waits}\nAn agent is waiting for you to let it operate some apps. Click to approve or deny`);
     }
-    this.chip.setAttribute("aria-label", this.chip.title.split("\n")[0]);
+    // Something else is on the button while requests wait: its name says so all the same.
+    if (waits && state !== "asking") title = title.replace("\n", `${tr("；", "; ")}${waits}\n`);
+    this.chip.dataset.state = state;
+    setText(this.chipName, name);
+    setText(this.chipApp, app);
+    this.chip.title = title;
+    this.chip.setAttribute("aria-label", title.split("\n")[0]);
     this.chip.setAttribute("aria-expanded", String(this.panelOpen));
-    this.chipOrb.motes.setEmitting(acting !== null && !stopped && !failed);
-    if (visible !== this.chipVisible) {
-      this.chipVisible = visible;
-      this.chip.hidden = !visible;
-      this.hooks.chipChanged();
-      if (visible) requestAnimationFrame(() => this.chipOrb.motes.wake());
-    }
+    this.chipOrb.motes.setEmitting(state === "acting");
+    const said = [state, name, app].join("\n");
+    if (said === this.chipSaid) return;
+    this.chipSaid = said;
+    this.hooks.chipChanged();
+    // The orb may have just appeared.
+    requestAnimationFrame(() => this.chipOrb.motes.wake());
   }
 
   // ---------- panel ----------
@@ -306,7 +326,8 @@ export class ComputerWatch {
     this.stopButton.addEventListener("blur", () => { if (press?.by !== "pointer") press = null; });
     this.stopButton.addEventListener("click", (e) => {
       const now = this.switchTo();
-      if (now === "stop" || (press ? press.on === now : !e.detail)) void this.toggleStop();
+      // Nor does the second click of a slow double click on Stop resume, which begins once Resume has settled (#406).
+      if (now === "stop" || (e.detail <= 1 && (press ? press.on === now : !e.detail))) void this.toggleStop();
     });
     this.stopCanvas.setAttribute("aria-hidden", "true");
 
@@ -331,8 +352,8 @@ export class ComputerWatch {
 
     const record = el("section", "watch-record");
     record.append(el("h3", "watch-section-title", tr("记录", "Activity")), this.empty, this.timeline, this.skippedNote);
-    this.empty.textContent = tr("还没有操作记录。agent 用 shifu computer 点按、输入时，每一步都会出现在这里。",
-      "Nothing yet. When an agent clicks or types with shifu computer, each step shows up here.");
+    this.empty.textContent = tr("还没有操作记录。agent 用 shifu computer 点按、输入的每一步，和你对请求的每次答复，都会出现在这里。",
+      "Nothing yet. Each step an agent takes with shifu computer, and each answer you give to a request, shows up here.");
 
     const body = el("div", "watch-body");
     body.append(controls, this.approvals, record);
@@ -383,12 +404,12 @@ export class ComputerWatch {
     this.zoomedFrom = null;
     this.timeline.replaceChildren();
     this.chip.setAttribute("aria-expanded", "false");
-    if (hadFocus && !this.chip.hidden) this.chip.focus({ preventScroll: true });
+    if (hadFocus) this.chip.focus({ preventScroll: true });
   }
 
   private renderPanel(): void {
     const stopped = this.control.stopped;
-    const acting = stopped ? null : actingNow(this.actions, { id: "", agents: [...new Set(this.actions.map((a) => a.conversation))] }, this.now());
+    const acting = stopped ? null : actingNow(this.actions, null, this.now());
     const failed = this.stopFailure !== null && !(stopped && this.control.readable);
     this.panel.dataset.state = failed ? "failed" : stopped ? "stopped" : acting ? "acting" : "idle";
     if (failed) {
@@ -514,7 +535,9 @@ export class ComputerWatch {
     this.answering.add(id);
     this.renderApprovals();
     try {
-      await this.fetchApply(computerGrantAnswer(id, approve));
+      const snapshot = await this.fetchApply(computerGrantAnswer(id, approve));
+      // The answer counts; only its line is missing from the record.
+      if (snapshot?.recordError) this.hooks.report(snapshot.recordError);
     } catch (e) {
       this.hooks.report(e);
     } finally {
@@ -524,33 +547,44 @@ export class ComputerWatch {
   }
 
   private renderTimeline(): void {
-    const groups = groupByConversation(this.actions);
+    const groups = groupByConversation(this.actions, this.answers);
     this.empty.hidden = groups.length > 0;
     const seen = new Set<string>();
     const fresh = this.rendered;
+    /** The row of `id`, built once. */
+    const kept = (id: string, build: () => HTMLElement): HTMLElement => {
+      seen.add(id);
+      let row = this.rows.get(id);
+      if (!row) {
+        row = build();
+        if (fresh) row.classList.add("arrived");
+        this.rows.set(id, row);
+      }
+      return row;
+    };
     const nodes = groups.map((group) => {
       const box = el("div", "watch-group");
       const head = el("div", "watch-group-head");
       const apps = [...new Set(group.actions.map((a) => a.app).filter(Boolean))].slice(0, 3).join(", ");
-      head.append(el("span", "watch-group-name", this.hooks.label(group.conversation)), el("span", "watch-group-apps", apps),
-        el("span", "watch-group-count", String(group.actions.length)));
+      head.append(el("span", "watch-group-name", this.hooks.label(group.conversation)), el("span", "watch-group-apps", apps));
+      if (group.actions.length) head.append(el("span", "watch-group-count", String(group.actions.length)));
       head.title = group.conversation;
-      const list = el("ol", "watch-items");
       // Thirty at first; each press of "earlier steps" adds thirty more, so a long record is built only as it is read.
       const shown = this.shownPerGroup.get(group.conversation) ?? PER_GROUP;
-      for (const action of group.actions.slice(0, shown)) {
-        seen.add(action.id);
-        let row = this.rows.get(action.id);
-        if (!row) {
-          row = this.row(action);
-          if (fresh) row.classList.add("arrived");
-          this.rows.set(action.id, row);
-        }
-        list.append(row);
-      }
-      box.append(head, list);
-      if (group.actions.length > shown) {
-        const rest = group.actions.length - shown;
+      const steps = group.actions.slice(0, shown);
+      const rest = group.actions.length - steps.length;
+      // The person's answers are always there, each at its time: those older than the last step shown come below the
+      // button that brings the steps between.
+      const oldest = rest ? steps[steps.length - 1].at : -Infinity;
+      const above = group.answers.filter((answer) => answer.at >= oldest);
+      const list = (entries: { at: number; row: () => HTMLElement }[]) => {
+        const items = el("ol", "watch-items");
+        items.append(...entries.sort((a, b) => b.at - a.at).map((entry) => entry.row()));
+        return items;
+      };
+      const answerRow = (answer: Answer) => ({ at: answer.at, row: () => kept(`answer ${answer.id}`, () => this.answerRow(answer)) });
+      box.append(head, list([...steps.map((action) => ({ at: action.at, row: () => kept(action.id, () => this.row(action)) })), ...above.map(answerRow)]));
+      if (rest) {
         const next = Math.min(rest, PER_GROUP);
         const more = el("button", "watch-more", rest > next
           ? tr(`显示更早的 ${next} 步（还有 ${rest} 步）`, `Show ${next} earlier steps (${rest} in all)`)
@@ -567,6 +601,8 @@ export class ComputerWatch {
           if (row) { row.tabIndex = -1; row.focus({ preventScroll: true }); }
         });
         box.append(more);
+        const below = group.answers.filter((answer) => answer.at < oldest);
+        if (below.length) box.append(list(below.map(answerRow)));
       }
       return box;
     });
@@ -575,17 +611,39 @@ export class ComputerWatch {
     this.rendered = true;
   }
 
+  /** When, as every row of the record begins. */
+  private when(at: number): HTMLElement {
+    const when = el("time", "watch-when", clock(at));
+    when.dateTime = new Date(at).toISOString();
+    when.title = new Date(at).toLocaleString();
+    return when;
+  }
+
+  /** "You approved Finder and Notes for 60 minutes", with the apps' IDs on hover. */
+  private answerRow(answer: Answer): HTMLElement {
+    const item = el("li", `watch-item watch-answer ${answer.approved ? "a-approved" : "a-denied"}`);
+    item.dataset.id = answer.id;
+    const what = el("span", "watch-what", answerText(answer));
+    what.title = [...answer.apps.map((app) => app.bundleId), ...(answer.inApp ? [tr("你在 App 里答复的", "Answered by you, in the app")] : [])].join("\n");
+    const line = el("div", "watch-item-line");
+    line.append(el("span", "watch-node"), this.when(answer.at), what);
+    item.append(line);
+    if (answer.approved && answer.foreground) {
+      const meta = el("div", "watch-item-meta");
+      meta.append(el("span", "watch-app", tr("可以占用前台（切换 App、剪贴板）", "May take the foreground (switch apps, clipboard)")));
+      item.append(meta);
+    }
+    return item;
+  }
+
   private row(action: ComputerAction): HTMLElement {
     const item = el("li", `watch-item o-${action.outcome}`);
     item.dataset.id = action.id;
     const line = el("div", "watch-item-line");
-    const when = el("time", "watch-when", clock(action.at));
-    when.dateTime = new Date(action.at).toISOString();
-    when.title = new Date(action.at).toLocaleString();
     const what = el("span", "watch-what", action.summary);
     what.title = action.summary;
     const badge = el("span", `watch-badge b-${action.outcome}`, outcomeLabel(action));
-    line.append(el("span", "watch-node"), when, what, badge);
+    line.append(el("span", "watch-node"), this.when(action.at), what, badge);
     item.append(line);
     const meta = el("div", "watch-item-meta");
     if (action.app) meta.append(el("span", "watch-app", action.app));

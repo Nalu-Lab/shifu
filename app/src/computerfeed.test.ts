@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../tests/fixtures/computer-actions.jsonl?raw";
-import { ACTIVE_MS, REFUSAL_CODES, actingNow, durationText, groupByConversation, parseTime, reasonOf, toAction, toActions, toControl, toRequests } from "./computerfeed";
+import {
+  ACTIVE_MS, REFUSAL_CODES, actingNow, answerText, durationText, groupByConversation, parseTime, reasonOf, toAction, toActions, toAnswer, toControl, toRequests,
+} from "./computerfeed";
+import { setChinese } from "./i18n";
 
 /** The fixture as the backend hands it over: lines that parse as JSON, as they are (computerwatch.rs `tail`). */
 const lines = fixture.split("\n").filter(Boolean).flatMap((line) => {
@@ -78,6 +81,69 @@ describe("the action record", () => {
   });
 });
 
+describe("what the person answered", () => {
+  /** As src/computer/record.rs `answered` writes it. */
+  const line = (overrides = {}) => ({
+    v: 1, id: "1796637845000-0a1b2c3d", at: "2026-12-07T10:00:20.123Z", conversation: "claude-r", kind: "approved", answeredBy: "app",
+    apps: [{ bundleId: "com.apple.finder", name: "Finder" }, { bundleId: "com.apple.Notes", name: "Notes" }], foreground: false, menubar: false, durationSeconds: 3600, ...overrides,
+  });
+
+  it("is read apart from the actions, and is no unreadable line", () => {
+    const { actions, answers, dropped } = toActions([...lines, line(), line({ id: "2", conversation: "mail-x", kind: "denied", at: "2026-12-07T10:00:15Z" })]);
+    expect(actions).toHaveLength(11);
+    expect(answers.map((a) => [a.id, a.conversation, a.approved])).toEqual([["2", "mail-x", false], ["1796637845000-0a1b2c3d", "claude-r", true]]);
+    expect(answers[1]).toEqual({
+      id: "1796637845000-0a1b2c3d", at: at("2026-12-07T10:00:20.123Z"), conversation: "claude-r", approved: true, inApp: true,
+      apps: [{ bundleId: "com.apple.finder", name: "Finder" }, { bundleId: "com.apple.Notes", name: "Notes" }], foreground: false, menubar: false, durationSeconds: 3600,
+    });
+    expect(dropped).toBe(1);
+  });
+
+  it("without what was answered, it is an unreadable line and never an action", () => {
+    for (const broken of [{ v: 2 }, { id: null }, { at: "soon" }, { conversation: "" }, { apps: [] }, { apps: null }, { apps: [null, { name: "Finder" }] },
+      { durationSeconds: 0 }, { durationSeconds: "3600" }]) {
+      expect(toActions([line(broken)]), JSON.stringify(broken)).toEqual({ actions: [], answers: [], dropped: 1 });
+    }
+    expect([toAnswer(null), toAnswer(lines[0])]).toEqual([null, null]);
+  });
+
+  it("does not make anyone act", () => {
+    const now = at("2026-12-07T10:00:20.200Z");
+    const { actions } = toActions([line(), line({ id: "2", kind: "denied" })]);
+    expect([actingNow(actions, release, now), actingNow(actions, null, now)]).toEqual([null, null]);
+  });
+
+  it("is listed with its conversation, also when that has nothing else", () => {
+    const { actions, answers } = toActions([...lines, line({ at: "2026-12-07T10:00:30Z" }), line({ id: "2", at: "2026-12-07T10:00:02Z", kind: "denied" }),
+      line({ id: "3", conversation: "mail-x", kind: "denied", at: "2026-12-07T10:00:10.500Z" })]);
+    const groups = groupByConversation(actions, answers);
+    // By the latest thing in each, whichever it is; the actions stay actions only.
+    expect(groups.map((g) => [g.conversation, g.actions.length, g.answers.map((a) => a.id)])).toEqual([
+      ["claude-r", 3, ["1796637845000-0a1b2c3d", "2"]], ["mail-x", 0, ["3"]], ["kimi-s", 1, []], ["codex-r", 7, []],
+    ]);
+  });
+
+  it("is said in a sentence, in both languages", () => {
+    const say = (overrides = {}) => {
+      const answer = toAnswer(line(overrides))!;
+      setChinese(false);
+      const english = answerText(answer);
+      setChinese(true);
+      const chinese = answerText(answer);
+      setChinese(false);
+      return [english, chinese];
+    };
+    const finder = { bundleId: "com.apple.finder", name: "Finder" };
+    const notes = { bundleId: "com.apple.Notes", name: "备忘录" };
+    const unnamed = { bundleId: "com.example.app", name: null };
+    expect(say()).toEqual(["You approved Finder and Notes for 60 minutes", "你批准了 Finder 和 Notes，60 分钟"]);
+    expect(say({ kind: "denied", apps: [finder] })).toEqual(["You denied Finder", "你拒绝了 Finder"]);
+    expect(say({ apps: [finder, notes, unnamed], durationSeconds: 7200 })).toEqual(["You approved Finder, 备忘录 and com.example.app for 2 hours", "你批准了 Finder、备忘录和 com.example.app，2 小时"]);
+    expect(say({ apps: [], menubar: true, durationSeconds: 60 })).toEqual(["You approved the menu bar for 1 minute", "你批准了菜单栏，1 分钟"]);
+    expect(say({ apps: [notes], menubar: true, durationSeconds: 9000 })).toEqual(["You approved 备忘录 and the menu bar for 2 hours 30 minutes", "你批准了备忘录和菜单栏，2 小时 30 分钟"]);
+  });
+});
+
 describe("who is acting now", () => {
   const { actions } = toActions(lines);
 
@@ -104,7 +170,11 @@ describe("who is acting now", () => {
   it("ends once the task has been quiet for the window", () => {
     expect(actingNow(actions, release, at("2026-12-07T10:00:09Z") + ACTIVE_MS)).toBeNull();
     expect(actingNow(actions, release, at("2026-12-07T10:00:09Z") + ACTIVE_MS - 1)).not.toBeNull();
-    expect(actingNow(actions, null, at("2026-12-07T10:00:10Z"))).toBeNull();
+  });
+
+  it("is whoever acted last when no task is on screen", () => {
+    expect(actingNow(actions, null, at("2026-12-07T10:00:11Z"))).toMatchObject({ latest: { id: "c1", conversation: "kimi-s" }, conversations: 2 });
+    expect(actingNow(actions, null, at("2026-12-07T10:00:30Z"))).toBeNull();
   });
 
   it("counts a conversation of the task even when the line names no task", () => {

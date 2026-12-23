@@ -31,7 +31,7 @@ export interface TeamChip {
 export function teamChips(task: Task, agents: readonly AgentView[], order: readonly string[] | undefined,
   onScreen: readonly string[], nowSecs: number, tabs: readonly string[] = []): TeamChip[] | null {
   const all = leadFirst(task, agents, order);
-  // A Simple task has no team to show (`isTeam`): the bar stays for the computer-use chip only.
+  // A Simple task has no team to show (`isTeam`).
   if (all.length < 2 || !isTeam(task)) return null;
   const lead = taskLead(task, agents, order);
   return all.map((agent) => ({
@@ -76,9 +76,6 @@ export interface TeamHooks {
   answer(name: string): void;
   /** The conversation in the drawer, if any: what it waits for is in front of the person already. */
   drawerShowing(): string | null;
-  /** Computer use has something to show in `watchSlot` (an agent acting on the Mac, or Stop): the bar shows even
-   *  for a task of one conversation. */
-  watching?(): boolean;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ""): HTMLElementTagNameMap[K] {
@@ -98,8 +95,8 @@ interface ChipView {
 export class TeamBar {
   readonly element = el("div", "team-bar");
   private readonly list = el("div", "team-chips");
-  /** Where the computer-use chip sits (computerwatch.ts), outside the scrolling list so its motes are not clipped. */
-  readonly watchSlot = el("div", "team-watch");
+  /** The bar's own two buttons, at its right end; the Computer Use button sits left of them (watchspot.ts). */
+  readonly end = el("div", "team-end");
   private readonly onlyLeadButton = el("button", "team-only-lead", tr("只留组长", "Only the lead"));
   private readonly reportsButton = el("button", "team-reports");
   /** One window per task (#369): what another conversation waits on the person for, in the lead's window. */
@@ -121,6 +118,7 @@ export class TeamBar {
     // The bar is the window's top edge now: its empty space moves the window, as the tab strip's did.
     this.element.dataset.tauriDragRegion = "";
     this.list.dataset.tauriDragRegion = "";
+    this.end.dataset.tauriDragRegion = "";
     this.element.setAttribute("aria-label", tr("这个任务里的对话", "Conversations in this task"));
     this.element.hidden = true;
     this.onlyLeadButton.type = "button";
@@ -139,7 +137,8 @@ export class TeamBar {
       const quiet = this.reportsButton.getAttribute("aria-pressed") === "true";
       this.hooks.setQuietReports(this.taskId, quiet);
     });
-    this.element.append(this.list, this.watchSlot, this.reportsButton, this.onlyLeadButton);
+    this.end.append(this.reportsButton, this.onlyLeadButton);
+    this.element.append(this.list, this.end);
     this.asks.hidden = true;
     this.asks.setAttribute("role", "status");
     this.askButton.type = "button";
@@ -158,9 +157,7 @@ export class TeamBar {
     const chips = current
       ? teamChips(current.task, current.agents, current.order, this.hooks.onScreen(), this.now(), this.hooks.openTabs())
       : null;
-    this.element.hidden = !current || (!chips && !this.hooks.watching?.());
-    this.reportsButton.hidden = !chips;
-    this.onlyLeadButton.hidden = !chips;
+    this.element.hidden = !chips;
     this.shown = chips ?? [];
     this.taskId = current?.task.id ?? null;
     // Off for a task made since #393 (stored `quiet_reports: true`) until the person turns it on here; on for an older
