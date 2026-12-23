@@ -1509,9 +1509,17 @@ mod tests {
         assert_eq!(serde_json::to_value(&seen[1]).unwrap().get("rested"), None);
         assert_eq!(views(&[a.clone()], false, true, 6000)[0].snoozed_until, Some(5000), "sleep counts from when it came back");
         assert!(!views(&[a.clone()], true, true, 1000)[0].rested, "an open question to the person still shows");
+        let rested = wait(&a);
         // A new turn ends: shown, and the old file goes, but only once every record could be read.
         a.wait = a.wait.ended().begin(shifu::status::WaitKind::TurnDone, "Stop", "k2".into(), None);
         assert!(!views(&[a.clone()], false, false, 1000)[0].rested);
+        assert_eq!(std::fs::read_dir(home.join("rested")).unwrap().count(), 1);
+        // Nor while it is new: another window's list may be older than the wait.
+        views(&[a.clone()], false, true, 1000);
+        assert_eq!(std::fs::read_dir(home.join("rested")).unwrap().count(), 1);
+        let file = std::fs::File::options().write(true).open(home.join("rested").join(format!("{rested}.json"))).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600)).unwrap();
+        views(&[a.clone()], false, false, 1000);
         assert_eq!(std::fs::read_dir(home.join("rested")).unwrap().count(), 1);
         views(&[a], false, true, 1000);
         assert_eq!(std::fs::read_dir(home.join("rested")).unwrap().count(), 0);

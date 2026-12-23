@@ -30,6 +30,9 @@ export class NotNow {
   private readonly menu = document.createElement("div");
   private agent: AgentView | null = null;
   private identity: string | null = null;
+  /** The wait whose press was refused as stale and said so: the replacement of that wait, which comes with the next
+   *  list, leaves the words standing. */
+  private refused: string | null = null;
   private busy = false;
   private readonly outside = (e: PointerEvent) => {
     if (!this.element.contains(e.target as Node)) this.close();
@@ -81,9 +84,11 @@ export class NotNow {
     this.agent = agent;
     const identity = snoozeIdentity(agent);
     if (identity === this.identity) return;
+    const told = this.refused !== null && this.refused === this.identity;
+    this.refused = null;
     this.identity = identity;
     this.close();
-    this.say("");
+    if (!told) this.say("");
     this.element.hidden = !identity;
   }
 
@@ -215,7 +220,11 @@ export class NotNow {
     } catch (e) {
       // The error's footer first: it takes room from the list, and the row's message is brought into view after it.
       if (String(e) !== "stale_wait") reportError(e);
-      if (identity === this.identity) this.reveal(String(e) === "stale_wait" ? stale() : failed);
+      if (String(e) === "stale_wait") {
+        // Said even when the replacement has come already, and kept when it comes just after.
+        if (identity === this.identity) this.refused = identity;
+        this.reveal(stale());
+      } else if (identity === this.identity) this.reveal(failed);
     } finally {
       this.busy = false;
     }

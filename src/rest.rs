@@ -9,12 +9,17 @@
 //! Sleep, closing and messages go by the record, so they treat the conversation as any other finished one.
 
 use crate::agent::{Agent, PaneInfo, Res};
+use crate::ask_you::OpenAsks;
 use crate::snooze::{current_wait, own_dir, valid_wait_id};
 use crate::status::{Status, WaitKind};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const DIR: &str = "rested";
+
+/// A file younger than this is never pruned: the list it is checked against may have been read before its wait began
+/// (another Shifu window on the same home). One left behind for a while hides nothing.
+const PRUNE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
 
 fn file(home: &Path, wait_id: &str) -> PathBuf {
     home.join(DIR).join(format!("{wait_id}.json"))
@@ -33,10 +38,6 @@ fn done_wait(agent: &Agent, status: Status) -> Option<String> {
     }
 }
 
-fn asks(home: &Path, agent: &Agent, status: Status) -> bool {
-    crate::ask_you::OpenAsks::load(home).of(agent, status).is_some()
-}
-
 /// Whether the wait `agent` shows at `status` was let rest, for a caller that already knows of no open question of
 /// its to the person.
 pub fn marked(home: &Path, agent: &Agent, status: Status) -> bool {
@@ -45,15 +46,29 @@ pub fn marked(home: &Path, agent: &Agent, status: Status) -> bool {
     })
 }
 
-/// Whether `agent`, showing `status`, rests: its finished turn was let rest and it asks the person nothing.
-pub fn rested(home: &Path, agent: &Agent, status: Status) -> bool {
-    marked(home, agent, status) && !asks(home, agent, status)
+/// The conversations of `home` that rest, for one pass over a list: the open questions are read once, and only when a
+/// wait was let rest.
+pub struct Rests<'a> {
+    home: &'a Path,
+    asks: std::cell::OnceCell<OpenAsks>,
+}
+
+impl<'a> Rests<'a> {
+    pub fn of(home: &'a Path) -> Rests<'a> {
+        Rests { home, asks: std::cell::OnceCell::new() }
+    }
+
+    /// Whether `agent`, showing `status`, rests: its finished turn was let rest and it asks the person nothing.
+    pub fn has(&self, agent: &Agent, status: Status) -> bool {
+        marked(self.home, agent, status)
+            && self.asks.get_or_init(|| OpenAsks::load(self.home)).of(agent, status).is_none()
+    }
 }
 
 /// Lets `agent`'s wait `wait_id` rest. Refused as `stale_wait`, with nothing written, unless that is the wait it shows
 /// at `status`, a finished turn that asks nothing. `agent` must be the record as it is now (`let_rest`).
 fn set(home: &Path, agent: &Agent, status: Status, wait_id: &str, now: u64) -> Res<()> {
-    if done_wait(agent, status).as_deref() != Some(wait_id) || asks(home, agent, status) {
+    if done_wait(agent, status).as_deref() != Some(wait_id) || OpenAsks::load(home).of(agent, status).is_some() {
         return Err("stale_wait".into());
     }
     own_dir(home, DIR)?;
@@ -72,7 +87,8 @@ pub fn let_rest(name: &str, wait_id: &str, panes: &HashMap<String, PaneInfo>) ->
     set(&crate::agent::shifu_home(), &agent, status, wait_id, crate::agent::now_secs())
 }
 
-/// Removes the files whose wait no conversation of `agents` is in any more; returns how many went. `agents` must be
+/// Removes the files, over `PRUNE_AFTER` old, whose wait no conversation of `agents` is in any more; returns how many
+/// went. `agents` must be
 /// every record there is. Only files named after a wait id in `rested/` are ever removed.
 pub fn prune(home: &Path, agents: &[Agent]) -> usize {
     if !real_dir(home) { return 0; }
@@ -83,7 +99,8 @@ pub fn prune(home: &Path, agents: &[Agent]) -> usize {
             let name = entry.file_name();
             let id = name.to_str().and_then(|n| n.strip_suffix(".json"));
             id.is_some_and(|id| valid_wait_id(id) && !live.contains(id))
-                && entry.file_type().is_ok_and(|t| t.is_file())
+                && entry.metadata().is_ok_and(|m| m.is_file()
+                    && m.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age > PRUNE_AFTER))
                 && std::fs::remove_file(entry.path()).is_ok()
         })
         .count()
@@ -112,6 +129,16 @@ mod tests {
     }
     impl Drop for Home {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn rested(home: &Path, agent: &Agent, status: Status) -> bool {
+        Rests::of(home).has(agent, status)
+    }
+
+    /// As if `agent`'s wait had been let rest two hours ago.
+    fn age(home: &Path, wait_id: &str) {
+        let file = std::fs::File::options().write(true).open(file(home, wait_id)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - 2 * PRUNE_AFTER).unwrap();
     }
 
     const WAITS: Status = Status::NeedsReply;
@@ -195,8 +222,13 @@ mod tests {
         let (a, mut b) = (waiting("claude-a", WaitKind::TurnDone), waiting("claude-b", WaitKind::TurnDone));
         for x in [&a, &b] { set(&home.0, x, WAITS, &id(x), 1000).unwrap(); }
         std::fs::write(home.0.join(DIR).join("notes.txt"), "keep").unwrap();
+        let b_wait = id(&b);
         b.wait = b.wait.ended();
-        assert_eq!(prune(&home.0, &[a.clone(), b]), 1);
+        let agents = [a.clone(), b];
+        // Just let rest: the list may be older than the wait.
+        assert_eq!(prune(&home.0, &agents), 0);
+        for wait in [&id(&a), &b_wait] { age(&home.0, wait); }
+        assert_eq!(prune(&home.0, &agents), 1);
         let mut left = vec!["notes.txt".to_string(), format!("{}.json", id(&a))];
         left.sort();
         assert_eq!(home.files(), left);
@@ -211,6 +243,7 @@ mod tests {
         assert!(set(&home.0, &agent, WAITS, &id(&agent), 1000).is_err());
         let there = elsewhere.0.join(format!("{}.json", id(&agent)));
         std::fs::write(&there, "x").unwrap();
+        age(&home.0, &id(&agent));
         assert!(!rested(&home.0, &agent, WAITS));
         assert_eq!(prune(&home.0, &[]), 0);
         assert!(there.exists());

@@ -1730,8 +1730,23 @@ scene("Done, let it rest is not offered on a question, an approval or a shifu as
   await page.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "claude-s" ? { ...a, wait_id: "wait-S2" } : a)`);
   await row.getByRole("menuitem", { name: REST }).click();
   await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toBe("The wait changed. It was not let rest.");
+  // The list with the new wait follows at once in the app: the row still says so.
+  await emitAgents(page, "(a) => a");
+  await page.waitForTimeout(100);
+  expect(await row.locator(".wait-snooze-status").textContent()).toBe("The wait changed. It was not let rest.");
   expect(await page.evaluate("window.__state.agents.some((a) => a.rested)")).toBe(false);
   expect(await listed(page)).toEqual(["Review release PR", "Login bug"]);
+  // The new list can also come before the refusal does.
+  await settle(page);
+  await row.getByRole("button", { name: "Not now", exact: true }).click();
+  await settle(page);
+  await page.evaluate(`window.__hold("rest_wait")`);
+  await row.getByRole("menuitem", { name: REST }).click();
+  await emitAgents(page, `(a) => a.name === "claude-s" ? { ...a, wait_id: "wait-S3" } : a`);
+  await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toBe("");
+  await page.evaluate(`window.__unhold("rest_wait")`);
+  await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toBe("The wait changed. It was not let rest.");
+  expect(await page.evaluate("window.__state.agents.some((a) => a.rested)")).toBe(false);
 });
 
 scene("a task awaiting the master's sign-off is listed read-only: Open shows the task, signing is in one's own terminal", async (open) => {

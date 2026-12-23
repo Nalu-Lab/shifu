@@ -293,6 +293,7 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
     let home = shifu_home();
     let open = if include_queue { crate::ask_you::open_asks(&home) } else { Vec::new() };
     let snoozes = crate::snooze::Snoozes::load(&home);
+    let rests = crate::rest::Rests::of(&home);
     let now = now_secs();
     let mut rows: Vec<Row> = agents
         .into_iter()
@@ -315,7 +316,7 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
             let pane_pid = a.pane_id.as_ref().and_then(|p| snapshot.pids.get(p)).copied();
             // Let rest, it is shown as waiting on nobody. Its record still says it finished a turn, and that is what
             // sleep, closing and messages go by.
-            let rested = crate::rest::rested(&home, &a, status);
+            let rested = rests.has(&a, status);
             let shown = if rested { Status::Idle } else { status };
             let (wait_kind, wait_id) = a.wait_shown(shown);
             let snoozed_until = snoozes.of(&a, shown, now);
