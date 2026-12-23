@@ -1,0 +1,6 @@
+- 右上角一直有「电脑操作」按钮：不管这个任务有几个对话、有没有打开任务，还是在看「进度」页，点它就打开电脑操作面板，再点一次关上。没事时它只是一个图标；有 agent 在操作这台 Mac、有申请等你批准、已经停止或没能停止时，它会说出来；最后一个申请答完，它在原处变回图标，不再消失。只有一个对话的任务也不会为它多出一行。
+- 面板的记录里能找到你答过什么：「你批准了 Finder 和 Notes，60 分钟」「你拒绝了 Finder」，带时间，列在那个对话的操作之间；只有一次拒绝、没有别的操作的对话也会列出。和其他记录一样保留 14 天，不含申请理由。
+- 慢一点的双击「停止」，第二下不会再恢复电脑操作。
+- The Computer Use button is always in the top-right corner: in a task with one conversation or several, with no task open, and over the Progress page. A click opens the Computer Use panel, another closes it. It is a plain icon while nothing happens and says so when an agent is acting on this Mac, a request waits for you, or computer use is stopped or could not be stopped. When you answer the last request it turns back into the icon where it was, instead of going away. A task with one conversation gets no extra row for it.
+- The panel's record lists what you answered: "You approved Finder and Notes for 60 minutes", "You denied Finder", with the time, among that conversation's actions. A conversation whose only entry is a denial is listed too. It is kept for 14 days like the rest of the record, without the reason the agent gave.
+- The second click of a slow double click on Stop no longer resumes computer use.
