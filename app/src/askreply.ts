@@ -97,7 +97,8 @@ export class AskReply {
   private why = "";
 
   /** `withQuestion`: show the question's text (a Waiting row already shows it as its line). `onOpen`: open the
-   *  conversation's terminal. `onDraft`: a typed answer was taken, or its text is a draft again. */
+   *  conversation's terminal. `onDraft`: a typed answer was taken, or its text is a draft again, or `leftover` may have
+   *  changed without an update from outside. */
   constructor(private readonly onOpen: () => void, withQuestion = true, private readonly onDraft: () => void = () => {}) {
     this.element.className = "ask-reply";
     this.element.hidden = true;
@@ -134,7 +135,10 @@ export class AskReply {
     });
     // A field kept for a draft (see `update`) goes once it is left empty.
     this.input.addEventListener("blur", () => {
-      if (!this.input.value.trim()) setTimeout(() => this.update(this.agent));
+      if (!this.input.value.trim()) setTimeout(() => {
+        this.update(this.agent);
+        this.onDraft();
+      });
     });
     this.bindPress(this.send);
     this.send.addEventListener("click", (e) => {
@@ -165,9 +169,11 @@ export class AskReply {
     return !this.element.hidden && (this.identity !== null || this.settled !== null);
   }
 
-  /** The answer just given still shows, and its question has left. The wait it went to is still on. */
-  get receipt(): boolean {
-    return this.settled !== null && !shownAsk(this.agent);
+  /** What is still here of a question that has left: the answer just given, or text typed for it. Null under an approval
+   *  or a menu, which shows alone. */
+  get leftover(): "answer" | "draft" | null {
+    if (this.element.hidden || !this.agent || shownAsk(this.agent) || menuUp(this.agent)) return null;
+    return this.settled !== null ? "answer" : "draft";
   }
 
   /** The conversation an answer is typed for in Other and not sent; null with no text there, and once Send is pressed. */
@@ -373,7 +379,6 @@ export class AskReply {
       this.update(this.agent);
       this.settle(agent.name, attempt === this.attempt ? wait : null, phase, words);
       if (pending(phase)) void this.poll(agent.name, input, attempt, wait, words);
-      this.onDraft();
     }).catch((error: unknown) => {
       const reason = String(error);
       const lost = reason.includes("already_answered");
@@ -433,6 +438,7 @@ export class AskReply {
       reportError(tr(`无法确认给「${name}」的答复是否送达，请打开原对话查看。`, `Delivery of your answer to “${name}” is unconfirmed. Open the conversation to check.`));
     }
     this.update(this.agent);
+    this.onDraft();
   }
 
   /** A non-empty free-text answer keeps its conversation from being put to sleep (main.ts `withReplyEditors`). */

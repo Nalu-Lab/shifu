@@ -64,6 +64,7 @@ async function open(browser, server, now, hideRead) {
         // As the native command: every argument is a string it must get, and a claimed question is open no more.
         case "answer_ask": {
           for (const need of ["name", "askId", "sessionId", "paneId", "waitId", "text"]) if (typeof args[need] !== "string") throw "invalid args: " + need;
+          await window.__hold;
           window.__answers.push(args);
           const agent = state.agents.find((a) => a.name === args.name);
           if (agent.ask?.id !== args.askId) throw "already_answered";
@@ -205,9 +206,56 @@ scene("a later turn that ends on a question of its own: that is below the button
   await expect.poll(() => page.evaluate(`import("/src/store.ts").then((s) => s.findAgent("codex-r").ask)`)).toBeNull();
   const lines = () => row(page).locator(":is(.wait-what, .ask-chosen, .ask-status, .wait-turn):visible").allTextContents();
   await expect.poll(lines).toEqual([ask.question, "Stable", "Answer queued", `Needs reply: ${other}`]);
+  expect(await row(page).getAttribute("title")).toContain(ask.question);
   // That wait over, the row is the next one alone.
   await does(page, waits("C", { ask: null, wait_kind: "turn_question", waiting_for: "And the notes?", last_message: "And the notes?" }));
   await expect.poll(lines).toEqual(["And the notes?"]);
+});
+
+for (const gone of ["answered in the drawer", "taken back"]) {
+  scene(`text typed for a question that is then ${gone} stays under that question, and what its conversation says itself is below; an approval shows alone`, () => ended("A", "I asked you which one."), async (page) => {
+    const [other, moved] = ["Do you want me to run the tests first?", "The conversation moved on. Your draft is kept and will not be sent."];
+    const now = (over) => waits("B", { wait_kind: "turn_question", waiting_for: other, last_message: other, ...over });
+    await expect.poll(() => listed(page), { timeout: 5000 }).toEqual(all);
+    await does(page, now());
+    const input = row(page).getByRole("textbox", { name: "Other answer" });
+    await input.fill("Neither yet");
+    if (gone === "taken back") await does(page, now({ ask: null }));
+    else {
+      await openRow(page);
+      await settle(page);
+      await drawer(page).getByRole("button", { name: "Stable", exact: true }).click();
+      await expect.poll(() => answers(page)).toEqual([{ ...answer, paneId: "%2", waitId: "B", text: "Stable" }]);
+    }
+    const lines = () => row(page).locator(":is(.wait-what, .ask-status, .wait-turn):visible").allTextContents();
+    await expect.poll(lines).toEqual([ask.question, moved, other]);
+    // Nothing there answers the later question, and the text is not sent to it.
+    expect([await input.inputValue(), await row(page).locator("button:visible:enabled").allTextContents()]).toEqual(["Neither yet", ["Open", "Not now"]]);
+    expect(await row(page).getAttribute("title")).toContain(ask.question);
+    await does(page, { ...approval(), ask: null });
+    await expect.poll(lines).toEqual(["Run: npm publish", moved]);
+    await does(page, now({ ask: null }));
+    await expect.poll(lines).toEqual([ask.question, moved, other]);
+    // The text dropped, the row is the later question's, with its own buttons.
+    await input.fill("");
+    await page.locator(".side-search-input").focus();
+    await expect.poll(lines).toEqual([other]);
+    await expect.poll(() => row(page).locator(".wait-reply-quick:visible").count()).toBeGreaterThan(0);
+  });
+}
+
+scene("an approval that comes while a typed answer is on its way shows at once", () => ended("A", "I asked you which one."), async (page) => {
+  await expect.poll(() => listed(page), { timeout: 5000 }).toEqual(all);
+  await page.evaluate("void (window.__hold = new Promise((go) => { window.__go = go; }))");
+  await row(page).getByRole("textbox", { name: "Other answer" }).fill("Neither");
+  await page.keyboard.press("Enter");
+  await does(page, approval());
+  const lines = () => row(page).locator(":is(.wait-what, .wait-turn):visible").allTextContents();
+  await expect.poll(lines).toEqual(["Run: npm publish"]);
+  await page.evaluate("window.__go()");
+  await expect.poll(() => answers(page)).toHaveLength(1);
+  await settle(page);
+  expect([await lines(), await row(page).locator(".ask-reply:visible").count()]).toEqual([["Run: npm publish"], 0]);
 });
 
 // With read questions hidden: had the approval's opening marked the question as read, its row would not come back.

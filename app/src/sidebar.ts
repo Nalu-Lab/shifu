@@ -431,9 +431,11 @@ class WaitingRow {
   /** What decided the mark and the age's width and whether they can go before Not now, when they were last placed. */
   private placedFor = "";
   private readonly what = el("div", "wait-what");
-  /** What a turn ended with after its question was read: below the question's buttons, which do not answer it, and which
-   *  stay where they are when it comes. */
+  /** What its conversation says itself, below a question and its buttons, which do not answer it, and which stay where
+   *  they are when it comes. */
   private readonly turn = el("div", "wait-turn");
+  /** The question to the person that the row showed last: its lines, and its whole text. */
+  private asked: { lines: string[]; full: string } = { lines: [], full: "" };
 
   /** A `shifu ask --you` question's buttons (decision queue step 4); the row's line already says the question. */
   private readonly ask: AskReply;
@@ -448,7 +450,11 @@ class WaitingRow {
     this.age.append(this.ageNow, this.ageRoom);
     this.meta.append(this.working, this.kind, this.age);
     this.head.append(this.dot, this.task, this.meta);
-    this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false, onDraft);
+    this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false, () => {
+      // The lines go by what the panel still shows of a question that has left.
+      this.update(this.waiting, nowSecs());
+      onDraft();
+    });
     // One line of actions, in reading and Tab order: the answers, then Not now, then what a press said.
     this.end.append(this.notNow.element);
     this.actionLine.append(this.ask.element, this.reply.element, this.end, this.notNow.status);
@@ -511,8 +517,9 @@ class WaitingRow {
     this.ask.update(waiting.agent);
     this.reply.update(waiting.agent);
     this.notNow.update(waiting.agent);
+    const leftover = this.ask.leftover;
     // A question asked with options is answered by its own buttons, not by a plain Reply that would not answer it.
-    this.reply.element.classList.toggle("covered", this.ask.answering && !this.reply.hasDraft && !this.reply.isSending);
+    this.reply.element.classList.toggle("covered", (this.ask.answering || leftover !== null) && !this.reply.hasDraft && !this.reply.isSending);
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
     setText(this.task, agentLabel(waiting.agent));
@@ -530,16 +537,17 @@ class WaitingRow {
       this.placedFor = placedFor;
       this.placeMeta();
     }
-    // An answer just given stays under its own question, which has left: on the same wait, the lines stay as they were.
-    // What the conversation says itself, in their place, would look like what was answered.
-    if (!this.ask.receipt) {
-      const [what, turn = ""] = waiting.agent.ask_seen ? line.split("\n") : [line];
-      setText(this.what, what);
-      this.what.hidden = !what;
-      setText(this.turn, turn);
-      this.turn.hidden = !turn;
-    }
-    this.element.title = [`${statusLabel(status)}  ${waiting.agent.name}`, full].filter(Boolean).join("\n");
+    // As long as anything of a question stands here, its buttons, the answer just given or text typed for it, that
+    // question is above it, and what the conversation says itself is below: above, it would look like what they are for.
+    // On the wait an answer went to nothing changes; text can stay long after, beside whatever the conversation says.
+    const lines = waiting.agent.ask_seen ? line.split("\n") : [line];
+    if (shownAsk(waiting.agent)) this.asked = { lines, full: full.split("\n")[0] };
+    const [what = "", turn = ""] = leftover === "answer" ? this.asked.lines : leftover === "draft" ? [this.asked.lines[0], line] : lines;
+    setText(this.what, what);
+    this.what.hidden = !what;
+    setText(this.turn, turn);
+    this.turn.hidden = !turn;
+    this.element.title = [`${statusLabel(status)}  ${waiting.agent.name}`, leftover && this.asked.full, full].filter(Boolean).join("\n");
   }
 }
 
