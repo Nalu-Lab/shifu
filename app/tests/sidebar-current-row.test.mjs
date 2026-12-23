@@ -381,11 +381,11 @@ scene("after clicks in the sidebar, ⌘J, a notification and a search still brin
   const side = await page.locator(".sidebar .side-scroll").boundingBox();
   const toTop = async () => {
     await page.mouse.move(side.x + 60, side.y + 200);
-    // Turned until it is there: Chromium drops a turn of the wheel made while a glide of ours still runs.
-    await expect.poll(async () => {
-      await page.mouse.wheel(0, -3000);
-      return scrollTop(page);
-    }).toBe(0);
+    // Not while a glide of ours still runs, which may outlast the row coming into view: Chromium drops the turn of the
+    // wheel then, and WebKit's glide goes on after it.
+    await page.waitForTimeout(1000);
+    await page.mouse.wheel(0, -3000);
+    await expect.poll(() => scrollTop(page)).toBe(0);
     await page.waitForTimeout(2200);
   };
   await toTop();
