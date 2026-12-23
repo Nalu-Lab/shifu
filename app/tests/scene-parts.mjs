@@ -109,17 +109,18 @@ export function problems(list, scenes, count, tests = scenes) {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  const [part, count] = process.argv.slice(2).map(Number);
-  if (process.argv.length !== 4 || !Number.isInteger(count)) {
-    console.error("usage: node tests/scene-parts.mjs <part> <parts>");
+  const all = process.argv.length === 3 && process.argv[2] === "all";
+  const [part, count] = all ? [null, parts.length] : process.argv.slice(2).map(Number);
+  if (!all && (process.argv.length !== 4 || !Number.isInteger(count))) {
+    console.error("usage: node tests/scene-parts.mjs <part> <parts>, or all");
     process.exit(2);
   }
   const tests = testFiles();
   const found = problems(parts, sceneFiles(APP, tests), count, tests);
-  if (!(Number.isInteger(part) && part >= 1 && part <= parts.length)) found.push(`there is no part ${process.argv[2]} of ${parts.length}`);
+  if (!all && !(Number.isInteger(part) && part >= 1 && part <= parts.length)) found.push(`there is no part ${process.argv[2]} of ${parts.length}`);
   if (found.length) {
     for (const line of found) console.error(`::error file=app/tests/scene-parts.mjs::${line}`);
     process.exit(1);
   }
-  console.log(Object.keys(parts[part - 1]).join(" "));
+  console.log((all ? parts : [parts[part - 1]]).flatMap((listed) => Object.keys(listed)).join(" "));
 }
