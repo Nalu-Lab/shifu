@@ -15,6 +15,8 @@ use tokio::sync::mpsc;
 const WRITE_LIMIT: Duration = Duration::from_secs(10);
 
 pub struct Target {
+    /// When its conversation was launched: `ready` says it, for a page that connects again by name.
+    pub launched: u64,
     pub session: String,
     pub cols: u16,
     pub rows: u16,

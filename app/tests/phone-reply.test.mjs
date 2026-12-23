@@ -31,12 +31,14 @@ function scene(name, body) {
       const page = await browser.newPage();
       await page.setViewportSize({ width: 390, height: 844 });
       const agent = (name, title) => ({ name, title, kind: "claude", task: "Release", status: "idle", cwd: "/w/mine" });
-      // `lines`: every connection to a terminal the page asked for; one comes up while `reachable`.
-      const mac = { agents: [agent("claude-helper", "Helper"), agent("claude-second", "Second")], agent, reachable: true, lines: [] };
+      // `lines`: every connection to a terminal the page asked for; one comes up while `reachable`. `launched`: when the
+      // conversation now behind it was, which its `ready` says (an older Mac's does not). `got`: what the page sent.
+      const mac = { agents: [agent("claude-helper", "Helper"), agent("claude-second", "Second")], agent, reachable: true, launched: 1, lines: [], got: [] };
       await page.route("**/api/agents", (route) => route.fulfill({ json: mac.agents }));
       await page.routeWebSocket(/\/api\/terminal\//, (line) => {
         mac.lines.push(line);
-        if (mac.reachable) line.send(JSON.stringify({ type: "ready", cols: 80, rows: 24 }));
+        line.onMessage((text) => { const message = JSON.parse(text); if (message.type === "paste") mac.got.push(message.text); });
+        if (mac.reachable) line.send(JSON.stringify({ type: "ready", cols: 80, rows: 24, created_at: mac.launched }));
         else void line.close();
       });
       // The questions asked before typed text is cleared, each answered with `yes`.
@@ -52,7 +54,7 @@ function scene(name, body) {
       await open("Helper");
       await shows("已连接");
       await page.locator("#reply").fill("half a reply");
-      await body({ mac, asked, open, shows, typed });
+      await body({ page, mac, asked, open, shows, typed });
     } finally {
       await browser.close();
       await server.close();
@@ -90,4 +92,42 @@ scene("text typed on the phone is cleared for another conversation, one of the s
   await open("Second");
   await expect.poll(() => mac.lines.at(-1).url()).toMatch(/claude-second$/);
   expect(asked.length).toBe(3);
+});
+
+for (const how of ["by itself", "opened again by hand"]) {
+  scene(`a reconnection ${how} that reaches another conversation of the name keeps the text and sends nothing there`, async ({ page, mac, asked, open, shows, typed }) => {
+    // Ended while the phone was away, so the page never heard of it.
+    mac.reachable = false;
+    await mac.lines.at(-1).close();
+    await shows("重新连接中");
+    Object.assign(mac, { launched: 2, agents: [mac.agent("claude-helper", "Replacement"), mac.agents[1]], reachable: true });
+    if (how !== "by itself") await open("Helper");
+    await shows("会话已结束");
+    expect(await page.locator("#notice").textContent()).toMatch(/已经结束/);
+    expect([asked.length, await typed(), await page.locator("#send").isDisabled()]).toEqual([0, "half a reply", true]);
+    await page.locator("#reply").fill("half a reply, and more");
+    expect(await page.locator("#send").isDisabled()).toBe(true);
+    // And it does not try again by itself.
+    const lines = mac.lines.length;
+    await page.waitForTimeout(1200);
+    expect(mac.lines.length).toBe(lines);
+    // Opened again, it is asked about as any other conversation is.
+    await open("Replacement");
+    expect([asked.length, await typed(), mac.lines.length]).toEqual([1, "half a reply, and more", lines]);
+    asked.yes = true;
+    await open("Replacement");
+    await shows("已连接");
+    expect([asked.length, await typed()]).toEqual([2, ""]);
+    await page.locator("#reply").fill("for the new one");
+    await page.locator("#send").click();
+    await expect.poll(() => mac.got).toEqual(["for the new one"]);
+  });
+}
+
+scene("a Mac that does not say when the conversation was launched is reconnected to as before", async ({ page, mac, asked, shows, typed }) => {
+  mac.launched = undefined;
+  await mac.lines.at(-1).close();
+  await shows("重新连接中");
+  await shows("已连接");
+  expect([asked.length, await typed(), await page.locator("#send").isDisabled()]).toEqual([0, "half a reply", false]);
 });
