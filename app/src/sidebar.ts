@@ -530,11 +530,15 @@ class WaitingRow {
       this.placedFor = placedFor;
       this.placeMeta();
     }
-    const [what, turn = ""] = waiting.agent.ask_seen ? line.split("\n") : [line];
-    setText(this.what, what);
-    this.what.hidden = !what;
-    setText(this.turn, turn);
-    this.turn.hidden = !turn;
+    // An answer just given stays under its own question, which has left: on the same wait, the lines stay as they were.
+    // What the conversation says itself, in their place, would look like what was answered.
+    if (!this.ask.receipt) {
+      const [what, turn = ""] = waiting.agent.ask_seen ? line.split("\n") : [line];
+      setText(this.what, what);
+      this.what.hidden = !what;
+      setText(this.turn, turn);
+      this.turn.hidden = !turn;
+    }
     this.element.title = [`${statusLabel(status)}  ${waiting.agent.name}`, full].filter(Boolean).join("\n");
   }
 }

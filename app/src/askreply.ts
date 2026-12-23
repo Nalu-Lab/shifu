@@ -165,6 +165,11 @@ export class AskReply {
     return !this.element.hidden && (this.identity !== null || this.settled !== null);
   }
 
+  /** The answer just given still shows, and its question has left. The wait it went to is still on. */
+  get receipt(): boolean {
+    return this.settled !== null && !shownAsk(this.agent);
+  }
+
   /** The conversation an answer is typed for in Other and not sent; null with no text there, and once Send is pressed. */
   get draftOf(): string | null {
     return !this.sending && this.input.value.trim() ? this.agent?.name ?? null : null;
