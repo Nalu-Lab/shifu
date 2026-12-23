@@ -1664,6 +1664,7 @@ for (const [what, cover, show, hide] of [
     expect(await waitRows(page)).toEqual([["Review release PR", true]]);
     expect(await badge(page)).toBe(1);
     await hide(page);
+    await away(page);
     await expect.poll(() => waitRows(page), { timeout: 5000 }).toEqual([]);
   });
 }
