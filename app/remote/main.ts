@@ -83,8 +83,11 @@ function connectTerminal() {
 
 function openAgent(agent: Agent) {
   if (selected?.name === agent.name && socket) {workspace.classList.add("has-terminal"); return;}
-  if (selected?.name !== agent.name && reply.value.trim() && !confirm("切换对话会清空当前未发送的回复，继续吗？")) return;
-  disconnect(); selected = agent; ended = false; retryDelay = 800; reply.value = ""; setNotice("");
+  // Only its connection is gone. Once it has ended, its name can be another conversation's.
+  const same = selected?.name === agent.name && !ended;
+  if (!same && reply.value.trim() && !confirm("切换对话会清空当前未发送的回复，继续吗？")) return;
+  disconnect(); selected = agent; ended = false; retryDelay = 800; setNotice("");
+  if (!same) reply.value = "";
   pane.hidden = false; el("empty-selection").hidden = true; workspace.classList.add("has-terminal");
   el("terminal-title").textContent = agent.title;
   if (!mounted) {term.open(host); mounted = true;}
