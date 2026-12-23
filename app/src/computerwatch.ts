@@ -286,22 +286,27 @@ export class ComputerWatch {
     this.stopButton.append(this.stopCanvas, el("span", "watch-stop-icon"), this.stopLabel, this.stopKeys);
     // Stop always stops. Resume needs a press that began on this same Resume, once it had been there for a moment: the
     // hotkey can stop everything under a press on Stop, another Stop can come under one on Resume, and the second
-    // click of a double click on Stop lands on Resume. A click that no press led to (assistive technology) counts.
-    let press: { on: string } | null = null;
-    const begin = () => { press = { on: performance.now() - this.turnedAt < SETTLE_MS ? "just turned" : this.switchTo() }; };
-    // After the click it ends in, if any; a press begun since is another one.
-    const end = () => {
-      const ended = press;
-      window.setTimeout(() => { if (press === ended) press = null; });
+    // click of a double click on Stop lands on Resume. A click with no press and no click count comes from assistive
+    // technology (WebKit until October 2026; since then it sends a mouse's events), and counts.
+    let press: { by: string; on: string } | null = null;
+    const begin = (by: string) => {
+      press = { by, on: performance.now() - this.turnedAt < SETTLE_MS ? "just turned" : this.switchTo() };
     };
-    this.stopButton.addEventListener("pointerdown", begin);
-    for (const over of ["pointerup", "pointercancel"]) window.addEventListener(over, end, true);
-    this.stopButton.addEventListener("keydown", (e) => { if (!e.repeat) begin(); });
-    this.stopButton.addEventListener("keyup", end);
-    this.stopButton.addEventListener("blur", () => { press = null; });
-    this.stopButton.addEventListener("click", () => {
+    // After the click it ends in, if any; a press begun since is another one.
+    const end = (by: string) => {
+      const ended = press;
+      if (ended?.by === by) window.setTimeout(() => { if (press === ended) press = null; });
+    };
+    this.stopButton.addEventListener("pointerdown", () => begin("pointer"));
+    for (const over of ["pointerup", "pointercancel"]) window.addEventListener(over, () => end("pointer"), true);
+    // Only the keys that press a button: the hotkey's own come and go while one of them is held.
+    this.stopButton.addEventListener("keydown", (e) => { if ((e.key === " " || e.key === "Enter") && !e.repeat) begin(e.key); });
+    this.stopButton.addEventListener("keyup", (e) => end(e.key));
+    // Not a press of the mouse: WebKit takes the keyboard from a button as the mouse goes down on it.
+    this.stopButton.addEventListener("blur", () => { if (press?.by !== "pointer") press = null; });
+    this.stopButton.addEventListener("click", (e) => {
       const now = this.switchTo();
-      if (now === "stop" || !press || press.on === now) void this.toggleStop();
+      if (now === "stop" || (press ? press.on === now : !e.detail)) void this.toggleStop();
     });
     this.stopCanvas.setAttribute("aria-hidden", "true");
 
