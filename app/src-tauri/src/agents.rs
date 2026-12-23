@@ -1404,6 +1404,46 @@ mod tests {
             serde_json::json!({"id": "ask-you-1", "question": "Merge?", "options": ["Yes"]}));
     }
 
+    /// #563: the question of a conversation that goes on working stays on its row, can be answered and put aside there,
+    /// and is not new each time the agent ends another turn.
+    #[test]
+    fn a_question_stays_on_the_row_of_a_conversation_at_work_and_is_answered_and_put_aside_there() {
+        let home = own_temp_dir("stays-view");
+        std::fs::create_dir(home.join("agents")).unwrap();
+        std::fs::create_dir(home.join("asks")).unwrap();
+        std::fs::create_dir_all(home.join("inbox/a")).unwrap();
+        // As `shifu ask --you` leaves it, and the turn counts as the hooks do once the asking turn and one the person did
+        // not begin have ended and another has begun.
+        let id = "ask-you-7-1790000000000000000";
+        std::fs::write(home.join("asks").join(format!("{id}.json")), serde_json::json!({"id": id, "asker": "a", "asker_title": "A",
+            "target_title": "you", "question": "Merge?", "pid": 7, "you": true, "options": ["Yes"], "session": "s", "turns": 0,
+            "started": 1, "person": 1, "at": 1790000000u64}).to_string()).unwrap();
+        std::fs::write(home.join("inbox/a/.stopped"), r#"{"s":{"turns":2,"started":3,"person":1}}"#).unwrap();
+        let mut a = Agent { session_id: Some("s".into()), ..agent("a", Status::Running, Some("%1")) };
+        a.wait = a.wait.begin(shifu::status::WaitKind::TurnDone, "Stop", "k".into(), None).ended();
+        std::fs::write(home.join("agents/a.json"), serde_json::to_vec(&a).unwrap()).unwrap();
+        let view = |a: &Agent, now: u64| {
+            let mut views = vec![build_view(a, &panes(&[("%1", false)]), None, None)];
+            attach_asks(&mut views, std::slice::from_ref(a), || shifu::ask_you::OpenAsks::load(&home));
+            apply_snoozes(&mut views, std::slice::from_ref(a), true, &home, now);
+            views.remove(0)
+        };
+        let seen = view(&a, 1000);
+        assert_eq!((seen.status, seen.ask.map(|ask| ask.id), seen.snoozed_until), (Status::Running, Some(id.to_string()), None));
+        // Put aside while it works, by the question's id: still so once this turn has ended too.
+        shifu::snooze::set(&home, &a, id, 5000, 1000).unwrap();
+        assert_eq!(view(&a, 1000).snoozed_until, Some(5000));
+        let mut ended = Agent { status: Status::NeedsReply, waiting_for: Some("Done.".into()), ..a.clone() };
+        ended.wait = ended.wait.begin(shifu::status::WaitKind::TurnDone, "Stop", "k2".into(), None);
+        assert_eq!(view(&ended, 1000).snoozed_until, Some(5000));
+        // Answered from the row, which shows no pane and no wait: queued, and the page can follow it.
+        let sent = answer_ask(&home, &a, id, "s", "", "", "Yes").unwrap();
+        assert_eq!(sent.phase, shifu::inbox::Phase::Queued);
+        assert_eq!(ask_answer_status(&home, "a", &sent.input), Ok(shifu::inbox::Phase::Queued));
+        assert!(view(&a, 1000).ask.is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn a_button_answer_is_one_line_to_a_question_id_and_only_its_own_message_is_read() {
         let home = crate::test_dir::root().join(format!("dq4-view-answer-{}-{}", std::process::id(), agent::now_secs()));

@@ -80,7 +80,8 @@ fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
     let out = child.wait_with_output().unwrap();
     let value: Value = serde_json::from_slice(&out.stdout).expect("SessionStart context");
     let context = value["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
-    assert!(context.contains("Below, shifu means") && context.contains("shifu reply <id>") && context.contains("shifu ask --you --option"), "{context}");
+    assert!(context.contains("Below, shifu means") && context.contains("shifu reply <id>") && context.contains("shifu ask --you --option")
+        && context.contains("--withdraw <id>"), "{context}");
     assert!(context.contains("you belong to the task \"Demo\""), "{context}");
     assert!(context.contains("shifu move --task <ID>"), "{context}");
     // The build path can be long or contain Chinese, independently of the installed English text.

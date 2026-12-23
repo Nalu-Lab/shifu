@@ -44,9 +44,11 @@ fn new_claude_and_codex_receive_a_short_session_context() {
         assert!(context.contains("shifu ask") && context.contains("shifu reply"), "{context}");
         assert!(context.contains("browser guide"), "{context}");
         assert!(context.contains("API/CLI") && context.contains("截图"));
+        // A question stays until it is answered or taken back (#563), so its asker is told how to take one back.
+        assert!(context.contains("shifu ask --you --option 选项... <问题>") && context.contains("--withdraw <编号>"), "{context}");
         // Measure the installed context independently of the worktree's build path.
         let installed = context.replacen(&shifu::launch::sh_quote(env!("CARGO_BIN_EXE_shifu")), "'/Applications/Shifu.app/Contents/Resources/bin/shifu'", 1);
-        assert!(installed.chars().count() < 560, "{} characters", installed.chars().count());
+        assert!(installed.chars().count() < 570, "{} characters", installed.chars().count());
         let record: Value = serde_json::from_str(&fs::read_to_string(path.join("agents/agent.json")).unwrap()).unwrap();
         assert_eq!(record["session_id"], "s-1");
         assert_eq!(record["status"], "idle");

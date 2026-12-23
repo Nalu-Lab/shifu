@@ -650,8 +650,8 @@ fn talk_note() -> Res<String> {
 pub(crate) fn talk_note_for(path: &str) -> String {
     let shifu = crate::launch::sh_quote(path);
     crate::trf!(
-        "下面的 shifu 指 {shifu}。用命令联系其他对话，别截图点开：shifu status 看有谁；shifu read <对话> 看它最近输出；shifu ask <对话> <问题> 等回复；shifu tell <对话> <话> 只通知。用户要求移动本对话时，用 shifu tree 查分组，再用 shifu move --task <ID>。收到「编号 ask-…」用 shifu reply <编号> <答复>。问本人封闭问题用 shifu ask --you --option 选项... <问题>，问完结束这一轮。",
-        "Below, shifu means {shifu}. Reach the other conversations with commands, not screenshots or clicks. shifu status lists them. shifu read <chat> shows recent output. shifu ask <chat> <question> waits for a reply. shifu tell <chat> <message> only notifies. For id ask-…, use shifu reply <id> <answer>. For closed questions use shifu ask --you --option X... <question> and end your turn. On request, find the task in shifu tree and move this chat with shifu move --task <ID>.",
+        "下面的 shifu 指 {shifu}。用命令联系其他对话，别截图点开：shifu status 看有谁；shifu read <对话> 看它最近输出；shifu ask <对话> <问题> 等回复；shifu tell <对话> <话> 只通知。用户要求移动本对话时，用 shifu tree 查分组，再用 shifu move --task <ID>。收到「编号 ask-…」用 shifu reply <编号> <答复>。问本人封闭问题用 shifu ask --you --option 选项... <问题>，问完结束这一轮；不需要了就 --withdraw <编号>。",
+        "Below, shifu means {shifu}. Reach the other conversations with commands, not screenshots or clicks. shifu status lists them. shifu read <chat> shows recent output. shifu ask <chat> <question> waits for a reply. shifu tell <chat> <message> only notifies. For id ask-…, use shifu reply <id> <answer>. For closed questions use shifu ask --you --option X... <question> and end your turn. Answer no longer needed: --withdraw <id>. On request, find the task in shifu tree and move this chat with shifu move --task <ID>.",
     )
 }
 
