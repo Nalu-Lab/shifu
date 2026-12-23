@@ -14,6 +14,7 @@ pub mod grants;
 mod guide;
 mod mcp;
 mod observation;
+mod shots;
 pub(crate) mod foreground;
 
 /// The environment variable that holds a conversation's computer-use launch secret.

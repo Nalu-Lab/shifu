@@ -343,7 +343,9 @@ pub fn serve() -> Result<(), String> {
     relay.helper_current = handshake.is_ok_and(|h| h["result"]["supports"]["safety"]["stopBetweenSteps"] == true
         && h["result"]["supports"]["safety"]["grantScope"] == true);
     let mut last = Instant::now();
+    let mut cleanup = super::shots::Cleanup::default();
     let result = loop {
+        cleanup.tick(&home, SystemTime::now());
         let mut client = match listener.accept() {
             Ok((s, _)) => s,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -731,6 +733,29 @@ mod tests {
         paths.sort();
         paths.dedup();
         assert_eq!(paths.len(), 16);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_saved_screenshot_is_cleaned_up_later_and_a_failed_clean_up_does_not_fail_a_capture() {
+        let home = screenshot_home("clean-up");
+        let captured = || {
+            let mut response = json!({"result":{"screenshot":{"format":"png","data":b64(b"pixels")}}});
+            assert!(persist_screenshot_in(&mut response, &home), "{response}");
+            PathBuf::from(response["result"]["screenshot"]["path"].as_str().unwrap())
+        };
+        let clean_up = || super::super::shots::Cleanup::default()
+            .tick(&home, SystemTime::now() + Duration::from_secs(8 * 24 * 3600)).unwrap().join().unwrap();
+        let first = captured();
+        // Nothing can be deleted from a read-only folder: the clean-up gives up quietly, and the next capture works.
+        fs::set_permissions(home.join("screenshots"), fs::Permissions::from_mode(0o500)).unwrap();
+        clean_up();
+        assert!(first.exists());
+        let second = captured();
+        assert!(second.exists());
+        // The clean-up knows the names captures are really saved under.
+        clean_up();
+        assert!(!first.exists() && !second.exists());
         let _ = fs::remove_dir_all(&home);
     }
 
