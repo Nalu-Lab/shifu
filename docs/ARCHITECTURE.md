@@ -46,6 +46,8 @@
 
 PermissionRequest 的工具是 AskUserQuestion 时（Claude 的提问也要走一次权限框）仍算「在问你」，不算批准。
 
+Claude 的一轮因为接口报错（额度用完、登录失效、服务器过载）停下时不发 Stop，发 StopFailure（#561）：对话显示在等你，内容是那条报错；它不说有没有后台任务还在跑，所以不算「答完了」，自动休眠不会关它。这个名字只给 2.1.78 及以后的 Claude Code：更早的版本遇到不认识的 hook 名字，每次启动都会停在设置报错窗口上。版本从安装位置读（`clis::claude_version`），不启动 claude；读不出就按旧版本处理。Esc 打断（Interrupt）没有挂：排着消息时 Claude 打断后马上接着干，却不再发事件，会把正在干活的对话显示成在等你。
+
 批准记着是谁、为哪一次调用要的（记录里的 `approval`：子 agent 的 id、工具、命令或文件）。只有这次调用的 PostToolUse、Kimi/opencode 的 PermissionResult，或要批准的那一方开始了别的调用（批准过的命令失败时 Claude 只发 PostToolUseFailure，Shifu 不挂它），才算批完；并行的另一个调用、另一个子 agent 的事件不会把它清掉。没有 `approval` 的旧记录按上表。
 
 每次等你都有自己的种类和编号（记录里的 `wait`，决策队列第 1 步，见 docs/design/decision-queue.md）。种类由设下它的 hook 定：`approval`（权限框）、`question_tool`（AskUserQuestion 这类提问工具）、`turn_question`（这一轮结束，收尾那句以问号结尾）、`turn_done`（这一轮结束或被打断，没问什么）；不在等人时是 `none`。编号 `w-<纪元>-<序号>`：一进入等待、或一个提示原地换成另一个（另一个批准、做完后又用提问工具、又一段回复）就换新号；同一个提示的重复事件（Claude 提问工具先发 PreToolUse 再发 PermissionRequest）保持原号；离开等待（包括你在终端里直接回答）、或同一个窗格里换成了新会话（Kimi、Pi 的 /new）就清掉。提示按完整内容区分（工具的全部输入、回复全文），子 agent 的普通工具调用不算新提示，它的批准框算。序号在这条记录里只增不减，同一秒里的两次等待也不同号；纪元是这条记录第一次等待时随机取的，名字被新对话重用时新记录另取一个，旧对话的编号永远对不上新对话。升级前就开始的等待没有编号，到它的下一个提示才有。`shifu status --json` 每行带 `wait_kind`、`wait_id`，以及所在任务最新的签字（`task_signoff`：`state` 为 `awaiting_master_signoff`、`signed_off` 或 `changes_requested`，读不了时是 `error`）；文字版在「在等」下面加一行等待编号。App 的 agent 列表也带 `wait_kind`、`wait_id`；从 Codex 记录里读到的提问（`pending_questions`）在 hook 没记等待时算 `question_tool`，编号用它自己的 `pending_question_ids`。
