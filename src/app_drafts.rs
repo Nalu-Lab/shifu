@@ -53,6 +53,15 @@ impl Publisher {
     }
 }
 
+impl Drop for Publisher {
+    /// Unlocked, not only closed: a program that is just being started still has a copy of every open file.
+    fn drop(&mut self) {
+        if let Some(file) = self.own.get_mut().unwrap_or_else(PoisonError::into_inner) {
+            let _ = file.unlock();
+        }
+    }
+}
+
 /// Whether a running app holds an unsent reply to conversation `name`; false when none runs. An error when one runs
 /// and its list cannot be read.
 pub fn holds(home: &Path, name: &str) -> Res<bool> {
@@ -68,7 +77,7 @@ pub fn holds(home: &Path, name: &str) -> Res<bool> {
         };
         // Shared, so that two commands looking at once do not take each other for an app.
         match file.try_lock_shared() {
-            Ok(()) => {}
+            Ok(()) => file.unlock().map_err(failed)?,
             Err(TryLockError::WouldBlock) => {
                 let conversations: Vec<String> = serde_json::from_reader(&file).map_err(|e| failed(e.into()))?;
                 if conversations.iter().any(|c| c == name) {
@@ -96,8 +105,11 @@ mod tests {
         assert_eq!((holds("a"), holds("b"), holds("c")), (Ok(true), Ok(true), Ok(false)));
         app.publish(&["b".into()]).unwrap();
         assert_eq!((holds("a"), holds("b")), (Ok(false), Ok(true)), "the shorter list replaces the longer one");
+        // As a program it was just starting has one, for a moment.
+        let copy = app.own.lock().unwrap().as_ref().unwrap().try_clone().unwrap();
         drop(app);
         assert_eq!(holds("b"), Ok(false), "the app that wrote it is gone");
+        drop(copy);
         // The next one starts without the replies of the last.
         let app = Publisher::new(home.path());
         app.publish(&[]).unwrap();
