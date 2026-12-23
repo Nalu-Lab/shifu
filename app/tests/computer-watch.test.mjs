@@ -878,6 +878,11 @@ scene("the button stays in the corner of all four screens: a request comes, is a
     await chip(page).click();
     await expect.poll(() => page.locator(".watch-answer .watch-what").count(), screen).toBe(1);
     expect(await page.locator(".progress-page").isVisible(), screen).toBe(screen === "the Progress page");
+    if (screen !== "the Progress page") continue;
+    // Off the page again, it is back in the tab strip, over none of its buttons.
+    await page.locator('.row[data-agent="kimi-s"]').click();
+    await expect.poll(() => page.locator(".progress-page").isVisible()).toBe(false);
+    expect(await place(page)).toMatchObject({ width: 24, onTop: true, over: [] });
   }
 });
 
@@ -993,7 +998,8 @@ scene("a waiting request and a Stop that failed are said in full before a second
   expect(seen).toBe(wide);
   expect(await place(page)).toMatchObject({ onTop: true, over: [] });
   await shot(page, "watch-dark-two-panes-asking");
-  // A Stop that did not take effect needs the person as much.
+  // A Stop that did not take effect needs the person as much, in a pane where two tabs would leave no word of it.
+  await page.setViewportSize({ width: 1160, height: 780 });
   await page.evaluate(() => { window.__state.computer.requests = []; window.__state.failStop = true; return window.__push(); });
   await expect.poll(() => state(page)).toBe("idle");
   await chip(page).click();

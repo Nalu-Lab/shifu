@@ -21,11 +21,6 @@ const TABS = { least: 140, most: 320 };
 const BAR_CHIPS = 40;
 const TITLE = 140;
 
-/** Writes a style only when it is another one, so the page has nothing to work out again. */
-function put(style: CSSStyleDeclaration, name: string, value: string): void {
-  if (style.getPropertyValue(name) !== value) style.setProperty(name, value);
-}
-
 export class WatchSpot {
   readonly element = document.createElement("div");
   /** The tab strip of the group in the top-right corner, when there is one. */
@@ -88,13 +83,14 @@ export class WatchSpot {
    *  measure. */
   said(): void {
     this.button.classList.remove("tight");
-    put(this.button.style, "max-width", "");
+    this.button.style.maxWidth = "";
     this.words = Math.ceil(this.button.getBoundingClientRect().width);
     this.fit();
   }
 
   /** Puts the button in the row on top, as wide as that row allows, and has the row leave it that much. Runs on every
-   *  step of a drag of the window's edge: it reads first and then writes only what changed. */
+   *  step of a drag of the window's edge: it reads first and writes afterwards, and a style or class that stays the
+   *  same is no write to the engine. */
   private fit(): void {
     const strip = this.strip?.isConnected && !this.drawerOpen ? this.strip : null;
     const place: Place = this.pageOpen ? "page" : !this.bar.hidden ? "bar" : strip ? "strip" : "corner";
@@ -124,11 +120,11 @@ export class WatchSpot {
     const width = Math.max(this.held, small ? ICON : Math.min(this.words, room));
 
     if (this.element.dataset.place !== place) this.element.dataset.place = place;
-    put(this.element.style, "--row-end", `${end}px`);
-    if (this.button.classList.contains("tight") !== tight) this.button.classList.toggle("tight", tight);
-    put(this.button.style, "max-width", small || this.words <= room ? "" : `${room}px`);
+    this.element.style.setProperty("--row-end", `${end}px`);
+    this.button.classList.toggle("tight", tight);
+    this.button.style.maxWidth = small || this.words <= room ? "" : `${room}px`;
     if (row !== this.row) this.row?.style.removeProperty("--watch-width");
     this.row = row;
-    if (row) put(row.style, "--watch-width", `${width}px`);
+    row?.style.setProperty("--watch-width", `${width}px`);
   }
 }
