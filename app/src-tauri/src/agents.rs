@@ -177,8 +177,16 @@ pub fn build_view(
     }
 }
 
-/// Fills `snoozed_until` on the views of `agents` (whose `status` is already the effective one), after `attach_asks`: a
-/// question put aside stays so through later turns. Removes the snoozes that are stale: their wait ended or was
+/// Fills what the files of `home` say about the views of `agents`, whose `status` is already the effective one: first
+/// the question each has for the person, since a question put aside stays so through later turns; then what was put
+/// aside or let rest.
+fn apply_home(views: &mut [AgentView], agents: &[Agent], complete: bool, home: &Path, now: u64) {
+    attach_asks(views, agents, || shifu::ask_you::OpenAsks::load(home));
+    apply_snoozes(views, agents, complete, home, now);
+    apply_rests(views, agents, complete, home, now);
+}
+
+/// Fills `snoozed_until` on the views of `agents` and removes the snoozes that are stale: their wait ended or was
 /// replaced, or their time came (`shifu::snooze::prune`).
 /// `complete` says every record could be read: only then is a snooze whose wait no record is in stale, as a record that
 /// could not be read this time may still be in it.
@@ -558,9 +566,7 @@ fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages,
         agent.status = status;
     }
     views.sort_by(|a, b| a.name.cmp(&b.name));
-    attach_asks(&mut views, &agents, || shifu::ask_you::OpenAsks::load(&agent::shifu_home()));
-    apply_snoozes(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
-    apply_rests(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
+    apply_home(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
     pending.apply(&mut views);
     held.apply(&mut views, agent::now_secs(), !crate::ui_chinese());
     (agents, views)
@@ -1424,8 +1430,7 @@ mod tests {
         std::fs::write(home.join("agents/a.json"), serde_json::to_vec(&a).unwrap()).unwrap();
         let view = |a: &Agent, now: u64| {
             let mut views = vec![build_view(a, &panes(&[("%1", false)]), None, None)];
-            attach_asks(&mut views, std::slice::from_ref(a), || shifu::ask_you::OpenAsks::load(&home));
-            apply_snoozes(&mut views, std::slice::from_ref(a), true, &home, now);
+            apply_home(&mut views, std::slice::from_ref(a), true, &home, now);
             views.remove(0)
         };
         let seen = view(&a, 1000);
