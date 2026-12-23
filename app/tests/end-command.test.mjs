@@ -1,8 +1,6 @@
 // Run with SHIFU_TEST_CONNECTOR. `shifu end` (#548) ends a conversation outside the app: its record and its place in
 // the task go, and the watchers tell the window. The tab closes and the row goes, the tab that takes its place does
-// not take the keyboard, and it still does when the person ends the conversation here.
-// The other way round, the window publishes which conversations have a reply here that was not sent, for the command to
-// refuse.
+// not take the keyboard, and it still does when the person ends the conversation here. Text typed for it is not lost.
 // The real main.ts in the browser, against a small backend.
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
@@ -20,11 +18,10 @@ const appServer = () => createServer({
   }],
 });
 
-/** A conversation's record. The window is sent a view of it, which does not say everything (`view` below). */
-const agentRecord = (name, title, id = 1) => ({ created_at: id, session_id: `s-${id}`, pane_id: `%${id}`, name, kind: "claude", cwd: "/w/mine", dir_name: "w", branch: null, title, status: "idle",
-  status_since: 1, last_message: null, exited: false });
+const agent = (name, title) => ({ name, kind: "claude", cwd: "/w/mine", dir_name: "w", branch: null, title, status: "idle",
+  status_since: 1, last_message: null, exited: false, session_id: `s-${name}` });
 const state = (mode) => ({
-  agents: [agentRecord("claude-lead", "Lead"), agentRecord("claude-helper", "Helper")],
+  agents: [agent("claude-lead", "Lead"), agent("claude-helper", "Helper")],
   file: { current: "t-1", tasks: [{ id: "t-1", project: "/w/mine", name: "Release", auto_name: false, created_at: 1, mode, agents: ["claude-lead", "claude-helper"] }] },
 });
 
@@ -37,9 +34,7 @@ async function start(browser, server, mode) {
     const state = ${JSON.stringify(state(mode))};
     const copy = (v) => JSON.parse(JSON.stringify(v));
     let seq = 0;
-    // As the backend sends it (agents.rs \`build_view\`): with its pane only while a reply to it can be sent.
-    const view = ({ pane_id, ...rest }) => (rest.status === "needs_reply" && rest.wait_id && rest.waiting_for ? { ...rest, pane_id } : rest);
-    const listed = () => ({ seq: ++seq, agents: copy(state.agents.map(view)) });
+    const listed = () => ({ seq: ++seq, agents: copy(state.agents) });
     const end = (name) => {
       state.agents = state.agents.filter((a) => a.name !== name);
       for (const t of state.file.tasks) t.agents = t.agents.filter((a) => a !== name);
@@ -55,52 +50,30 @@ async function start(browser, server, mode) {
         await new Promise((done) => setTimeout(done, 300));
       }
     };
-    // The name is another conversation's by the next list the page gets.
-    window.__replaceOutside = async (agent) => { state.agents = state.agents.map((a) => (a.name === agent.name ? agent : a)); await emit("agents", listed()); };
-    window.__startOutside = async (agent) => { state.agents.push(agent); state.file.tasks[0].agents.push(agent.name); await emit("agents", listed()); await emit("tasks-changed", null); };
-    window.__killed = [];
-    window.__deleted = [];
-    window.__drafts = [];
-    // The backend's rule (\`Identity::is\`, src/app_session.rs).
-    const same = (chosen, now) => now?.created_at === chosen.created_at && (!chosen.session_id || chosen.session_id === now.session_id);
+    // One started by something else, whose turn has ended with a question: in its text, or asked with buttons
+    // (\`shifu ask --you\`).
     let waits = 0;
-    const turn = async (name, now) => {
-      Object.assign(state.agents.find((a) => a.name === name), now);
+    window.__asks = async (agent, buttons) => {
+      const known = state.agents.find((a) => a.name === agent.name);
+      if (!known) { state.agents.push(agent); state.file.tasks[0].agents.push(agent.name); }
+      Object.assign(known ?? agent, { status: "needs_reply", turn_done: true, wait_kind: "turn_question", wait_id: "w-" + ++waits, pane_id: "%" + waits,
+        waiting_for: "Which one?", last_message: "Which one?", ask: buttons ? { id: "ask-you-" + waits, question: "Which one?", options: ["This", "That"] } : null });
       await emit("agents", listed());
+      await emit("tasks-changed", null);
     };
-    // Its turn ended with a question to the person, a new one each time: in its text, or asked with \`shifu ask --you\`.
-    window.__asks = (name, buttons) => turn(name, { status: "needs_reply", turn_done: true, wait_kind: "turn_question", wait_id: "w-" + ++waits, waiting_for: "Which one?",
-      last_message: "Which one?", ask: buttons ? { id: "ask-you-" + waits, question: "Which one?", options: ["This", "That"] } : null });
-    // Something was delivered to it: it works again, with nothing asked.
-    window.__works = (name) => turn(name, { status: "running", turn_done: false, wait_kind: undefined, wait_id: undefined, waiting_for: null, ask: null });
-    // A reply sent from here waits until the scene lets the backend take it.
-    window.__sending = null;
-    const taken = (args, answer) => new Promise((done) => { window.__sending = args.text; window.__take = () => { window.__sending = null; done(answer); }; });
+    window.__killed = [];
+    window.__sent = [];
     mockIPC(async (cmd, args) => {
       switch (cmd) {
         case "agents_list": return listed();
         case "tasks_load": return copy(state.file);
         case "agent_kill": {
           window.__killed.push(args);
-          if (!same(args.chosen, state.agents.find((a) => a.name === args.name))) throw args.name + " is no longer the conversation you chose End for; it was left open";
           end(args.name);
           await emit("agents", listed());
           return copy(state.file);
         }
-        case "task_delete": {
-          window.__deleted.push(args);
-          const task = state.file.tasks.find((t) => t.id === args.id);
-          const other = state.agents.find((a) => task.agents.includes(a.name) && !args.expected.some((e) => e.name === a.name && same(e, a)));
-          if (other) throw other.name + " joined the task since you chose Delete; nothing was ended.";
-          for (const name of [...task.agents]) end(name);
-          state.file = { current: null, tasks: state.file.tasks.filter((t) => t !== task) };
-          await emit("agents", listed());
-          return copy(state.file);
-        }
-        case "drafts_set": window.__drafts.push(args); return null;
-        case "reply_to_wait": return taken(args, "queued");
-        case "answer_ask": return taken(args, { phase: "queued", input: "answer-1" });
-        case "wait_reply_status": case "ask_answer_status": return "queued";
+        case "reply_to_wait": case "answer_ask": window.__sent.push(args); return null;
         case "term_attach": return 1;
         case "roles_get": return { shown: [], present: [] };
         case "projects_scan": return { projects: [], protected_left: [], partial: false };
@@ -178,233 +151,53 @@ scene("ending a conversation here still puts the keyboard in the next tab", asyn
   await page.getByText(/^End\b/).first().click();
   await expect.poll(() => tabs(page), { timeout: 12000 }).toEqual(["Lead"]);
   await expect.poll(() => typing(page), { timeout: 5000 }).toBe(true);
-  // The backend is told which conversation was chosen, not only its name.
-  expect(await page.evaluate("window.__killed")).toEqual([{ name: "claude-helper", chosen: { created_at: 1, session_id: "s-1" } }]);
+  expect(await page.evaluate("window.__killed")).toEqual([{ name: "claude-helper" }]);
 });
 
-scene("End here, and within the Undo time one starts to wait on a reply and one no longer does: both are ended", async (page) => {
-  await helperInFront(page);
-  await page.evaluate("window.__asks('claude-helper')");
-  await page.locator(".wait-row", { hasText: "Helper" }).waitFor();
-  for (const title of ["Helper", "Lead"]) {
-    await page.locator(".dv-tab", { hasText: title }).click({ button: "right" });
-    await page.getByText(/^End\b/).first().click();
-  }
-  await expect.poll(() => page.locator(".end-notices .undo-close").count()).toBe(2);
-  await page.evaluate("window.__works('claude-helper')");
-  await page.evaluate("window.__asks('claude-lead')");
-  await page.locator(".wait-row", { hasText: "Lead" }).waitFor();
-  expect(await page.locator(".end-notices .undo-close").count()).toBe(2);
-  await expect.poll(() => tabs(page), { timeout: 12000 }).toEqual([]);
-  expect((await page.evaluate("window.__killed")).map((k) => k.name).sort()).toEqual(["claude-helper", "claude-lead"]);
-});
-
-scene("End here, then ended by the CLI within the Undo time: a new conversation of that name is not ended", async (page) => {
+scene("End here, then ended by the CLI within the Undo time: the notice goes, and nothing is said", async (page) => {
   await helperInFront(page);
   await helperTab(page).click({ button: "right" });
   await page.getByText(/^End\b/).first().click();
   await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(true);
   await page.evaluate("window.__endOutside('claude-helper')");
   await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(false);
-  await page.evaluate(`window.__startOutside(${JSON.stringify(agentRecord("claude-helper", "Another", 2))})`);
   await page.waitForTimeout(5500);
-  expect(await page.evaluate("window.__killed")).toEqual([]);
+  expect([await page.evaluate("window.__killed"), await notices(page)]).toEqual([[], []]);
 });
 
-scene("End here, and the next list has another conversation of that name: it is not ended", async (page) => {
-  await helperInFront(page);
-  await helperTab(page).click({ button: "right" });
-  await page.getByText(/^End\b/).first().click();
-  await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(true);
-  await page.evaluate(`window.__replaceOutside(${JSON.stringify(agentRecord("claude-helper", "Another", 2))})`);
-  await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(false);
-  await page.waitForTimeout(5500);
-  expect(await page.evaluate("window.__killed")).toEqual([]);
-});
+const notices = (page) => page.locator(".sidebar-errors .sidebar-error > span").allTextContents();
 
-const said = (page) => page.locator(".sidebar-errors .sidebar-error > span").allTextContents();
-const item = (page, name) => page.getByRole("menuitem", { name });
-
-scene("End takes the conversation its menu was opened for, not one that has its name by the click, in every menu that offers it", async (page) => {
-  await helperInFront(page);
-  const menus = {
-    "the tab's ×": () => helperTab(page).locator(".dv-default-tab-action").click(),
-    "the tab's menu": () => helperTab(page).click({ button: "right" }),
-    "the sidebar's menu": () => page.locator('.sidebar .row[data-agent="claude-helper"]').click({ button: "right" }),
-  };
-  let launch = 1;
-  for (const [menu, open] of Object.entries(menus)) {
-    await page.evaluate("window.__works('claude-helper')");
-    await open();
-    await item(page, /^End /).click();
-    await item(page, /^Confirm End/).waitFor();
-    // Ended elsewhere, and its name another's, while the menu asks.
-    await page.evaluate(`window.__replaceOutside(${JSON.stringify(agentRecord("claude-helper", "Helper", ++launch))})`);
-    await item(page, /^Confirm End/).click();
-    await expect.poll(() => said(page), { message: menu }).toEqual(["“Helper” is no longer the conversation you chose End for; it was left open"]);
-    expect(await page.locator(".end-notices .undo-close").count(), menu).toBe(0);
-    await page.locator(".sidebar-errors").getByRole("button", { name: "Close", exact: true }).click();
-  }
-  // Gone, with nothing in its place.
-  await page.locator('.sidebar .row[data-agent="claude-helper"]').click({ button: "right" });
-  await page.evaluate("window.__endOutside('claude-helper')");
-  await item(page, /^End /).click();
-  await expect.poll(() => said(page)).toEqual(["“Helper” has already ended"]);
-  // Nothing is on its way either: that shows an Undo notice first.
-  expect([await page.locator(".end-notices .undo-close").count(), await page.evaluate("window.__killed")]).toEqual([0, []]);
-});
-
-scene("Delete Task ends the conversations its menu was opened for, not one that has the name of one of them by the click", async (page) => {
-  const remove = async (before = () => {}) => {
-    await page.locator(".task-row", { hasText: "Release" }).click({ button: "right" });
-    await item(page, /^Delete Task/).click();
-    await item(page, /^End 2 agents/).waitFor();
-    await before();
-    await item(page, /^End 2 agents/).click();
-  };
-  // What each delete asked for, its conversations by name (the task lists the one that needs you first).
-  const asked = () => page.evaluate("window.__deleted.map(({ id, expected }) => [id, ...expected.toSorted((a, b) => (a.name < b.name ? -1 : 1))])");
-  const all = (helper) => ["t-1", { name: "claude-helper", created_at: helper, session_id: `s-${helper}` }, { name: "claude-lead", created_at: 1, session_id: "s-1" }];
-  await remove(() => page.evaluate(`window.__replaceOutside(${JSON.stringify(agentRecord("claude-helper", "Helper", 2))})`));
-  await expect.poll(() => said(page)).toEqual(["claude-helper joined the task since you chose Delete; nothing was ended."]);
-  expect(await asked()).toEqual([all(1)]);
-  // Its tabs are back, and chosen again it goes.
-  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Lead", "Helper"]);
-  await remove();
-  await expect.poll(() => page.locator(".task-row", { hasText: "Release" }).count(), { timeout: 5000 }).toBe(0);
-  expect(await asked()).toEqual([all(1), all(2)]);
-});
-
-/** The conversations the window last said have a reply here that was not sent. */
-const published = (page, names) => expect.poll(() => page.evaluate("window.__drafts.at(-1)?.names"), { timeout: 5000 }).toEqual(names);
-/** Sends the reply in `field` with Enter: it stays published while it is on its way, and is not once taken. */
-async function sent(page, field) {
-  await field.fill("a secret, sent");
-  await published(page, ["claude-helper"]);
-  const said = await page.evaluate("window.__drafts.length");
-  await field.press("Enter");
-  await expect.poll(() => page.evaluate("window.__sending")).toBe("a secret, sent");
-  await page.waitForTimeout(200);
-  expect(await page.evaluate("window.__drafts.length"), "nothing else was said").toBe(said);
-  await page.evaluate("window.__take()");
-  await published(page, []);
-}
-/** Only names are ever published, and never the text. */
-const onlyNames = async (page) => {
-  const all = await page.evaluate("window.__drafts");
-  expect(all.every((d) => Object.keys(d).join() === "names" && d.names.every((n) => n.startsWith("claude-")))).toBe(true);
-};
-
-scene("a reply typed in a Waiting row is published by its conversation's name until it is cancelled, erased or sent", async (page) => {
-  // Said as the window starts, so that a list from before it is replaced.
-  await expect.poll(() => page.evaluate("window.__drafts")).toEqual([{ names: [] }]);
-  const row = page.locator(".wait-row", { hasText: "Helper" });
-  // "Reply…", on a question in its text.
-  const reply = row.getByRole("textbox", { name: "Reply text" });
-  await page.evaluate("window.__asks('claude-helper')");
-  for (const cancel of ["Escape", "Cancel"]) {
-    await row.getByRole("button", { name: "Reply…" }).click();
-    await reply.fill("half a secret");
-    await published(page, ["claude-helper"]);
-    if (cancel === "Escape") await reply.press("Escape");
-    else await row.getByRole("button", { name: "Cancel", exact: true }).click();
-    await published(page, []);
-  }
-  await row.getByRole("button", { name: "Reply…" }).click();
-  await sent(page, reply);
-  // "Other…", on a question asked with buttons.
-  const other = row.getByRole("textbox", { name: "Other answer" });
-  await page.evaluate("window.__asks('claude-helper', true)");
-  await other.fill("half a secret");
-  await published(page, ["claude-helper"]);
-  await other.fill("");
-  await published(page, []);
-  await sent(page, other);
-  // The question goes away: the row stays for the text, and so does the name, until that is erased.
-  await page.evaluate("window.__asks('claude-helper', true)");
-  await other.fill("half a secret");
-  await published(page, ["claude-helper"]);
-  await page.evaluate("window.__works('claude-helper')");
-  await expect.poll(() => row.locator(".ask-status").textContent()).toMatch(/draft is kept/i);
-  await published(page, ["claude-helper"]);
-  await other.fill("");
-  await published(page, []);
-  await onlyNames(page);
-});
-
-scene("a reply typed above the drawer's terminal is published until it is erased, sent, or the drawer closes or moves on", async (page) => {
-  await page.evaluate(`window.__startOutside(${JSON.stringify(agentRecord("claude-other", "Second", 3))})`);
-  await page.evaluate("window.__asks('claude-helper', true)");
-  await page.evaluate("window.__asks('claude-other', true)");
-  const show = async (title) => {
-    await page.locator(".team-chip", { hasText: title }).click();
-    await expect.poll(() => page.locator(".agent-drawer-name").textContent()).toBe(title);
+for (const first of ["agents", "tasks"]) {
+  scene(`ended by the CLI, ${first} first: text typed for it stays in its Waiting row, and what was typed above the drawer is quoted`, async (page) => {
+    for (const [name, title, buttons] of [["claude-helper", "Helper", false], ["claude-second", "Second", true], ["claude-third", "Third", true]]) {
+      await page.evaluate(`window.__asks(${JSON.stringify(agent(name, title))}, ${buttons})`);
+    }
+    const row = (title) => page.locator(".wait-row", { hasText: title });
+    const reply = row("Helper").getByRole("textbox", { name: "Reply text" });
+    const other = row("Second").getByRole("textbox", { name: "Other answer" });
+    await page.locator(".team-chip", { hasText: "Third" }).click();
     // Its terminal takes the keyboard a frame later: text put in a field before that could land in the terminal.
     await expect.poll(() => page.evaluate("!!document.activeElement?.closest('.agent-drawer .xterm')"), { timeout: 5000 }).toBe(true);
-  };
-  const other = page.locator(".agent-drawer-top").getByRole("textbox", { name: "Other answer" });
-  await show("Helper");
-  await other.fill("half a secret");
-  await published(page, ["claude-helper"]);
-  await other.fill("");
-  await published(page, []);
-  // Closed.
-  await other.fill("half a secret");
-  await published(page, ["claude-helper"]);
-  await page.locator(".agent-drawer-close").click();
-  await published(page, []);
-  // Typed in its Waiting row as well: closing the drawer takes only what was typed there.
-  await show("Helper");
-  const inRow = page.locator(".wait-row", { hasText: "Helper" }).getByRole("textbox", { name: "Other answer" });
-  await inRow.fill("one half");
-  await other.fill("the other half");
-  await page.locator(".agent-drawer-close").click();
-  await page.waitForTimeout(200);
-  await published(page, ["claude-helper"]);
-  await inRow.fill("");
-  await published(page, []);
-  // Moved to another conversation, which has nothing typed until something is.
-  await show("Helper");
-  await other.fill("half a secret");
-  await published(page, ["claude-helper"]);
-  await show("Second");
-  await published(page, []);
-  await other.fill("half a secret");
-  await published(page, ["claude-other"]);
-  await show("Helper");
-  await published(page, []);
-  await sent(page, other);
-  // The question goes away under the hand: the text stays, and so does its name as it is typed on.
-  await page.evaluate("window.__asks('claude-helper', true)");
-  await other.click();
-  await page.keyboard.type("half");
-  await published(page, ["claude-helper"]);
-  await page.evaluate("window.__works('claude-helper')");
-  await expect.poll(() => page.locator(".agent-drawer-top .ask-status").textContent()).toMatch(/draft is kept/i);
-  await page.keyboard.type(" a secret");
-  expect(await other.inputValue()).toBe("half a secret");
-  await page.waitForTimeout(200);
-  await published(page, ["claude-helper"]);
-  await page.locator(".agent-drawer-close").click();
-  await published(page, []);
-  await onlyNames(page);
-}, "team");
+    await page.locator(".agent-drawer-top").getByRole("textbox", { name: "Other answer" }).fill("the third one");
+    await other.fill("the second one");
+    await row("Helper").getByRole("button", { name: "Reply…" }).click();
+    await reply.fill("the first");
 
-scene("text dictation is still composing in a terminal is published until the program has it", async (page) => {
-  await helperInFront(page);
-  await published(page, []);
-  const compose = (type, data) => page.evaluate(([type, data]) => document.activeElement.dispatchEvent(new CompositionEvent(type, { data, bubbles: true })), [type, data]);
-  await compose("compositionstart", "");
-  await compose("compositionupdate", "half a secret");
-  await published(page, ["claude-helper"]);
-  // Ended here, xterm.js has yet to hand it to the program. Looked at inside the page, whose timers keep their order
-  // however slow the machine is.
-  const soonAfter = await page.evaluate(async () => {
-    document.activeElement.dispatchEvent(new CompositionEvent("compositionend", { data: "half a secret", bubbles: true }));
-    await new Promise((done) => setTimeout(done, 100));
-    return window.__drafts.at(-1);
-  });
-  expect(soonAfter).toEqual({ names: ["claude-helper"] });
-  await published(page, []);
-  await onlyNames(page);
-});
+    for (const name of ["claude-helper", "claude-second", "claude-third"]) await page.evaluate(`window.__endOutside('${name}', '${first}')`);
+    await expect.poll(() => page.locator(".agent-drawer").isVisible(), { timeout: 5000 }).toBe(false);
+    await expect.poll(() => notices(page)).toEqual(["Your draft “the third one” for “claude-third” was not sent."]);
+    // The keyboard is still where the person was typing.
+    await page.keyboard.type(" one");
+    expect([await reply.inputValue(), await other.inputValue()]).toEqual(["the first one", "the second one"]);
+    expect(await row("Helper").locator(".wait-reply-status").textContent()).toBe("The conversation cannot be reached now. Your draft is kept and was not sent.");
+    // Neither goes anywhere, and each row goes with its text.
+    await reply.press("Enter");
+    await other.press("Enter");
+    expect(await row("Second").locator(".ask-status").textContent()).toMatch(/draft is kept/i);
+    expect([await other.inputValue(), await page.evaluate("window.__sent")]).toEqual(["the second one", []]);
+    await row("Helper").getByRole("button", { name: "Cancel", exact: true }).click();
+    await other.fill("");
+    await other.blur();
+    await expect.poll(() => page.locator(".wait-row").count()).toBe(0);
+  }, "team");
+}

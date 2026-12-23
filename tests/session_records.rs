@@ -134,10 +134,19 @@ fn scenario(name: &str) {
             let other = agent::load(&other.name).unwrap().unwrap();
             agent::release(&record).unwrap();
             assert_eq!(agent::load("claude-proj").unwrap(), Some(other));
-            // Still this launch's own: released.
+            // Still this launch's own: released, though its name is not given out again yet (`agent::remove`).
             agent::release(&next).unwrap();
             assert_eq!(agent::load("claude-proj-2").unwrap(), None);
+            assert_eq!(agent::reserve(&[], "claude", &project, fresh).unwrap().0.name, "claude-proj-3");
         }
+        // A name that cannot be dated as just ended keeps its record, and so stays taken.
+        "undatable" => {
+            agent::save(&first).unwrap();
+            fs::create_dir(home.join("agents/.launch-claude-first.lock")).unwrap();
+            assert!(agent::remove(&first.name).is_err());
+            assert!(agent::load(&first.name).unwrap().is_some());
+        }
+        "end" => app_session::kill_agent("claude-proj").unwrap(),
         // A launcher died after reserving its name, before tmux: Starting, no pane, nobody launching it.
         "abandoned" => {
             let left = Agent { name: "claude-left".into(), pane_id: None, window_id: None, status: Status::Starting, ..live(&home, "", "") };
@@ -308,7 +317,7 @@ fn session_records() {
     for (name, list_panes) in [
         ("query-fails", "fail"), ("query-fails-once", "fail-once"), ("no-server", "none"),
         ("cli-cold-start", "cold"), ("workbench-cold-start", "cold"), ("close-fails", "%1 0 @1 0"),
-        ("release-own", ""), ("abandoned", "cold"), ("launch-lock", ""),
+        ("release-own", ""), ("undatable", ""), ("abandoned", "cold"), ("launch-lock", ""),
     ] {
         let home = fx.home(name, list_panes);
         let out = fx.child(name, &home).output().unwrap();
@@ -342,6 +351,29 @@ fn concurrent_launches_get_distinct_names() {
     assert!(records.iter().all(|r| r.pane_id.as_deref() == Some("%new")));
 }
 
+/// Two launches at once, right after the conversation in their folder ended: neither gets its name (#548), and they
+/// still get two.
+#[test]
+fn concurrent_launches_pass_over_the_name_of_one_that_just_ended() {
+    if std::env::var_os("SHIFU_TEST_SESSION_RECORDS").is_some() {
+        return;
+    }
+    let fx = Fixture::new("launch-after-end");
+    let home = fx.home("launch", "%0 0 @0 0");
+    for (scenario, count) in [("launch", 1), ("end", 1), ("launch", 2)] {
+        let children: Vec<_> = (0..count).map(|_| {
+            fx.child(scenario, &home).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+        }).collect();
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{scenario}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        }
+    }
+    let mut started: Vec<String> = fs::read_to_string(home.join("new-session.log")).unwrap().lines().map(String::from).collect();
+    started.sort();
+    assert_eq!(started, ["claude-proj", "claude-proj-2", "claude-proj-3"]);
+}
+
 /// Launcher A gets tmux's genuine "no server" answer and holds it while launcher B starts the server and records
 /// its pane; then A goes on. A must not take B for lost (review #2, follow-up to item 1).
 #[test]
@@ -368,7 +400,7 @@ fn cold_start_race() {
 }
 
 /// `shifu new` whose window fails after its pane was recorded (the sidebar split): the window is rolled back and
-/// so is the record, and the next launch takes the same name (review #2, follow-up to item 2).
+/// so is the record (review #2, follow-up to item 2).
 #[test]
 fn cli_launch_that_fails_after_its_pane_leaves_no_record() {
     if std::env::var_os("SHIFU_TEST_SESSION_RECORDS").is_some() {

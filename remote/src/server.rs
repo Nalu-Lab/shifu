@@ -261,7 +261,6 @@ async fn terminal(
             .and_then(|v| v.parse::<u16>().ok())
             .ok_or(StatusCode::GONE)?;
         Ok(crate::terminal::Target {
-            launched: row.created_at,
             session,
             cols,
             rows,
@@ -293,7 +292,7 @@ async fn stream(
     target: crate::terminal::Target,
     _permit: OwnedSemaphorePermit,
 ) {
-    let (cols, rows, launched) = (target.cols, target.rows, target.launched);
+    let (cols, rows) = (target.cols, target.rows);
     let opened = tokio::task::spawn_blocking(move || crate::terminal::open(target)).await;
     let (terminal, mut output) = match opened {
         Ok(Ok(opened)) => opened,
@@ -310,7 +309,7 @@ async fn stream(
     };
     if socket
         .send(Message::Text(
-            json!({"type":"ready","cols":cols,"rows":rows,"created_at":launched})
+            json!({"type":"ready","cols":cols,"rows":rows})
                 .to_string()
                 .into(),
         ))

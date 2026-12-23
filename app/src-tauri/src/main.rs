@@ -52,7 +52,6 @@ use config::Config;
 use portable_pty::PtySize;
 use pty::Ptys;
 use tasks::{Changed, Pick, TaskFile, Tasks};
-use shifu::app_drafts::Publisher as Drafts;
 use shifu::menu::load_recent;
 use shifu::tmux::find_tmux_bin;
 use std::io::Write;
@@ -232,13 +231,6 @@ fn on_screen_set(names: Vec<String>) {
     session::set_on_screen(names);
 }
 
-/// The conversations with an unsent reply in the window, sent by the page as it starts and when they change, for
-/// commands outside the app.
-#[tauri::command]
-async fn drafts_set(app: AppHandle, names: Vec<String>) -> Result<(), String> {
-    off_main(move || app.state::<Drafts>().publish(&names)).await?
-}
-
 /// Ends one idle conversation the user confirmed, as they saw it, to free memory; it reopens exactly later
 /// (`app_session::close_idle`). The page sends one at a time, each right after checking it is not on screen. Before
 /// every step of the close, a Codex conversation's whole transcript is read again for unanswered question tools (not
@@ -352,10 +344,10 @@ async fn agent_new(app: AppHandle, kind: String, cwd: String) -> Result<String, 
     off_main(move || session::create_offered_agent(&app.state::<Config>(), &kind, &cwd, None, None)).await?
 }
 
-/// Ends the agent and takes it off its task, while it is still the one `chosen`: fields of the view the page showed.
+/// Ends the agent and takes it off its task.
 #[tauri::command]
-async fn agent_kill(app: AppHandle, name: String, chosen: shifu::app_session::Identity) -> Result<TaskFile, String> {
-    off_main(move || app.state::<Tasks>().kill_agent(&app.state::<Config>(), &name, &chosen)).await?
+async fn agent_kill(app: AppHandle, name: String) -> Result<TaskFile, String> {
+    off_main(move || app.state::<Tasks>().kill_agent(&app.state::<Config>(), &name)).await?
 }
 
 /// `null` before the first start of this version.
@@ -640,7 +632,7 @@ async fn task_new_with_agent(app: AppHandle, project: String, name: String) -> R
 }
 
 #[tauri::command]
-async fn task_delete(app: AppHandle, id: String, expected: Option<Vec<tasks::Confirmed>>) -> Result<TaskFile, String> {
+async fn task_delete(app: AppHandle, id: String, expected: Option<Vec<String>>) -> Result<TaskFile, String> {
     off_main(move || app.state::<Tasks>().delete(&app.state::<Config>(), &id, expected.as_deref())).await?
 }
 
@@ -1151,7 +1143,6 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(update::Pending::default())
-        .manage(Drafts::new(&cfg.home))
         .manage(cfg)
         .manage(Ptys::default())
         .manage(Branches::default())
@@ -1281,7 +1272,6 @@ fn main() {
             resources_get,
             agent_close_idle,
             on_screen_set,
-            drafts_set,
             hidden::window_hidden_set,
             pm_open,
             daily_dir,
@@ -1379,10 +1369,6 @@ fn main() {
         .build(context)
         .expect("error while building Shifu")
         .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit)
-                && let Err(e) = app.state::<Drafts>().publish(&[]) {
-                eprintln!("Shifu drafts: {e}");
-            }
             if matches!(event, tauri::RunEvent::Exit)
                 && let Err(e) = app.state::<power::Power>().shutdown() {
                 eprintln!("Shifu 合盖恢复：{e}");

@@ -20,7 +20,7 @@ use shifu::taskfile::{canonical_dir, move_agent_file, new_task_mode, now_ms, uni
 use crate::config::Config;
 use crate::{layout, session};
 use serde::Serialize;
-use shifu::agent::{self, Agent, Res};
+use shifu::agent::{self, Res};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -404,23 +404,21 @@ impl Tasks {
     /// Ends the task's agents, deletes its layout and the task. If an agent cannot be ended the task stays (the
     /// agents already ended are gone from it on the next try, since a missing record counts as ended).
     /// `expected`: the conversations the person confirmed ending. When the task holds any other by now (an agent
-    /// moved one in with `shifu move` while the menu was open, or ended one of them and started one of its name),
-    /// nothing is ended and the task stays.
-    pub fn delete(&self, cfg: &Config, task_id: &str, expected: Option<&[Confirmed]>) -> Res<TaskFile> {
+    /// moved one in with `shifu move` while the menu was open), nothing is ended and the task stays.
+    pub fn delete(&self, cfg: &Config, task_id: &str, expected: Option<&[String]>) -> Res<TaskFile> {
         let _held = lock(cfg)?;
         let file = Self::current_file(cfg)?;
         let task = file.tasks.iter().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
         // A name no record can have (not `is_safe_name`) has nothing to end.
-        let live = task.agents.iter().filter(|name| agent::is_safe_name(name)).map(|name| Ok((name, agent::load(name)?)))
-            .collect::<Res<Vec<_>>>()?.into_iter().filter_map(|(name, record)| Some((name, record?))).collect::<Vec<_>>();
+        let live = task.agents.iter().filter(|name| agent::is_safe_name(name)).map(|name| Ok((name, agent::load(name)?.is_some())))
+            .collect::<Res<Vec<_>>>()?.into_iter().filter(|(_, live)| *live).map(|(name, _)| name).collect::<Vec<_>>();
         if let Some(other) = unconfirmed(&live, expected) {
             return Err(crate::trf!(
                 "任务里多了对话 {other}，没有删除。请再看一下再删。",
                 "{other} joined the task since you chose Delete; nothing was ended. Check the task and delete it again."
             ));
         }
-        // By name: while the task list, locked here, has it, no other conversation is given it (`names_in_tasks`).
-        for (name, _) in live {
+        for name in live {
             session::kill_agent(name)?;
         }
         layout::remove(cfg, task_id)?;
@@ -429,9 +427,11 @@ impl Tasks {
         Ok(file)
     }
 
-    /// Ends one agent and takes its name off its task, as `shifu end` does, while it is still the one `chosen`.
-    pub fn kill_agent(&self, cfg: &Config, name: &str, chosen: &session::Identity) -> Res<TaskFile> {
-        shifu::taskfile::end_agent(cfg, name, true, || session::kill_chosen_agent(name, chosen)).map(|(file, ())| file)
+    /// Ends one agent and takes its name off its task, as `shifu end` does. One that is gone counts as ended, as in
+    /// `delete`: that command may have ended it in the seconds End could be undone (#548).
+    pub fn kill_agent(&self, cfg: &Config, name: &str) -> Res<TaskFile> {
+        let end = || if agent::load(name)?.is_some() { session::kill_agent(name) } else { Ok(()) };
+        shifu::taskfile::end_agent(cfg, name, true, end).map(|(file, ())| file)
     }
 
     /// Dragging an agent's tab onto another task changes only its ownership: the agent keeps running and no
@@ -498,18 +498,9 @@ impl Tasks {
     }
 }
 
-/// A conversation the person confirmed ending with its task, as the menu showed it.
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct Confirmed {
-    name: String,
-    #[serde(flatten)]
-    chosen: session::Identity,
-}
-
 /// The first conversation `delete` would end that the person did not confirm (`expected`), if any.
-fn unconfirmed<'a>(live: &[(&'a String, Agent)], expected: Option<&[Confirmed]>) -> Option<&'a String> {
-    let confirmed = |name: &String, record: &Agent| expected.is_none_or(|all| all.iter().any(|e| e.name == *name && e.chosen.is(record)));
-    live.iter().find(|(name, record)| !confirmed(name, record)).map(|(name, _)| *name)
+fn unconfirmed<'a>(live: &[&'a String], expected: Option<&[String]>) -> Option<&'a String> {
+    expected.and_then(|expected| live.iter().copied().find(|name| !expected.contains(name)))
 }
 
 #[cfg(test)]
@@ -778,6 +769,65 @@ mod tests {
         assert!(remove_task(got, "t-1").agent_order.is_empty());
     }
 
+    /// #548: whatever still goes by the name of a conversation ended here, by End or with its task, must not reach
+    /// another one: the next launches pass over it for a day. And End for one that ended meanwhile is no error. In a
+    /// child test process with a home and a tmux server issued to it.
+    #[test]
+    fn a_name_freed_by_end_or_delete_task_is_not_given_out_for_a_day() {
+        const CHILD: &str = "SHIFU_FREED_NAME_TEST";
+        const TEST: &str = "tasks::tests::a_name_freed_by_end_or_delete_task_is_not_given_out_for_a_day";
+        if std::env::var_os(CHILD).is_none() {
+            let tmux = shifu::tmux::find_tmux_bin();
+            let (home, server) = {
+                let name = format!("shifu-freed-name-{}", std::process::id());
+                let server = crate::test_dir::TmuxServer::new(tmux.clone(), name.clone());
+                (crate::test_dir::issue(&name, &server).unwrap(), server)
+            };
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = server.env(&mut command).args(["--exact", TEST, "--nocapture"]).env(CHILD, "1")
+                .env("SHIFU_HOME", &*home).env("SHIFU_SOCKET", server.name()).env("SHIFU_TMUX", &tmux).output().unwrap();
+            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        // SAFETY: getppid has no preconditions.
+        let (socket, home) = crate::test_dir::issued(unsafe { libc::getppid() }).unwrap_or_else(|why| panic!("refusing to run: {why}"));
+        let tmux = |args: &[&str]| {
+            let out = std::process::Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &socket, "-f", "/dev/null"]).args(args).output().unwrap();
+            assert!(out.status.success(), "tmux {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // Another session, so that the server goes on once the conversations are gone.
+        tmux(&["new-session", "-d", "-s", "keep", "sleep 600"]);
+        let panes = || tmux(&["list-panes", "-a", "-F", "#{pane_id}"]).lines().count();
+        // Stands for the CLI that starts each conversation's program.
+        let shifu_bin = home.join("stand-in");
+        std::fs::write(&shifu_bin, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&shifu_bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let project = home.join("proj");
+        std::fs::create_dir(&project).unwrap();
+        let cfg = Config { home: home.clone(), socket: socket.clone(), shifu_bin: shifu_bin.to_string_lossy().into_owned(), user_statusline: None };
+        let start = || session::create_agent(&cfg, "sh", project.to_str().unwrap(), None, None).unwrap();
+
+        let names = ["sh-proj", "sh-proj-2"];
+        assert_eq!((names.map(|_| start()), panes()), (names.map(String::from), 3));
+        let file = TaskFile { tasks: vec![task("t-1", "/w", 1, &names[..1]), task("t-2", "/w", 2, &names[1..])], ..Default::default() };
+        write(&cfg, &file).unwrap();
+        let tasks = Tasks::default();
+        assert!(tasks.kill_agent(&cfg, names[0]).unwrap().tasks[0].agents.is_empty());
+        // As when `shifu end` ended it in the seconds End could be undone.
+        tasks.kill_agent(&cfg, names[0]).unwrap();
+        assert_eq!(tasks.delete(&cfg, "t-2", Some(&[names[1].to_string()])).unwrap().tasks.len(), 1);
+        assert_eq!((agent::list().0.len(), panes()), (0, 1), "both have ended");
+
+        assert_eq!(start(), "sh-proj-3");
+        for name in names {
+            // As if it had ended the day before.
+            let lock = std::fs::File::options().write(true).open(home.join(format!("agents/.launch-{name}.lock"))).unwrap();
+            lock.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600)).unwrap();
+            assert_eq!(start(), name);
+        }
+    }
+
     #[test]
     fn a_name_left_by_a_deleted_agent_is_dropped_and_a_reused_one_stays_with_its_own_task() {
         // "q" was deleted outside the app while t-1 listed it; a new "q" was then created with t-2.
@@ -821,23 +871,12 @@ mod tests {
     #[test]
     fn delete_ends_only_what_the_person_confirmed() {
         let (p, q) = ("p".to_string(), "q".to_string());
-        let live = |name, launched: u64| {
-            let record = serde_json::json!({ "name": name, "kind": "claude", "command": "claude", "cwd": "/w", "status": "idle", "status_since": 1,
-                "created_at": launched, "session_id": format!("s-{launched}") });
-            (name, serde_json::from_value::<shifu::agent::Agent>(record).unwrap())
-        };
-        // As the page sends them (api.ts `taskDelete`).
-        let shown = |names: &[&str]| -> Vec<super::Confirmed> {
-            serde_json::from_value(names.iter().map(|name| serde_json::json!({ "name": name, "created_at": 1, "session_id": "s-1" })).collect()).unwrap()
-        };
         // Confirmed on an empty task, and a conversation was moved in since: refused.
-        assert_eq!(super::unconfirmed(&[live(&p, 1)], Some(&[])), Some(&p));
-        assert_eq!(super::unconfirmed(&[live(&p, 1), live(&q, 1)], Some(&shown(&["p"]))), Some(&q));
-        // So is one that has the name of a confirmed one, which ended meanwhile (#548).
-        assert_eq!(super::unconfirmed(&[live(&p, 1), live(&q, 2)], Some(&shown(&["p", "q"]))), Some(&q));
+        assert_eq!(super::unconfirmed(&[&p], Some(&[])), Some(&p));
+        assert_eq!(super::unconfirmed(&[&p, &q], Some(&[p.clone()])), Some(&q));
         // The same members, or fewer (one ended meanwhile): goes ahead. No list (an older caller): as before.
-        assert_eq!(super::unconfirmed(&[live(&p, 1)], Some(&shown(&["p", "q"]))), None);
-        assert_eq!(super::unconfirmed(&[live(&p, 1), live(&q, 1)], None), None);
+        assert_eq!(super::unconfirmed(&[&p], Some(&[p.clone(), q.clone()])), None);
+        assert_eq!(super::unconfirmed(&[&p, &q], None), None);
     }
 
     #[test]

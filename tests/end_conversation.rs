@@ -209,6 +209,39 @@ fn a_lead_ends_a_helper_of_its_task_and_keeps_its_files() {
     assert!(said.starts_with("false "), "ended twice: {said}");
 }
 
+/// Whatever still goes by the name of an ended conversation must not reach a new one: the next launch takes another
+/// name, until a day later.
+#[test]
+fn its_name_is_not_given_to_a_new_one_for_a_day() {
+    let desk = Desk::new("name", &["sh-w"]);
+    desk.conversation("lead");
+    desk.conversation("sh-w");
+    // As the app's launches leave its server: a conversation started here is the app's.
+    let out = desk.server.tmux().args(["set-option", "-g", "@shifu_app", "1"]).output().unwrap();
+    assert!(out.status.success(), "{}", child::report(&out));
+    let folder = desk.user.join("w");
+    fs::create_dir_all(&folder).unwrap();
+    let started = |name: &str| {
+        let said = wait_for(&desk.tell("lead", &["new", "sh", folder.to_str().unwrap()], &[])).expect("the command did not return");
+        assert!(said.starts_with("true ") && said.contains(&format!("Started {name};")), "wanted {name}: {said}");
+    };
+    let said = desk.end("lead", "sh-w");
+    assert!(said.starts_with("true "), "{said}");
+    started("sh-w-2");
+    // As if it had ended then.
+    let ended = |at: std::time::SystemTime| {
+        fs::File::options().write(true).open(desk.home().join("agents/.launch-sh-w.lock")).unwrap().set_modified(at).unwrap();
+    };
+    let (now, hour) = (std::time::SystemTime::now(), Duration::from_secs(3600));
+    ended(now - 23 * hour);
+    started("sh-w-3");
+    // The clock was set back since.
+    ended(now + hour);
+    started("sh-w-4");
+    ended(now - 25 * hour);
+    started("sh-w");
+}
+
 #[test]
 fn only_a_conversation_of_the_same_task_or_a_person_ends_one() {
     let desk = Desk::new("who", &["helper"]);
@@ -327,16 +360,6 @@ fn one_that_works_waits_or_holds_something_is_left_open() {
     fs::write(sessions.join("rollout-1-s-helper.jsonl"), format!("{}\n", json!({"type":"response_item","payload":{"type":"function_call",
         "name":"request_user_input","call_id":"c-1","arguments":json!({"questions":[{"id":"q","question":"Which one?"}]}).to_string()}}))).unwrap();
     desk.refused(&codex, "an answer to its question", || desk.end("lead", "helper"));
-
-    // A reply typed in the app: only the app knows of it, and only while it runs.
-    let app = shifu::app_drafts::Publisher::new(&desk.home());
-    let helper = with(json!({}));
-    app.publish(&["helper".into()]).unwrap();
-    desk.refused(&helper, "was not sent", || desk.end("lead", "helper"));
-    fs::write(desk.home().join("app-drafts-1.json"), "[").unwrap();
-    desk.refused(&helper, "no unsent reply in the app", || desk.end("lead", "helper"));
-    app.publish(&["helper".into()]).unwrap();
-    drop(app);
 
     // Kinds whose input box Shifu cannot read, one it does not know included.
     for kind in ["kimi", "codebuddy", "antigravity", "stepfun", "qwen", "opencode", "pi"] {

@@ -14,8 +14,6 @@ const statusNames: Record<string, string> = { needs_approval: "等你批准", ne
 const term = new Terminal({ cols: 100, rows: 24, fontSize: 14, lineHeight: 1.2, fontFamily: "Menlo, Consolas, monospace", cursorBlink: true, screenReaderMode: true, scrollback: 5000, theme: { background: "#171d20", foreground: "#e5e8e5", cursor: "#b8d4c9", selectionBackground: "#3b5351" } });
 let mounted = false, authenticated = false, refreshing = false, selected: Agent | null = null;
 let socket: TerminalSocket | null = null, reconnectTimer = 0, retryDelay = 800, ready = false, ended = false;
-/** When the open conversation was launched, as its first `ready` said; an older gateway says nothing. */
-let launched: number | undefined;
 let nextId = 0, pending: { id: number; text: string } | null = null, acknowledgmentTimer = 0;
 
 function setNotice(text: string) { notice.textContent = text; notice.hidden = !text; }
@@ -60,14 +58,6 @@ function connectTerminal() {
     try { message = JSON.parse(event.data); } catch { return; }
     if (!message || typeof message !== "object") return;
     if (message.type === "ready") {
-      // Connected again by its name, which is another conversation's by now: the open one has ended. What was typed for
-      // it stays, and is not sent to this one.
-      if (launched !== undefined && message.created_at !== undefined && message.created_at !== launched) {
-        ended = true; disconnect(); setConnection("会话已结束");
-        setNotice("刚才的对话已经结束，现在用这个名字的是另一个对话。输入框里的字没有发给它。");
-        return;
-      }
-      launched ??= message.created_at;
       term.reset(); term.resize(message.cols, message.rows); ready = true; retryDelay = 800;
       setConnection("已连接", "ready"); fitRows(); controls();
     } else if (message.type === "sent" && pending && pending.id === message.id) {
@@ -93,11 +83,8 @@ function connectTerminal() {
 
 function openAgent(agent: Agent) {
   if (selected?.name === agent.name && socket) {workspace.classList.add("has-terminal"); return;}
-  // Only its connection is gone. Once it has ended, its name can be another conversation's.
-  const same = selected?.name === agent.name && !ended;
-  if (!same && reply.value.trim() && !confirm("切换对话会清空当前未发送的回复，继续吗？")) return;
-  disconnect(); selected = agent; ended = false; retryDelay = 800; setNotice("");
-  if (!same) {reply.value = ""; launched = undefined;}
+  if (selected?.name !== agent.name && reply.value.trim() && !confirm("切换对话会清空当前未发送的回复，继续吗？")) return;
+  disconnect(); selected = agent; ended = false; retryDelay = 800; reply.value = ""; setNotice("");
   pane.hidden = false; el("empty-selection").hidden = true; workspace.classList.add("has-terminal");
   el("terminal-title").textContent = agent.title;
   if (!mounted) {term.open(host); mounted = true;}

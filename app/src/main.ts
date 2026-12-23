@@ -12,11 +12,10 @@ import { checkForUpdates, startUpdateChecks, updateButton } from "./update";
 import { applyStoredTheme } from "./theme";
 import { ProgressPage } from "./progress";
 import { progressReader } from "./progressrefresh";
-import { EndNotices, sameConversation } from "./endnotices";
+import { EndNotices } from "./endnotices";
 import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, setClis, specOf, usableKind } from "./models";
 import {
   agentKill,
-  draftsSet,
   agentsList,
   botList,
   botJoin,
@@ -112,7 +111,6 @@ import {
   getAgentOrder,
   getPendingCliTabs,
   addDraftSource,
-  conversationsWithDrafts,
   getWaitingList,
   dismissWaitingFor,
   dropPickedFolder,
@@ -131,7 +129,6 @@ import {
   attentionCount,
   onSeenChange,
   reportError,
-  reportNotice,
   receiveAgents,
   setActiveAgent,
   setAwaitingSignoffs,
@@ -588,7 +585,7 @@ async function main() {
     else showAddAgentPopover(anchor, (picked) => start(picked, beginNav()), { agentsOnly: true });
   };
 
-  const deleteTask = async (id: string, expected: readonly AgentView[]) => {
+  const deleteTask = async (id: string, expected: readonly string[]) => {
     // Asked again while it is being deleted (its row stays until the backend answers): the delete under way is
     // the one. A second one would fail with "no task" once the first went through, and its recovery would put the
     // deleted task back on screen and let its layout be saved again.
@@ -887,24 +884,19 @@ async function main() {
   dismissUndo.className = "undo-dismiss";
   dismissUndo.setAttribute("aria-label", tr("关闭撤销提示", "Dismiss undo notice"));
   undoNotice.append(undoMessage, undoButton, dismissUndo);
-  const endNotices = new EndNotices(async (ending) => {
-    const name = ending.name;
+  const endNotices = new EndNotices(async (name) => {
     workspace.endingHere.add(name);
     try {
-      await agentKill(ending);
+      await agentKill(name);
       await syncTasks();
       workspace.closePanel(name);
     } finally {
       workspace.endingHere.delete(name);
     }
   }, () => workspace.api.activePanel?.view.content.focus?.());
-  /** Ends the conversation the person chose, as their menu showed it, and no other that has its name by now. */
-  function endAgent(chosen: AgentView): void {
-    const agent = findAgent(chosen.name), label = agentLabel(chosen);
-    if (agent && sameConversation(chosen, agent)) endNotices.schedule(agent, agentLabel(agent));
-    else reportNotice(agent
-      ? tr(`「${label}」已经不是你选「结束」时的那个对话，没有结束`, `“${label}” is no longer the conversation you chose End for; it was left open`)
-      : tr(`「${label}」已经结束了`, `“${label}” has already ended`));
+  function endAgent(name: string): void {
+    const agent = findAgent(name);
+    if (agent) endNotices.schedule(name, agentLabel(agent));
   }
   /** "Make Lead" on a tab or a sidebar row (#355): it moves to the top of its task's order, which is what leads. */
   function makeLead(name: string): void {
@@ -1027,9 +1019,6 @@ async function main() {
       expireUndo();
     },
   });
-  // One at a time, so that an older list never lands after a newer one.
-  let draftsSent: Promise<void> = Promise.resolve();
-  const reportDrafts = onScreenReporter((names) => { draftsSent = draftsSent.then(() => draftsSet(names)).catch(reportError); });
   const reportOnScreen = onScreenReporter((names) => void onScreenSet(names).catch(reportError));
   // Computer use (docs/design/computer-use.md, PR E): who acts on this Mac, the record, and Stop. Its chip sits in
   // the team bar, its panel over the right of the task area.
@@ -1140,14 +1129,6 @@ async function main() {
     const names = workspace.visibleAgents();
     return drawer.showing && !names.includes(drawer.showing) ? [...names, drawer.showing] : names;
   }
-  /** The conversations with a reply that is only in this window, which `shifu end` leaves open for it: a draft, or one
-   *  on its way (a draft again if its call fails). The only place that knows. What is typed in a terminal goes to its
-   *  program at once, except the text dictation or an input method is still composing. */
-  function replying(): string[] {
-    const sending = [...sidebar.sendingTo(), ...(drawerAsk.isSending && drawer.showing ? [drawer.showing] : [])];
-    const composed = Array.from(dockArea.querySelectorAll(".composition-view.active"), (view) => view.closest<HTMLElement>(".term-panel"));
-    return [...new Set([...conversationsWithDrafts(), ...sending, ...composed.flatMap((panel) => panel?.dataset.agent ?? [])])];
-  }
   function withReplyEditors(visible: readonly string[]): string[] {
     const names = new Set(visible);
     sidebar.element.querySelectorAll<HTMLElement>(".wait-reply-form[data-agent], .ask-other[data-agent]").forEach((form) => {
@@ -1157,17 +1138,10 @@ async function main() {
   }
   function reportSleepProtection(): void {
     reportOnScreen(withReplyEditors(onScreenNow()));
-    reportDrafts(replying());
   }
   // Search and hiding the sidebar leave drafts intact. Only removing the editor ends its protection.
   const replyEditors = new MutationObserver(reportSleepProtection);
-  // Where replies are typed outside a terminal: the Waiting rows, and the question above the drawer's.
-  for (const place of [sidebar.element, drawer.top]) replyEditors.observe(place, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-agent"] });
-  // A row's "Reply…" box is marked from when it opens, so text in it changes no mark.
-  sidebar.element.addEventListener("input", reportSleepProtection);
-  // Text that is composed reaches the program a moment after that ends.
-  dockArea.addEventListener("compositionstart", reportSleepProtection);
-  dockArea.addEventListener("compositionend", () => window.setTimeout(reportSleepProtection, 1000));
+  replyEditors.observe(sidebar.element, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-agent"] });
   dockArea.append(drawer.element);
   dockArea.append(watch.panel);
   // A click or the keyboard landing anywhere in the dock outside the drawer (a tab header, the visible part of the
@@ -1315,7 +1289,7 @@ async function main() {
       // An event older than a list a command already brought is dropped.
       if (!receiveAgents(snapshot)) return;
       workspace.reconcile();
-      endNotices.forget(findAgent);
+      endNotices.forget((name) => !findAgent(name));
       // Remote sessions join their existing task. A slow membership read must not hold up status changes.
       if (snapshot.agents.some(agent => !taskOfAgent(getTasks(), agent.name))) void syncTasks();
     },

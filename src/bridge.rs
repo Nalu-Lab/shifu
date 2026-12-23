@@ -72,10 +72,6 @@ pub struct Row {
     /// (`sleep_log`); filled by `shifu status` only, absent when it was not refused since that wait began.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_awake: Option<crate::sleep_log::KeptAwake>,
-    /// When it was launched, which tells it from a later one of its name: for `ready` (remote/src/server.rs), not in the
-    /// list or `status --json`.
-    #[serde(skip)]
-    pub created_at: u64,
     #[serde(skip)]
     pub pane: Option<String>,
     /// Its pane's process, from the same tmux query as its status.
@@ -353,7 +349,6 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 cwd: a.cwd.clone(),
                 memory: None,
                 pane_pid,
-                created_at: a.created_at,
                 pane: a.pane_id.clone(),
                 name: a.name,
             }
@@ -1100,7 +1095,6 @@ mod tests {
             queue_unreadable: false,
             kept_awake: None,
             memory: None,
-            created_at: 1,
             pane: Some("%1".into()),
             pane_pid: Some(1),
         }

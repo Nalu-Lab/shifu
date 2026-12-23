@@ -19,8 +19,7 @@ export const ENDS = (): string => tr("5 秒后结束并移除，期间可撤销"
 export interface AgentMenuHooks {
   rename(): void;
   putAway?: () => void;
-  /** `agent`: the conversation the menu was opened for. By the click its name can be another's (#548). */
-  end(agent: AgentView): void;
+  end(): void;
   /** Make it its task's lead (#355). Offered only in a task of several conversations, to one that does not lead. */
   makeLead?: () => void;
 }
@@ -64,7 +63,7 @@ function working(agent: AgentView): boolean {
 }
 
 /** A working agent takes two clicks to end; putting a panel away never ends it. */
-function endItems(agent: AgentView, putAway: (() => void) | undefined, end: AgentMenuHooks["end"]): MenuItem[] {
+function endItems(agent: AgentView, putAway: (() => void) | undefined, end: () => void): MenuItem[] {
   const who = specOf(agent.kind)?.name ?? tr("它", "it");
   const endIt: MenuItem = {
     label: tr(`结束 ${who}`, `End ${who}`),
@@ -73,7 +72,7 @@ function endItems(agent: AgentView, putAway: (() => void) | undefined, end: Agen
     confirmLabel: tr("确认结束", "Confirm End"),
     confirmHint: ENDS(),
     danger: true,
-    run: () => end(agent),
+    run: end,
   };
   return putAway ? [putAwayItem(putAway, agent.exited), endIt] : [endIt];
 }
@@ -135,7 +134,7 @@ export class AgentTab implements ITabRenderer {
 
   constructor(
     private readonly closePanel: (id: string) => void,
-    private readonly endAgent: (agent: AgentView) => void,
+    private readonly endAgent: (name: string) => void,
     private readonly makeLead: (name: string) => void,
   ) {
     // dv-default-tab brings dockview's own hover/active styling for the close button.
@@ -159,6 +158,7 @@ export class AgentTab implements ITabRenderer {
     this.element.dataset.agent = name;
     const close = this.element.querySelector(".dv-default-tab-action")!;
     close.addEventListener("pointerdown", (e) => e.preventDefault());
+    const end = () => this.endAgent(name);
     const putAway = () => this.closePanel(name);
     // WebKit may also deliver a Control-click (the Mac's right click) as a click.
     close.addEventListener("click", (event) => {
@@ -167,13 +167,13 @@ export class AgentTab implements ITabRenderer {
       if (e.button !== 0 || e.ctrlKey) return;
       const agent = findAgent(name);
       if (!agent) return putAway();
-      showMenu(e.clientX, e.clientY, endItems(agent, putAway, this.endAgent));
+      showMenu(e.clientX, e.clientY, endItems(agent, putAway, end));
     });
     close.addEventListener("dblclick", (e) => e.stopPropagation());
     this.element.addEventListener("dblclick", () => this.startEdit(name));
     this.element.addEventListener("contextmenu", (e) => {
       e.preventDefault();
-      showMenu(e.clientX, e.clientY, agentMenuItems(name, { rename: () => this.startEdit(name), putAway, end: this.endAgent, makeLead: () => this.makeLead(name) }));
+      showMenu(e.clientX, e.clientY, agentMenuItems(name, { rename: () => this.startEdit(name), putAway, end, makeLead: () => this.makeLead(name) }));
     });
     const paint = () => {
       window.clearTimeout(this.startupTimer);
