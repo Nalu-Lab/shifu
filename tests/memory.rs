@@ -1004,3 +1004,29 @@ fn only_what_is_safe_to_stop_may_run_under_a_sleep() {
     assert_eq!(found, (103..=111).collect::<Vec<_>>());
     assert_eq!(app_session::strays(&claude[1..], 100), vec![100], "a list without the agent vouches for nothing");
 }
+
+/// End in the app names the conversation the person chose, not only its name (#548): after the Undo seconds, a new
+/// one may have the name.
+#[test]
+fn end_leaves_another_conversation_of_the_same_name_open() {
+    let Some(_ending) = in_private_tmux("end_leaves_another_conversation_of_the_same_name_open") else { return };
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    server(&socket);
+    let (now, pid) = conversation(&socket, &home, "claude-again", Status::Running, Some("new"));
+    let chosen = app_session::Identity { created_at: now.created_at, session_id: now.session_id.clone(), pane_id: now.pane_id.clone() };
+    for other in [
+        app_session::Identity { created_at: now.created_at + 1, ..chosen.clone() },
+        app_session::Identity { session_id: Some("old".into()), ..chosen.clone() },
+        app_session::Identity { pane_id: Some("%999".into()), ..chosen.clone() },
+        app_session::Identity { pane_id: None, ..chosen.clone() },
+    ] {
+        assert!(app_session::kill_chosen_agent(&now.name, &other).is_err(), "{other:?}");
+        assert!(alive(pid), "{other:?}");
+        assert_eq!(agent::load(&now.name).unwrap().unwrap(), now, "not even rewritten");
+    }
+    // Chosen before its first session id was known; working, which End in the app does not ask about.
+    app_session::kill_chosen_agent(&now.name, &app_session::Identity { session_id: None, ..chosen }).unwrap();
+    wait_for("the agent did not end", || !alive(pid));
+    assert!(agent::load(&now.name).unwrap().is_none());
+}

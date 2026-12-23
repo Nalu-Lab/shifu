@@ -883,10 +883,11 @@ async function main() {
   dismissUndo.className = "undo-dismiss";
   dismissUndo.setAttribute("aria-label", tr("关闭撤销提示", "Dismiss undo notice"));
   undoNotice.append(undoMessage, undoButton, dismissUndo);
-  const endNotices = new EndNotices(async (name) => {
+  const endNotices = new EndNotices(async (ending) => {
+    const name = ending.name;
     workspace.endingHere.add(name);
     try {
-      await agentKill(name);
+      await agentKill(ending);
       await syncTasks();
       workspace.closePanel(name);
     } finally {
@@ -895,7 +896,7 @@ async function main() {
   }, () => workspace.api.activePanel?.view.content.focus?.());
   function endAgent(name: string): void {
     const agent = findAgent(name);
-    if (agent) endNotices.schedule(name, agentLabel(agent));
+    if (agent) endNotices.schedule(agent, agentLabel(agent));
   }
   /** "Make Lead" on a tab or a sidebar row (#355): it moves to the top of its task's order, which is what leads. */
   function makeLead(name: string): void {
@@ -1094,7 +1095,7 @@ async function main() {
     },
     openAsTab: (name) => workspace.open(name),
     opened: openedByUser,
-    endingHere: (name) => workspace.endingHere.has(name),
+    endedOutside: (name) => (!findAgent(name) || !taskOfAgent(getTasks(), name)) && !workspace.endingHere.has(name),
     changed: () => {
       renderDrawerAsk();
       inDrawerNow = drawer.showing;
@@ -1285,7 +1286,7 @@ async function main() {
       // An event older than a list a command already brought is dropped.
       if (!receiveAgents(snapshot)) return;
       workspace.reconcile();
-      endNotices.forget(name => !findAgent(name));
+      endNotices.forget(findAgent);
       // Remote sessions join their existing task. A slow membership read must not hold up status changes.
       if (snapshot.agents.some(agent => !taskOfAgent(getTasks(), agent.name))) void syncTasks();
     },

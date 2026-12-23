@@ -18,7 +18,7 @@ const appServer = () => createServer({
   }],
 });
 
-const agentView = (name, title) => ({ name, kind: "claude", cwd: "/w/mine", dir_name: "w", branch: null, title, status: "idle",
+const agentView = (name, title, id = 1) => ({ created_at: id, session_id: `s-${id}`, pane_id: `%${id}`, name, kind: "claude", cwd: "/w/mine", dir_name: "w", branch: null, title, status: "idle",
   status_since: 1, last_message: null, exited: false });
 const state = (mode) => ({
   agents: [agentView("claude-lead", "Lead"), agentView("claude-helper", "Helper")],
@@ -41,15 +41,24 @@ async function start(browser, server, mode) {
     };
     const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
     const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
-    // What the watchers send once the CLI has written: the record is gone, then the task list has changed.
-    window.__endOutside = async (name) => { end(name); await emit("agents", listed()); await emit("tasks-changed", null); };
+    // What the watchers send once the CLI has written, in either order, the second after the first has been taken in.
+    window.__endOutside = async (name, first) => {
+      end(name);
+      const send = { agents: () => emit("agents", listed()), tasks: () => emit("tasks-changed", null) };
+      for (const what of first === "tasks" ? ["tasks", "agents"] : ["agents", "tasks"]) {
+        await send[what]();
+        await new Promise((done) => setTimeout(done, 300));
+      }
+    };
+    // The name is another conversation's by the next list the page gets.
+    window.__replaceOutside = async (agent) => { state.agents = state.agents.map((a) => (a.name === agent.name ? agent : a)); await emit("agents", listed()); };
     window.__startOutside = async (agent) => { state.agents.push(agent); state.file.tasks[0].agents.push(agent.name); await emit("agents", listed()); await emit("tasks-changed", null); };
     window.__killed = [];
     mockIPC(async (cmd, args) => {
       switch (cmd) {
         case "agents_list": return listed();
         case "tasks_load": return copy(state.file);
-        case "agent_kill": window.__killed.push(args.name); end(args.name); await emit("agents", listed()); return copy(state.file);
+        case "agent_kill": window.__killed.push(args); end(args.name); await emit("agents", listed()); return copy(state.file);
         case "term_attach": return 1;
         case "roles_get": return { shown: [], present: [] };
         case "projects_scan": return { projects: [], protected_left: [], partial: false };
@@ -99,14 +108,25 @@ function scene(name, body, mode = "simple") {
   }, 30000);
 }
 
-scene("a conversation ended by the CLI loses its tab and row, and the next tab does not take the keyboard", async (page) => {
-  await helperInFront(page);
-  await page.evaluate("window.__endOutside('claude-helper')");
-  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Lead"]);
-  await expect.poll(() => page.locator(".sidebar").textContent()).not.toContain("Helper");
-  await page.waitForTimeout(700);
-  expect(await typing(page)).toBe(false);
-});
+for (const first of ["agents", "tasks"]) {
+  scene(`ended by the CLI, ${first} first: its tab and row go, and the next tab does not take the keyboard`, async (page) => {
+    await helperInFront(page);
+    await page.evaluate(`window.__endOutside('claude-helper', '${first}')`);
+    await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Lead"]);
+    await expect.poll(() => page.locator(".sidebar").textContent()).not.toContain("Helper");
+    await page.waitForTimeout(700);
+    expect(await typing(page)).toBe(false);
+  });
+
+  scene(`ended by the CLI, ${first} first: its drawer goes, and the lead's terminal does not take the keyboard`, async (page) => {
+    await page.locator(".team-chip", { hasText: "Helper" }).click();
+    await expect.poll(() => page.evaluate("!!document.activeElement?.closest('.agent-drawer .xterm')"), { timeout: 5000 }).toBe(true);
+    await page.evaluate(`window.__endOutside('claude-helper', '${first}')`);
+    await expect.poll(() => page.locator(".agent-drawer").isVisible(), { timeout: 5000 }).toBe(false);
+    await page.waitForTimeout(700);
+    expect(await typing(page)).toBe(false);
+  }, "team");
+}
 
 scene("ending a conversation here still puts the keyboard in the next tab", async (page) => {
   await helperInFront(page);
@@ -114,16 +134,9 @@ scene("ending a conversation here still puts the keyboard in the next tab", asyn
   await page.getByText(/^End\b/).first().click();
   await expect.poll(() => tabs(page), { timeout: 12000 }).toEqual(["Lead"]);
   await expect.poll(() => typing(page), { timeout: 5000 }).toBe(true);
+  // The backend is told which conversation was chosen, not only its name.
+  expect(await page.evaluate("window.__killed")).toEqual([{ name: "claude-helper", createdAt: 1, sessionId: "s-1", paneId: "%1" }]);
 });
-
-scene("one open in the drawer over the lead's window goes too, and the lead's terminal does not take the keyboard", async (page) => {
-  await page.locator(".team-chip", { hasText: "Helper" }).click();
-  await expect.poll(() => page.evaluate("!!document.activeElement?.closest('.agent-drawer .xterm')"), { timeout: 5000 }).toBe(true);
-  await page.evaluate("window.__endOutside('claude-helper')");
-  await expect.poll(() => page.locator(".agent-drawer").isVisible(), { timeout: 5000 }).toBe(false);
-  await page.waitForTimeout(700);
-  expect(await typing(page)).toBe(false);
-}, "team");
 
 scene("End here, then ended by the CLI within the Undo time: a new conversation of that name is not ended", async (page) => {
   await helperInFront(page);
@@ -132,7 +145,18 @@ scene("End here, then ended by the CLI within the Undo time: a new conversation 
   await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(true);
   await page.evaluate("window.__endOutside('claude-helper')");
   await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(false);
-  await page.evaluate(`window.__startOutside(${JSON.stringify(agentView("claude-helper", "Another"))})`);
+  await page.evaluate(`window.__startOutside(${JSON.stringify(agentView("claude-helper", "Another", 2))})`);
+  await page.waitForTimeout(5500);
+  expect(await page.evaluate("window.__killed")).toEqual([]);
+});
+
+scene("End here, and the next list has another conversation of that name: it is not ended", async (page) => {
+  await helperInFront(page);
+  await helperTab(page).click({ button: "right" });
+  await page.getByText(/^End\b/).first().click();
+  await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(true);
+  await page.evaluate(`window.__replaceOutside(${JSON.stringify(agentView("claude-helper", "Another", 2))})`);
+  await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(false);
   await page.waitForTimeout(5500);
   expect(await page.evaluate("window.__killed")).toEqual([]);
 });

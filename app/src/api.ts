@@ -36,8 +36,9 @@ const relaunching = (name: string, cmd: string, more: Record<string, unknown> = 
   beforeRelaunch(name).then(() => starting<void>(undefined, cmd, { name, ...more }));
 
 export const agentNew = (kind: string, cwd: string) => starting<string>(kind, "agent_new", { kind, cwd });
-/** Ends the agent and takes it off its task. */
-export const agentKill = (name: string) => invoke<TaskFile>("agent_kill", { name });
+/** Takes `agent` off its task and ends it, the conversation as it was when End was chosen; the backend refuses once its name is another's. */
+export const agentKill = (agent: AgentView) =>
+  invoke<TaskFile>("agent_kill", { name: agent.name, createdAt: agent.created_at, sessionId: agent.session_id, paneId: agent.pane_id });
 /** null before the first start of this version. */
 /** Blank goes back to the conversation topic. */
 export const agentRename = (name: string, label: string) => invoke<void>("agent_rename", { name, label });

@@ -132,9 +132,6 @@ pub fn move_agent_file(mut file: TaskFile, name: &str, to_id: &str) -> TaskFile 
     if owner.as_deref() == Some(to_id) {
         return file;
     }
-    for order in file.agent_order.values_mut() {
-        order.retain(|a| a != name);
-    }
     file.pending_cli_tabs.remove(name);
     for t in &mut file.tasks {
         t.agents.retain(|a| a != name);
@@ -165,8 +162,12 @@ pub fn write(cfg: &Config, file: &TaskFile) -> Res<()> {
     write_atomic(&file_path(cfg), &text)
 }
 
-/// Takes a conversation off its task and out of the saved orders, with a tab asked for it (`pending_cli_tabs`) that has not opened yet.
+/// Takes a conversation off its task and out of the saved orders, with a tab asked for it (`pending_cli_tabs`) that
+/// has not opened yet.
 pub fn forget_agent(mut file: TaskFile, name: &str) -> TaskFile {
+    for order in file.agent_order.values_mut() {
+        order.retain(|a| a != name);
+    }
     for t in &mut file.tasks {
         t.agents.retain(|a| a != name);
     }

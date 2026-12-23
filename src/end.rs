@@ -4,16 +4,17 @@
 use crate::agent::{self, Agent, Kind, Res, shifu_home};
 use crate::agents_spec::{self, Launch};
 use crate::sign::Runner;
+use crate::app_session::FileStamp;
 use crate::launch::sh_word;
 use crate::status::{Status, WaitKind, ends_on_question};
 use crate::taskfile::{self, TaskFile};
 use crate::tmux::Tmux;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn usage() -> &'static str {
     crate::lang::tr(
-        "用法: shifu end <对话名>\n  结束一个对话并把它移出任务，和应用里的「结束」一样；会话记录、文件夹和工作区都保留。\n  对话只能结束同一个任务里的其他对话；本人在自己的终端里可以结束任何对话。\n  对方在干活、在等你、有授权、后台任务、排队消息或草稿时会拒绝。名字用 shifu status 方括号里的。",
-        "usage: shifu end <conversation>\n  ends a conversation and takes it off its task, as End does in the app; its transcript, folder and workspace are kept.\n  A conversation can end only others in its own task; a person can end any from a terminal of their own.\n  Refused while it works, waits on the person, or holds an approval, background work, queued messages or a draft. Use the name in brackets in shifu status.",
+        "用法: shifu end <对话名>\n  结束一个对话并把它移出任务，和应用里的「结束」一样；会话记录、文件夹和工作区都保留。\n  对话只能结束同一个任务里的其他对话；本人在自己的终端里可以结束任何对话。\n  对方在干活、在等你、有授权、后台任务、排队消息或草稿时会拒绝；输入框 Shifu 读不了的（Claude、Codex 以外），请在应用里结束。\n  它启动的进程会跟着结束，包括它没有报告的后台进程。名字用 shifu status 方括号里的。",
+        "usage: shifu end <conversation>\n  ends a conversation and takes it off its task, as End does in the app; its transcript, folder and workspace are kept.\n  A conversation can end only others in its own task; a person can end any from a terminal of their own.\n  Refused while it works, waits on the person, or holds an approval, background work, queued messages or a draft, and for a live agent whose input box Shifu cannot read (other than Claude and Codex): use End in the app.\n  Processes it started end with it, background ones it did not report included. Use the name in brackets in shifu status.",
     )
 }
 
@@ -26,6 +27,8 @@ pub fn run(args: &[String]) -> Res<()> {
     let home = shifu_home();
     let runner = crate::sign::runner(&home)?;
     let cfg = crate::app_session::cli_config();
+    // A transcript can be long: read before any lock is taken, and again under them only if it has changed since.
+    let scan = agent::load(name)?.and_then(|record| QuestionScan::of(&record));
     let (_, ended) = taskfile::end_agent(&cfg, name, false, || {
         let file = taskfile::read(&cfg)?.unwrap_or_default();
         crate::placement::require_desktop(&file)?;
@@ -40,7 +43,7 @@ pub fn run(args: &[String]) -> Res<()> {
                 "The tmux server the environment names (SHIFU_SOCKET, TMUX_TMPDIR) is not the one these conversations run on; nothing was ended",
             ).into());
         }
-        crate::app_session::kill_agent_if(name, Some(&|tmux: &Tmux, record: &Agent| at_rest(&home, tmux, record)))
+        crate::app_session::kill_agent_if(name, &|tmux: &Tmux, record: &Agent| at_rest(&home, tmux, record, scan.as_ref()))
     })?;
     let by = match &runner {
         Runner::Conversation(caller) => format!("by {caller} (shifu end)"),
@@ -74,7 +77,7 @@ fn may_ask(file: &TaskFile, runner: &Runner, name: &str) -> Res<()> {
 
 /// Why `record` may not be ended now, or `Ok` when nothing would be cut off or lost: asked under the record lock,
 /// right before it is ended (`app_session::kill_agent_if`).
-fn at_rest(home: &Path, tmux: &Tmux, record: &Agent) -> Res<()> {
+fn at_rest(home: &Path, tmux: &Tmux, record: &Agent, scan: Option<&QuestionScan>) -> Res<()> {
     let name = &record.name;
     let left = |zh: &str, en: &str| Err(crate::trf!("「{name}」{zh}，没有结束", "{name} {en}; it was left open"));
     let mut status = record.effective_status(&tmux.known_panes()?);
@@ -112,13 +115,13 @@ fn at_rest(home: &Path, tmux: &Tmux, record: &Agent) -> Res<()> {
         if let Some(id) = crate::ask_you::unanswered(home, record) {
             return left(&format!("在等本人回答 {id}"), &format!("waits on the person's answer to {id}"));
         }
-        if record.kind == Kind::Codex && record.prompted != Some(false) && let Some(session) = record.named_session() {
-            let open = crate::inbox::codex_reply_log(session).ok_or_else(|| "no transcript".to_string())
-                .and_then(|(log, _)| crate::codex_questions::strict_questions(&log));
-            match open {
-                Ok(0) => {}
-                Ok(_) => return left("在等人回答它的提问", "waits on an answer to its question"),
-                Err(_) => return left("没能确认它没有未答的提问", "could not be confirmed to have no open question"),
+        if asks_in_transcript(record) {
+            let fresh = scan.is_some_and(|scan| scan.still_holds(record));
+            let again = if fresh { None } else { QuestionScan::of(record) };
+            match scan.filter(|_| fresh).or(again.as_ref()).and_then(|scan| scan.open) {
+                Some(0) => {}
+                Some(_) => return left("在等人回答它的提问", "waits on an answer to its question"),
+                None => return left("没能确认它没有未答的提问", "could not be confirmed to have no open question"),
             }
         }
     }
@@ -137,13 +140,46 @@ fn at_rest(home: &Path, tmux: &Tmux, record: &Agent) -> Res<()> {
         Ok(_) => return left("有消息还没送到", "has messages that have not reached it yet"),
         Err(_) => return left("的排队消息读不了", "has queued messages that could not be read"),
     }
-    // Shifu reads the input box of these two only.
-    if live && matches!(record.kind, Kind::Claude | Kind::Codex)
-        && !pane.is_some_and(|pane| crate::app_session::composer_blank(tmux, pane, record.kind))
+    // Shifu reads the input box of these two only: any other kind may hold unsent text it cannot see.
+    if live && !matches!(record.kind, Kind::Claude | Kind::Codex) {
+        return left(
+            "的输入框 Shifu 读不了，可能有没发出的字；请在应用里用「结束」",
+            "is of a kind whose input box Shifu cannot read, so it may hold unsent text; use End in the app",
+        );
+    }
+    if live && !pane.is_some_and(|pane| crate::app_session::composer_blank(tmux, pane, record.kind))
     {
         return left("的输入框里有没发出的字（或认不出输入框）", "has unsent text in its input box (or the box could not be read)");
     }
     Ok(())
+}
+
+/// Whether `record`'s own questions are told by its transcript (`codex_questions`).
+fn asks_in_transcript(record: &Agent) -> bool {
+    record.kind == Kind::Codex && record.prompted != Some(false) && record.named_session().is_some()
+}
+
+/// The open questions in a Codex transcript, and the state of the file they were read from.
+struct QuestionScan {
+    session: String,
+    log: PathBuf,
+    stamp: FileStamp,
+    /// `None` when it could not be read for certain.
+    open: Option<usize>,
+}
+
+impl QuestionScan {
+    /// `None` when `record` has no such transcript, or it was not found.
+    fn of(record: &Agent) -> Option<QuestionScan> {
+        let session = record.named_session().filter(|_| asks_in_transcript(record))?;
+        let (log, stamp) = crate::inbox::codex_reply_log(session)?;
+        let open = crate::codex_questions::strict_questions(&log).ok();
+        Some(QuestionScan { session: session.to_string(), log, stamp, open })
+    }
+
+    fn still_holds(&self, record: &Agent) -> bool {
+        record.named_session() == Some(self.session.as_str()) && FileStamp::read(&self.log).is_ok_and(|now| now == self.stamp)
+    }
 }
 
 /// Whether conversation `name` of `home` has a computer-use request the person has not answered.

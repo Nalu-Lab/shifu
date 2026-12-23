@@ -25,6 +25,8 @@ export interface AgentView {
   label?: string | null;
   status: Status;
   status_since: number;
+  /** When it was launched: with the session and pane, tells it from a later one of its name. */
+  created_at?: number;
   last_message: string | null;
   /** One line on what it waits for: the question asked, the command to approve, or the reply's closing line.
    *  Absent in records an older `shifu` wrote. */

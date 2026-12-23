@@ -85,6 +85,7 @@ impl Desk {
         let task = |id: &str, agents: Vec<&str>| json!({"id":id,"project":"/w","name":"Same name","created_at":1,"agents":agents});
         fs::write(desk.home().join("tasks.json"), json!({
             "desktop_shares_lock": true,
+            "agent_order": {"t-lead": ([&["lead"], helpers].concat())},
             "tasks": [task("t-lead", [&["lead"], helpers].concat()), task("t-other", vec!["stranger"])],
         }).to_string()).unwrap();
         desk
@@ -193,6 +194,7 @@ fn a_lead_ends_a_helper_of_its_task_and_keeps_its_files() {
     let tasks: Value = serde_json::from_str(&desk.tasks()).unwrap();
     assert_eq!(tasks["tasks"][0]["agents"], json!(["lead", "gone", "failed"]));
     assert_eq!(tasks["tasks"][1]["agents"], json!(["stranger"]));
+    assert_eq!(tasks["agent_order"]["t-lead"], json!(["lead", "gone", "failed"]), "a new one of its name must not take its place");
     assert_eq!(tasks["desktop_shares_lock"], true);
     assert!(transcript.exists() && desk.user.path().is_dir());
     let log = fs::read_to_string(desk.home().join("sleep.log")).unwrap();
@@ -326,11 +328,39 @@ fn one_that_works_waits_or_holds_something_is_left_open() {
         "name":"request_user_input","call_id":"c-1","arguments":json!({"questions":[{"id":"q","question":"Which one?"}]}).to_string()}}))).unwrap();
     desk.refused(&codex, "an answer to its question", || desk.end("lead", "helper"));
 
+    // Kinds whose input box Shifu cannot read, one it does not know included.
+    for kind in ["kimi", "codebuddy", "antigravity", "stepfun", "qwen", "opencode", "pi"] {
+        desk.refused(&with(json!({"kind":kind,"command":kind})), "use End in the app", || desk.end("lead", "helper"));
+    }
+    desk.refused(&with(json!({"kind":"other","command":"something"})), "use End in the app", || desk.end("lead", "helper"));
+
     // With all of it out of the way, the same conversation ends.
     let helper = with(json!({}));
     let said = desk.end("lead", "helper");
     assert!(said.starts_with("true "), "{said}");
     assert!(!desk.pane_lives(&helper));
+}
+
+/// Ending a conversation ends its whole tmux session: nothing else may be in it.
+#[test]
+fn one_whose_session_holds_another_pane_or_window_is_left_open() {
+    let desk = Desk::new("shared-session", &["helper"]);
+    desk.conversation("lead");
+    let helper = desk.conversation("helper");
+    let session = shifu::app_session::session_name("helper");
+    let tmux = |args: &[&str]| {
+        let out = desk.server.tmux().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", child::report(&out));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    for (add, target) in [("split-window", helper["pane_id"].as_str().unwrap().to_string()), ("new-window", format!("={session}:"))] {
+        let other = tmux(&[add, "-d", "-P", "-F", "#{pane_id}", "-t", &target, "sleep 600"]);
+        desk.refused(&helper, "other panes or windows", || desk.end("lead", "helper"));
+        assert!(tmux(&["list-panes", "-a", "-F", "#{pane_id}"]).lines().any(|p| p == other), "the other pane ended");
+        tmux(&["kill-pane", "-t", &other]);
+    }
+    let said = desk.end("lead", "helper");
+    assert!(said.starts_with("true "), "{said}");
 }
 
 /// A computer-use approval, live or asked for.

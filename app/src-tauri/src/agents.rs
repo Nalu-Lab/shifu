@@ -34,6 +34,8 @@ pub struct AgentView {
     pub label: Option<String>,
     pub status: Status,
     pub status_since: u64,
+    /// When it was launched: with the session and pane, tells it from a later one of its name (`agent_kill`).
+    pub created_at: u64,
     pub last_message: Option<String>,
     /// One line on what it waits for (see `Agent::waiting_for`).
     pub waiting_for: Option<String>,
@@ -151,6 +153,7 @@ pub fn build_view(
         branch,
         status,
         status_since: agent.status_since,
+        created_at: agent.created_at,
         last_message: agent.last_message.clone(),
         waiting_for: agent.waiting_for.clone(),
         pending_questions: Vec::new(),
@@ -1230,9 +1233,9 @@ mod tests {
             kind: Kind::Claude,
             command: "claude".to_string(),
             cwd: "/work/中文 proj".to_string(),
-            created_at: 1,
             status,
             status_since: 42,
+            created_at: 1,
             window_id: None,
             pane_id: pane.map(str::to_string),
             session_id: None,

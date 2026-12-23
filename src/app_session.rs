@@ -715,16 +715,49 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
 /// Keep the record until the conversation ends. A live workbench pane must be reclaimed before its session can
 /// be ended. An exited workbench pane has no process left to identify, so Close dismisses only the record.
 pub fn kill_agent(name: &str) -> Res<()> {
-    kill_agent_if(name, None).map(|_| ())
+    end_checked(name, None, false).map(|_| ())
 }
 
-/// Whether a conversation may be ended now, asked by `kill_agent_if`.
-pub type MayEnd<'a> = &'a dyn Fn(&Tmux, &Agent) -> Res<()>;
+/// The conversation a person chose to end, as the page showed it: a name alone can be another conversation's by the
+/// time End's Undo seconds are over (#548).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// When it was launched (`Agent::created_at`).
+    pub created_at: u64,
+    pub session_id: Option<String>,
+    pub pane_id: Option<String>,
+}
 
-/// `kill_agent`, asking `may_end` first when given (`shifu end`, #548), and the record as it was ended. `may_end` is
-/// asked of the record as it is under the record lock, which is held until the conversation has ended: a hook
-/// reporting a new turn, an approval or a question is either in that record already or waits until the record is gone.
-pub fn kill_agent_if(name: &str, may_end: Option<MayEnd>) -> Res<Agent> {
+impl Identity {
+    /// Whether `record` is still that conversation. One that had no session id yet may have got its first since.
+    pub fn is(&self, record: &Agent) -> bool {
+        self.created_at == record.created_at && self.pane_id == record.pane_id
+            && (self.session_id.is_none() || self.session_id == record.session_id)
+    }
+}
+
+/// `kill_agent`, only while the conversation named `name` is still `chosen`.
+pub fn kill_chosen_agent(name: &str, chosen: &Identity) -> Res<()> {
+    let same = |_: &Tmux, record: &Agent| {
+        if chosen.is(record) { return Ok(()) }
+        Err(crate::trf!("{name} 已经不是你选「结束」时的那个对话，没有结束", "{name} is no longer the conversation you chose End for; it was left open"))
+    };
+    end_checked(name, Some(&same), false).map(|_| ())
+}
+
+/// Whether a conversation may be ended now, asked by `end_checked`.
+type MayEnd<'a> = &'a dyn Fn(&Tmux, &Agent) -> Res<()>;
+
+/// `kill_agent` for a command an agent may run (`shifu end`, #548): asks `may_end` first, refuses when the
+/// conversation's tmux session holds any other pane or window, and gives the record as it was ended.
+pub fn kill_agent_if(name: &str, may_end: MayEnd) -> Res<Agent> {
+    end_checked(name, Some(may_end), true)
+}
+
+/// `may_end` is asked of the record as it is under the record lock, which is held until the conversation has ended: a
+/// hook reporting a new turn, an approval or a question is either in that record already or waits until the record is
+/// gone. `alone`: see `end_conversation_pane`.
+fn end_checked(name: &str, may_end: Option<MayEnd>, alone: bool) -> Res<Agent> {
     agent::check_name(name)?;
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     let _launch = agent::Launch::begin(&record.name)?;
@@ -742,7 +775,7 @@ pub fn kill_agent_if(name: &str, may_end: Option<MayEnd>) -> Res<Agent> {
             && tmux.run(["display-message", "-p", "-t", pane, "#{pane_dead} #{session_name}"])?
                 == format!("1 {}", crate::tmux::SESSION);
         if !exited_workbench {
-            end_conversation_pane(&tmux, &record, pane)?;
+            end_conversation_pane(&tmux, &record, pane, alone)?;
         }
     }
     // A hook that is already saving finishes first. Later hooks see that the record is gone.
@@ -1237,7 +1270,7 @@ fn end_own_agent(tmux: &Tmux, record: &Agent, confirmed: bool) -> Res<()> {
 
 /// End a pane under the socket lock. Older records can point to the same pane, even when their names normalize
 /// to the same tmux session name. Check the record claim before relying on the session name.
-fn end_conversation_pane(tmux: &Tmux, record: &Agent, pane: &str) -> Res<()> {
+fn end_conversation_pane(tmux: &Tmux, record: &Agent, pane: &str, alone: bool) -> Res<()> {
     let name = &record.name;
     if agent::list().0.iter().any(|other| other.name != *name && other.pane_id.as_deref() == Some(pane)) {
         return Err(format!("{name}: multiple conversations refer to pane {pane}; cannot close it safely"));
@@ -1248,10 +1281,18 @@ fn end_conversation_pane(tmux: &Tmux, record: &Agent, pane: &str) -> Res<()> {
         return Err(format!("{name} is not a name Shifu makes; nothing was closed"));
     }
     // tmux checks that the pane is still in the intended session when it ends the session.
-    let holds = format!("#{{==:#{{session_name}},{own}}}");
+    let mut holds = format!("#{{==:#{{session_name}},{own}}}");
+    if alone {
+        // Ending the session ends everything in it: tmux checks in the same step that this pane is all there is.
+        holds = format!("#{{&&:{holds},#{{==:#{{session_windows}}/#{{window_panes}},1/1}}}}");
+    }
     let ended = tmux.run(["if-shell", "-F", "-t", pane, &holds, &format!("kill-session -t ={own}"), ""]);
     match ended {
         _ if !tmux.known_panes()?.contains_key(pane) => Ok(()),
+        Ok(_) if alone => Err(crate::trf!(
+            "「{name}」的 tmux 会话里还有别的窗格或窗口（或它的窗格不在自己的会话里），没有结束；请在应用里结束它",
+            "{name}'s tmux session holds other panes or windows (or its pane is not in its own session); it was left open. Use End in the app"
+        )),
         Ok(_) => Err(format!("{name}'s pane is not in its own session; nothing was closed")),
         Err(e) => Err(e),
     }

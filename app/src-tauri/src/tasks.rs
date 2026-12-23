@@ -427,9 +427,9 @@ impl Tasks {
         Ok(file)
     }
 
-    /// Ends one agent and takes its name off its task, as `shifu end` does.
-    pub fn kill_agent(&self, cfg: &Config, name: &str) -> Res<TaskFile> {
-        shifu::taskfile::end_agent(cfg, name, true, || session::kill_agent(name)).map(|(file, ())| file)
+    /// Ends one agent and takes its name off its task, as `shifu end` does, while it is still the one `chosen`.
+    pub fn kill_agent(&self, cfg: &Config, name: &str, chosen: &session::Identity) -> Res<TaskFile> {
+        shifu::taskfile::end_agent(cfg, name, true, || session::kill_chosen_agent(name, chosen)).map(|(file, ())| file)
     }
 
     /// Dragging an agent's tab onto another task changes only its ownership: the agent keeps running and no
