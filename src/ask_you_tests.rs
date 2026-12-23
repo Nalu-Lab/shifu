@@ -454,7 +454,7 @@ fn only_the_turn_that_asked_and_an_open_question_give_a_silent_stop_its_wait() {
     let mut next_turn = crate::hook::apply_event(&ended, "UserPromptSubmit", &crate::hook::parse_input("{}"), now_secs());
     next_turn.status = Status::Running;
     store(&home, &next_turn);
-    inbox::turn_started(&home, &next_turn, true).unwrap();
+    inbox::turn_started(&home, &next_turn).unwrap();
     assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)), None);
     let silent = CODEX_STOP_AFTER_ASK.replace("01a27fa7-b31c", "01a27fa8-0000");
     let later = stop_hook(&home, &next_turn, &silent);
@@ -467,12 +467,12 @@ fn only_the_turn_that_asked_and_an_open_question_give_a_silent_stop_its_wait() {
     // The asking turn never reported its end (the session ended, then was resumed) and the person started another
     // turn: that turn's silent Stop does not get the old question, and the reply path still refuses.
     let home = fresh_home("codex-silent-resumed");
-    let a = codex_running();
+    let mut a = codex_running();
     store(&home, &a);
-    inbox::turn_started(&home, &a, true).unwrap();
+    inbox::turn_started(&home, &a).unwrap();
     let id = record(&home, &a, "Demo", vec![], "Which color?").unwrap();
     assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)).as_deref(), Some("Which color?"));
-    inbox::turn_started(&home, &a, true).unwrap();
+    starts_turn(&home, &mut a, true);
     assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)), None);
     let later = stop_hook(&home, &a, CODEX_STOP_AFTER_ASK);
     assert_eq!(later.waiting_for, None);
@@ -480,11 +480,11 @@ fn only_the_turn_that_asked_and_an_open_question_give_a_silent_stop_its_wait() {
     assert!(answer(&home, &id, "blue", &later, false, codex_log(&home), no_wake).is_err());
     // A question that later turn asked is the one it waits on; the older one is neither shown nor answerable.
     let home2 = fresh_home("codex-silent-resumed-two");
-    let a = codex_running();
+    let mut a = codex_running();
     store(&home2, &a);
-    inbox::turn_started(&home2, &a, true).unwrap();
+    inbox::turn_started(&home2, &a).unwrap();
     let old = record(&home2, &a, "Demo", vec![], "Which color?").unwrap();
-    inbox::turn_started(&home2, &a, true).unwrap();
+    starts_turn(&home2, &mut a, true);
     let new = record(&home2, &a, "Demo", vec![], "Which shape?").unwrap();
     let waits = stop_hook(&home2, &a, CODEX_STOP_AFTER_ASK);
     assert_eq!(waits.waiting_for.as_deref(), Some("Which shape?"));
@@ -708,8 +708,9 @@ fn starts_turn(home: &Path, a: &mut Agent, by_person: bool) {
     a.status_since = now_secs();
     a.waiting_for = None;
     a.wait.current = None;
+    a.wait.person += u64::from(by_person);
     store(home, a);
-    inbox::turn_started(home, a, by_person).unwrap();
+    inbox::turn_started(home, a).unwrap();
 }
 
 /// The id of the question the row of `a` shows.
@@ -817,6 +818,16 @@ fn an_answer_goes_in_the_way_the_conversation_allows_now() {
         std::fs::remove_dir_all(&home).unwrap();
     }
 
+    // It does wait, and only its Codex transcript could not be checked (a menu of Codex's own may be on, #459): refused
+    // as any reply is, not queued without that check, and the question can be answered again.
+    let home = fresh_home("way-transcript");
+    let mut a = Agent { kind: agent::Kind::Codex, ..counted(&home) };
+    let id = asked(&home, &a);
+    ends_turn(&home, &mut a, "A");
+    assert!(reply(&home, &id, "Yes, merge", &a).unwrap_err().contains("stale_wait"));
+    assert!(queued(&home).is_empty() && on_row(&home, &a).as_deref() == Some(id.as_str()));
+    std::fs::remove_dir_all(&home).unwrap();
+
     // Its next turn began since the row was read: the answer is not refused, it waits its turn.
     let home = fresh_home("way-moment");
     let mut a = counted(&home);
@@ -844,11 +855,11 @@ fn a_newer_question_takes_the_older_one_back_for_good() {
     let home = fresh_home("newer");
     let mut a = counted(&home);
     let first = asked(&home, &a);
-    assert!(replace_older(&home, &a, &first).is_empty());
+    assert!(replace_older(&home, &a, None, &first).is_empty());
     ends_turn(&home, &mut a, "A");
     starts_turn(&home, &mut a, false);
     let second = record(&home, &a, "Demo", vec![], "Merge PR 12, and close issue 7?").unwrap();
-    assert_eq!(replace_older(&home, &a, &second), [first.clone()], "the asker is told which one it replaced");
+    assert_eq!(replace_older(&home, &a, None, &second), [first.clone()], "the asker is told which one it replaced");
     ends_turn(&home, &mut a, "B");
     assert_eq!(on_row(&home, &a), Some(second.clone()));
     let refused = reply(&home, &first, "Yes, merge", &a).unwrap_err();
@@ -860,13 +871,13 @@ fn a_newer_question_takes_the_older_one_back_for_good() {
     let mut third = a.clone();
     starts_turn(&home, &mut third, false);
     let last = asked(&home, &third);
-    assert!(replace_older(&home, &third, &last).is_empty());
+    assert!(replace_older(&home, &third, None, &last).is_empty());
     assert!(!withdrawn(&home.join("asks"), &second));
     // Nor are another conversation's questions.
     let other = Agent { name: "other".into(), ..third.clone() };
     std::fs::write(home.join("agents/other.json"), serde_json::to_vec(&other).unwrap()).unwrap();
     let theirs = record(&home, &other, "Other", vec![], "Ship it?").unwrap();
-    assert!(replace_older(&home, &other, &theirs).is_empty());
+    assert!(replace_older(&home, &other, None, &theirs).is_empty());
     assert!(!withdrawn(&home.join("asks"), &last));
     std::fs::remove_dir_all(&home).unwrap();
 }
@@ -877,7 +888,7 @@ fn of_two_questions_asked_at_once_exactly_one_stays() {
     let home = fresh_home("at-once");
     let mut a = counted(&home);
     let (x, y) = (asked(&home, &a), asked(&home, &a));
-    let (first, second) = (replace_older(&home, &a, &x), replace_older(&home, &a, &y));
+    let (first, second) = (replace_older(&home, &a, None, &x), replace_older(&home, &a, None, &y));
     assert_eq!((first, second), (vec![], vec![x.clone()]));
     ends_turn(&home, &mut a, "A");
     assert_eq!(on_row(&home, &a), Some(y));
@@ -907,6 +918,20 @@ fn a_question_from_before_the_person_s_prompts_were_counted_is_read_as_it_was() 
     assert!(refused.contains("已经又做了别的"), "{refused}");
     std::fs::remove_dir_all(&home).unwrap();
 
+    // So is a question whose conversation was removed since and resumed from its history: its new record counts from zero.
+    let home = fresh_home("anew");
+    let mut a = counted(&home);
+    let id = asked(&home, &a);
+    ends_turn(&home, &mut a, "A");
+    let mut anew = Agent { created_at: now_secs() + 1, wait: Default::default(), ..with_status(&a, Status::Idle) };
+    assert_eq!(on_row(&home, &anew), Some(id));
+    for by_person in [false, true, true] {
+        starts_turn(&home, &mut anew, by_person);
+        ends_turn(&home, &mut anew, "B");
+        assert_eq!(on_row(&home, &anew), None, "nor is it back once the new count reaches the old one");
+    }
+    std::fs::remove_dir_all(&home).unwrap();
+
     // A kind whose turn starts are not reported (Antigravity) keeps that reading: nothing the person wrote could close it.
     let home = fresh_home("uncounted");
     let a = running();
@@ -922,8 +947,7 @@ fn a_silent_turn_whose_question_was_taken_back_asks_nothing_and_stays_the_same_w
     // #459's turn: it ended on the question with no words of its own, so the row took the question for what it waits on.
     let home = fresh_home("taken-back");
     let mut a = codex_running();
-    store(&home, &a);
-    inbox::turn_started(&home, &a, true).unwrap();
+    starts_turn(&home, &mut a, true);
     let id = record(&home, &a, "Demo", vec![], "Smoke test: which color?").unwrap();
     a = stop_hook(&home, &a, CODEX_STOP_AFTER_ASK);
     let wait = a.wait.current.clone().unwrap();
@@ -963,7 +987,7 @@ fn a_button_answers_the_question_whatever_the_conversation_does_by_then() {
     let kimi = Agent { kind: agent::Kind::Kimi, ..a.clone() };
     assert_eq!(press(&old, &kimi, ShownWait { ..bare }).unwrap_err(), "stale_wait");
     let id = asked(&home, &a);
-    replace_older(&home, &a, &id);
+    replace_older(&home, &a, None, &id);
     ends_turn(&home, &mut a, "B");
     assert_eq!(press(&old, &a, shown("B")).unwrap_err(), "stale_wait");
     // Pressed on a wait that a later turn has replaced: the question is the same, and so is the answer.

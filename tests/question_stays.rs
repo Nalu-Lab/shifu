@@ -7,19 +7,23 @@ use serde_json::{Value, json};
 use shifu::agent::Agent;
 use shifu::ask_you::{ShownWait, answer_shown};
 use shifu::inbox::{self, Phase};
+use shifu::status::Status;
 use shifu::tmux::Tmux;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 
 const ME: &str = "claude-asker";
 
-/// The text box is empty until something is pasted, and again after Enter.
+/// The text box is empty until something is pasted, and again after Enter. Pane %1 is `ME`'s: its process is the one in
+/// `pane-pid` (`Home::pane`), and a command that looks for the pane it runs in is told that one, unless `elsewhere` is there.
 const TMUX: &str = r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 case " $* " in
+  *" #{pane_id} #{pane_pid} #{pane_dead} "*) [ -e elsewhere ] || echo "%1 $PPID 0" ;;
+  *" #{pane_pid} "*) cat pane-pid ;;
   *" list-panes "*) printf '%%1 0 @1 0\n%%2 0 @2 0\n' ;;
   *" #{pane_in_mode} "*) echo 0 ;;
   *" capture-pane "*) printf '────────\n❯ %s\n────────\n  bypass permissions on\n' "$(cat box 2>/dev/null)" ;;
@@ -34,11 +38,16 @@ static TURN: Mutex<()> = Mutex::new(());
 
 struct Home {
     root: PathBuf,
+    /// Pane %1's process, started as `ME` is: what tells whose pane it is. It waits for input that never comes, and ends
+    /// with this test, however that ends.
+    pane: Child,
     _turn: MutexGuard<'static, ()>,
 }
 
 impl Drop for Home {
     fn drop(&mut self) {
+        let _ = self.pane.kill();
+        let _ = self.pane.wait();
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -63,8 +72,13 @@ impl Home {
             std::env::set_var("SHIFU_SOCKET", "question-stays-test");
             std::env::set_var("SHIFU_TMUX", root.join("tmux"));
         }
-        let home = Home { root, _turn };
+        fs::write(root.join("tmux-origin.json"), json!([root.join("tmux"), root.join("tmux-socket")]).to_string()).unwrap();
+        let pane = Command::new(env!("CARGO_BIN_EXE_shifu")).args(["hook", "claude", "Waits"]).env("SHIFU_ID", ME)
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        fs::write(root.join("pane-pid"), pane.id().to_string()).unwrap();
+        let home = Home { root, pane, _turn };
         home.prompt(json!({"prompt": "get PR 12 ready", "source": "user"}));
+        assert_eq!(home.agent().wait.person, 1, "counted before its first wait");
         let (id, _) = home.ask(question);
         assert_eq!(home.row()["ask"], Value::Null, "the turn that asked is still at work");
         home.stop("I asked you about it.");
@@ -72,7 +86,7 @@ impl Home {
         (home, id)
     }
 
-    fn run(&self, who: Option<&str>, args: &[&str], stdin: &str) -> String {
+    fn start(&self, who: Option<&str>, args: &[&str], stdin: &str) -> Child {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shifu"));
         cmd.args(args).env_remove("SHIFU_ID").env_remove("TMUX").env_remove("TMUX_PANE")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -80,7 +94,11 @@ impl Home {
         let mut child = cmd.spawn().unwrap();
         // A command that reads no input may be gone already.
         let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
-        let out = child.wait_with_output().unwrap();
+        child
+    }
+
+    fn run(&self, who: Option<&str>, args: &[&str], stdin: &str) -> String {
+        let out = self.start(who, args, stdin).wait_with_output().unwrap();
         assert!(out.status.success() && out.stderr.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     }
@@ -194,6 +212,39 @@ fn what_the_person_writes_there_closes_the_question() {
     assert_eq!(home.row()["ask"], Value::Null);
     assert_eq!(home.press_yes(&id).unwrap_err(), "stale_wait");
     assert!(home.deliver().is_empty());
+
+    // An answer that is not in yet goes with it: it would be read after what the person wrote since.
+    home.prompt(json!({"prompt": "<task-notification>\n<task-id>b2</task-id>", "source": "system"}));
+    let (id, _) = home.ask("Close issue 7?");
+    home.stop("I asked you about issue 7.");
+    home.prompt(json!({"prompt": "<task-notification>\n<task-id>b3</task-id>", "source": "system"}));
+    let input = home.press_yes(&id).unwrap();
+    home.prompt(json!({"prompt": "leave issue 7 open", "source": "user"}));
+    assert!(home.deliver().is_empty());
+    assert_eq!(inbox::receipt(&home.root, ME, &input.id).unwrap().phase, Phase::Cancelled);
+    home.stop("I leave it open.");
+    assert_eq!(home.row()["ask"], Value::Null);
+}
+
+/// A delivery holds the queue's lock until Enter is pressed, and the prompt hook waits for that lock to count the turn. So
+/// the record alone has to say whose turn it is, from the moment it says that one began.
+#[test]
+fn a_delivery_sees_whose_turn_has_just_begun() {
+    let (home, _) = Home::asking("held", "Merge PR 12?");
+    assert_eq!((home.agent().status, home.agent().wait.person), (Status::NeedsReply, 1));
+    let queue = fs::OpenOptions::new().write(true).open(home.root.join(format!("inbox/{ME}/.lock"))).unwrap();
+    queue.lock().unwrap();
+    let prompt = json!({"session_id": format!("s-{ME}"), "prompt": "leave PR 12", "source": "user"}).to_string();
+    let mut hook = home.start(Some(ME), &["hook", "claude", "UserPromptSubmit"], &prompt);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while home.agent().status == Status::NeedsReply && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let seen = (home.agent().status, home.agent().wait.person);
+    let waits = hook.try_wait().unwrap().is_none();
+    drop(queue);
+    assert!(hook.wait().unwrap().success());
+    assert_eq!((seen, waits), ((Status::Running, 2), true));
 }
 
 #[test]
@@ -209,6 +260,17 @@ fn a_newer_question_replaces_the_older_one_and_its_asker_is_told() {
     assert_eq!(home.row()["ask"], Value::Null, "the older one does not come back");
     // The first question of a conversation replaces nothing, and nor does one asked after an answered one.
     home.prompt(json!({"prompt": "<task-notification>\n<task-id>b2</task-id>", "source": "system"}));
-    let (_, said) = home.ask("Ship it?");
+    let (third, said) = home.ask("Ship it?");
     assert!(!said.contains("It replaces"), "{said}");
+    home.stop("I asked you whether to ship it.");
+    // Asked under its name but not from its pane (a conversation of another home can have the same name): nothing is taken
+    // back. The older question is behind the newer one, and there again once that is answered.
+    fs::write(home.root.join("elsewhere"), "").unwrap();
+    home.prompt(json!({"prompt": "<task-notification>\n<task-id>b3</task-id>", "source": "system"}));
+    let (fourth, said) = home.ask("Tag it?");
+    assert!(!said.contains("It replaces"), "{said}");
+    home.stop("I asked you about the tag.");
+    assert_eq!(home.row()["ask"]["id"], json!(fourth));
+    home.press_yes(&fourth).unwrap();
+    assert_eq!(home.row()["ask"]["id"], json!(third));
 }

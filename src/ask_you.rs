@@ -11,7 +11,7 @@
 //! So the answer goes in the way the conversation allows by then: bound to the wait on screen (`inbox::enqueue_reply`,
 //! the guard of #448); as an ordinary queued message when there is no such wait, or it is over before the answer goes
 //! in, since the answer names its question; or, when Shifu put the conversation to sleep meanwhile (#361), once it has
-//! been woken.
+//! been woken. It does not go in once the person has written there since (`inbox::reply_guard`).
 //!
 //! First answer wins: `<id>.reply` is made once. Next to it `<id>.delivery` names the queued message that carries it;
 //! when that message is cancelled (the guard found the wait gone) or was never queued, the answer counts as not given
@@ -22,7 +22,7 @@
 //! conversation's shell pane by the pane's record, `sign::withdrawer`), makes `<id>.withdrawn`,
 //! under the lock an answer is claimed under. A withdrawn question is
 //! no longer open (`open_asks`), the record shows it as withdrawn, and an answer to it is refused. A newer question of
-//! the same conversation takes the older one back the same way (`replace_older`).
+//! the same conversation takes the older one back the same way, its pane verified too (`replace_older`).
 
 use crate::agent::{self, Agent, Res, now_secs, shifu_home};
 use crate::app_session::FileStamp;
@@ -150,7 +150,7 @@ pub(crate) fn record(home: &Path, asker: &Agent, asker_title: &str, options: Vec
         target_title: crate::lang::tr("你", "you").into(), question: question.to_string(), pid: std::process::id(),
         you: true, options, turns: inbox::turns_ended(home, &asker.name, session.as_deref()), started,
         // Only where the hooks report the prompts that begin a turn: elsewhere nothing the person writes would close it.
-        person: started.filter(|&n| n > 0).and_then(|_| inbox::person_prompts(home, &asker.name, session.as_deref())),
+        person: started.filter(|&n| n > 0).map(|_| asker.wait.person),
         session, at: now_secs(),
     };
     crate::app_session::write_atomic(&dir.join(format!("{id}.json")), &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
@@ -172,12 +172,17 @@ pub(crate) fn cmd_ask(args: &[String]) -> Res<()> {
             "shifu ask --you is for an agent in a Shifu conversation to ask the person; this is not a Shifu conversation")
     })?;
     let agent = agent::load(&asker.name)?.ok_or("conversation disappeared")?;
-    let id = record(&shifu_home(), &agent, &asker.title, options, &question)?;
+    let home = shifu_home();
+    let id = record(&home, &agent, &asker.title, options, &question)?;
     println!("{}", crate::trf!(
         "已问本人（编号 {id}）。现在结束这一轮，别等；答复会作为新消息进来：Answer to {id}: <答复>",
         "Asked the person (id {id}). End your turn now, without waiting; the answer comes in as a new message: Answer to {id}: <answer>"
     ));
-    let replaced = replace_older(&shifu_home(), &agent, &id);
+    // Told by the pane it runs in, as for `--withdraw`. From anywhere else the older question is only behind this one.
+    let replaced = match crate::sign::withdrawer(&home) {
+        Ok((caller, shell_started)) if caller == agent.name => replace_older(&home, &agent, shell_started, &id),
+        _ => Vec::new(),
+    };
     if !replaced.is_empty() {
         println!("{}", crate::trf!(
             "它换掉了你之前问的、还没有答复的 {}：本人不会再看到那个问题。还需要那个答复的话，把两个合成一个问题再问一次。",
@@ -194,15 +199,16 @@ fn asked_order(ask: &Ask) -> (u64, u128) {
 }
 
 /// Takes back the questions `asker` asked before `id` that are still open: one question per conversation is shown, the
-/// newest, and an older one must not come back once that one is answered. Returns their ids, the oldest first.
-fn replace_older(home: &Path, asker: &Agent, id: &str) -> Vec<String> {
+/// newest, and an older one must not come back once that one is answered. `shell_started` as for `withdraw`. Returns their
+/// ids, the oldest first.
+fn replace_older(home: &Path, asker: &Agent, shell_started: Option<u64>, id: &str) -> Vec<String> {
     let open = open_asks(home);
     let Some(newer) = open.iter().find(|a| a.id == id).map(asked_order) else { return Vec::new() };
     let mut older: Vec<&Ask> = open.iter().filter(|a| asked_order(a) < newer && still_open(home, a, asker)).collect();
     older.sort_by_key(|a| asked_order(a));
     let reason = crate::trf!("换成了 {id}", "replaced by {id}");
     // One the person answers in this moment is not taken back: `withdraw` decides that under the question's lock.
-    older.into_iter().filter(|a| withdraw(home, asker, None, &a.id, Some(&reason)).is_ok()).map(|a| a.id.clone()).collect()
+    older.into_iter().filter(|a| withdraw(home, asker, shell_started, &a.id, Some(&reason)).is_ok()).map(|a| a.id.clone()).collect()
 }
 
 /// `--withdraw <id> [reason]`, with `--you` anywhere as `parse` takes it: the id, and the reason when one was given.
@@ -394,14 +400,15 @@ pub(crate) fn asked_this_turn(home: &Path, name: &str, session: Option<&str>) ->
 /// it asked (they answered some other way, or moved on). What the agent did meanwhile does not matter (#563).
 ///
 /// A record without that count (`Ask::person`) is read as it always was: no turn but the one that asked has ended since,
-/// and none has started. Without turn counts either, a question asked before its current wait began.
+/// and none has started. Without turn counts either, a question asked before its current wait began. So is one asked
+/// under a record that is gone (its conversation was removed, then resumed from its history): that count started over.
 fn still_open(home: &Path, ask: &Ask, agent: &Agent) -> bool {
     let session = agent.session_id.clone().filter(|s| !s.is_empty());
     if ask.asker.as_deref() != Some(agent.name.as_str()) || ask.session != session {
         return false;
     }
-    if let Some(asked) = ask.person {
-        return inbox::person_prompts(home, &agent.name, session.as_deref()).is_none_or(|now| now <= asked);
+    if let Some(asked) = ask.person.filter(|_| agent.created_at <= ask.at) {
+        return agent.wait.person == asked;
     }
     if started_since(home, ask) {
         return false;
@@ -420,11 +427,11 @@ fn asking_turn_over(home: &Path, ask: &Ask, agent: &Agent) -> bool {
     }
 }
 
-/// Whether question `id`, which `agent` was given an answer to, still stands though the wait that answer was queued for
-/// is over: the answer then goes in without that wait (`inbox::answer_stands`). Never for a record without
-/// `Ask::person`.
-pub(crate) fn stands(home: &Path, id: &str, agent: &Agent) -> bool {
-    load(&home.join("asks"), id).is_some_and(|ask| ask.person.is_some() && still_open(home, &ask, agent))
+/// Whether question `id`, which `agent` was given an answer to, still stands: its answer then goes in whatever became of
+/// the wait it was queued for, and not once the person has written there since (`inbox::goes_in_alone`). None for a
+/// record without `Ask::person`, whose answer goes by its wait alone.
+pub(crate) fn stands(home: &Path, id: &str, agent: &Agent) -> Option<bool> {
+    load(&home.join("asks"), id).filter(|ask| ask.person.is_some()).map(|ask| still_open(home, &ask, agent))
 }
 
 /// The question that the queued message `input_id` carries the answer to (`answer`). Only an answer has such an id
@@ -567,8 +574,10 @@ pub(crate) fn answer(home: &Path, id: &str, answer: &str, asker: &Agent, asleep:
             None => Err("stale_wait".into()),
         };
         match guarded {
-            // At work, at an approval, or its last turn ended without a word: the question stands all the same.
-            Err(e) if e == "stale_wait" && ask.person.is_some() && asker.status != Status::Exited =>
+            // At work, at an approval, or its last turn ended without a word: the question stands all the same. Not when
+            // it does wait, and only its transcript could not be checked (Codex).
+            Err(e) if e == "stale_wait" && ask.person.is_some() && asker.status != Status::Exited
+                && !asker.wait.current.as_ref().is_some_and(|wait| inbox::waits_on(home, &asker.name, &wait.id)) =>
                 inbox::enqueue_from(home, asker, &input_id, &text, None, None, None),
             queued => queued,
         }

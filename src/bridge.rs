@@ -774,8 +774,8 @@ pub(crate) struct Ask {
     /// written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) started: Option<u64>,
-    /// How many prompts of that session the person had written when it asked (`inbox::person_prompts`): the question is
-    /// open until they write another (`ask_you::still_open`, #563). Absent in records written before it was kept, and
+    /// How many prompts the person had written there when it asked (`agent::WaitRecord::person`): the question is open
+    /// until they write another (`ask_you::still_open`, #563). Absent in records written before it was kept, and
     /// where turn starts are not reported: the question is then open only until any other turn starts or ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) person: Option<u64>,

@@ -1416,9 +1416,10 @@ mod tests {
         std::fs::write(home.join("asks").join(format!("{id}.json")), serde_json::json!({"id": id, "asker": "a", "asker_title": "A",
             "target_title": "you", "question": "Merge?", "pid": 7, "you": true, "options": ["Yes"], "session": "s", "turns": 0,
             "started": 1, "person": 1, "at": 1790000000u64}).to_string()).unwrap();
-        std::fs::write(home.join("inbox/a/.stopped"), r#"{"s":{"turns":2,"started":3,"person":1}}"#).unwrap();
+        std::fs::write(home.join("inbox/a/.stopped"), r#"{"s":{"turns":2,"started":3}}"#).unwrap();
         let mut a = Agent { session_id: Some("s".into()), ..agent("a", Status::Running, Some("%1")) };
         a.wait = a.wait.begin(shifu::status::WaitKind::TurnDone, "Stop", "k".into(), None).ended();
+        a.wait.person = 1;
         std::fs::write(home.join("agents/a.json"), serde_json::to_vec(&a).unwrap()).unwrap();
         let view = |a: &Agent| {
             let mut views = vec![build_view(a, &panes(&[("%1", false)]), None, None)];

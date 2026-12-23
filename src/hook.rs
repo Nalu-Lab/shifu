@@ -493,6 +493,9 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     } else {
         None
     };
+    // Before the lock too: the queue, which is not under it either, tells whether the person wrote a prompt.
+    let person = event == "UserPromptSubmit" && !input.from_sub_agent
+        && agent::load(&name)?.is_some_and(|agent| by_person(&agent::shifu_home(), &agent, &input));
     let lock = agent::lock()?;
     let Some(agent) = agent::load(&name)? else {
         return Ok(());
@@ -500,7 +503,8 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     if foreign_caller(kind, &agent, &input) { return Ok(()); }
     if foreign_thread(kind, &agent.cwd, &input) { return Ok(()); }
     input.asked_you = turn_question(&agent, &input, asked);
-    let updated = apply_event(&agent, event, &input, now_secs());
+    let mut updated = apply_event(&agent, event, &input, now_secs());
+    updated.wait.person += u64::from(person);
     // An event that changes nothing (most tool calls of a running turn) writes nothing: the record keeps its revision,
     // so the app has no new list to send to its page (#516).
     if updated != agent {
@@ -509,8 +513,7 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     drop(lock);
     if event == "UserPromptSubmit" && !input.from_sub_agent {
         // A new turn, counted before anything else here can fail: a question an earlier turn asked is not its own.
-        let person = by_person(&agent::shifu_home(), &updated, &input);
-        if let Err(e) = crate::inbox::turn_started(&agent::shifu_home(), &updated, person) {
+        if let Err(e) = crate::inbox::turn_started(&agent::shifu_home(), &updated) {
             log_error(event, &e);
         }
         // Who handed the last one over is forgotten before anything here can fail (#366).
@@ -554,9 +557,9 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     Ok(())
 }
 
-/// Whether the person wrote the prompt `input` begins a turn of `agent` with: only that closes a question they were
-/// asked (`ask_you::still_open`, #563). Not when the agent's own program wrote it, nor when it is a message Shifu
-/// queued for another conversation or itself (`inbox::from_elsewhere`). What cannot be told is the person's.
+/// Whether the person wrote the prompt `input` begins a turn of `agent` with (`WaitRecord::person`): only that closes a
+/// question they were asked (`ask_you::still_open`, #563). Not when the agent's own program wrote it, nor when it is a
+/// message Shifu queued for another conversation or itself (`inbox::from_elsewhere`). What cannot be told is the person's.
 fn by_person(home: &std::path::Path, agent: &Agent, input: &HookInput) -> bool {
     // Claude Code says where a prompt comes from: `system` is the notice of a background task that finished, or going on
     // by itself after a compaction; the others are wakeups the agent set up.

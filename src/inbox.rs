@@ -834,31 +834,39 @@ fn reply_changed(home: &Path, input: &Input) -> bool {
 /// A live pane number can be reused after a tmux restart. Check its owner before taking the
 /// hook record lock, then keep that lock only through the actual paste or Enter.
 fn reply_guard(home: &Path, input: &Input, tmux: &Tmux) -> Res<Option<crate::agent::RecordLock>> {
-    if input.wait_id.is_none() { return Ok(None); }
+    // The answer to a question keeps this guard when it has no wait.
+    if input.wait_id.is_none() && question_stands(home, input).is_none() { return Ok(None); }
     if crate::app_session::pane_owner(tmux, &input.pane).as_deref() != Some(input.agent.as_str()) {
         return Err("stale_wait".into());
     }
     let guard = crate::agent::lock()?;
-    // The answer to a question that still stands needs only a conversation that takes typed input, as any message does.
+    let on_its_wait = input.wait_id.is_some() && !reply_changed(home, input);
     let typable = |status| matches!(status, Status::Running | Status::Idle | Status::NeedsReply);
-    if reply_changed(home, input) && !answer_stands(home, input).is_some_and(typable) { return Err("stale_wait".into()); }
+    if !on_its_wait && !goes_in_alone(home, input, typable) { return Err("stale_wait".into()); }
     Ok(Some(guard))
 }
 
-/// The status of the conversation `input` was queued to, when `input` answers a question that still stands there
-/// (`ask_you::stands`, #563): such an answer outlives the wait it was queued for, since it names its question. None once
-/// that conversation has ended or is another one.
-fn answer_stands(home: &Path, input: &Input) -> Option<Status> {
+/// Whether the question that `input` answers still stands in its conversation as it is now (`ask_you::stands`, #563).
+/// None for any other message, and for the answer to a question from before the person's prompts were counted.
+fn question_stands(home: &Path, input: &Input) -> Option<bool> {
     let question = crate::ask_you::question_of(&input.id, input.sent_as)?;
-    let agent = current_conversation(home, &input.agent).ok()?;
-    let there = matches(input, &agent) && agent.status != Status::Exited;
-    (there && crate::ask_you::stands(home, question, &agent)).then_some(agent.status)
+    crate::ask_you::stands(home, question, &current_conversation(home, &input.agent).ok()?)
 }
 
-/// The wait a guarded reply was queued for is over, and nothing of it was typed yet: it is cancelled. Only the answer to
-/// a question that still stands goes on, without that wait, as an ordinary message. Whether it goes on.
+/// Whether `input` goes in without a wait: it answers a question that still stands, in a conversation whose status
+/// `takes` it, and the wait it was queued for, if any, is over there. It names its question, so it is not taken for the
+/// answer to anything else. A wait that is still on, with a Codex transcript that changed, is as for any reply
+/// (`reply_changed`).
+fn goes_in_alone(home: &Path, input: &Input, takes: impl FnOnce(Status) -> bool) -> bool {
+    question_stands(home, input) == Some(true) && current_conversation(home, &input.agent).is_ok_and(|now| {
+        matches(input, &now) && takes(now.status) && input.wait_id.as_deref().is_none_or(|wait| !active_reply(&now, wait))
+    })
+}
+
+/// The wait a reply was queued for is over, and nothing of it was typed yet: it is cancelled. Only an answer that goes
+/// in without that wait (`goes_in_alone`) goes on, as an ordinary message, held as any is. Whether it goes on.
 fn outlives_wait(home: &Path, dest: &Path, input: &mut Input) -> Res<bool> {
-    if answer_stands(home, input).is_none() {
+    if !goes_in_alone(home, input, |status| status != Status::Exited) {
         cancel_stale(dest, input)?;
         return Ok(false);
     }
@@ -866,6 +874,11 @@ fn outlives_wait(home: &Path, dest: &Path, input: &mut Input) -> Res<bool> {
     input.checked_log = None;
     save(dest, input)?;
     Ok(true)
+}
+
+/// Whether wait `id` is still the one on in conversation `name`, read just now.
+pub(crate) fn waits_on(home: &Path, name: &str, id: &str) -> bool {
+    current_conversation(home, name).is_ok_and(|now| active_reply(&now, id))
 }
 
 fn cancel_stale(dest: &Path, input: &mut Input) -> Res<()> {
@@ -1537,32 +1550,21 @@ struct Ended {
     /// How many of its turns have started (`turn_started`); 0 in records written before it was kept.
     #[serde(default)]
     started: u64,
-    /// How many of those prompts the person wrote (`hook::by_person`); 0 in records written before it was kept.
-    #[serde(default)]
-    person: u64,
 }
 
 /// How many turns of `session` have ended, read under the inbox lock as a message is delivered (#366): a turn that
 /// ends after that makes the message an earlier turn's, even when the transcript did not grow. None: unreadable.
 pub fn turns_ended(home: &Path, name: &str, session: Option<&str>) -> Option<u64> {
-    counted(home, name, session, |ended| ended.turns)
+    let session = session.filter(|s| !s.is_empty())?;
+    let stopped = read_stopped(&stopped_file(home, name).ok()?).ok()?;
+    Some(stopped.get(session).map_or(0, |ended| ended.turns))
 }
 
 /// How many turns of `session` have started (`turn_started`), as `turns_ended` reads the ended ones. None: unreadable.
 pub fn turns_started(home: &Path, name: &str, session: Option<&str>) -> Option<u64> {
-    counted(home, name, session, |ended| ended.started)
-}
-
-/// How many prompts of `session` the person wrote (`turn_started`), as `turns_ended` reads the ended turns. None:
-/// unreadable.
-pub fn person_prompts(home: &Path, name: &str, session: Option<&str>) -> Option<u64> {
-    counted(home, name, session, |ended| ended.person)
-}
-
-fn counted(home: &Path, name: &str, session: Option<&str>, which: impl FnOnce(&Ended) -> u64) -> Option<u64> {
     let session = session.filter(|s| !s.is_empty())?;
     let stopped = read_stopped(&stopped_file(home, name).ok()?).ok()?;
-    Some(stopped.get(session).map_or(0, which))
+    Some(stopped.get(session).map_or(0, |ended| ended.started))
 }
 
 fn stopped_file(home: &Path, name: &str) -> Res<PathBuf> {
@@ -1585,12 +1587,8 @@ pub fn turn_ended(home: &Path, agent: &Agent) -> Res<()> {
 
 /// A turn of `agent` started (its own prompt): count it for its session, so a question to the person asked in an
 /// earlier turn is never taken for this one's, even when that turn never reported its end (`ask_you::asked_this_turn`).
-/// `by_person`: the person wrote that prompt, which closes a question they were asked (`ask_you::still_open`).
-pub fn turn_started(home: &Path, agent: &Agent, by_person: bool) -> Res<()> {
-    count_turn(home, agent, |ended| {
-        ended.started += 1;
-        ended.person += u64::from(by_person);
-    })
+pub fn turn_started(home: &Path, agent: &Agent) -> Res<()> {
+    count_turn(home, agent, |ended| ended.started += 1)
 }
 
 /// Whether `prompt`, which begins a turn of `agent`, is a queued message the person did not write
