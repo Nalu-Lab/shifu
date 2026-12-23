@@ -14,3 +14,21 @@ export function setText(el: Element, text: string): void {
 export function setParts(el: Element, parts: Element[]): void {
   if (el.innerHTML !== parts.map((part) => part.outerHTML).join("")) el.replaceChildren(...parts);
 }
+
+/** What each row on screen was built from (`setRows`). */
+const built = new WeakMap<Element, string>();
+
+/** The same for rows that come and go one by one, each with a `data-id` of its own: a row that would be built the same
+ *  again stays the same element, and is not moved, whatever comes or goes beside it. What it was given since it was
+ *  built (a note) stays with it. */
+export function setRows(el: Element, rows: HTMLElement[]): void {
+  const shown = new Map(Array.from(el.children, (row) => [(row as HTMLElement).dataset.id, row]));
+  const next = rows.map((row) => {
+    const old = shown.get(row.dataset.id);
+    if (old && built.get(old) === row.outerHTML) return old;
+    built.set(row, row.outerHTML);
+    return row;
+  });
+  for (const old of shown.values()) if (!next.includes(old)) old.remove();
+  next.forEach((row, i) => { if (el.children[i] !== row) el.insertBefore(row, el.children[i] ?? null); });
+}

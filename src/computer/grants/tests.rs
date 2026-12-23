@@ -93,11 +93,16 @@ fn nothing_is_approved_while_stopped_and_answered_requests_are_gone() {
     approve(&dir, &first, noon()).unwrap();
     assert!(approve(&dir, &first, noon()).is_err(), "approved twice");
     let second = id_of(&request(&dir, &me("b"), &tk("b"), None, &ask(&["com.apple.Notes"], false), noon()).unwrap());
-    deny(&dir, &second).unwrap();
+    // A denial hands back what was turned down, for the record, and nothing once there is nothing left to turn down.
+    let turned_down = deny(&dir, &second, noon()).unwrap().expect("it was waiting");
+    assert_eq!((&turned_down["id"], &turned_down["conversation"], &turned_down["apps"], &turned_down["durationSeconds"]),
+        (&json!(second), &json!("b"), &json!(["com.apple.Notes"]), &json!(7200)));
+    assert!(turned_down["tokenSha256"].is_null(), "the app is shown the hash");
+    assert_eq!(deny(&dir, &second, noon()).unwrap(), None, "denied twice");
     assert!(list_requests(&dir, noon()).is_empty());
     assert!(approve(&dir, &second, noon()).is_err(), "a denied request was approved");
     assert_eq!(find(&dir, &[tk("b")], 1, noon()), Err(Denial::Missing));
-    for bad in ["../a", "x/y", "", "UPPER"] { assert!(approve(&dir, bad, noon()).is_err() && deny(&dir, bad).is_err(), "{bad}"); }
+    for bad in ["../a", "x/y", "", "UPPER"] { assert!(approve(&dir, bad, noon()).is_err() && deny(&dir, bad, noon()).is_err(), "{bad}"); }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -135,7 +140,7 @@ fn many_new_requests_keep_the_working_grant_and_replace_each_other() {
     assert_eq!(find(&dir, &[tk("a")], 0, noon()).unwrap().apps, ["com.apple.Notes"]);
     // A denied request cannot be approved afterwards.
     let denied = id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.Safari"], false), noon()).unwrap());
-    deny(&dir, &denied).unwrap();
+    deny(&dir, &denied, noon()).unwrap();
     assert!(approve(&dir, &denied, noon()).is_err());
     assert_eq!(find(&dir, &[tk("a")], 0, noon()).unwrap().apps, ["com.apple.Notes"]);
     let _ = fs::remove_dir_all(&dir);
@@ -167,6 +172,7 @@ fn a_waiting_request_expiry_and_revocation_each_say_so() {
     let old = id_of(&request(&dir, &me("b"), &tk("b"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap());
     assert!(list_requests(&dir, late).is_empty());
     assert!(approve(&dir, &old, late).is_err());
+    assert_eq!(deny(&dir, &old, late).unwrap(), None, "a request that had lapsed was turned down");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -418,7 +424,7 @@ fn a_relaunched_conversation_is_told_its_approval_ended_with_the_earlier_launch(
     let card = Card { launch: Some(&launch), standalone: false };
     let asked = request_with(&dir, &launch.caller(), &card, &tk("a2"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap();
     assert_eq!(find(&dir, &[tk("a2")], 0, noon()), Err(Denial::Waiting(id_of(&asked))));
-    deny(&dir, &id_of(&asked)).unwrap();
+    deny(&dir, &id_of(&asked), noon()).unwrap();
 
     // Only for a grant that would still hold but for its launch: not one expired, revoked or voided by a Stop.
     let later = noon() + DEFAULT_DURATION;
@@ -528,7 +534,7 @@ fn a_waited_request_is_answered_by_its_own_approval_only() {
     // Turned down: the earlier grant still works, but the request was not approved.
     let since = approved_at + Duration::from_secs(10);
     let more = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.Notes"], false), since).unwrap());
-    deny(&dir, &more).unwrap();
+    deny(&dir, &more, noon()).unwrap();
     let denied = answer(&dir, &more, &token, since, since).unwrap();
     assert_eq!((&denied["ok"], &denied["error"]["code"], &denied["result"]["requestId"], &denied["result"]["recovery"]["nextStep"]),
         (&json!(false), &json!("grant_denied"), &json!(more), &json!("stop")));
@@ -674,7 +680,7 @@ fn an_answer_given_before_a_stop_is_told_as_it_is() {
     let since = SystemTime::now();
     register_launch(&dir, &token, &dir.join("home"), "a", None, since).unwrap();
     let id = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.TextEdit"], false), since).unwrap());
-    deny(&dir, &id).unwrap();
+    deny(&dir, &id, noon()).unwrap();
     record::stop_all(&dir, SystemTime::now()).unwrap();
     let denied = wait_for_answer(&dir, &id, &token, since, Duration::from_secs(20), Duration::from_millis(10));
     assert_eq!((&denied["error"]["code"], &denied["result"]["recovery"]["nextStep"]), (&json!("grant_denied"), &json!("stop")), "{denied}");

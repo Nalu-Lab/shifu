@@ -524,7 +524,7 @@ pub fn list_requests(dir: &Path, now: SystemTime) -> Vec<Value> {
 // The person's answer (the desktop app only)
 
 /// Approves request `id`: writes the grant of the request's token hash, bound to the current stop generation (read
-/// under `control.lock`) and replacing that token's earlier grant, then deletes the request.
+/// under `control.lock`) and replacing that token's earlier grant, then deletes the request. Returns the grant.
 /// Refused while Stop is on: Resume would otherwise bring the grant to life without the person seeing it.
 pub fn approve(dir: &Path, id: &str, now: SystemTime) -> Result<Value, String> {
     if !safe_id(id) { return Err(crate::trf!("没有这个申请：{id}", "No such request: {id}")); }
@@ -546,18 +546,23 @@ pub fn approve(dir: &Path, id: &str, now: SystemTime) -> Result<Value, String> {
     record::private_dir(&folder)?;
     record::write_atomic(&grant_path(dir, &hash), &serde_json::to_vec_pretty(&grant).map_err(|e| e.to_string())?)?;
     let _ = fs::remove_file(&path);
+    // The grant as given, without the hash, and what the record says of the answer besides (`record::answered`).
     let mut shown = grant;
     shown.as_object_mut().map(|m| m.remove("tokenSha256"));
+    for key in ["id", "durationSeconds"] { shown[key] = request[key].clone(); }
     Ok(shown)
 }
 
-/// Turns request `id` down: it is deleted, and the agent keeps being refused.
-pub fn deny(dir: &Path, id: &str) -> Result<(), String> {
+/// Turns request `id` down: it is deleted, and the agent keeps being refused. Returns the request as the person saw
+/// it, or `None` when there was nothing left to turn down (already answered, replaced or too old).
+pub fn deny(dir: &Path, id: &str, now: SystemTime) -> Result<Option<Value>, String> {
     if !safe_id(id) { return Err(crate::trf!("没有这个申请：{id}", "No such request: {id}")); }
     let _lock = record::lock_control(dir)?;
-    match fs::remove_file(dir.join(REQUESTS).join(format!("{id}.json"))) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    let path = dir.join(REQUESTS).join(format!("{id}.json"));
+    let waiting = read_small(&path).and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|stored| pending(&path, &stored, now));
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(waiting),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }
