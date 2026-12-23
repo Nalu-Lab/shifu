@@ -6,8 +6,8 @@ use std::path::Path;
 
 pub fn usage() -> &'static str {
     crate::lang::tr(
-        "用法: shifu tree [--json] | where [对话名] [--json]\n  shifu task create <任务名> --project <目录> [--json]\n  shifu move [对话名] --task <任务名或ID> [--project <目录>] [--json]\n    省略对话名时移动当前对话。可从「我的 Bot」移出，进程和工作目录不变。\n  shifu new <agent> [工作目录] --task <任务名或ID> [--project <目录>] [--json]",
-        "usage: shifu tree [--json] | where [conversation] [--json]\n  shifu task create <name> --project <folder> [--json]\n  shifu move [conversation] --task <name-or-id> [--project <folder>] [--json]\n    Omit the name to move this conversation, including one from My Bots. Its process and directory stay the same.\n  shifu new <agent> [cwd] --task <name-or-id> [--project <folder>] [--json]",
+        "用法: shifu tree [--json] | where [对话名] [--json]\n  shifu task create <任务名> --project <目录> [--json]\n  shifu task rename <任务ID> <新名称> [--json]\n  shifu move [对话名] --task <任务名或ID> [--project <目录>] [--json]\n    省略对话名时移动当前对话。可从「我的 Bot」移出，进程和工作目录不变。\n  shifu new <agent> [工作目录] --task <任务名或ID> [--project <目录>] [--json]",
+        "usage: shifu tree [--json] | where [conversation] [--json]\n  shifu task create <name> --project <folder> [--json]\n  shifu task rename <task-id> <new-name> [--json]\n  shifu move [conversation] --task <name-or-id> [--project <folder>] [--json]\n    Omit the name to move this conversation, including one from My Bots. Its process and directory stay the same.\n  shifu new <agent> [cwd] --task <name-or-id> [--project <folder>] [--json]",
     )
 }
 
@@ -119,6 +119,18 @@ fn create(cfg: &Config, file: &mut TaskFile, folder: &str, name: &str) -> Res<St
     Ok(id)
 }
 
+/// `shifu task rename <ID> <name>`: the same change as renaming in the sidebar (`taskfile::rename_task`).
+fn rename(cfg: &Config, file: &mut TaskFile, id: &str, name: &str) -> Res<(String, Task)> {
+    require_desktop(file)?;
+    if name.trim().is_empty() || name.chars().any(char::is_control) { return Err(usage().into()); }
+    let task = file.tasks.iter().find(|t| t.id == id)
+        .ok_or_else(|| crate::trf!("没有任务 {id:?}，请用 shifu tree 查看。", "No task {id:?}. Check shifu tree."))?;
+    ensure_user_task(cfg, &task.project, task.setup)?;
+    let old = taskfile::rename_task(file, id, name)?;
+    taskfile::write(cfg, file)?;
+    Ok((old, file.tasks.iter().find(|t| t.id == id).expect("renamed").clone()))
+}
+
 pub(crate) fn show(task: &Task, conversation: Option<(&str, &str)>, json: bool) {
     if json {
         let mut data = serde_json::json!({"project":task.project, "task":task.name, "task_id":task.id});
@@ -171,6 +183,14 @@ pub fn run(args: &[String]) -> Res<()> {
         (["task", "create", name], Some(path), None) => {
             let id = create(&cfg, &mut file, path, name)?;
             show(file.tasks.iter().find(|t| t.id == id).unwrap(), None, json);
+        }
+        (["task", "rename", id, name], None, None) => {
+            let (old, task) = rename(&cfg, &mut file, id, name)?;
+            if json {
+                println!("{}", serde_json::json!({"project":task.project, "task":task.name, "task_id":task.id, "old_name":old}));
+            } else {
+                println!("{old:?} → {:?} [{}]", task.name, task.id);
+            }
         }
         (["where"] | ["where", _], None, None) | (["move"] | ["move", _], _, Some(_)) => {
             let name = words.get(1).map(|s| s.to_string()).or_else(|| std::env::var("SHIFU_ID").ok())

@@ -278,3 +278,54 @@ fn moving_the_last_conversation_keeps_my_bots_and_protects_setup() {
         assert!(!d.cli(&["move", "chat", "--task", "Work"]).output().unwrap().status.success());
     }
 }
+
+/// `shifu task rename <ID> <name>` (#550): the same change as renaming in the sidebar. The name is trimmed and the
+/// old and new names are printed; the task stops being auto-named; other tasks and the rest of the file stay.
+#[test]
+fn renaming_a_task_from_the_cli_changes_only_that_task() {
+    let d = Desktop::new("rename");
+    let a = d.json(&["task", "create", "Games", "--project", "./Workspace"])["task_id"].as_str().unwrap().to_string();
+    let b = d.json(&["task", "create", "Other", "--project", "./Workspace"])["task_id"].as_str().unwrap().to_string();
+    let stored = || -> Value { serde_json::from_slice(&fs::read(d.home.join("tasks.json")).unwrap()).unwrap() };
+    let mut file = stored();
+    file["tasks"][0]["auto_name"] = Value::Bool(true);
+    file["project_order"] = serde_json::json!(["/x"]);
+    file["pending_cli_tabs"] = serde_json::json!({"c": a.clone()});
+    fs::write(d.home.join("tasks.json"), file.to_string()).unwrap();
+    let before = stored();
+    let out = d.json(&["task", "rename", &a, "  Arcade  "]);
+    assert_eq!((out["old_name"].as_str(), out["task"].as_str(), out["task_id"].as_str()), (Some("Games"), Some("Arcade"), Some(a.as_str())));
+    let text = String::from_utf8(d.cli(&["task", "rename", &b, "Plain"]).output().unwrap().stdout).unwrap();
+    assert!(text.contains("\"Other\"") && text.contains("\"Plain\""), "{text}");
+    let mut expected = before;
+    expected["tasks"][0]["name"] = "Arcade".into();
+    expected["tasks"][0]["auto_name"] = Value::Bool(false);
+    expected["tasks"][1]["name"] = "Plain".into();
+    assert_eq!(stored(), expected);
+}
+
+#[test]
+fn renaming_a_task_refuses_bad_input_and_writes_nothing() {
+    let d = Desktop::new("rename-bad");
+    let id = d.json(&["task", "create", "Games", "--project", "./Workspace"])["task_id"].as_str().unwrap().to_string();
+    let before = fs::read(d.home.join("tasks.json")).unwrap();
+    for args in [vec!["task", "rename", "t-nope", "X"], vec!["task", "rename", &id, ""], vec!["task", "rename", &id, "   "],
+                 vec!["task", "rename", &id, "a\nb"], vec!["task", "rename", &id, "a\u{1b}[31mb"], vec!["task", "rename", &id],
+                 vec!["task", "rename", "Games", "X"]] {
+        let out = d.cli(&args).output().unwrap();
+        assert!(!out.status.success(), "{args:?} must be refused");
+        assert_eq!(fs::read(d.home.join("tasks.json")).unwrap(), before, "{args:?} wrote");
+    }
+}
+
+#[test]
+fn renaming_a_task_waits_for_a_task_list_an_older_app_rewrote() {
+    let d = Desktop::new("rename-older");
+    let id = d.json(&["task", "create", "Games", "--project", "./Workspace"])["task_id"].as_str().unwrap().to_string();
+    let mut file: Value = serde_json::from_str(&fs::read_to_string(d.home.join("tasks.json")).unwrap()).unwrap();
+    file.as_object_mut().unwrap().remove("desktop_shares_lock");
+    fs::write(d.home.join("tasks.json"), file.to_string()).unwrap();
+    let before = fs::read(d.home.join("tasks.json")).unwrap();
+    assert!(!d.cli(&["task", "rename", &id, "New"]).output().unwrap().status.success());
+    assert_eq!(fs::read(d.home.join("tasks.json")).unwrap(), before);
+}

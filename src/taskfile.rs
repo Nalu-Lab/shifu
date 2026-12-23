@@ -108,6 +108,19 @@ pub fn unique_id(tasks: &[Task], mut now_ms: u64) -> String {
     }
 }
 
+/// Gives a task a name by hand: trimmed, never empty, and no longer the app's own (`auto_name` off). Returns the name
+/// it had. The one place a rename is made, for the app's menu and `shifu task rename`; the caller holds `lock` and
+/// writes the file.
+pub fn rename_task(file: &mut TaskFile, task_id: &str, name: &str) -> Res<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("task name is empty".to_string());
+    }
+    let task = file.tasks.iter_mut().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
+    task.auto_name = false;
+    Ok(std::mem::replace(&mut task.name, name.to_string()))
+}
+
 /// Moves an agent (by its session name) into `to_id`: it belongs to exactly one task afterwards, and an agent
 /// that belonged to no task is adopted too. `current` stays put — which task's layout is on screen is a view,
 /// not ownership (APP-SPEC-B1). Dragging onto its own task is a no-op.
@@ -159,4 +172,31 @@ pub fn canonical_dir(path: &str) -> Res<String> {
         return Err(format!("{} is not a directory", dir.display()));
     }
     Ok(dir.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    fn task(id: &str, name: &str) -> Task {
+        Task { id: id.into(), project: "/p".into(), name: name.into(), auto_name: true, created_at: 1, agents: vec![],
+               setup: false, quiet_reports: false, mode: None }
+    }
+
+    #[test]
+    fn rename_trims_clears_auto_name_and_touches_one_task() {
+        let mut file = TaskFile { tasks: vec![task("a", ""), task("b", "B")], ..Default::default() };
+        assert_eq!(rename_task(&mut file, "a", "  New ").unwrap(), "");
+        assert_eq!((file.tasks[0].name.as_str(), file.tasks[0].auto_name), ("New", false));
+        assert_eq!(file.tasks[1], task("b", "B"));
+    }
+
+    #[test]
+    fn rename_refuses_an_empty_name_and_an_unknown_id_and_changes_nothing() {
+        let mut file = TaskFile { tasks: vec![task("a", "A")], ..Default::default() };
+        let before = file.clone();
+        assert!(rename_task(&mut file, "a", "  ").is_err());
+        assert!(rename_task(&mut file, "zz", "X").is_err());
+        assert_eq!(file, before);
+    }
 }

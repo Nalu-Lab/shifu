@@ -115,7 +115,7 @@ shifu task create 游戏 --project ~/Workspace
 shifu new codex ~/Workspace/game --task 游戏 --project ~/Workspace
 ```
 
-同一目录下重复创建同名任务会返回已有 ID。遇到重名时，给 `--task` 传任务 ID。用 `shifu move <对话名> --task <ID>` 移动已有对话，进程和工作目录保持不变，再用 `shifu where <对话名>` 核对。桌面会话启动时未指定 `--task`，仍按工作目录自动分组。这些命令需要先打开过一次 Shifu 桌面版；旧版桌面版改写过任务列表后会拒绝执行（重启 Shifu 即可）。
+同一目录下重复创建同名任务会返回已有 ID。遇到重名时，给 `--task` 传任务 ID。用 `shifu move <对话名> --task <ID>` 移动已有对话，进程和工作目录保持不变，再用 `shifu where <对话名>` 核对。`shifu task rename <ID> <新名称>` 给任务改名，并打印旧名和新名；侧栏稍后自动更新，不会弹出窗口。桌面会话启动时未指定 `--task`，仍按工作目录自动分组。这些命令需要先打开过一次 Shifu 桌面版；旧版桌面版改写过任务列表后会拒绝执行（重启 Shifu 即可）。
 
 在 Shifu 里的 Codex 等对话中，先用 `shifu tree` 查目标任务，再用 `shifu move --task <ID>` 把当前对话移到普通任务，用 `shifu where` 核对。「我的 Bot」里的对话也可以这样移出。Bot 入口和其他对话保留，移走最后一条后再点 Bot 会开启新对话。移出的对话继续在原目录运行。在 Shifu 外使用时需指定对话名。
 
