@@ -14,6 +14,8 @@ pub mod grants;
 mod guide;
 mod mcp;
 mod observation;
+#[cfg(any(target_os = "macos", test))]
+mod shots;
 pub(crate) mod foreground;
 
 /// The environment variable that holds a conversation's computer-use launch secret.
