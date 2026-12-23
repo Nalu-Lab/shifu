@@ -489,6 +489,9 @@ scene("an update replaces nothing on screen, so a press it lands in keeps its ta
   await taskEl(page, "t-empty").locator(".task-row").click();
   await expect.poll(() => page.locator(".empty-buttons").isVisible()).toBe(true);
   await expect.poll(() => replacedByUpdate(page, "claude-s")).toEqual([]);
+  // Which agent each one opens is part of what is compared: two may share a name.
+  const kinds = await page.locator(".empty-buttons button").evaluateAll((all) => all.map((b) => b.dataset.kind));
+  expect(kinds).toEqual(expect.arrayContaining(["claude", "codex", "kimi", "qwen"]));
 });
 
 scene("choosing a tab over an open drawer closes it and types into that tab; closing the drawer gives the keyboard back", async (open) => {

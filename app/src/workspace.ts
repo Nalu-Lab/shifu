@@ -157,6 +157,8 @@ class EmptyState implements IWatermarkRenderer {
       ...splitAgents(getClis()).installed.map((a) => {
         const b = this.button(a.name, () => this.hooks.addAgent(a.kind));
         b.prepend(vendorIcon(markFor(a.kind), "agent-mark"));
+        // Two agents may share a name and a mark: `setParts` tells them apart by this.
+        b.dataset.kind = a.kind;
         return b;
       }),
     );

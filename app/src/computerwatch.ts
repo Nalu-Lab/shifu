@@ -17,6 +17,7 @@ import {
 } from "./computerfeed";
 import { tr } from "./i18n";
 import { MoteCanvas } from "./motes";
+import { bindPress, takePress } from "./onetap";
 import { setParts, setText } from "./settext";
 
 /** The combination the backend registers (computerwatch.rs `register_hotkey`). */
@@ -281,7 +282,13 @@ export class ComputerWatch {
 
     this.stopButton.type = "button";
     this.stopButton.append(this.stopCanvas, el("span", "watch-stop-icon"), this.stopLabel, this.stopKeys);
-    this.stopButton.addEventListener("click", () => void this.toggleStop());
+    // A press does what the button said when it began: one on Stop does not resume when the hotkey stopped everything
+    // before the release, nor one on Resume when another Stop came.
+    bindPress(this.stopButton, () => this.switchTo());
+    this.stopButton.addEventListener("click", (e) => {
+      const pressed = takePress(this.stopButton, e);
+      if (pressed === null || pressed === this.switchTo()) void this.toggleStop();
+    });
     this.stopCanvas.setAttribute("aria-hidden", "true");
 
     const overlayRow = el("div", "watch-row");
@@ -674,6 +681,11 @@ export class ComputerWatch {
     this.stopButton.classList.remove("pulse");
     void this.stopButton.offsetWidth;
     this.stopButton.classList.add("pulse");
+  }
+
+  /** What the button does now: stop, or resume from the Stop it shows. */
+  private switchTo(): string {
+    return this.control.stopped && this.control.readable ? `resume ${this.control.stopGeneration}` : "stop";
   }
 
   private async toggleStop(): Promise<void> {

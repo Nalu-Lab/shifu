@@ -555,35 +555,51 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
   });
 }
 
-scene("a snapshot that lands during a press costs no click: the requests' buttons, and the words on Stop and the chip (#552)", async (open) => {
+scene("a snapshot that lands during a press costs no click, and one that changes what is pressed lets none through (#552)", async (open) => {
   const requests = [waiting(60000), waiting(30000, { id: "1796637900000-ffffffff", conversation: "codex-r", title: "Merge the PR" })];
   const page = await open({ computer: computer({ requests }) });
   await chip(page).click();
   await expect.poll(() => panel(page).isVisible()).toBe(true);
   await page.waitForTimeout(400);
-  // WebKit, the app's engine, sends no click when the text pressed on is replaced, even by the same one. Chromium does,
-  // so for the words this looks at whether they stay.
-  const words = [".watch-stop-label", ".watch-chip-name", ".watch-chip-app"];
-  await page.evaluate((all) => { window.__words = all.map((s) => document.querySelector(s).firstChild); }, words);
-  const press = async (button) => {
+  /** Presses `button`; before the release `change` happens to the record, and a snapshot of it arrives. */
+  const press = async (button, change = "") => {
     const box = await button.boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.down();
-    await page.evaluate("window.__push()");
+    await page.evaluate(`${change}; window.__push()`);
     await page.waitForTimeout(50);
     await page.mouse.up();
+    await page.waitForTimeout(100);
   };
+  const answers = () => page.evaluate(() => window.__calls.computer_grant_answer ?? []);
+  const switches = () => page.evaluate(() => window.__calls.computer_control_set ?? []);
   const cards = page.locator(".watch-approvals .watch-request");
+  // The request asks for another app by the release: that is not what the person pressed Approve on.
+  await press(cards.first().locator(".watch-approve"), 'window.__state.computer.requests[0].apps = ["com.apple.Terminal"]');
+  await expect.poll(() => cards.first().locator(".watch-request-app").allTextContents()).toEqual(["com.apple.Terminal"]);
+  expect(await answers()).toEqual([]);
+  // WebKit, the app's engine, sends no click when the text pressed on is replaced, even by the same one. Chromium does,
+  // so for the words this looks at whether they stay.
+  const words = [".watch-stop-label", ".watch-chip-name"];
+  await page.evaluate((all) => { window.__words = all.map((s) => document.querySelector(s).firstChild); }, words);
   await press(cards.first().locator(".watch-approve"));
   await expect.poll(() => cards.count()).toBe(1);
   await press(cards.first().locator(".watch-deny"));
   await expect.poll(() => cards.count()).toBe(0);
-  expect(await page.evaluate(() => window.__calls.computer_grant_answer)).toEqual([
-    { id: "1796637845000-0a1b2c3d", approve: true }, { id: "1796637900000-ffffffff", approve: false },
-  ]);
-  expect(await page.evaluate((all) => all.map((s, i) => document.querySelector(s).firstChild === window.__words[i]), words)).toEqual([true, true, true]);
-  await press(page.locator(".watch-stop-label"));
-  await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
+  expect(await answers()).toEqual([{ id: "1796637845000-0a1b2c3d", approve: true }, { id: "1796637900000-ffffffff", approve: false }]);
+  expect(await page.evaluate((all) => all.map((s, i) => document.querySelector(s).firstChild === window.__words[i]), words)).toEqual([true, true]);
+  // The hotkey stops everything while Stop is being pressed: the release does not resume.
+  const stop = page.locator(".watch-stop-label");
+  await press(stop, "Object.assign(window.__state.computer.control, { stopped: true, stopGeneration: 1, stoppedAt: new Date().toISOString() })");
+  await expect.poll(() => stop.textContent()).toBe("Resume computer use");
+  // Nor does a press on Resume end a Stop that came after it began.
+  await press(stop, "window.__state.computer.control.stopGeneration = 2");
+  expect(await switches()).toEqual([]);
+  await press(stop);
+  await expect.poll(switches).toEqual([{ stopped: false, generation: 2 }]);
+  await expect.poll(() => stop.textContent()).toBe("Stop computer use");
+  await press(stop);
+  await expect.poll(switches).toEqual([{ stopped: false, generation: 2 }, { stopped: true }]);
 });
 
 scene("same-named conversations of two Shifu homes each show their own launch's title, and only the other home is named", async (open) => {
