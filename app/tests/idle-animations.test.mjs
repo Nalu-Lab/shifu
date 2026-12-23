@@ -268,6 +268,7 @@ it.skipIf(!connector)("a terminal behind another tab is not drawn, and shows its
     await expect.poll(size).toEqual(inFront);
     // tmux was told the same size for both.
     const told = await page.evaluate("Object.fromEntries(window.__resized.map((r) => [r.id, r.cols + 'x' + r.rows]))");
+    expect(told[3]).toMatch(/^\d+x\d+$/);
     expect(told[1]).toBe(told[3]);
   } finally {
     await browser.close();
