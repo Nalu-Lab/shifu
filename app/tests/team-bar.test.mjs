@@ -1491,7 +1491,7 @@ scene("a report delivered while someone types in Other above the drawer keeps th
   expect(await answerCalls(page)).toHaveLength(0);
 });
 
-for (const how of ["Other", "an option"]) scene(`an answer by ${how} that did not go in does not close the drawer on what is typed next, whether the list or the poll says so first (#393)`, async (open) => {
+for (const how of ["Other", "an option"]) scene(`an answer by ${how} that did not go in does not close the drawer on what is typed next in its terminal, whether the list or the poll says so first (#393)`, async (open) => {
   for (const listFirst of [true, false]) {
     const label = listFirst ? "list first" : "poll first";
     const page = await open(askState({ waiting_for: "Which release should I build?" }));
@@ -1514,13 +1514,16 @@ for (const how of ["Other", "an option"]) scene(`an answer by ${how} that did no
     if (!listFirst) await cancelled();
     await question(true);
     await expect.poll(() => other.isDisabled(), label).toBe(false);
-    await other.fill("Wait for the fix in #12");
+    // Not in Other…, whose text keeps the drawer by itself.
+    await page.locator(".agent-drawer-body").click();
+    await typeInDrawer(page, "Wait");
     // It goes to work on something else: a report, or a message in its terminal.
     await emitAgents(page, working);
     await page.waitForTimeout(2000);
     if (listFirst) await cancelled();
     expect(await drawerShows(page), label).toBe("Review release PR");
-    expect(await other.inputValue(), label).toBe("Wait for the fix in #12");
+    await page.keyboard.type("k");
+    await expect.poll(() => lastKeyTo(page), label).toBe(2);
     expect(await answerCalls(page), label).toHaveLength(1);
   }
 });
