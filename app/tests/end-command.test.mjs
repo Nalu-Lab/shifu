@@ -222,8 +222,8 @@ scene("ended by the CLI, and a command here reads the list before the watcher te
   await page.locator(".dv-tab", { hasText: "Lead" }).dblclick();
   await page.keyboard.type("Lead of the release");
   await page.keyboard.press("Enter");
-  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Lead"]);
-  expect(await page.locator(".end-notices").isVisible()).toBe(false);
+  // At once: some seconds later both would go by themselves (the grace of a tab just opened, the End carried out).
+  await expect.poll(async () => [await tabs(page), await page.locator(".end-notices").isVisible()], { timeout: 1500 }).toEqual([["Lead"], false]);
 });
 
 /** The line of a task, or of its one conversation that stands in for it. */
