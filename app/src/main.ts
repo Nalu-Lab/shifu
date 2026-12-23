@@ -6,6 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 import "dockview/dist/styles/dockview.css";
 import "./style.css";
 import { showAppearancePopover } from "./appearance";
+import { loadHideRead } from "./hideread";
 import { sidebarSignoffs } from "./sidebarsignoffs";
 import { bindSidebarResize } from "./sidebarresize";
 import { checkForUpdates, startUpdateChecks, updateButton } from "./update";
@@ -116,6 +117,7 @@ import {
   dropPickedFolder,
   getPickedFolders,
   initWaitingOpened,
+  markUnread,
   initPinnedTasks,
   onAgentsReceived,
   onWaitingOpenedChange,
@@ -157,10 +159,11 @@ import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
 import { WatchSpot } from "./watchspot";
 import { AgentDrawer } from "./drawer";
-import { AskReply } from "./askreply";
+import { AskReply, shownAsk } from "./askreply";
 import { watchRows } from "./onetap";
 import { pauseAnimationsWhileAway, whileShown } from "./visibility";
 import { reportHidden } from "./backendhidden";
+import { setText } from "./settext";
 import { SinceLooked } from "./since";
 import { showRecord } from "./record";
 /** How often the sidebar's "new since you looked" counts are read while the window is shown (#373). */
@@ -199,6 +202,7 @@ async function main() {
   });
   onSeenChange((next) => void seenSave(next).catch(reportError));
   onAttentionChange((count) => void setAttention(count).catch(reportError));
+  loadHideRead();
   setWindowFocused(document.hasFocus());
   window.addEventListener("focus", () => {
     setWindowFocused(true);
@@ -298,8 +302,9 @@ async function main() {
     // The sidebar selects immediately, but its saved layout may still be loading.
     else await showingTask;
   };
-  /** The conversation the user just opened from the sidebar. One whose process is gone (Mac restarted, tmux quit)
-   *  comes back on its own here; the others wait until they are opened (Eddie 11-22). */
+  /** The conversation the user just opened: called only when it is on screen in front of them because they chose it,
+   *  since a question can leave Waiting for you once opened. One whose process is gone (Mac restarted, tmux quit) comes
+   *  back on its own here; the others wait until they are opened (Eddie 11-22). */
   const openedByUser = (name: string) => {
     dismissWaitingFor(name);
     resumeExited(name);
@@ -348,13 +353,17 @@ async function main() {
     if (task?.id !== id || workspace.shown !== id) return;
     // Team, one window per task (#369): it opens on its lead; what another conversation waits for shows in the
     // lead's window (the team bar's line). Opening is the user's own click, so an exited lead resumes below, as a
-    // click on its row would. Simple, as before: the active conversation if it works, else the first one working.
+    // click on its row would. Simple, as before: the active conversation if it works, else the first one working. The row
+    // of a task of one conversation is that conversation's own: collapsed, it opens from there, whatever it is doing.
+    const collapsed = task.agents.length === 1 && !workspace.api.getPanel(task.agents[0]) ? findAgent(task.agents[0]) : undefined;
     const door = isTeam(task)
       ? taskLead(task, getAgents(), getAgentOrder()[id])
-      : runningMember(task, getAgents(), workspace.activeAgent(), getAgentOrder()[id]);
+      : collapsed ?? runningMember(task, getAgents(), workspace.activeAgent(), getAgentOrder()[id]);
     if (door && door.name !== workspace.activeAgent()) workspace.open(door.name);
     const opened = workspace.activeAgent();
-    if (opened) openedByUser(opened);
+    // The drawer stays open over it: what it waits for was not seen.
+    if (opened && drawer.showing) resumeExited(opened);
+    else if (opened) openedByUser(opened);
   };
   /** A click on a conversation (a request of its own), or the end of a flow that holds `nav`. */
   const focusAgent = async (taskId: string, name: string, nav = beginNav()) => {
@@ -1066,6 +1075,7 @@ async function main() {
       if (workspace.api.getPanel(name)) {
         drawer.close(false);
         workspace.open(name);
+        if (workspace.activeAgent() === name) openedByUser(name);
         focusSoon(name);
       } else drawer.show(name, true);
     },
@@ -1106,7 +1116,10 @@ async function main() {
       const task = getCurrentTask();
       return task && workspace.shown === task.id ? task.agents : [];
     },
-    openAsTab: (name) => workspace.open(name),
+    openAsTab: (name) => {
+      workspace.open(name);
+      if (workspace.activeAgent() === name) openedByUser(name);
+    },
     opened: openedByUser,
     endedOutside: (name) => (!findAgent(name) || !taskOfAgent(getTasks(), name)) && !workspace.endingHere.has(name),
     changed: () => {
@@ -1131,6 +1144,29 @@ async function main() {
   drawer.top.append(drawerAsk.element);
   // The drawer fills the area under the team bar: a line appearing there moves its buttons too.
   watchRows(drawer.top, [drawer.element]);
+  // The tab in front has no such card: while its question is hidden from Waiting for you as it was read, one line under
+  // its terminal says it still waits, and brings back its row, where it is answered.
+  const tabAsk = Object.assign(document.createElement("div"), { className: "tab-ask", hidden: true });
+  const tabAskText = document.createElement("span");
+  dockArea.after(tabAsk);
+  const renderTabAsk = () => {
+    const agent = drawer.showing ? undefined : findAgent(workspace.activeAgent() ?? "");
+    const ask = shownAsk(agent);
+    const listed = (hide?: boolean) => getWaitingList(hide).some((w) => w.agent.name === agent?.name);
+    tabAsk.hidden = !agent || !ask || listed() || !listed(false);
+    if (tabAsk.hidden || !agent || !ask) return;
+    setText(tabAskText, tabAskText.title = ask.question);
+    if (tabAsk.dataset.ask === ask.id) return;
+    // A button of its own for each question: a press that began on another one's ends in nothing.
+    tabAsk.dataset.ask = ask.id;
+    const show = Object.assign(document.createElement("button"), { type: "button", className: "btn", textContent: tr("放回「在等你」", "Show in Waiting for you") });
+    show.addEventListener("click", () => {
+      setSidebarHidden(false);
+      sidebar.clearSearch();
+      markUnread(agent.name);
+    });
+    tabAsk.replaceChildren(tabAskText, show);
+  };
   const renderDrawerAsk = () => drawerAsk.update(drawer.showing ? findAgent(drawer.showing) : null);
   /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */
   function focusSoon(name: string): void {
@@ -1176,6 +1212,7 @@ async function main() {
   subscribe(() => teamBar.render());
   subscribe(() => drawer.render());
   subscribe(renderDrawerAsk);
+  subscribe(renderTabAsk);
   subscribe(() => watch.render());
   void watch.start().catch(reportError);
   workspace.watchOnScreen(() => {

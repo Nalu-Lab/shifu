@@ -2,7 +2,8 @@ import { present } from "./newpopover";
 import { tr } from "./i18n";
 import { appRelaunch, languageSet } from "./api";
 import { LANGUAGE_CHOICES, chooseLanguage, getLanguage, languageName, onLanguageChange, restartHint, restartPending } from "./language";
-import { reportError } from "./store";
+import { getHideRead, reportError } from "./store";
+import { chooseHideRead } from "./hideread";
 import type { sidebarSignoffs } from "./sidebarsignoffs";
 import { SIDEBAR_RANGE, SIDEBAR_WIDTH_RANGE, TERMINAL_RANGE, getFontSizes, onFontSizesChange, setFontSizes, type FontSizes } from "./fontsize";
 import { PRESETS, type Theme, getTheme, resetTheme, sameTheme, setTheme } from "./theme";
@@ -84,13 +85,21 @@ export function showAppearancePopover(anchor: HTMLElement, signoffs: ReturnType<
   };
   const sizes = [sizeRow(tr("终端", "Terminal"), "terminal", TERMINAL_RANGE, ""), sizeRow(tr("侧栏", "Sidebar"), "sidebar", SIDEBAR_RANGE, "%"), sizeRow(tr("侧栏宽度", "Sidebar Width"), "sidebarWidth", SIDEBAR_WIDTH_RANGE, "px")];
 
-  const signoffRow = document.createElement("label");
-  signoffRow.className = "theme-color";
-  const showSignoffs = document.createElement("input");
-  showSignoffs.type = "checkbox";
-  showSignoffs.checked = signoffs.visible;
-  showSignoffs.addEventListener("change", () => void signoffs.setVisible(showSignoffs.checked));
-  signoffRow.append(tr("在侧栏显示待签收任务", "Show sign-offs in the sidebar"), showSignoffs);
+  const switchRow = (name: string, on: boolean, change: (on: boolean) => void) => {
+    const row = document.createElement("label");
+    row.className = "theme-color";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = on;
+    box.addEventListener("change", () => change(box.checked));
+    row.append(name, box);
+    return row;
+  };
+  const signoffRow = switchRow(tr("在侧栏显示待签收任务", "Show sign-offs in the sidebar"), signoffs.visible, (on) => void signoffs.setVisible(on));
+  const hideRow = switchRow(tr("看过的对话不再留在「在等你」里", "Hide conversations I've read from Waiting for you"), getHideRead(), chooseHideRead);
+  const hideNote = document.createElement("div");
+  hideNote.className = "theme-note";
+  hideNote.textContent = tr("打开过的提问离开列表，对话有了新的提问时再出现。等批准的始终留着。", "A question leaves once you have opened it, and comes back when the conversation asks something new. Approvals always stay.");
 
   const foot = document.createElement("div");
   foot.className = "pop-foot";
@@ -156,6 +165,8 @@ export function showAppearancePopover(anchor: HTMLElement, signoffs: ReturnType<
     label(tr("字号（终端 ⌘= ⌘- ⌘0，侧栏 ⌥⌘= ⌥⌘- ⌥⌘0）", "Text Size (terminal ⌘= ⌘- ⌘0, sidebar ⌥⌘= ⌥⌘- ⌥⌘0)")),
     ...sizes.map((size) => size.row),
     signoffRow,
+    hideRow,
+    hideNote,
     label(tr("语言", "Language")),
     languages,
     restart,

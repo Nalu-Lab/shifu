@@ -390,9 +390,9 @@ export class AskReply {
         this.sending = null;
         this.why = why;
         this.feedback.textContent = this.said();
-      } else if (!typed && identity === this.identity) this.feedback.textContent = why;
+      } else if (!typed && identity === this.identity && this.element.isConnected) this.feedback.textContent = why;
       else {
-        // The panel shows another question now: what happened to this one is not said under that one, but told.
+        // The panel shows another question now, or its row has left the list: what happened to this one is told instead.
         (typed ? reportKept : reportError)(tr(`给「${agent.name}」的答复${quoted(words)}没有送出（${reason}），请打开原对话查看。`,
           `Your answer${quoted(words)} to “${agent.name}” was not sent (${reason}). Open the conversation to check.`));
       }

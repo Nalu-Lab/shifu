@@ -7,7 +7,7 @@ import { AskReply, MAX_OPTIONS, askIdentity, shownAsk, visibleOptions } from "./
 import { onError } from "./store";
 import type { AgentView } from "./format";
 import { setChinese } from "./i18n";
-import { waitingList, waitingSummary, type Task } from "./tasks";
+import { rowKey, taskStatus, waitingList, waitingSummary, type Task } from "./tasks";
 import { recordWaitingOpened } from "./waitingseen";
 import { buttonAnswerAt } from "./answered";
 import { resetPresses } from "./onetap";
@@ -95,6 +95,9 @@ describe("which questions get buttons", () => {
     // Put to sleep while it waits on the question: still listed, as a question.
     const asleep = { ...agent, status: "exited", exited: true, asleep: true } as AgentView;
     expect(waitingList([t], [asleep]).map((w) => w.agent.name)).toEqual(["a"]);
+    // Its own row says that it asks, however it was read: it is found there while such rows are hidden from the list.
+    for (const a of [{ ...agent, mark: "parked" as const }, asleep]) expect([rowKey(a), taskStatus(t, [a])]).toEqual(["asked", "asked"]);
+    expect(rowKey({ ...agent, mark: "parked", ask: null, last_message: "Done.", waiting_for: null })).toBe("parked");
   });
 });
 
@@ -655,6 +658,24 @@ describe("the panel", () => {
     panel.update(live.agents[0]);
     panel.update(null);
     expect(panel.element.hidden).toBe(true);
+  });
+
+  it("an answer that failed once its row had left the list is told as an error, not on the row", async () => {
+    const errors: string[] = [];
+    onError((text) => errors.push(String(text)));
+    vi.mocked(invoke).mockRejectedValue("stale_wait");
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    option(panel, "Yes, merge").click();
+    await flush();
+    expect(status(panel)).toMatch(/Nothing was sent/);
+    expect(errors).toEqual([]);
+    panel.update(agent);
+    option(panel, "Yes, merge").click();
+    // Read, and hidden from the list once the pointer has left (sidebar.ts).
+    Object.assign(panel.element, { isConnected: false });
+    await flush();
+    expect(errors.join()).toMatch(/Your answer to “a” was not sent/);
   });
 
   it("an answer by button counts for the Answer drawer, and one that did not go in is taken back (#393)", async () => {
