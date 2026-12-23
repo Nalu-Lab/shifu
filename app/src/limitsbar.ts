@@ -69,8 +69,17 @@ export class LimitsBar {
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape") this.close();
     });
-    // Clawd moves more often as soon as a Claude agent starts running; the CodeBuddy and Kimi rows follow theirs.
-    subscribe(() => this.render());
+    // Clawd moves more often as soon as a Claude agent starts running; the CodeBuddy and Kimi rows follow theirs, and
+    // the conversation in front says whose usage leads. Any other change of the list leaves the bar as it is: a redraw
+    // under a press loses the click (#552).
+    let drawn = "";
+    subscribe(() => {
+      const kinds = new Set(getAgents().filter((a) => a.status === "running").map((a) => a.kind));
+      const now = [findAgent(getActiveAgent() ?? "")?.kind, ...[...kinds].sort()].join();
+      if (now === drawn) return;
+      drawn = now;
+      this.render();
+    });
     // A CLI not installed is not listed; the report arrives after start and again once the login shell answers.
     onClisChange(() => this.render());
   }

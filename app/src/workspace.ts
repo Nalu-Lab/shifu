@@ -13,6 +13,7 @@ import { AGENT_MIME, layoutLoad, layoutSave } from "./api";
 import { AgentTab, FileTab } from "./tab";
 import { getClis, onClisChange, splitAgents } from "./models";
 import { missingLine } from "./newpopover";
+import { setParts } from "./settext";
 import { setupNotes } from "./setupcheck";
 import { tr } from "./i18n";
 import { markFor, vendorIcon } from "./vendoricons";
@@ -130,7 +131,6 @@ class EmptyState implements IWatermarkRenderer {
     this.paint();
   }
   private paint(): void {
-    this.element.replaceChildren();
     if (!getCurrentTask()) {
       // No task: one line and 添加项目, which goes straight to the folder dialog (after 跳过 in the guide too).
       const none = getTasks().length === 0;
@@ -145,7 +145,7 @@ class EmptyState implements IWatermarkRenderer {
         more.className = "btn";
         buttons.append(more);
       }
-      this.element.append(line, buttons, ...setupNotes(getClis()));
+      setParts(this.element, [line, buttons, ...setupNotes(getClis())]);
       return;
     }
     const label = document.createElement("div");
@@ -161,7 +161,7 @@ class EmptyState implements IWatermarkRenderer {
       }),
     );
     const line = missingLine(splitAgents(getClis()).missing);
-    this.element.append(label, buttons, ...(line ? [line] : []));
+    setParts(this.element, [label, buttons, ...(line ? [line] : [])]);
   }
   private button(text: string, onClick: (b: HTMLButtonElement) => void): HTMLButtonElement {
     const b = document.createElement("button");

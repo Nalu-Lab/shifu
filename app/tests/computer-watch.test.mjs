@@ -555,6 +555,37 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
   });
 }
 
+scene("a snapshot that lands during a press costs no click: the requests' buttons, and the words on Stop and the chip (#552)", async (open) => {
+  const requests = [waiting(60000), waiting(30000, { id: "1796637900000-ffffffff", conversation: "codex-r", title: "Merge the PR" })];
+  const page = await open({ computer: computer({ requests }) });
+  await chip(page).click();
+  await expect.poll(() => panel(page).isVisible()).toBe(true);
+  await page.waitForTimeout(400);
+  // WebKit, the app's engine, sends no click when the text pressed on is replaced, even by the same one. Chromium does,
+  // so for the words this looks at whether they stay.
+  const words = [".watch-stop-label", ".watch-chip-name", ".watch-chip-app"];
+  await page.evaluate((all) => { window.__words = all.map((s) => document.querySelector(s).firstChild); }, words);
+  const press = async (button) => {
+    const box = await button.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.evaluate("window.__push()");
+    await page.waitForTimeout(50);
+    await page.mouse.up();
+  };
+  const cards = page.locator(".watch-approvals .watch-request");
+  await press(cards.first().locator(".watch-approve"));
+  await expect.poll(() => cards.count()).toBe(1);
+  await press(cards.first().locator(".watch-deny"));
+  await expect.poll(() => cards.count()).toBe(0);
+  expect(await page.evaluate(() => window.__calls.computer_grant_answer)).toEqual([
+    { id: "1796637845000-0a1b2c3d", approve: true }, { id: "1796637900000-ffffffff", approve: false },
+  ]);
+  expect(await page.evaluate((all) => all.map((s, i) => document.querySelector(s).firstChild === window.__words[i]), words)).toEqual([true, true, true]);
+  await press(page.locator(".watch-stop-label"));
+  await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
+});
+
 scene("same-named conversations of two Shifu homes each show their own launch's title, and only the other home is named", async (open) => {
   // The workbench's claude-r (another home) and this window's claude-r, whose title here is "Release notes".
   const requests = [waiting(9000, { id: "1796637800000-00000001", title: "Workbench chat", task: "t-work", otherHome: "~/.shifu" }),
