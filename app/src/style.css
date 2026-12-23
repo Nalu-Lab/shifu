@@ -747,8 +747,8 @@ body.fullscreen.side-hidden .team-bar {
   gap: 8px;
 }
 
-/* What it waits for, under the name: dot 8px + gap 8px. Two lines at most; the rest is in the tooltip. Under a question
-   that was read, what its conversation's turn ended with since. */
+/* What it waits for, under the name: dot 8px + gap 8px. Two lines at most; the rest is in the tooltip. Below a question
+   that was read and its buttons, what its conversation's turn ended with since. */
 .wait-what,
 .wait-turn {
   margin-top: 2px;
@@ -761,6 +761,11 @@ body.fullscreen.side-hidden .team-bar {
   -webkit-line-clamp: 2;
   overflow: hidden;
   overflow-wrap: anywhere;
+}
+
+.wait-turn {
+  margin-top: 6px;
+  color: var(--text-3);
 }
 
 .wait-what[hidden],

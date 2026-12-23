@@ -312,6 +312,23 @@ describe("the panel", () => {
     }
   });
 
+  it("a question taken back while an approval covers it: the draft stays, and no longer waits for the approval", () => {
+    const panel = new AskReply(() => {});
+    live.agents = [agent];
+    panel.update(agent);
+    const [input, send] = part(panel, "ask-other").children;
+    input.value = "After the release";
+    input.fire("input");
+    const approval: AgentView = { ...agent, status: "needs_approval", wait_id: "P", wait_kind: "approval" };
+    const movedOn = "The conversation moved on. Your draft is kept and will not be sent.";
+    for (const [now, said] of [[approval, "It needs something else from you first. Your draft is kept."],
+      [{ ...approval, ask: null }, movedOn], [{ ...agent, ...atWork, ask: null }, movedOn]] as [AgentView, string][]) {
+      live.agents = [now];
+      panel.update(now);
+      expect([input.value, send.disabled, status(panel)]).toEqual(["After the release", true, said]);
+    }
+  });
+
   it("the next question of a conversation at work is offered, also when the first was not seen to leave", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === "answer_ask" ? { phase: "queued", input: "answer-1" } : "queued") as never);
     const panel = new AskReply(() => {});

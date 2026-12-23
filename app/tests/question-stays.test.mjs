@@ -182,6 +182,27 @@ for (const hideRead of [false, true]) {
   }, hideRead);
 }
 
+scene("a later turn that ends on a question of its own: that is below the buttons of the one that was read, which stay where they are and answer theirs", () => ended("A", "I asked you which one."), async (page) => {
+  await expect.poll(() => listed(page), { timeout: 5000 }).toEqual(all);
+  await openRow(page);
+  await closeDrawer(page);
+  await settle(page);
+  const part = (name) => row(page).locator(name).boundingBox();
+  const before = await part(".wait-actions");
+  const other = "Do you want me to run the tests first?";
+  await does(page, waits("B", { wait_kind: "turn_question", waiting_for: other, last_message: other }));
+  await expect.poll(() => row(page).locator(".wait-turn").textContent()).toBe(`Needs reply: ${other}`);
+  const [question, buttons, turn] = [await part(".wait-what"), await part(".wait-actions"), await part(".wait-turn")];
+  expect(buttons).toEqual(before);
+  expect(buttons.y).toBeGreaterThanOrEqual(question.y + question.height - 1);
+  expect(turn.y).toBeGreaterThanOrEqual(buttons.y + buttons.height - 1);
+  // Nothing to press for the later question: it is answered in its conversation.
+  expect(await row(page).locator("button:visible").allTextContents()).toEqual(["Stable", "Beta", "Send", "Open", "Not now"]);
+  await settle(page);
+  await row(page).getByRole("button", { name: "Stable", exact: true }).click();
+  await expect.poll(() => answers(page)).toEqual([{ ...answer, paneId: "%2", waitId: "B", text: "Stable" }]);
+});
+
 // With read questions hidden: had the approval's opening marked the question as read, its row would not come back.
 scene("under an approval nothing of the question shows, in the row and in the drawer; approved, it is back and still unread", works, async (page) => {
   await expect.poll(() => options(page), { timeout: 5000 }).toEqual(ask.options);

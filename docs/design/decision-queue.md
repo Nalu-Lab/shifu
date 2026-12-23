@@ -114,8 +114,9 @@ conversation's message or a compaction begins a turn, and the question stays. At
   text, its buttons, and its place and age by when it was asked (`ask.at`), read or not. A question five days old says
   so, though its agent finished something a minute ago.
 - **Beside the question** the row says in one word that the agent works. When the question was read and a later turn has
-  ended since, what that turn ended with is a second line under it, and the row counts as not read until the
-  conversation is opened: with "Hide conversations I've read" on, it comes back for that.
+  ended since, what that turn ended with is a line below the question's buttons, and the row counts as not read until
+  the conversation is opened: with "Hide conversations I've read" on, it comes back for that. Above the buttons that
+  line would look like what they answer, as it can be a question of its own.
 - **An approval, or the conversation's own menu, comes first.** While one is up the window shows only that, in the row,
   in the drawer and under the tab: a "Yes" beside an approval would be taken for the approval. The question is back,
   read or not as it was, once that is answered.

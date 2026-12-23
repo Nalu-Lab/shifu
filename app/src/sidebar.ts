@@ -431,7 +431,8 @@ class WaitingRow {
   /** What decided the mark and the age's width and whether they can go before Not now, when they were last placed. */
   private placedFor = "";
   private readonly what = el("div", "wait-what");
-  /** What a turn ended with after its question was read: a line of its own, however long the question is. */
+  /** What a turn ended with after its question was read: below the question's buttons, which do not answer it, and which
+   *  stay where they are when it comes. */
   private readonly turn = el("div", "wait-turn");
 
   /** A `shifu ask --you` question's buttons (decision queue step 4); the row's line already says the question. */
@@ -451,7 +452,7 @@ class WaitingRow {
     // One line of actions, in reading and Tab order: the answers, then Not now, then what a press said.
     this.end.append(this.notNow.element);
     this.actionLine.append(this.ask.element, this.reply.element, this.end, this.notNow.status);
-    this.element.append(this.head, this.what, this.turn, this.actionLine);
+    this.element.append(this.head, this.what, this.actionLine, this.turn);
     this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
     waitingRowOf.set(this.element, this);
     waitingRowOf.set(this.actionLine, this);
