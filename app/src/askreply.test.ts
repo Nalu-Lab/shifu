@@ -307,6 +307,34 @@ describe("the panel", () => {
     expect(panel.draftOf).toBeNull();
   });
 
+  it("a field kept while its question is away stays bound to it, also emptied and typed in again", () => {
+    const away = { ...agent, exited: true };
+    const another = { ...agent, wait_id: "B", ask: { ...ask, id: "ask-you-2" } };
+    for (const [first, back, left] of [["Yes", agent, "No, wait"], ["Yes", another, ""], ["", agent, "No, wait"], ["", another, ""]] as const) {
+      const panel = new AskReply(() => {});
+      live.agents = [agent];
+      panel.update(agent);
+      const [input, send] = part(panel, "ask-other").children;
+      // Typed in, or only with the keyboard in it, when the question goes.
+      (globalThis.document as unknown as { activeElement: unknown }).activeElement = input;
+      const type = (text: string) => { input.value = text; input.fire("input"); };
+      type(first);
+      live.agents = [away];
+      panel.update(away);
+      type("");
+      expect(status(panel)).toBe("");
+      panel.update(away);
+      type("No, wait");
+      expect([send.disabled, panel.draftOf]).toEqual([true, "a"]);
+      expect(status(panel)).toMatch(/draft is kept/i);
+      live.agents = [back];
+      panel.update(back);
+      expect([input.value, send.disabled]).toEqual([left, left === ""]);
+      input.blur();
+    }
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it("a non-empty Other answer marks its conversation so it is not put to sleep", () => {
     const panel = new AskReply(() => {});
     panel.update(agent);

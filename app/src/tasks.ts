@@ -261,6 +261,8 @@ export interface Waiting {
   /** Opened, or looked at, but not answered yet (#422): an approval or a question stays listed, dimmed, after the
    *  unseen rows of its group, until its state changes. A finished reply leaves the list once opened instead. */
   seen?: boolean;
+  /** Not waiting: the sidebar still shows the row for the text typed in it (sidebar.ts `shownWaiting`). */
+  kept?: true;
 }
 
 /** The waiting area's state can ask for an answer while the conversation itself continues working. */

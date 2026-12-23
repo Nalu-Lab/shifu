@@ -83,6 +83,8 @@ const message = (phase: string) => ({
 export const DRAFT_ENDED = "draft-ended";
 
 interface Typed {
+  /** The wait it was opened for (`replyIdentity`). */
+  identity: string;
   input: HTMLInputElement;
   send: HTMLButtonElement;
   cancel: HTMLButtonElement;
@@ -156,8 +158,9 @@ export class WaitReply {
     }
     this.epoch++;
     this.identity = identity;
-    // Text typed for the wait that went stays, whatever took it away; an empty editor goes with it.
-    if (!this.hasDraft) this.dropForm();
+    // Text typed for the wait that went stays, whatever took it away; an empty editor goes with it, unless that very
+    // wait is back.
+    if (!this.hasDraft && this.typed?.identity !== identity) this.dropForm();
     this.feedback.textContent = "";
     if (this.staleTap && identity) this.feedback.textContent = changed();
     this.staleTap = false;
@@ -266,7 +269,7 @@ export class WaitReply {
       // The row may have been kept for this text alone (sidebar.ts).
       this.element.dispatchEvent(new Event(DRAFT_ENDED, { bubbles: true }));
     };
-    const typed: Typed = { input, send, cancel, close, redraw, answered: false };
+    const typed: Typed = { identity, input, send, cancel, close, redraw, answered: false };
     // A menu over the form (another row's times) that goes as a press begins, because its wait was replaced or its
     // row left the list, shows Send or Cancel under a click aimed at the menu: that press sends nothing and keeps the
     // draft (#457). Only that counts, not the row's own height changing as one types.

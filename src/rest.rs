@@ -41,6 +41,8 @@ struct Rest {
 fn ours(path: &Path, wait_id: &str) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_file())
         && crate::app_session::read_bounded_record(path, 4096, "rest too large").ok()
+            // An object: serde would also read the fields from an array, in order.
+            .filter(|bytes| bytes.trim_ascii_start().starts_with(b"{"))
             .and_then(|bytes| serde_json::from_slice::<Rest>(&bytes).ok())
             .is_some_and(|rest| rest.format == FORMAT && rest.wait_id == wait_id)
 }
@@ -271,7 +273,8 @@ mod tests {
         std::fs::create_dir(home.0.join(DIR)).unwrap();
         let with = |extra: &str| format!(r#"{{"agent":"claude-a","wait_id":"{wait}","at":1{extra}}}"#);
         for text in ["unrelated".to_string(), String::new(), with(""), with(r#","format":"other""#),
-            with(r#","notes":"keep this""#), with(r#","format":"shifu-rest-1","notes":"keep this""#)] {
+            with(r#","notes":"keep this""#), with(r#","format":"shifu-rest-1","notes":"keep this""#),
+            format!(r#"["shifu-rest-1","notes","{wait}",1]"#)] {
             std::fs::write(&path, &text).unwrap();
             assert!(!rested(&home.0, &agent, WAITS), "{text}");
             let refused = set(&home.0, &agent, WAITS, &wait, 1000).unwrap_err();

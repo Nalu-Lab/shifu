@@ -1890,6 +1890,46 @@ scene("a typed reply stays with its row whatever takes the row off the list, say
   expect(await replyCalls(page)).toHaveLength(0);
 });
 
+scene("a kept editor emptied and typed in again, with new lists in between, is still for its own wait; left empty, its row goes", async (open) => {
+  const ask = { id: "ask-you-1", question: "Merge PR 12?", options: ["Yes, merge", "Not yet"] };
+  for (const [label, over] of [["Reply text", {}], ["Other answer", { ask }]]) {
+    const page = await openFinished(open);
+    await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, ...${JSON.stringify(over)} } : a`);
+    const row = waitRow(page, "Review release PR");
+    const box = row.getByRole("textbox", { name: label });
+    if (label === "Reply text") await row.getByRole("button", { name: "Reply…", exact: true }).click();
+    await box.fill("Yes");
+    const away = (on) => emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, exited: ${on}, status: "${on ? "exited" : "needs_reply"}" } : a`);
+    const again = async () => { await emitAgents(page, "(a) => a"); await page.waitForTimeout(100); };
+    await away(true);
+    await expect.poll(() => badge(page)).toBe(1);
+    // Emptied, and a new list comes before the next key.
+    await box.press("ControlOrMeta+a");
+    await page.keyboard.press("Backspace");
+    await again();
+    await page.keyboard.type("No, wait");
+    await again();
+    expect(await box.inputValue(), label).toBe("No, wait");
+    // Emptied as its wait comes back.
+    await box.press("ControlOrMeta+a");
+    await page.keyboard.press("Backspace");
+    await away(false);
+    await expect.poll(() => badge(page)).toBe(2);
+    await page.keyboard.type("No, wait for CI");
+    await again();
+    expect(await box.inputValue(), label).toBe("No, wait for CI");
+    expect(await row.getByRole("button", { name: "Send", exact: true }).isDisabled(), label).toBe(false);
+    // Left empty while away, it holds nothing.
+    await away(true);
+    await expect.poll(() => badge(page)).toBe(1);
+    await box.press("ControlOrMeta+a");
+    await page.keyboard.press("Backspace");
+    await box.evaluate((e) => e.blur());
+    await expect.poll(() => listed(page), label).toEqual(["Login bug"]);
+    expect(await page.evaluate("[window.__calls.reply_to_wait, window.__calls.answer_ask].flatMap((c) => c ?? [])")).toEqual([]);
+  }
+});
+
 scene("a task awaiting the master's sign-off is listed read-only: Open shows the task, signing is in one's own terminal", async (open) => {
   const sample = twoFinished();
   sample.signoffs = [{ task_id: "t-solo", task: "Fix the login bug", at: nowSecs() - 7200, by: "claude-s", checked: "Logged in and out twice", commit: "abc1234" }];

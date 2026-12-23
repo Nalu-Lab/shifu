@@ -70,7 +70,8 @@ export class AskReply {
   private drawn = "";
   /** The identity shown when the free-text answer's Enter or Send press began; null for one without a press. */
   private pressed: string | null = null;
-  /** The identity the free-text answer was typed for. */
+  /** The identity the free-text answer was typed for. While the question is away the kept field stays bound to it, also
+   *  once emptied: what is typed there next is for that question too, or for none. */
   private draftFor: string | null = null;
   /** The wait an answer went to (or was found already answered on): the panel stays, with what happened, until that
    *  wait ends, though the question leaves the list once answered. */
@@ -118,12 +119,12 @@ export class AskReply {
     this.open.addEventListener("click", () => this.onOpen());
     this.input.addEventListener("input", () => {
       if (this.input.value.trim()) this.draftFor ??= this.identity;
-      else this.draftFor = null;
+      else if (this.identity !== null) this.draftFor = null;
       this.markDraft();
       // A draft kept for a wait that is gone (see `update`) stays unsendable, and says so.
       const elsewhere = this.draftFor !== null && this.draftFor !== this.identity;
       this.send.disabled = !!this.settled || !validReply(this.input.value) || elsewhere || this.identity === null;
-      this.feedback.textContent = elsewhere ? this.kept()
+      this.feedback.textContent = elsewhere && this.input.value.trim() ? this.kept()
         : !this.input.value.trim() || validReply(this.input.value) ? this.stale
         : tr("请输入一行，不超过 200 字", "Enter one line of up to 200 characters.");
     });
@@ -197,6 +198,7 @@ export class AskReply {
     const dropKept = this.keptFor !== null && !keep && !back;
     this.keptFor = keep ? agent!.name : null;
     if (identity !== this.identity || dropKept) {
+      if (keep) this.draftFor ??= this.identity;
       this.identity = identity;
       if (!keep && !back) {
         // Typing on cannot carry a half-written answer over to the next question.
@@ -205,7 +207,7 @@ export class AskReply {
         this.draftFor = null;
         this.markDraft();
       }
-      if (!this.settled) this.feedback.textContent = keep && this.draftFor !== null ? this.kept() : this.stale;
+      if (!this.settled) this.feedback.textContent = keep && this.input.value.trim() ? this.kept() : this.stale;
     }
     this.element.hidden = !ask && !this.settled && !keep;
     if (!ask) {

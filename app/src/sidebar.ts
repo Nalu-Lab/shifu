@@ -477,7 +477,13 @@ class WaitingRow {
    *  seen, and not to be reached, when it is in no list at all. */
   kept(): Waiting {
     const { agent, task } = this.waiting;
-    return { agent: findAgent(agent.name) ?? { ...agent, exited: true }, task: taskOfAgent(getTasks(), agent.name) ?? task, seen: true };
+    return { agent: findAgent(agent.name) ?? { ...agent, exited: true }, task: taskOfAgent(getTasks(), agent.name) ?? task, seen: true, kept: true };
+  }
+
+  /** Already kept for its text, and the keyboard is still in it: emptied, to be typed in again. */
+  get retyping(): boolean {
+    const field = document.activeElement;
+    return !!this.waiting.kept && field instanceof HTMLInputElement && !field.disabled && this.element.contains(field);
   }
 
   /** The row left the list for good. */
@@ -1442,7 +1448,7 @@ export class Sidebar {
    *  took it off. Such a row is not waiting, so the badge, ⌘J and the daily nudge, which read the list, leave it out. */
   private shownWaiting(): Waiting[] {
     const list = getWaitingList();
-    const kept = [...this.waitingRows].filter(([name, row]) => row.hasDraft && !list.some((w) => w.agent.name === name));
+    const kept = [...this.waitingRows].filter(([name, row]) => (row.hasDraft || row.retyping) && !list.some((w) => w.agent.name === name));
     return kept.length ? inWaitingOrder([...list, ...kept.map(([, row]) => row.kept())]) : list;
   }
 
