@@ -1497,6 +1497,10 @@ mod tests {
         let wait = |x: &Agent| x.wait.current.as_ref().unwrap().id.clone();
         // The very reply that is refused once the wait rests is taken before (in a home of its own: a wait takes one).
         let before = own_temp_dir("rest-before");
+        for home in [&before, &home] {
+            std::fs::create_dir(home.join("agents")).unwrap();
+            std::fs::write(home.join("agents/a.json"), serde_json::to_vec(&a).unwrap()).unwrap();
+        }
         let reply = |home: &Path| queue_reply(home, &a, "s", "%1", &wait(&a), "r1", "Yes");
         assert_eq!(reply(&before).unwrap(), shifu::inbox::Phase::Queued);
         std::fs::remove_dir_all(before).unwrap();
