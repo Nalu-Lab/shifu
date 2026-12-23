@@ -1,0 +1,218 @@
+//! "Done, let it rest" (decision queue, decision 9; #542): the person ends the wait of a finished turn that asks
+//! nothing, for `shifu status` as well as for the window. Kept in the Shifu home, one file per wait id
+//! (`rested/<wait id>.json`), beside `snoozes/`: the conversation's own record is not changed, so an older CLI or app,
+//! which does not know the folder, goes on showing the wait.
+//!
+//! It names the wait, never the conversation: a new wait has a new id and is shown as usual. Only a `turn_done` wait
+//! can rest, and not while the conversation has an open question to the person (`shifu ask --you`); both are checked
+//! when the file is written and again whenever it is read. Nothing is sent to the agent, and it is no sign-off.
+//! Sleep, closing and messages go by the record, so they treat the conversation as any other finished one.
+
+use crate::agent::{Agent, PaneInfo, Res};
+use crate::snooze::{current_wait, own_dir, valid_wait_id};
+use crate::status::{Status, WaitKind};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+const DIR: &str = "rested";
+
+fn file(home: &Path, wait_id: &str) -> PathBuf {
+    home.join(DIR).join(format!("{wait_id}.json"))
+}
+
+/// `rested/` itself, not a link to somewhere else.
+fn real_dir(home: &Path) -> bool {
+    home.join(DIR).symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+/// The wait `agent` shows at `status`, when it is a finished turn that asks nothing.
+fn done_wait(agent: &Agent, status: Status) -> Option<String> {
+    match agent.wait_shown(status) {
+        (WaitKind::TurnDone, Some(id)) if valid_wait_id(&id) => Some(id),
+        _ => None,
+    }
+}
+
+fn asks(home: &Path, agent: &Agent, status: Status) -> bool {
+    crate::ask_you::OpenAsks::load(home).of(agent, status).is_some()
+}
+
+/// Whether the wait `agent` shows at `status` was let rest, for a caller that already knows of no open question of
+/// its to the person.
+pub fn marked(home: &Path, agent: &Agent, status: Status) -> bool {
+    done_wait(agent, status).is_some_and(|id| {
+        real_dir(home) && file(home, &id).symlink_metadata().is_ok_and(|m| m.is_file())
+    })
+}
+
+/// Whether `agent`, showing `status`, rests: its finished turn was let rest and it asks the person nothing.
+pub fn rested(home: &Path, agent: &Agent, status: Status) -> bool {
+    marked(home, agent, status) && !asks(home, agent, status)
+}
+
+/// Lets `agent`'s wait `wait_id` rest. Refused as `stale_wait`, with nothing written, unless that is the wait it shows
+/// at `status`, a finished turn that asks nothing. `agent` must be the record as it is now (`let_rest`).
+fn set(home: &Path, agent: &Agent, status: Status, wait_id: &str, now: u64) -> Res<()> {
+    if done_wait(agent, status).as_deref() != Some(wait_id) || asks(home, agent, status) {
+        return Err("stale_wait".into());
+    }
+    own_dir(home, DIR)?;
+    // Only the file's name counts; what is in it is for reading by hand.
+    let text = serde_json::json!({ "agent": agent.name, "wait_id": wait_id, "at": now }).to_string();
+    crate::app_session::write_atomic(&file(home, wait_id), &text)
+}
+
+/// "Done, let it rest" on wait `wait_id` of conversation `name`. The record is read and the file written under the
+/// record lock, which every hook takes to change it: a wait replaced meanwhile is refused, not hidden. `panes` is read
+/// by the caller, so no hook waits for tmux.
+pub fn let_rest(name: &str, wait_id: &str, panes: &HashMap<String, PaneInfo>) -> Res<()> {
+    let _lock = crate::agent::lock()?;
+    let agent = crate::agent::load(name)?.filter(|a| a.name == name).ok_or("stale_wait")?;
+    let status = agent.effective_status(panes);
+    set(&crate::agent::shifu_home(), &agent, status, wait_id, crate::agent::now_secs())
+}
+
+/// Removes the files whose wait no conversation of `agents` is in any more; returns how many went. `agents` must be
+/// every record there is. Only files named after a wait id in `rested/` are ever removed.
+pub fn prune(home: &Path, agents: &[Agent]) -> usize {
+    if !real_dir(home) { return 0; }
+    let Ok(entries) = std::fs::read_dir(home.join(DIR)) else { return 0 };
+    let live: HashSet<&str> = agents.iter().filter_map(current_wait).collect();
+    entries.flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let id = name.to_str().and_then(|n| n.strip_suffix(".json"));
+            id.is_some_and(|id| valid_wait_id(id) && !live.contains(id))
+                && entry.file_type().is_ok_and(|t| t.is_file())
+                && std::fs::remove_file(entry.path()).is_ok()
+        })
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::WaitRecord;
+
+    struct Home(PathBuf);
+    impl Home {
+        fn new(tag: &str) -> Home {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = crate::test_common::test_dir::root().join(format!("rest-{tag}-{}-{n}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Home(path)
+        }
+        fn files(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.0.join(DIR)).into_iter().flatten()
+                .map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        }
+    }
+    impl Drop for Home {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    const WAITS: Status = Status::NeedsReply;
+
+    fn waiting(name: &str, kind: WaitKind) -> Agent {
+        let mut agent: Agent = serde_json::from_value(serde_json::json!({
+            "name": name, "kind": "claude", "command": "claude", "cwd": "/w", "status": "needs_reply",
+            "status_since": 10, "created_at": 1, "session_id": "s",
+        })).unwrap();
+        agent.wait = WaitRecord::default().begin(kind, "Stop", "k1".into(), None);
+        agent
+    }
+
+    fn id(agent: &Agent) -> String {
+        current_wait(agent).unwrap().to_string()
+    }
+
+    #[test]
+    fn a_finished_turn_rests_until_its_next_wait() {
+        let home = Home::new("flow");
+        let mut agent = waiting("claude-a", WaitKind::TurnDone);
+        assert!(!rested(&home.0, &agent, WAITS));
+        set(&home.0, &agent, WAITS, &id(&agent), 1000).unwrap();
+        assert!(rested(&home.0, &agent, WAITS));
+        assert!(!rested(&home.0, &agent, Status::Exited), "a gone pane shows no wait at all");
+        agent.wait = agent.wait.ended().begin(WaitKind::TurnDone, "Stop", "k2".into(), None);
+        assert!(!rested(&home.0, &agent, WAITS), "the new wait shows");
+    }
+
+    #[test]
+    fn only_a_finished_turn_still_on_can_rest() {
+        let home = Home::new("refused");
+        for kind in [WaitKind::Approval, WaitKind::QuestionTool, WaitKind::TurnQuestion] {
+            let mut agent = waiting("claude-a", kind);
+            if kind == WaitKind::Approval { agent.status = Status::NeedsApproval; }
+            assert_eq!(set(&home.0, &agent, agent.status, &id(&agent), 1000).unwrap_err(), "stale_wait", "{kind:?}");
+        }
+        let mut agent = waiting("claude-a", WaitKind::TurnDone);
+        let old = id(&agent);
+        assert_eq!(set(&home.0, &agent, Status::Exited, &old, 1000).unwrap_err(), "stale_wait");
+        assert_eq!(set(&home.0, &agent, WAITS, "../../x", 1000).unwrap_err(), "stale_wait");
+        // Replaced by another finished turn since the row was drawn, then answered.
+        agent.wait = agent.wait.begin(WaitKind::TurnDone, "Stop", "k2".into(), None);
+        assert_eq!(set(&home.0, &agent, WAITS, &old, 1000).unwrap_err(), "stale_wait");
+        agent.wait = agent.wait.ended();
+        assert_eq!(set(&home.0, &agent, WAITS, &old, 1000).unwrap_err(), "stale_wait");
+        assert!(!home.0.join(DIR).exists(), "nothing written for a refused press");
+    }
+
+    #[test]
+    fn a_mark_never_hides_a_wait_of_another_kind() {
+        let home = Home::new("kind");
+        let mut agent = waiting("claude-a", WaitKind::TurnDone);
+        set(&home.0, &agent, WAITS, &id(&agent), 1000).unwrap();
+        for kind in [WaitKind::Approval, WaitKind::QuestionTool, WaitKind::TurnQuestion] {
+            agent.wait.current.as_mut().unwrap().kind = kind;
+            assert!(!rested(&home.0, &agent, WAITS), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn an_open_question_to_the_person_refuses_the_press_and_ends_the_rest() {
+        let home = Home::new("ask");
+        let agent = waiting("claude-a", WaitKind::TurnDone);
+        let asked = crate::ask_you::record(&home.0, &agent, "Demo", vec!["Yes".into()], "Merge it").unwrap();
+        crate::inbox::turn_ended(&home.0, &agent).unwrap();
+        assert_eq!(set(&home.0, &agent, WAITS, &id(&agent), 1000).unwrap_err(), "stale_wait");
+        assert!(!home.0.join(DIR).exists());
+        // Let rest before the question was asked: it shows all the same.
+        std::fs::rename(home.0.join("asks"), home.0.join("aside")).unwrap();
+        set(&home.0, &agent, WAITS, &id(&agent), 1000).unwrap();
+        assert!(rested(&home.0, &agent, WAITS));
+        std::fs::rename(home.0.join("aside"), home.0.join("asks")).unwrap();
+        assert!(home.0.join("asks").join(format!("{asked}.json")).exists());
+        assert!(!rested(&home.0, &agent, WAITS));
+    }
+
+    #[test]
+    fn prune_removes_only_the_files_of_waits_that_are_over() {
+        let home = Home::new("prune");
+        let (a, mut b) = (waiting("claude-a", WaitKind::TurnDone), waiting("claude-b", WaitKind::TurnDone));
+        for x in [&a, &b] { set(&home.0, x, WAITS, &id(x), 1000).unwrap(); }
+        std::fs::write(home.0.join(DIR).join("notes.txt"), "keep").unwrap();
+        b.wait = b.wait.ended();
+        assert_eq!(prune(&home.0, &[a.clone(), b]), 1);
+        let mut left = vec!["notes.txt".to_string(), format!("{}.json", id(&a))];
+        left.sort();
+        assert_eq!(home.files(), left);
+        assert!(rested(&home.0, &a, WAITS));
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_folder_is_not_followed() {
+        let (home, elsewhere) = (Home::new("link"), Home::new("link-target"));
+        std::os::unix::fs::symlink(&elsewhere.0, home.0.join(DIR)).unwrap();
+        let agent = waiting("claude-a", WaitKind::TurnDone);
+        assert!(set(&home.0, &agent, WAITS, &id(&agent), 1000).is_err());
+        let there = elsewhere.0.join(format!("{}.json", id(&agent)));
+        std::fs::write(&there, "x").unwrap();
+        assert!(!rested(&home.0, &agent, WAITS));
+        assert_eq!(prune(&home.0, &[]), 0);
+        assert!(there.exists());
+    }
+}

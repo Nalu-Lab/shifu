@@ -48,6 +48,10 @@ pub struct Row {
     /// its time has come. `status` still says what it waits on; the text lists it under Snoozed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<u64>,
+    /// "Done, let it rest": the person ended the wait of its finished turn (`rest`). It then waits on nobody: `status`
+    /// is `idle`, with no wait.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rested: bool,
     /// The question it asked the person and waits on (`shifu ask --you`), filled by `shifu status` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<crate::ask_you::Pending>,
@@ -263,11 +267,11 @@ fn status_rows(agents: Vec<agent::Agent>) -> Vec<Row> {
     rows
 }
 
-/// For each conversation waiting on a reply (and awake), the reason idle sleep gave when it last refused it, when
+/// For each conversation waiting on a reply or let rest (and awake), the reason idle sleep gave when it last refused it, when
 /// that is the latest thing the sleep log says of it and came after this wait began (`Row::kept_awake`). The log is
 /// read only when such a conversation is there.
 fn add_kept_awake(rows: &mut [Row], home: &Path) {
-    let waiting = |r: &Row| r.status == Status::NeedsReply && !r.asleep;
+    let waiting = |r: &Row| (r.status == Status::NeedsReply || r.rested) && !r.asleep;
     if !rows.iter().any(waiting) {
         return;
     }
@@ -309,8 +313,12 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 Ok(value) => (value, None), Err(error) => (None, Some(error)),
             };
             let pane_pid = a.pane_id.as_ref().and_then(|p| snapshot.pids.get(p)).copied();
-            let (wait_kind, wait_id) = a.wait_shown(status);
-            let snoozed_until = snoozes.of(&a, status, now);
+            // Let rest, it is shown as waiting on nobody. Its record still says it finished a turn, and that is what
+            // sleep, closing and messages go by.
+            let rested = crate::rest::rested(&home, &a, status);
+            let shown = if rested { Status::Idle } else { status };
+            let (wait_kind, wait_id) = a.wait_shown(shown);
+            let snoozed_until = snoozes.of(&a, shown, now);
             let queue = if include_queue { crate::inbox::queued(&home, &a, pane_pid) } else { Ok(None) };
             let ask = crate::ask_you::current(&home, &open, &a, status);
             Row {
@@ -325,14 +333,15 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 task_title: None,
                 lead: false,
                 asleep: a.asleep && status == Status::Exited,
-                status,
+                status: shown,
                 since: a.status_since,
                 kind: a.kind.as_str().to_string(),
                 last_message: a.last_message.clone(),
-                waiting_for: a.waiting_for.clone().filter(|_| status.is_waiting()),
+                waiting_for: a.waiting_for.clone().filter(|_| shown.is_waiting()),
                 wait_kind,
                 wait_id,
                 snoozed_until,
+                rested,
                 ask,
                 task_signoff: None,
                 cwd: a.cwd.clone(),
@@ -433,6 +442,9 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
             if let Some(until) = r.snoozed_until.filter(|&until| until > now) {
                 let back = format_age((until - now).max(60));
                 out.push_str(&crate::trf!("    稍后再说：{back}后回到「在等你」\n", "    Snoozed: back in Waiting for you in {back}\n"));
+            }
+            if r.rested {
+                out.push_str(crate::lang::tr("    做完了，让它歇着：这一轮不再等你\n", "    Done, let it rest: its finished turn no longer waits for you\n"));
             }
             if let Some(what) = r.waiting_for.as_deref() {
                 out.push_str(&crate::trf!("    在等：{}\n", "    Waiting on: {}\n", one_line(what, 140)));
@@ -1073,6 +1085,7 @@ mod tests {
             wait_kind: Default::default(),
             wait_id: None,
             snoozed_until: None,
+            rested: false,
             ask: None,
             task_signoff: None,
             cwd: "/w".into(),

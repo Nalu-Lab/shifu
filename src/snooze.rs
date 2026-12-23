@@ -44,7 +44,7 @@ fn dir(home: &Path) -> PathBuf {
 }
 
 /// A wait id as `WaitRecord::begin` makes them (`w-<hex>-<n>`): safe as a file name, and nothing else is.
-fn valid_wait_id(id: &str) -> bool {
+pub(crate) fn valid_wait_id(id: &str) -> bool {
     id.len() <= 80
         && id.strip_prefix("w-").is_some_and(|rest| {
             let mut parts = rest.splitn(2, '-');
@@ -54,8 +54,23 @@ fn valid_wait_id(id: &str) -> bool {
         })
 }
 
+/// The folder `name` of the home, made when missing. A link in its place is refused: it would put the file somewhere
+/// else, or let pruning delete there.
+pub(crate) fn own_dir(home: &Path, name: &str) -> Res<PathBuf> {
+    let dir = home.join(name);
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("create {} failed: {e}", dir.display())),
+    }
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{} is not a folder", dir.display()));
+    }
+    Ok(dir)
+}
+
 /// The id of the wait `agent` is in now, by its record, whether or not its pane still shows it.
-fn current_wait(agent: &Agent) -> Option<&str> {
+pub(crate) fn current_wait(agent: &Agent) -> Option<&str> {
     agent.wait.current.as_ref().map(|w| w.id.as_str())
 }
 
@@ -127,16 +142,7 @@ pub fn set(home: &Path, agent: &Agent, wait_id: &str, until: u64, now: u64) -> R
     if until <= now || until - now > MAX_SECS {
         return Err("invalid_snooze".into());
     }
-    let dir = dir(home);
-    match std::fs::create_dir(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("create {} failed: {e}", dir.display())),
-    }
-    // A link would put the snooze somewhere else, or let pruning delete there.
-    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return Err(format!("{} is not a folder", dir.display()));
-    }
+    let dir = own_dir(home, "snoozes")?;
     let snooze = Snooze { agent: agent.name.clone(), wait_id: wait_id.to_string(), until, at: now };
     let text = serde_json::to_string(&snooze).map_err(|e| e.to_string())?;
     crate::app_session::write_atomic(&dir.join(format!("{wait_id}.json")), &text)?;

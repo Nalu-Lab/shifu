@@ -94,6 +94,14 @@ async function start(browser, server, state) {
           agent.snoozed_until = args.until;
           return null;
         }
+        // "Done, let it rest" (#542): only the finished turn the row showed, as src/rest.rs does.
+        case "rest_wait": {
+          if (state.restError) throw state.restError;
+          const agent = state.agents.find((a) => a.name === args.name);
+          if (!agent || agent.wait_id !== args.waitId || agent.wait_kind !== "turn_done" || agent.ask) throw "stale_wait";
+          agent.rested = true;
+          return null;
+        }
         case "signoffs_awaiting": return copy(state.signoffs ?? []);
         // The daily nudge (step 6): the home's last nudge day, as nudge.rs keeps it; off unless a scene gives one.
         case "nudge_claim": {
@@ -1644,6 +1652,86 @@ scene("Not now keeps a reply typed and not sent: the row is not snoozed until it
   await settle(page);
   await row.getByRole("menuitem", { name: "Tomorrow morning" }).click();
   await expect.poll(() => snoozeCalls(page)).toHaveLength(1);
+});
+
+// "Done, let it rest" (#542, Eddie 2026-12-16): ends the wait of a finished turn that asks nothing, from the row's own
+// Not now menu, so the row is as tall as before.
+const restCalls = (page) => page.evaluate("window.__calls.rest_wait ?? []");
+const REST = "Done, let it rest";
+/** `twoFinished` with turns that ask nothing; `lower` changes Login bug's. */
+const finishedAnd = (lower = {}) => twoFinished({ last_message: "The beta is built and checked.", lower: { last_message: "Fixed, with a test.", ...lower } });
+/** Opened on `finishedAnd`, with both turns ended just now: what had finished before the app's first start counts as
+ *  read (attention.ts `baselineSeen`) and is not listed. */
+const openFinished = async (open, lower) => {
+  const page = await open(finishedAnd(lower));
+  await emitAgents(page, `(a) => a.name === "claude-r" ? a : { ...a, status_since: a.status_since + ${nowSecs() - 600} }`);
+  await expect.poll(() => listed(page).then((l) => l.toSorted())).toEqual(["Login bug", "Review release PR"]);
+  return page;
+};
+
+scene("Done, let it rest ends a finished turn's wait: the row leaves the list and the badge, its next wait shows, and the list does not jump", async (open) => {
+  const page = await openFinished(open);
+  await page.setViewportSize({ width: 1200, height: 420 });
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Review release PR");
+  const top = () => page.evaluate(`document.querySelector(".side-scroll").scrollTop`);
+  await scrollTo(page, 10);
+  await settle(page);
+  const [height, scrolled] = [(await row.boundingBox()).height, await top()];
+  // By keyboard alone: Not now, then on past the times.
+  await row.getByRole("button", { name: "Not now", exact: true }).focus();
+  await page.keyboard.press("Enter");
+  const items = row.locator(".wait-snooze-menu [role=menuitem]");
+  expect((await items.allTextContents()).at(-1)).toBe(REST);
+  expect((await row.boundingBox()).height).toBe(height);
+  for (let i = await items.count(); i > 0; i--) await page.keyboard.press("Tab");
+  expect(await page.evaluate("document.activeElement?.textContent")).toBe(REST);
+  await shot(page, "rest-menu");
+  const at = await top();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => restCalls(page)).toEqual([{ name: "codex-r", waitId: "wait-A" }]);
+  await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+  await expect.poll(() => badge(page)).toBe(1);
+  // Opening the menu may bring it into view; the row leaving moves nothing but what the shorter list has to.
+  const most = await page.evaluate(`(() => { const s = document.querySelector(".side-scroll"); return s.scrollHeight - s.clientHeight; })()`);
+  expect(scrolled).toBeGreaterThan(0);
+  expect(await top()).toBe(Math.min(at, most));
+  await shot(page, "rested");
+  // Nothing was sent to it or put off.
+  expect(await replyCalls(page)).toHaveLength(0);
+  expect(await snoozeCalls(page)).toHaveLength(0);
+  // Its next turn ends: a new wait, with its own Done, let it rest.
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, rested: undefined, wait_id: "wait-A2", status_since: a.status_since + 5 } : a`);
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await expect.poll(() => badge(page)).toBe(2);
+});
+
+scene("Done, let it rest is not offered on a question, an approval or a shifu ask --you, and a wait replaced under the press stays", async (open) => {
+  for (const other of [
+    { wait_kind: "turn_question", waiting_for: "Ship it?", last_message: "Ship it?" },
+    { wait_kind: "approval", status: "needs_approval", waiting_for: "Bash：git push" },
+    { ask: { id: "ask-you-1", question: "Ship it", options: ["Yes"] } },
+  ]) {
+    const page = await openFinished(open, other);
+    const row = waitRow(page, "Login bug");
+    await row.waitFor();
+    await settle(page);
+    await row.getByRole("button", { name: "Not now", exact: true }).click();
+    await expect.poll(() => row.getByRole("menuitem", { name: "In an hour" }).isVisible()).toBe(true);
+    expect(await row.getByRole("menuitem", { name: REST }).count(), JSON.stringify(other)).toBe(0);
+    await page.close();
+  }
+  const page = await openFinished(open);
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Login bug");
+  await settle(page);
+  await row.getByRole("button", { name: "Not now", exact: true }).click();
+  await settle(page);
+  await page.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "claude-s" ? { ...a, wait_id: "wait-S2" } : a)`);
+  await row.getByRole("menuitem", { name: REST }).click();
+  await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toBe("The wait changed. It was not let rest.");
+  expect(await page.evaluate("window.__state.agents.some((a) => a.rested)")).toBe(false);
+  expect(await listed(page)).toEqual(["Review release PR", "Login bug"]);
 });
 
 scene("a task awaiting the master's sign-off is listed read-only: Open shows the task, signing is in one's own terminal", async (open) => {

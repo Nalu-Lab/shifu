@@ -317,7 +317,7 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
  *  was opened, so rows do not jump about between polls. An approval or a question that was opened, or a question
  *  that stayed in front long enough to count as read (`mark` "parked"), stays as a seen row until it is answered;
  *  a finished reply that asks nothing leaves once opened. A wait put aside with "Not now" is left out until its time
- *  (`nowSecs`; snooze.ts). The Dock badge counts this list (store.ts). */
+ *  (`nowSecs`; snooze.ts), and one let rest ("Done, let it rest") for good. The Dock badge counts this list (store.ts). */
 export function waitingList(tasks: readonly Task[], agents: readonly AgentView[], opened: WaitingSeen = {},
   nowSecs = Date.now() / 1000): Waiting[] {
   const out: Waiting[] = [];
@@ -325,8 +325,8 @@ export function waitingList(tasks: readonly Task[], agents: readonly AgentView[]
     const task = taskOfAgent(tasks, agent.name);
     if (!task || (!needsYou(agent) && waitingPresentation(agent).status !== "asked")) continue;
     const unseen = unseenWaitingAgent(agent, opened);
-    if (isSnoozed(agent, nowSecs)) {
-      // Only the snoozed wait is put aside: Codex questions read from the transcript, which have ids of their own,
+    if (isSnoozed(agent, nowSecs) || agent.rested) {
+      // Only the wait snoozed or let rest is left out: Codex questions read from the transcript, which have ids of their own,
       // are still listed, as questions.
       const shown = unseen ?? agent;
       const questions = agent.kind === "codex" && !agent.exited ? shown.pending_questions ?? [] : [];

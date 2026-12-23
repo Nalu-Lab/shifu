@@ -55,6 +55,10 @@ pub struct AgentView {
     /// (`snooze::KEEP_SECS`): the wait came back then, and its idle time for sleep counts from it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<u64>,
+    /// "Done, let it rest": the person ended the wait of its finished turn (`shifu::rest`): it is left out of Waiting
+    /// for you, the Dock badge and ⌘J. `status`, `turn_done` and the wait stay as recorded: sleep and closing go by them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rested: bool,
     /// Claude's session id as the hooks recorded it; Jev's log names turns by it. `None` before the first hook.
     pub session_id: Option<String>,
     /// The pane shown when a reply was composed. A resume may reuse the session on a different pane.
@@ -159,6 +163,7 @@ pub fn build_view(
         wait_kind,
         wait_id,
         snoozed_until: None,
+        rested: false,
         session_id: agent.session_id.clone(),
         turn_done: agent.turn_done,
         pending_work: agent.pending_work,
@@ -187,6 +192,18 @@ fn apply_snoozes(views: &mut [AgentView], agents: &[Agent], complete: bool, home
     } else {
         shifu::snooze::prune_expired(home, &snoozes, now);
     }
+}
+
+/// Fills `rested` on the views of `agents` (after `attach_asks`: one with an open question to the person does not
+/// rest) and removes the files of waits that are over. A snooze still ahead on a rested wait counts for nothing, so it
+/// does not keep the conversation from sleep. `complete` as for `apply_snoozes`.
+fn apply_rests(views: &mut [AgentView], agents: &[Agent], complete: bool, home: &Path, now: u64) {
+    for view in views.iter_mut().filter(|v| v.wait_kind == shifu::status::WaitKind::TurnDone && v.ask.is_none()) {
+        let Some(agent) = agents.iter().find(|a| a.name == view.name) else { continue };
+        view.rested = shifu::rest::marked(home, agent, agent.status);
+        if view.rested { view.snoozed_until = view.snoozed_until.filter(|&until| until <= now); }
+    }
+    if complete && !agents.is_empty() { shifu::rest::prune(home, agents); }
 }
 
 /// Fills `ask` on the views of conversations that wait on the person (a finished turn, or asleep since); `open`
@@ -534,6 +551,7 @@ fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages,
     views.sort_by(|a, b| a.name.cmp(&b.name));
     apply_snoozes(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
     attach_asks(&mut views, &agents, || shifu::ask_you::OpenAsks::load(&agent::shifu_home()));
+    apply_rests(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
     pending.apply(&mut views);
     held.apply(&mut views, agent::now_secs(), !crate::ui_chinese());
     (agents, views)
@@ -1458,6 +1476,45 @@ mod tests {
         assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 1);
         assert_eq!(views(&[a.clone(), b.clone()], 5000 + shifu::snooze::KEEP_SECS), [Some(5000), None], "read before the prune");
         assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 0);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_rested_wait_is_marked_for_the_page_and_the_rest_of_the_view_stays_a_finished_turn() {
+        let home = own_temp_dir("rest-view");
+        let finished = |name: &str, pane: &str| {
+            let mut a = Agent { turn_done: true, ..agent(name, Status::NeedsReply, Some(pane)) };
+            a.wait = a.wait.begin(shifu::status::WaitKind::TurnDone, "Stop", "k".into(), None);
+            a
+        };
+        let (mut a, b) = (finished("a", "%1"), finished("b", "%2"));
+        let wait = |x: &Agent| x.wait.current.as_ref().unwrap().id.clone();
+        std::fs::create_dir(home.join("rested")).unwrap();
+        std::fs::write(home.join("rested").join(format!("{}.json", wait(&a))), "{}").unwrap();
+        // Snoozed too, from a list drawn before: the rest wins, or the snooze would keep it from sleep.
+        shifu::snooze::set(&home, &a, &wait(&a), 5000, 1000).unwrap();
+        let live = panes(&[("%1", false), ("%2", false)]);
+        let views = |agents: &[Agent], ask: bool, complete: bool, now: u64| {
+            let mut views: Vec<AgentView> = agents.iter().map(|x| build_view(x, &live, None, None)).collect();
+            apply_snoozes(&mut views, agents, complete, &home, now);
+            if ask { views[0].ask = Some(shifu::ask_you::Pending { id: "ask-you-1".into(), question: "Merge it".into(), options: vec![] }); }
+            apply_rests(&mut views, agents, complete, &home, now);
+            views
+        };
+        let seen = views(&[a.clone(), b.clone()], false, true, 1000);
+        assert_eq!((seen[0].rested, seen[1].rested), (true, false));
+        // What sleep and closing go by (memory.ts `finished`) is untouched.
+        assert_eq!((seen[0].status, seen[0].turn_done, seen[0].snoozed_until), (Status::NeedsReply, true, None));
+        assert_eq!(serde_json::to_value(&seen[0]).unwrap()["rested"], true);
+        assert_eq!(serde_json::to_value(&seen[1]).unwrap().get("rested"), None);
+        assert_eq!(views(&[a.clone()], false, true, 6000)[0].snoozed_until, Some(5000), "sleep counts from when it came back");
+        assert!(!views(&[a.clone()], true, true, 1000)[0].rested, "an open question to the person still shows");
+        // A new turn ends: shown, and the old file goes, but only once every record could be read.
+        a.wait = a.wait.ended().begin(shifu::status::WaitKind::TurnDone, "Stop", "k2".into(), None);
+        assert!(!views(&[a.clone()], false, false, 1000)[0].rested);
+        assert_eq!(std::fs::read_dir(home.join("rested")).unwrap().count(), 1);
+        views(&[a], false, true, 1000);
+        assert_eq!(std::fs::read_dir(home.join("rested")).unwrap().count(), 0);
         std::fs::remove_dir_all(home).unwrap();
     }
 
