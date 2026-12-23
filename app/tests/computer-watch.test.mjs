@@ -815,6 +815,7 @@ const place = (page) => page.evaluate(() => {
   const box = shown(button);
   const covered = !document.querySelector(".progress-page").hidden;
   const around = covered ? ".sidebar, .progress-page > *"
+    : document.querySelector(".agent-drawer:not([hidden])") ? ".sidebar, .team-bar button, .agent-drawer-head > *"
     : ".sidebar, .dv-tab, .dv-tabs-overflow-dropdown-default, .group-actions button, .team-bar button, .since-looked, .empty > *";
   const over = [...document.querySelectorAll(around)].filter((e) => {
     const b = shown(e);
@@ -912,38 +913,46 @@ const groupsOf = (groups, vertical = false) => JSON.stringify({
   activeGroup: "1",
 });
 
-scene("in the narrowest window and with split groups it covers no tab and no button, and its words give way first", async (open) => {
+scene("in the narrowest window and with split groups it covers no tab and no button, and its words give way", async (open) => {
   const three = task("t-release", "Ship the release", 1, ["claude-r", "codex-r", "kimi-s"]);
   const small = { width: 720, height: 480 };
   const widestSidebar = { "shifu.fontSizes": { sidebarWidth: 520 } };
-  // [what, the groups, options, whether a request is said in words]
+  // [what, the groups, options, whether a request is said in words, and whether Stop is: it leaves two tabs their names]
   const cases = [
-    ["one group of three tabs", [["claude-r", "codex-r", "kimi-s"]], {}, false],
-    ["one tab", [["claude-r"]], {}, true],
-    ["two groups", [["claude-r"], ["codex-r", "kimi-s"]], {}, false],
-    ["three groups", [["claude-r"], ["codex-r"], ["kimi-s"]], {}, false],
-    ["one over the other", [["claude-r"], ["codex-r", "kimi-s"]], { vertical: true }, true],
-    ["two groups beside the widest sidebar", [["claude-r"], ["codex-r", "kimi-s"]], { stored: widestSidebar }, false],
-    ["a team's bar", [["claude-r"]], { mode: "team" }, true],
-    ["a team's bar beside the widest sidebar", [["claude-r"]], { mode: "team", stored: widestSidebar }, false],
-    ["two groups in a wide window", [["claude-r"], ["codex-r"]], { size: { width: 1280, height: 780 } }, true],
+    ["one group of three tabs", [["claude-r", "codex-r", "kimi-s"]], {}, true, false],
+    ["one tab", [["claude-r"]], {}, true, true],
+    ["two groups", [["claude-r"], ["codex-r", "kimi-s"]], {}, false, false],
+    ["three groups", [["claude-r"], ["codex-r"], ["kimi-s"]], {}, false, false],
+    ["one over the other", [["claude-r"], ["codex-r", "kimi-s"]], { vertical: true }, true, true],
+    ["two groups beside the widest sidebar", [["claude-r"], ["codex-r", "kimi-s"]], { stored: widestSidebar }, false, false],
+    ["a team's bar", [["claude-r"]], { mode: "team" }, true, true],
+    ["a team's bar beside the widest sidebar", [["claude-r"]], { mode: "team", stored: widestSidebar }, false, false],
+    ["two groups in a wide window", [["claude-r"], ["codex-r"]], { size: { width: 1280, height: 780 } }, true, true],
   ];
-  for (const [what, groups, { vertical, mode, ...opts }, words] of cases) {
+  for (const [what, groups, { vertical, mode, ...opts }, asks, stops] of cases) {
     const page = await open({ computer: quiet(), tasks: [{ ...three, ...(mode ? { mode } : {}) }], size: small, layouts: { "t-release": groupsOf(groups, vertical) }, ...opts });
     await expect.poll(() => page.locator(".dv-groupview").count(), what).toBe(groups.length);
     await page.waitForTimeout(300);
     const quietly = await place(page);
     expect(quietly, what).toMatchObject({ width: 24, onTop: true, over: [] });
-    await ask(page, finderAndNotes());
-    await expect.poll(() => state(page), what).toBe("asking");
-    await page.waitForTimeout(100);
-    const asking = await place(page);
-    expect(asking, what).toMatchObject({ onTop: true, over: [], right: quietly.right, top: quietly.top, beside: quietly.beside });
-    expect(await chip(page).locator(".watch-chip-name").isVisible(), what).toBe(words);
-    // Without words the orb still says it, and so does the name.
-    expect(await chip(page).locator(".watch-orb").isVisible(), what).toBe(true);
-    expect(asking.width > 24, what).toBe(words);
-    expect(await chip(page).getAttribute("aria-label"), what).toBe("Computer use: 1 request waiting");
+    for (const [says, words, name] of [
+      ["asking", asks, "Computer use: 1 request waiting"],
+      ["stopped", stops, "Computer use stopped: no agent can act on this Mac until you resume; 1 request waiting"],
+    ]) {
+      if (says === "asking") await ask(page, finderAndNotes());
+      else await page.evaluate(() => { Object.assign(window.__state.computer.control, { stopped: true, stopGeneration: 7 }); return window.__push(); });
+      const at = `${what}, ${says}`;
+      await expect.poll(() => state(page), at).toBe(says);
+      await page.waitForTimeout(100);
+      const now = await place(page);
+      expect(now, at).toMatchObject({ onTop: true, over: [], right: quietly.right, top: quietly.top, beside: quietly.beside });
+      expect(await chip(page).locator(".watch-chip-name").isVisible(), at).toBe(words);
+      // Without words the orb still says it, and so does the name.
+      expect(await chip(page).locator(".watch-orb").isVisible(), at).toBe(true);
+      expect(now.width > 24, at).toBe(words);
+      expect(await chip(page).getAttribute("aria-label"), at).toBe(name);
+      if (at === "two groups, asking") await shot(page, "watch-dark-narrow-orb");
+    }
     // Every button beside it can still be pressed, the list of tabs that do not fit too.
     const pressable = await page.evaluate(() => [...document.querySelectorAll(".group-actions button, .team-end button, .dv-tabs-overflow-dropdown-default")]
       .filter((e) => e.getClientRects().length).map((e) => {
@@ -953,7 +962,6 @@ scene("in the narrowest window and with split groups it covers no tab and no but
       }));
     expect(pressable.length, what).toBeGreaterThan(1);
     expect(pressable.every(Boolean), what).toBe(true);
-    if (what === "two groups") await shot(page, "watch-dark-narrow-orb");
   }
   // Dragged wider, a group has room for the words again.
   const page = await open({ computer: quiet({ requests: [finderAndNotes()] }), tasks: [three], size: small, layouts: { "t-release": groupsOf([["claude-r"], ["codex-r"]]) } });
@@ -962,6 +970,95 @@ scene("in the narrowest window and with split groups it covers no tab and no but
   await page.setViewportSize({ width: 1280, height: 780 });
   await expect.poll(() => chip(page).locator(".watch-chip-name").isVisible()).toBe(true);
   expect(await place(page)).toMatchObject({ onTop: true, over: [] });
+});
+
+scene("a waiting request and a Stop that failed are said in full before a second tab's name", async (open) => {
+  // An ordinary window with two panes, two tabs in the one in the corner.
+  const three = task("t-release", "Ship the release", 1, ["claude-r", "codex-r", "kimi-s"]);
+  const page = await open({ computer: quiet({ requests: [finderAndNotes()] }), tasks: [three], size: { width: 1280, height: 780 },
+    layouts: { "t-release": groupsOf([["claude-r"], ["codex-r", "kimi-s"]]) } });
+  const name = chip(page).locator(".watch-chip-name");
+  const whole = () => name.evaluate((e) => e.clientWidth > 0 && e.scrollWidth <= e.clientWidth);
+  /** How much of the tab in front in the corner shows, and how much there is of it. */
+  const tab = () => page.evaluate(() => {
+    const strip = document.querySelector(".watch-corner");
+    const all = strip.querySelector(".dv-active-tab").getBoundingClientRect();
+    const shown = strip.querySelector(".dv-tabs-container").getBoundingClientRect();
+    return [Math.min(all.right, shown.right) - Math.max(all.left, shown.left), all.width].map(Math.round);
+  });
+  await expect.poll(() => state(page)).toBe("asking");
+  expect(await name.textContent()).toBe("1 request waiting");
+  await expect.poll(whole).toBe(true);
+  const [seen, wide] = await tab();
+  expect(seen).toBe(wide);
+  expect(await place(page)).toMatchObject({ onTop: true, over: [] });
+  await shot(page, "watch-dark-two-panes-asking");
+  // A Stop that did not take effect needs the person as much.
+  await page.evaluate(() => { window.__state.computer.requests = []; window.__state.failStop = true; return window.__push(); });
+  await expect.poll(() => state(page)).toBe("idle");
+  await chip(page).click();
+  await page.locator(".watch-stop").click();
+  await expect.poll(() => state(page)).toBe("failed");
+  expect(await name.textContent()).toBe("Stop failed");
+  await expect.poll(whole).toBe(true);
+});
+
+scene("while the window's edge is dragged, nothing is written that does not change", async (open) => {
+  const three = task("t-release", "Ship the release", 1, ["claude-r", "codex-r", "kimi-s"]);
+  for (const mode of [undefined, "team"]) {
+    const page = await open({ computer: quiet(), tasks: [{ ...three, mode }], size: { width: 1280, height: 780 },
+      layouts: { "t-release": groupsOf([["claude-r"], ["codex-r", "kimi-s"]]) } });
+    await page.locator(".agent-tab").first().waitFor();
+    await page.waitForTimeout(300);
+    // Every place the button's width and place are written to.
+    await page.evaluate(() => {
+      window.__writes = [];
+      const watch = new MutationObserver((all) => all.forEach((m) => {
+        const own = m.target.closest(".watch-spot") ? m.attributeName : m.target.matches(".dock, .team-bar, .dv-tabs-and-actions-container, .agent-drawer-head") && m.attributeName === "style" ? "row" : null;
+        if (own) window.__writes.push(own);
+      }));
+      watch.observe(document.querySelector(".dock"), { subtree: true, attributes: true, attributeFilter: ["style", "class", "data-place"] });
+    });
+    /** Twenty steps of a drag, and what they made this write. */
+    const drag = async (from, to) => {
+      await page.evaluate(() => { window.__writes = []; });
+      for (let i = 1; i <= 20; i++) await page.setViewportSize({ width: Math.round(from + ((to - from) * i) / 20), height: 780 });
+      await page.waitForTimeout(150);
+      return page.evaluate(() => window.__writes);
+    };
+    expect(await drag(1280, 1000), "an icon").toEqual([]);
+    await ask(page, finderAndNotes());
+    await expect.poll(() => state(page)).toBe("asking");
+    await page.waitForTimeout(100);
+    expect(await drag(1000, 1280), "words that fit").toEqual([]);
+    expect(await place(page)).toMatchObject({ onTop: true, over: [] });
+  }
+});
+
+scene("with a conversation's drawer open and the lead gone, it takes the corner beside the drawer's own buttons", async (open) => {
+  for (const size of [undefined, { width: 720, height: 480 }]) {
+    const page = await open({ computer: quiet(), tasks: [team, solo], ...(size ? { size, stored: { "shifu.fontSizes": { sidebarWidth: 520 } } } : {}) });
+    // Not with the mouse: in the narrowest window beside the widest sidebar the bar shows none of its chips.
+    await page.locator(".team-chip").first().evaluate((e) => e.click());
+    await page.locator(".agent-drawer").waitFor();
+    expect(await place(page)).toMatchObject({ width: 24, onTop: true, over: [] });
+    // One conversation left, and no bar: the drawer covers the tab strip.
+    await page.evaluate(`Object.assign(window.__state.file.tasks[0], { agents: ["codex-r"] });
+      window.__state.agents = window.__state.agents.filter((a) => a.name !== "claude-r");
+      import("/node_modules/@tauri-apps/api/event.js").then(async ({ emit }) => {
+        await emit("agents", { seq: 99, agents: window.__state.agents });
+        await emit("tasks-changed");
+      })`);
+    await expect.poll(() => page.locator(".team-bar").isVisible()).toBe(false);
+    await page.waitForTimeout(200);
+    expect(await place(page)).toMatchObject({ width: 24, onTop: true, over: [] });
+    await ask(page, finderAndNotes());
+    await expect.poll(() => state(page)).toBe("asking");
+    expect(await place(page)).toMatchObject({ onTop: true, over: [] });
+    await page.locator(".agent-drawer-close").click();
+    await expect.poll(() => page.locator(".agent-drawer").isVisible()).toBe(false);
+    expect(await place(page)).toMatchObject({ onTop: true, over: [] });
+  }
 });
 
 scene("a press on the button counts although the last request is answered meanwhile, and nothing but a press opens the panel", async (open) => {

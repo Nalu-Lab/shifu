@@ -854,7 +854,7 @@ async function main() {
   };
   function showProgress(): void {
     progress.element.hidden = false;
-    spot.cover(true);
+    spot.cover({ page: true });
     watch.render();
     progress.setAgents(getAgents());
     sidebar.setProgressActive(true);
@@ -869,7 +869,7 @@ async function main() {
   function hideProgress(): void {
     if (progress.element.hidden) return;
     progress.element.hidden = true;
-    spot.cover(false);
+    spot.cover({ page: false });
     watch.render();
     sidebar.setProgressActive(false);
     window.clearInterval(progressTimer);
@@ -1030,7 +1030,7 @@ async function main() {
       const agent = findAgent(name);
       return agent ? agentLabel(agent) : name;
     },
-    chipChanged: () => spot.fit(),
+    chipChanged: () => spot.said(),
     report: reportError,
   });
   // Glass walls (#364): the task on screen's conversations, the lead first, each one look away.
@@ -1102,6 +1102,7 @@ async function main() {
       looking(drawer.showing ?? workspace.activeAgent());
       reportSleepProtection();
       teamBar.render();
+      spot.cover({ drawer: drawer.showing !== null });
     },
     restoreFocus: () => requestAnimationFrame(() => {
       // Nothing else took the keyboard meanwhile: it is nowhere, or still on the hidden drawer's own button.

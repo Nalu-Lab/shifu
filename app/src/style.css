@@ -2424,6 +2424,21 @@ body.fullscreen.side-hidden .team-bar {
   margin-left: calc(var(--watch-width, 24px) - 3px);
 }
 
+/* Open without a team bar (the lead ended meanwhile), the drawer covers that strip: its first row leaves the button
+   the corner instead, and is as high as the strip is. */
+.team-bar[hidden] ~ .dock-area .agent-drawer-head {
+  min-height: 44px;
+  padding-right: calc(var(--watch-width, 24px) + 16px);
+}
+
+.team-bar[hidden] ~ .dock-area .agent-drawer-tab {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .empty {
   display: flex;
   flex-direction: column;
@@ -4387,7 +4402,7 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 .watch-chip[data-state="idle"] > :not(.watch-chip-icon),
-.watch-chip.tight:not([data-state="idle"]) > :not(.watch-orb) {
+.watch-chip.tight > :not(.watch-orb) {
   display: none;
 }
 
@@ -4396,7 +4411,7 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 /* No room for words: the orb alone, as wide as the icon. */
-.watch-chip.tight:not([data-state="idle"]) {
+.watch-chip.tight {
   justify-content: flex-end;
   width: 24px;
   padding: 0 6px;
