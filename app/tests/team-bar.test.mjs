@@ -32,7 +32,7 @@ const clis = { agents: ["claude", "codex", "kimi", "qwen"].map((kind) => ({ kind
 /** Loads main.ts with a backend that keeps `state` like the native one: tasks, agents, saved layouts. A resume
  *  starts the conversation's process (it is no longer exited), or fails while `state.resumeFails`; one asked for a
  *  conversation that is running is refused, as the native one does. `__hold("agent_resume")` makes later resumes
- *  wait until `__unhold`; `__parked` counts the ones waiting. */
+ *  wait until `__unhold`; `__parked` counts the ones waiting. `cmd + ":return"` holds back only the answer. */
 async function start(browser, server, state) {
   const page = await browser.newPage();
   await page.setViewportSize({ width: 1200, height: 700 });
@@ -85,7 +85,10 @@ async function start(browser, server, state) {
           state.answers[args.askId] = args;
           return { phase: "queued", input: "answer-" + args.askId + "-1" };
         }
-        case "ask_answer_status": return "queued";
+        case "ask_answer_status": {
+          if (state.answerStatus === "cancelled") state.answers = {};
+          return state.answerStatus ?? "queued";
+        }
         // "Not now" (step 5): kept per wait, refused once the wait the row showed is gone, as src/snooze.rs does.
         case "snooze_wait": {
           if (state.snoozeError) throw state.snoozeError;
@@ -161,7 +164,14 @@ async function start(browser, server, state) {
     mockIPC(async (cmd, args) => {
       (window.__calls[cmd] ??= []).push(args);
       if (held[cmd]) await new Promise((go) => held[cmd].push(go));
-      return work(cmd, args);
+      // Done now, and its answer held back: what the list says of it can come first.
+      const late = held[cmd + ":return"];
+      if (!late) return work(cmd, args);
+      let result;
+      try { result = { ok: work(cmd, args) }; } catch (error) { result = { error }; }
+      await new Promise((go) => late.push(go));
+      if ("error" in result) throw result.error;
+      return result.ok;
     }, { shouldMockEvents: true });
     await import("/src/main.ts");
   })()`);
@@ -1053,9 +1063,12 @@ scene("confirmed cancellation and stale rejection permit retry; unknown stays re
   };
   await send("First attempt");
   await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/cancelled/i);
-  await expect.poll(() => row.locator(".wait-reply-open").isDisabled()).toBe(false);
+  // The text is a draft again.
+  await expect.poll(() => row.locator(".wait-reply-form").count()).toBe(1);
+  expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("First attempt");
   await page.evaluate("window.__state.replyError = 'stale_wait'");
-  await send("Explicit retry");
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Explicit retry");
+  await row.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/waiting turn changed/i);
   const draft = row.getByRole("textbox", { name: "Reply text" });
   expect(await draft.inputValue()).toBe("Explicit retry");
@@ -1079,6 +1092,9 @@ scene("a cancelled queued reply still warns for its original conversation after 
   await page.evaluate("window.__state.replyStatus = 'cancelled'; window.__unhold('wait_reply_status')");
   await expect.poll(() => page.locator("body").textContent()).toMatch(/codex-r.*cancelled|cancelled.*codex-r/is);
   expect(await replyCalls(page)).toHaveLength(1);
+  // The text is back, for its own wait or none.
+  expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("Reply to A");
+  expect(await row.getByRole("button", { name: "Send", exact: true }).isDisabled()).toBe(true);
 });
 
 scene("an inline reply editor keeps its conversation on screen until cancelled or its wait is replaced", async (open) => {
@@ -1927,6 +1943,72 @@ scene("a kept editor emptied and typed in again, with new lists in between, is s
     await box.evaluate((e) => e.blur());
     await expect.poll(() => listed(page), label).toEqual(["Login bug"]);
     expect(await page.evaluate("[window.__calls.reply_to_wait, window.__calls.answer_ask].flatMap((c) => c ?? [])")).toEqual([]);
+  }
+});
+
+const drafts = (page) => page.evaluate(`import("/src/store.ts").then((s) => [...s.conversationsWithDrafts()])`);
+/** The three fields a text is typed in, each with its call, and how its panel looks when it holds nothing. */
+const typedFields = {
+  "the sidebar's Reply": { cmd: "reply_to_wait", poll: "wait_reply_status", error: "replyError", status: "replyStatus", over: {}, name: "Reply text",
+    at: (page) => waitRow(page, "Review release PR").locator(".wait-reply") },
+  "the sidebar's Other": { cmd: "answer_ask", poll: "ask_answer_status", error: "answerError", status: "answerStatus", over: { ask: { id: "ask-you-1", question: "Merge PR 12?", options: ["Yes, merge"] } }, name: "Other answer",
+    at: (page) => waitRow(page, "Review release PR").locator(".ask-reply") },
+  "the drawer's Other": { cmd: "answer_ask", poll: "ask_answer_status", error: "answerError", status: "answerStatus", over: { ask: { id: "ask-you-1", question: "Merge PR 12?", options: ["Yes, merge"] } }, name: "Other answer", drawer: true,
+    at: (page) => page.locator(".agent-drawer-top .ask-reply") },
+};
+for (const [where, field] of Object.entries(typedFields)) scene(`text sent from ${where} is no draft whichever comes first, the list or the call's return, and is one again when it did not go in`, async (open) => {
+  const text = "Build the beta first";
+  for (const outcome of ["taken", "refused", "cancelled"]) for (const listFirst of [true, false]) {
+    const label = `${outcome}, ${listFirst ? "list" : "return"} first`;
+    const page = await openFinished(open);
+    const become = (change) => emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, ask: null, ...${JSON.stringify(change)} } : a`);
+    const waits = { status: "needs_reply", wait_id: "wait-A", wait_kind: "turn_done", turn_done: true, ...field.over };
+    await become(waits);
+    if (field.drawer) { await chip(page, "Review release PR").click(); await inDrawer(page, "Review release PR"); }
+    else if (field.cmd === "reply_to_wait") await waitRow(page, "Review release PR").getByRole("button", { name: "Reply…", exact: true }).click();
+    const panel = field.at(page);
+    const box = panel.getByRole("textbox", { name: field.name });
+    const calls = () => page.evaluate(`(window.__calls.${field.cmd} ?? []).length`);
+    const shown = () => field.drawer ? panel.isVisible() : listed(page).then((l) => l.includes("Review release PR"));
+    await box.fill(text);
+    expect(await drafts(page), label).toEqual(["codex-r"]);
+    if (outcome === "refused") await page.evaluate(`window.__state.${field.error} = "stale_wait"`);
+    await page.evaluate(`window.__hold("${field.cmd}:return"); window.__hold("${field.poll}")`);
+    await box.press("Enter");
+    await expect.poll(() => page.evaluate(`window.__parked("${field.cmd}:return")`)).toBe(1);
+    // On its way: no draft, and not to be sent twice.
+    const goesToWork = async () => { await become({ status: "running", wait_id: null, wait_kind: "none", turn_done: false }); await page.waitForTimeout(100); };
+    if (listFirst) await goesToWork();
+    expect(await drafts(page), label).toEqual([]);
+    expect([await box.inputValue(), await box.isDisabled()], label).toEqual([text, true]);
+    await box.evaluate((e) => e.form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(await calls(), label).toBe(1);
+    await page.evaluate(`window.__unhold("${field.cmd}:return")`);
+    if (!listFirst) { await page.waitForTimeout(100); await goesToWork(); }
+    if (outcome !== "refused") {
+      // Taken: the row leaves, as on main.
+      await expect.poll(shown, label).toBe(false);
+      expect(await drafts(page), label).toEqual([]);
+      await expect.poll(() => badge(page)).toBe(1);
+    }
+    if (outcome === "taken") continue;
+    if (outcome === "cancelled") await page.evaluate(`window.__state.${field.status} = "cancelled"; window.__unhold("${field.poll}")`);
+    await expect.poll(shown, label).toBe(true);
+    await expect.poll(() => box.inputValue(), label).toBe(text);
+    const says = await panel.locator(".wait-reply-status, .ask-status").textContent();
+    expect(says, label).toMatch(/draft is kept/i);
+    if (outcome === "cancelled") expect(says, label).toMatch(/cancelled|did not go in/i);
+    expect(await drafts(page), label).toEqual(["codex-r"]);
+    expect(await panel.getByRole("button", { name: "Send", exact: true }).isDisabled(), label).toBe(true);
+    await expect.poll(() => badge(page)).toBe(1);
+    // Its wait is back: it can be sent, once more.
+    await page.evaluate(`window.__state.${field.error} = null; window.__state.${field.status} = null`);
+    await become(waits);
+    await expect.poll(() => panel.getByRole("button", { name: "Send", exact: true }).isDisabled(), label).toBe(false);
+    expect(await box.inputValue(), label).toBe(text);
+    await box.press("Enter");
+    await expect.poll(calls, label).toBe(2);
+    await expect.poll(() => drafts(page), label).toEqual([]);
   }
 });
 

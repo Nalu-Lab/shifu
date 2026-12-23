@@ -335,6 +335,117 @@ describe("the panel", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  /** Types `text` in a new panel on `agent` and sends it; the call returns when told. */
+  const send = (text = "Later") => {
+    let [take, fail]: [(phase: string) => Promise<unknown>, (e: string) => Promise<unknown>] = [async () => {}, async () => {}];
+    vi.mocked(invoke).mockImplementationOnce(() => new Promise((resolve, reject) => {
+      take = (phase) => { resolve({ phase, input: "answer-1" }); return flush(); };
+      fail = (e) => { reject(e); return flush(); };
+    }) as never);
+    live.agents = [agent];
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    const form = part(panel, "ask-other");
+    const [input, button] = form.children;
+    input.value = text;
+    input.fire("input");
+    form.fire("submit");
+    const list = (over: Partial<AgentView>) => { live.agents = [{ ...agent, ...over }]; panel.update(live.agents[0]); };
+    const held = () => [input.value, panel.draftOf, button.disabled];
+    return { panel, form, input, take: (phase = "received") => take(phase), fail: (e: string) => fail(e), list, held };
+  };
+  const working = { status: "running", wait_id: undefined, ask: null } as Partial<AgentView>;
+
+  it("a sent answer is no draft, whichever comes first: the list or the call's return", async () => {
+    for (const listFirst of [true, false]) {
+      const { panel, form, input, take, list, held } = send();
+      expect(held()).toEqual(["Later", null, true]);
+      if (listFirst) {
+        list(working);
+        expect(held()).toEqual(["Later", null, true]);
+        expect(input.disabled).toBe(true);
+        expect(status(panel)).toMatch(/submitting/i);
+        form.fire("submit");
+      }
+      await take();
+      expect(held()).toEqual(["", null, true]);
+      if (!listFirst) list(working);
+      expect([panel.element.hidden, panel.draftOf, panel.isSending, panel.awaiting]).toEqual([true, null, false, false]);
+      expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "answer_ask")).toHaveLength(1);
+      vi.mocked(invoke).mockClear();
+    }
+  });
+
+  it("an answer that failed is a draft again with the reason, whichever comes first", async () => {
+    for (const listFirst of [true, false]) {
+      const { panel, input, fail, list, held } = send();
+      if (listFirst) list(working);
+      await fail("no route");
+      if (!listFirst) {
+        // Its question is still there: it can be sent again.
+        expect(held()).toEqual(["Later", "a", false]);
+        expect(status(panel)).toBe("The answer was not sent: no route");
+        list(working);
+      }
+      expect(held()).toEqual(["Later", "a", true]);
+      expect(status(panel)).toBe("The answer was not sent: no route Your draft is kept.");
+      expect([panel.element.hidden, input.disabled]).toEqual([false, false]);
+      // Typed on: the reason is of the text before.
+      input.value = "Later, then";
+      input.fire("input");
+      expect(status(panel)).toMatch(/moved on/i);
+      list({});
+      expect(held()).toEqual(["Later, then", "a", false]);
+    }
+  });
+
+  it("no second answer goes while one is on its way, also when its question goes and comes back meanwhile", async () => {
+    const { panel, form, take, list, held } = send();
+    for (const over of [{ ask: null }, {}, { exited: true }, {}]) {
+      list(over);
+      expect(held()).toEqual(["Later", null, true]);
+      form.fire("submit");
+      option(panel, "Yes, merge").click();
+    }
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "answer_ask")).toHaveLength(1);
+    await take();
+    expect(held()).toEqual(["", null, true]);
+  });
+
+  it("an answer taken and then cancelled is a draft again, whether the poll or the list says so first", async () => {
+    for (const listFirst of [true, false]) {
+      let outcome: (phase: string) => void = () => {};
+      const { panel, take, list, held } = send();
+      vi.mocked(invoke).mockImplementationOnce(() => new Promise((resolve) => { outcome = resolve; }) as never);
+      await take("queued");
+      list({ ask: null });
+      expect([...held(), panel.awaiting]).toEqual(["", null, true, true]);
+      if (listFirst) {
+        list({});
+        expect(held()).toEqual(["Later", "a", false]);
+        expect(status(panel)).toMatch(/did not go in/i);
+      }
+      outcome("cancelled");
+      await flush();
+      expect(status(panel)).toMatch(/did not go in/i);
+      list({});
+      expect([...held(), panel.awaiting]).toEqual(["Later", "a", false, false]);
+    }
+  });
+
+  it("text that fails after another question took its field is told, not put under that question", async () => {
+    const { panel, fail, list, held } = send();
+    list({ ask: { ...ask, id: "ask-you-2" } });
+    expect(held()).toEqual(["", null, true]);
+    const told: string[] = [];
+    const { onError } = await import("./store");
+    onError((message) => told.push(message));
+    await fail("no route");
+    expect(held()).toEqual(["", null, true]);
+    expect(told).toEqual(["Your answer “Later” to “a” was not sent (no route). Open the conversation to check."]);
+    expect(status(panel)).toBe("");
+  });
+
   it("a non-empty Other answer marks its conversation so it is not put to sleep", () => {
     const panel = new AskReply(() => {});
     panel.update(agent);

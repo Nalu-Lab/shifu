@@ -134,7 +134,8 @@ describe("one-tap answers (decision queue step 2)", () => {
   function row(shown: AgentView): Tapper {
     const view = Object.create(WaitReply.prototype) as Record<string, unknown>;
     Object.assign(view, { form: null, button: { disabled: false }, quickButtons: [], identity: replyIdentity(shown),
-      agent: shown, element: { isConnected: true }, feedback: { textContent: "" }, epoch: 1, staleTap: false });
+      agent: shown, element: { isConnected: true }, feedback: { textContent: "" }, epoch: 1, staleTap: false,
+      outstanding: new Set(), sent: new Map() });
     return view as unknown as Tapper;
   }
 

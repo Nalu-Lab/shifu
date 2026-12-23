@@ -1,7 +1,7 @@
 import { botPortraits, residentPortrait } from "./botportraits";
 import { tr } from "./i18n";
 import { AskReply } from "./askreply";
-import { DRAFT_ENDED, WaitReply } from "./waitreply";
+import { WaitReply } from "./waitreply";
 import { NotNow } from "./notnow";
 import { botNameError, type PickerRole, showBotPicker } from "./botpicker";
 import { progressSummary } from "./supervision";
@@ -407,7 +407,7 @@ const metaRoom = typeof ResizeObserver === "undefined" ? null : new ResizeObserv
 
 /** "在等你": one agent that needs the user, in whatever task it is. */
 class WaitingRow {
-  private readonly reply = new WaitReply();
+  private readonly reply: WaitReply;
   readonly element = el("div", "wait-row");
   private readonly dot = el("span", "dot");
   private readonly task = el("span", "wait-task");
@@ -432,14 +432,16 @@ class WaitingRow {
   private readonly ask: AskReply;
   /** "Not now" (decision queue step 5): last on the row's action line, after the answer buttons and Reply…, so the
    *  title does not share its line with it. Opening its times does not move the rows. */
-  private readonly notNow = new NotNow(() => this.hasDraft);
+  private readonly notNow = new NotNow(() => this.hasDraft || this.sending);
 
-  constructor(actions: SidebarActions, private waiting: Waiting) {
+  /** `onDraft`: text typed in it was sent or cancelled, or is a draft again. */
+  constructor(actions: SidebarActions, private waiting: Waiting, onDraft: () => void) {
+    this.reply = new WaitReply(onDraft);
     this.ageRoom.setAttribute("aria-hidden", "true");
     this.age.append(this.ageNow, this.ageRoom);
     this.meta.append(this.kind, this.age);
     this.head.append(this.dot, this.task, this.meta);
-    this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false);
+    this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false, onDraft);
     // One line of actions, in reading and Tab order: the answers, then Not now, then what a press said.
     this.end.append(this.notNow.element);
     this.actionLine.append(this.ask.element, this.reply.element, this.end, this.notNow.status);
@@ -473,6 +475,16 @@ class WaitingRow {
     return this.reply.hasDraft || this.ask.draftOf !== null;
   }
 
+  /** Text typed in it is on its way: no draft, but one again if the call fails. */
+  get sending(): boolean {
+    return this.reply.isSending || this.ask.isSending;
+  }
+
+  /** Text typed in it was taken, and is a draft again if it turns out not to have gone in. */
+  get awaiting(): boolean {
+    return this.reply.awaiting || this.ask.awaiting;
+  }
+
   /** The row once its conversation left the list, for the text typed in it: as the conversation is now, or as last
    *  seen, and not to be reached, when it is in no list at all. */
   kept(): Waiting {
@@ -498,7 +510,7 @@ class WaitingRow {
     this.reply.update(waiting.agent);
     this.notNow.update(waiting.agent);
     // A question asked with options is answered by its own buttons, not by a plain Reply that would not answer it.
-    this.reply.element.classList.toggle("covered", this.ask.answering && !this.reply.hasDraft);
+    this.reply.element.classList.toggle("covered", this.ask.answering && !this.reply.hasDraft && !this.reply.isSending);
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
     // Opened but not answered yet (#422): still listed, drawn quieter than the ones not looked at.
@@ -1016,7 +1028,9 @@ export class Sidebar {
   private errors: Notice[] = [];
   private nextErrorId = 0;
   private readonly noticeBox = el("div", "sidebar-error");
+  /** The rows shown, and any off the list whose typed text may still come back (`WaitingRow.awaiting`). */
   private readonly waitingRows = new Map<string, WaitingRow>();
+  private waitingShown = 0;
   private readonly signoffViews = new Map<string, SignoffRowView>();
   private readonly signoffLabel = el("div", "wait-group", tr("等你签字", "Awaiting your sign-off"));
   /** Where and how the master signs, said once for all the sign-off rows. */
@@ -1120,10 +1134,7 @@ export class Sidebar {
     // Its rows answer in one tap: a press right after they moved under the pointer sends nothing (#457).
     watchRows(this.waitingBox, [this.results, this.botSection, this.progressRow, scroll]);
     addDraftSource(() => [...this.waitingRows].filter(([, row]) => row.hasDraft).map(([name]) => name));
-    // A row kept only for its text goes when that was sent or cancelled, or left empty.
-    for (const type of [DRAFT_ENDED, "focusout"]) this.waitingBox.addEventListener(type, () => setTimeout(() => {
-      if (this.shownWaiting().length !== this.waitingRows.size) this.render();
-    }));
+    this.waitingBox.addEventListener("focusout", this.draftMoved);
     this.reveal = new CurrentRowReveal(scroll, (id) => {
       const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
       // A role's or a resident bot's task has its row up in 我的 Bot.
@@ -1444,11 +1455,16 @@ export class Sidebar {
     this.render();
   }
 
+  /** A row kept only for its text goes when that was sent or cancelled, or left empty, and is back when it did not go in. */
+  private readonly draftMoved = () => void setTimeout(() => {
+    if (this.shownWaiting().length !== this.waitingShown) this.render();
+  });
+
   /** The rows of Waiting for you: `getWaitingList`, and any row that left it while it holds text not sent, whatever
    *  took it off. Such a row is not waiting, so the badge, ⌘J and the daily nudge, which read the list, leave it out. */
   private shownWaiting(): Waiting[] {
     const list = getWaitingList();
-    const kept = [...this.waitingRows].filter(([name, row]) => (row.hasDraft || row.retyping) && !list.some((w) => w.agent.name === name));
+    const kept = [...this.waitingRows].filter(([name, row]) => (row.hasDraft || row.sending || row.retyping) && !list.some((w) => w.agent.name === name));
     return kept.length ? inWaitingOrder([...list, ...kept.map(([, row]) => row.kept())]) : list;
   }
 
@@ -1484,9 +1500,14 @@ export class Sidebar {
     const ctx: Ctx = { now: nowSecs(), currentId: getCurrentId(), activeAgent: this.activeName, fresh: this.fresh };
     this.renderPinned(ctx.currentId);
     const gone = [...this.waitingRows.values()];
-    const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.listActions, waiting.find((w) => w.agent.name === name)!));
+    const names = waiting.map((w) => w.agent.name);
+    const off = [...this.waitingRows].filter(([name, row]) => row.awaiting && !names.includes(name));
+    const rows = cached(this.waitingRows, [...names, ...off.map(([name]) => name)],
+      (name) => new WaitingRow(this.listActions, waiting.find((w) => w.agent.name === name)!, this.draftMoved));
+    this.waitingShown = waiting.length;
     for (const row of gone) if (!rows.includes(row)) row.dispose();
     waiting.forEach((w, i) => rows[i].update(w, ctx.now));
+    for (const [, row] of off) row.update(row.kept(), ctx.now);
     const signoffs = this.signoffsAll ? allSignoffs : allSignoffs.slice(0, SIGNOFFS_SHOWN);
     const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.listActions, signoffs.find((s) => s.task.id === id)!));
     signoffs.forEach((s, i) => signoffViews[i].update(s, ctx.now));
