@@ -5,7 +5,7 @@ use crate::agent::{self, Agent, Kind, Res, shifu_home};
 use crate::agents_spec::{self, Launch};
 use crate::sign::Runner;
 use crate::launch::sh_word;
-use crate::status::{Status, WaitKind};
+use crate::status::{Status, WaitKind, ends_on_question};
 use crate::taskfile::{self, TaskFile};
 use crate::tmux::Tmux;
 use std::path::Path;
@@ -30,7 +30,8 @@ pub fn run(args: &[String]) -> Res<()> {
         let file = taskfile::read(&cfg)?.unwrap_or_default();
         crate::placement::require_desktop(&file)?;
         may_ask(&file, &runner, name)?;
-        if agent::load(name)?.is_none() {
+        // The names must be the same to the letter: a file system that ignores case finds the record of another.
+        if agent::load(name)?.is_none_or(|record| record.name != *name) {
             return Err(crate::trf!("没有叫 {name} 的对话。用 shifu status 方括号里的名字。", "No conversation named {name}. Use the name in brackets in shifu status."));
         }
         if !crate::sign::is_home_server(&home, &Tmux::from_env())? {
@@ -78,13 +79,22 @@ fn at_rest(home: &Path, tmux: &Tmux, record: &Agent) -> Res<()> {
     let left = |zh: &str, en: &str| Err(crate::trf!("「{name}」{zh}，没有结束", "{name} {en}; it was left open"));
     let mut status = record.effective_status(&tmux.known_panes()?);
     let pane = record.pane_id.as_deref();
+    // Left by a launch that failed (`agent::abandoned`). One still under way would hold the launch lock, which
+    // `kill_agent_if` holds now, so `abandoned` itself takes this command for that launch.
+    if status == Status::Starting && pane.is_none() {
+        status = Status::Exited;
+    }
     // A Codex nobody has typed in yet reports nothing: its empty welcome screen says it is ready (`bridge::rows`).
     if status == Status::Starting && record.kind == Kind::Codex && record.session_id.is_none()
         && pane.is_some_and(|pane| crate::bridge::codex_welcome(tmux, pane))
     {
         status = Status::Idle;
     }
-    let question = || record.wait.current.as_ref().is_some_and(|w| matches!(w.kind, WaitKind::QuestionTool | WaitKind::TurnQuestion));
+    // A record from before waits had ids has only the line its turn ended on.
+    let question = || match &record.wait.current {
+        Some(wait) => matches!(wait.kind, WaitKind::QuestionTool | WaitKind::TurnQuestion),
+        None => record.waiting_for.as_deref().is_some_and(ends_on_question),
+    };
     match status {
         Status::Running => return left("还在干活", "is still working"),
         Status::Starting => return left("还在启动", "is still starting"),
@@ -158,12 +168,17 @@ fn way_back(record: &Agent) -> String {
     let (Some(id), Some(spec)) = (id, agents_spec::of_kind(record.kind)) else {
         return crate::lang::tr("它没有存下会话编号，Shifu 说不出怎样接回来。", "It has no saved session id, so Shifu cannot say how to resume it.").into();
     };
-    let words = match (record.kind, &spec.launch) {
-        (Kind::Codex, _) => vec!["resume".to_string(), id.to_string()],
-        (_, Launch::Direct) => agents_spec::fill(spec.resume_by_id, "id", id),
-        _ => return crate::trf!("它的会话编号是 {id}。", "Its session id is {id}."),
+    if spec.resume_by_id.is_empty() {
+        return crate::trf!("它的会话编号是 {id}。", "Its session id is {id}.");
+    }
+    // As Shifu starts them (`launch.rs`): Codex through a subcommand, some through Shifu's own launcher.
+    let program: &[&str] = match &spec.launch {
+        Launch::Shifu => &["shifu", spec.id],
+        _ if record.kind == Kind::Codex => &["codex", "resume"],
+        _ => &spec.commands[..1],
     };
-    let line = std::iter::once(&record.command).chain(&words).map(|w| sh_word(w)).collect::<Vec<_>>().join(" ");
+    let resume = agents_spec::fill(spec.resume_by_id, "id", id);
+    let line = program.iter().copied().chain(resume.iter().map(String::as_str)).map(sh_word).collect::<Vec<_>>().join(" ");
     crate::trf!("要接回来：cd {} && {line}", "To resume it: cd {} && {line}", sh_word(&record.cwd))
 }
 
@@ -203,6 +218,8 @@ mod tests {
         };
         assert!(way_back(&record("claude", "/w/a b", Some("s-1"))).ends_with("cd '/w/a b' && claude --resume s-1"));
         assert!(way_back(&record("codex", "/w", Some("s-2"))).ends_with("cd /w && codex resume s-2"));
+        assert!(way_back(&record("antigravity", "/w", Some("s-4"))).ends_with("agy --conversation s-4"));
+        assert!(way_back(&record("qwen", "/w", Some("s-5"))).ends_with("shifu qwen --resume s-5"));
         assert!(!way_back(&record("claude", "/w", None)).contains("cd "));
         let blank = Agent { prompted: Some(false), ..record("claude", "/w", Some("s-3")) };
         assert!(!way_back(&blank).contains("s-3"), "nothing was said in it");

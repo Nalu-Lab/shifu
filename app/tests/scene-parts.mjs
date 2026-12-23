@@ -30,8 +30,8 @@ export const parts = [
     "tests/large-drop.test.mjs": 2,
     "tests/composition-wrap.test.mjs": 2,
     "tests/update-card.test.mjs": 1,
-    // New with #548: about ten seconds on a Mac (one scene waits out the five-second Undo).
-    "tests/end-command.test.mjs": 10,
+    // New with #548: about fifteen seconds on a Mac (two scenes wait out the five-second Undo).
+    "tests/end-command.test.mjs": 15,
     // Not in CI's list before #501, so not measured there; about a second on a Mac.
     "tests/new-task-agent.test.mjs": 1,
   },

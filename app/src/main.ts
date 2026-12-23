@@ -1094,6 +1094,7 @@ async function main() {
     },
     openAsTab: (name) => workspace.open(name),
     opened: openedByUser,
+    endingHere: (name) => workspace.endingHere.has(name),
     changed: () => {
       renderDrawerAsk();
       inDrawerNow = drawer.showing;
@@ -1284,6 +1285,7 @@ async function main() {
       // An event older than a list a command already brought is dropped.
       if (!receiveAgents(snapshot)) return;
       workspace.reconcile();
+      endNotices.forget(name => !findAgent(name));
       // Remote sessions join their existing task. A slow membership read must not hold up status changes.
       if (snapshot.agents.some(agent => !taskOfAgent(getTasks(), agent.name))) void syncTasks();
     },

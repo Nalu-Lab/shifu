@@ -4,11 +4,17 @@ import { tr } from "./i18n";
 /** Each requested end has its own five-second grace period; hovering never extends it. */
 export class EndNotices {
   readonly element = document.createElement("div");
-  private readonly pending = new Set<string>();
+  private readonly pending = new Map<string, () => void>();
 
   constructor(private readonly end: (name: string) => Promise<void>, private readonly cancelled: () => void) {
     this.element.className = "end-notices";
     this.element.hidden = true;
+  }
+
+  /** Drops the notice of every conversation that is `gone`: ended elsewhere (`shifu end`) before its five seconds
+   *  were up. A new one may take its name, and must not be ended in its place. */
+  forget(gone: (name: string) => boolean): void {
+    for (const [name, remove] of [...this.pending]) if (gone(name)) remove();
   }
 
   schedule(name: string, label: string): void {
@@ -42,7 +48,7 @@ export class EndNotices {
       remove();
       void this.end(name).catch(reportError);
     }, 5000);
-    this.pending.add(name);
+    this.pending.set(name, remove);
     undo.addEventListener("click", () => {
       remove();
       this.cancelled();

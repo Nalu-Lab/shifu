@@ -536,15 +536,18 @@ pub fn queued(home: &Path, agent: &Agent, pane_pid: Option<i32>) -> Res<Option<Q
     }))
 }
 
-/// How many messages to `agent` have not reached it: queued, being delivered, or written into it with no receipt and
-/// no turn ended since. One queued before its session had an id counts too.
+/// How many messages to `agent` have not reached it: queued, being delivered, or written into it with no receipt
+/// and no turn known to have ended since. One queued before its session had an id counts too.
 pub(crate) fn undelivered(home: &Path, agent: &Agent) -> Res<usize> {
     let mut count = 0;
     scan_inputs(home, &agent.name, |_, input| {
         let its_own = same_agent(&input, agent) && (input.session_id.is_none() || input.session_id == agent.session_id);
         count += usize::from(its_own && match input.phase {
             Phase::Queued | Phase::Delivering => true,
-            Phase::Written => input.turns_ended == turns_ended(home, &agent.name, agent.session_id.as_deref()),
+            Phase::Written => {
+                let now = turns_ended(home, &agent.name, agent.session_id.as_deref());
+                !matches!((input.turns_ended, now), (Some(then), Some(now)) if then < now)
+            }
             _ => false,
         });
     })?;

@@ -608,9 +608,9 @@ fn runner_with(conversation: Res<String>, caller: impl FnOnce() -> Res<Caller>) 
 }
 
 /// Whether `tmux`, chosen by the environment, is the server `home`'s conversations run on. On another one every
-/// conversation of the home would look ended while its process goes on.
+/// conversation of the home would look ended while its process goes on. False when the home does not say.
 pub(crate) fn is_home_server(home: &Path, tmux: &crate::tmux::Tmux) -> Res<bool> {
-    Ok(origin(home)?.is_none_or(|(_, socket)| tmux.is_at(&socket)))
+    Ok(origin(home)?.is_some_and(|(_, socket)| tmux.is_at(&socket)))
 }
 
 /// Only verified membership in a workbench pane selects its home. Used before any text is localized.

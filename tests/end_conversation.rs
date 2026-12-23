@@ -175,9 +175,11 @@ impl Desk {
 
 #[test]
 fn a_lead_ends_a_helper_of_its_task_and_keeps_its_files() {
-    let desk = Desk::new("lead-ends", &["helper", "gone"]);
+    let desk = Desk::new("lead-ends", &["helper", "gone", "failed"]);
     desk.conversation("lead");
     let helper = desk.conversation("helper");
+    // Left by a launch that failed before it had a pane.
+    desk.save(&json!({"name":"failed","kind":"claude","command":"claude","cwd":"/w","created_at":1,"status":"starting","status_since":1}));
     // One whose process has already ended has only its record and its place in the task left.
     desk.save(&json!({"name":"gone","kind":"claude","command":"claude","cwd":"/w","created_at":1,"status":"exited","status_since":1}));
     let transcript = desk.user.join(".claude/projects/w/s-helper.jsonl");
@@ -189,7 +191,7 @@ fn a_lead_ends_a_helper_of_its_task_and_keeps_its_files() {
     assert!(said.contains("claude --resume s-helper") && said.contains("kept"), "{said}");
     assert!(!desk.record("helper").exists() && !desk.pane_lives(&helper));
     let tasks: Value = serde_json::from_str(&desk.tasks()).unwrap();
-    assert_eq!(tasks["tasks"][0]["agents"], json!(["lead", "gone"]));
+    assert_eq!(tasks["tasks"][0]["agents"], json!(["lead", "gone", "failed"]));
     assert_eq!(tasks["tasks"][1]["agents"], json!(["stranger"]));
     assert_eq!(tasks["desktop_shares_lock"], true);
     assert!(transcript.exists() && desk.user.path().is_dir());
@@ -199,6 +201,8 @@ fn a_lead_ends_a_helper_of_its_task_and_keeps_its_files() {
     let said = desk.end("lead", "gone");
     assert!(said.starts_with("true ") && !said.contains("To resume"), "{said}");
     assert!(!desk.record("gone").exists());
+    let said = desk.end("lead", "failed");
+    assert!(said.starts_with("true "), "{said}");
     let said = desk.end("lead", "helper");
     assert!(said.starts_with("false "), "ended twice: {said}");
 }
@@ -232,6 +236,14 @@ fn only_a_conversation_of_the_same_task_or_a_person_ends_one() {
     desk.refused(&helper, "is not the one", || {
         wait_for(&desk.tell("lead", &["end", "helper"], &[("SHIFU_SOCKET", "unrelated")])).unwrap()
     });
+    // A home that does not say which server is its own proves nothing.
+    let origin = desk.home().join("tmux-origin.json");
+    let kept = fs::read(&origin).unwrap();
+    fs::remove_file(&origin).unwrap();
+    desk.refused(&helper, "nothing was ended", || desk.end("lead", "helper"));
+    fs::write(&origin, kept).unwrap();
+    // A name in another case is another name, also where the file system ignores case.
+    desk.refused(&helper, "Helper", || desk.end("lead", "Helper"));
     // No force, and no other words.
     desk.refused(&helper, "usage", || wait_for(&desk.tell("lead", &["end", "helper", "--force"], &[])).unwrap());
 
@@ -262,6 +274,7 @@ fn one_that_works_waits_or_holds_something_is_left_open() {
         (json!({"status":"needs_approval","turn_done":false}), "waiting on an approval"),
         (json!({"turn_done":false}), "no finished turn"),
         (wait("turn_question"), "ended its last turn on a question"),
+        (json!({"waiting_for":"Shall I go on?"}), "ended its last turn on a question"),
         (json!({"pending_work":true}), "background tasks"),
     ] {
         desk.refused(&with(changes), why, || desk.end("lead", "helper"));
@@ -274,6 +287,11 @@ fn one_that_works_waits_or_holds_something_is_left_open() {
     let ask = asks.join("ask-you-1.json");
     fs::write(&ask, json!({"id":"ask-you-1","asker":"helper","asker_title":"helper","target_title":"","question":"Which one?","pid":1,"at":1,"you":true,"session":"s-helper"}).to_string()).unwrap();
     desk.refused(&helper, "ask-you-1", || desk.end("lead", "helper"));
+    // Asked in the turn whose end is on the record and not counted yet.
+    let mut asked: Value = serde_json::from_str(&fs::read_to_string(&ask).unwrap()).unwrap();
+    asked["turns"] = json!(0);
+    fs::write(&ask, asked.to_string()).unwrap();
+    desk.refused(&helper, "ask-you-1", || desk.end("lead", "helper"));
     fs::remove_file(&ask).unwrap();
 
     // A message on its way to it, and one that cannot be read.
@@ -283,13 +301,14 @@ fn one_that_works_waits_or_holds_something_is_left_open() {
         "agent_created_at":1,"created_at":1,"text":"Next step","phase":phase,"reason":null}).to_string();
     for phase in ["queued", "delivering", "written"] {
         fs::write(inbox.join("m-1.json"), message(phase)).unwrap();
-        // One written before turns were counted is not known to have been taken; one of a known count is.
+        desk.refused(&helper, "have not reached it", || desk.end("lead", "helper"));
+        // Written with no turn ended since. Without a count, above, that is not known either.
         if phase == "written" {
             let mut row: Value = serde_json::from_str(&message(phase)).unwrap();
             row["turns_ended"] = json!(0);
             fs::write(inbox.join("m-1.json"), row.to_string()).unwrap();
+            desk.refused(&helper, "have not reached it", || desk.end("lead", "helper"));
         }
-        desk.refused(&helper, "have not reached it", || desk.end("lead", "helper"));
     }
     fs::write(inbox.join("m-1.json"), "{").unwrap();
     desk.refused(&helper, "could not be read", || desk.end("lead", "helper"));
@@ -315,7 +334,8 @@ fn one_that_works_waits_or_holds_something_is_left_open() {
 }
 
 /// A computer-use approval, live or asked for.
-#[cfg(target_os = "macos")]
+// Debug builds only: a release build does not read the test's own folder.
+#[cfg(all(target_os = "macos", debug_assertions))]
 #[test]
 fn one_with_a_computer_use_approval_is_left_open() {
     use shifu::computer::grants;

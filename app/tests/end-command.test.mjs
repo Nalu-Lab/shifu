@@ -20,18 +20,18 @@ const appServer = () => createServer({
 
 const agentView = (name, title) => ({ name, kind: "claude", cwd: "/w/mine", dir_name: "w", branch: null, title, status: "idle",
   status_since: 1, last_message: null, exited: false });
-const state = () => ({
+const state = (mode) => ({
   agents: [agentView("claude-lead", "Lead"), agentView("claude-helper", "Helper")],
-  file: { current: "t-1", tasks: [{ id: "t-1", project: "/w/mine", name: "Release", auto_name: false, created_at: 1, agents: ["claude-lead", "claude-helper"] }] },
+  file: { current: "t-1", tasks: [{ id: "t-1", project: "/w/mine", name: "Release", auto_name: false, created_at: 1, mode, agents: ["claude-lead", "claude-helper"] }] },
 });
 
-async function start(browser, server) {
+async function start(browser, server, mode) {
   const page = await browser.newPage();
   await page.setViewportSize({ width: 1200, height: 700 });
   await page.route("**/end-command-fixture", route => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
   await page.goto(server.resolvedUrls.local[0] + "end-command-fixture");
   await page.evaluate(`(async () => {
-    const state = ${JSON.stringify(state())};
+    const state = ${JSON.stringify(state(mode))};
     const copy = (v) => JSON.parse(JSON.stringify(v));
     let seq = 0;
     const listed = () => ({ seq: ++seq, agents: copy(state.agents) });
@@ -43,11 +43,13 @@ async function start(browser, server) {
     const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
     // What the watchers send once the CLI has written: the record is gone, then the task list has changed.
     window.__endOutside = async (name) => { end(name); await emit("agents", listed()); await emit("tasks-changed", null); };
+    window.__startOutside = async (agent) => { state.agents.push(agent); state.file.tasks[0].agents.push(agent.name); await emit("agents", listed()); await emit("tasks-changed", null); };
+    window.__killed = [];
     mockIPC(async (cmd, args) => {
       switch (cmd) {
         case "agents_list": return listed();
         case "tasks_load": return copy(state.file);
-        case "agent_kill": end(args.name); await emit("agents", listed()); return copy(state.file);
+        case "agent_kill": window.__killed.push(args.name); end(args.name); await emit("agents", listed()); return copy(state.file);
         case "term_attach": return 1;
         case "roles_get": return { shown: [], present: [] };
         case "projects_scan": return { projects: [], protected_left: [], partial: false };
@@ -83,13 +85,13 @@ async function helperInFront(page) {
   await expect.poll(() => typing(page), { timeout: 5000 }).toBe(true);
 }
 
-function scene(name, body) {
+function scene(name, body, mode = "simple") {
   it.skipIf(!connector)(name, async () => {
     const browser = await createRequire(import.meta.url)(connector).connect();
     const server = await appServer();
     try {
       await server.listen();
-      await body(await start(browser, server));
+      await body(await start(browser, server, mode));
     } finally {
       await browser.close();
       await server.close();
@@ -112,4 +114,25 @@ scene("ending a conversation here still puts the keyboard in the next tab", asyn
   await page.getByText(/^End\b/).first().click();
   await expect.poll(() => tabs(page), { timeout: 12000 }).toEqual(["Lead"]);
   await expect.poll(() => typing(page), { timeout: 5000 }).toBe(true);
+});
+
+scene("one open in the drawer over the lead's window goes too, and the lead's terminal does not take the keyboard", async (page) => {
+  await page.locator(".team-chip", { hasText: "Helper" }).click();
+  await expect.poll(() => page.evaluate("!!document.activeElement?.closest('.agent-drawer .xterm')"), { timeout: 5000 }).toBe(true);
+  await page.evaluate("window.__endOutside('claude-helper')");
+  await expect.poll(() => page.locator(".agent-drawer").isVisible(), { timeout: 5000 }).toBe(false);
+  await page.waitForTimeout(700);
+  expect(await typing(page)).toBe(false);
+}, "team");
+
+scene("End here, then ended by the CLI within the Undo time: a new conversation of that name is not ended", async (page) => {
+  await helperInFront(page);
+  await helperTab(page).click({ button: "right" });
+  await page.getByText(/^End\b/).first().click();
+  await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(true);
+  await page.evaluate("window.__endOutside('claude-helper')");
+  await expect.poll(() => page.locator(".end-notices").isVisible()).toBe(false);
+  await page.evaluate(`window.__startOutside(${JSON.stringify(agentView("claude-helper", "Another"))})`);
+  await page.waitForTimeout(5500);
+  expect(await page.evaluate("window.__killed")).toEqual([]);
 });
