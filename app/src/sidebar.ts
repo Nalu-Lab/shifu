@@ -1448,7 +1448,8 @@ export class Sidebar {
       if (!on) this.draftMoved();
     };
     for (const type of ["pointerdown", "keydown"]) this.waitingBox.addEventListener(type, press(true), true);
-    for (const type of ["pointerup", "pointercancel", "keyup"]) window.addEventListener(type, press(false), true);
+    // A right press ends as its menu comes, which may keep the release to itself.
+    for (const type of ["pointerup", "pointercancel", "contextmenu", "keyup"]) window.addEventListener(type, press(false), true);
     window.addEventListener("blur", press(false));
   }
 
