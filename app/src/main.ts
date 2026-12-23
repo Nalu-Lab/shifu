@@ -6,6 +6,8 @@ import "@xterm/xterm/css/xterm.css";
 import "dockview/dist/styles/dockview.css";
 import "./style.css";
 import { showAppearancePopover } from "./appearance";
+import { draftKeys, pruneDrafts } from "./drafts";
+import { replyIdentity } from "./waitreply";
 import { loadKeepReadQuestions } from "./readquestions";
 import { sidebarSignoffs } from "./sidebarsignoffs";
 import { bindSidebarResize } from "./sidebarresize";
@@ -139,7 +141,7 @@ import {
   subscribe,
 } from "./store";
 import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
-import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
+import { loadWaitingSeen, saveWaitingSeen } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
 /** Saved by an older or interrupted write, or absent: then nothing is pinned. */
@@ -156,7 +158,7 @@ import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
 import { AgentDrawer } from "./drawer";
-import { AskReply } from "./askreply";
+import { AskReply, askIdentity } from "./askreply";
 import { watchRows } from "./onetap";
 import { pauseAnimationsWhileAway, whileShown } from "./visibility";
 import { reportHidden } from "./backendhidden";
@@ -189,13 +191,17 @@ async function main() {
   initSeen(seen);
   pauseAnimationsWhileAway();
   reportHidden((hidden) => void windowHiddenSet(hidden).catch(reportError));
-  initWaitingOpened(loadWaitingSeen(localStorage));
+  let savedOpened = loadWaitingSeen(localStorage);
+  initWaitingOpened(savedOpened);
   loadKeepReadQuestions();
   initPinnedTasks(loadPinnedTasks(localStorage), (ids) => {
     try { localStorage.setItem(PINNED_TASKS_KEY, JSON.stringify(ids)); } catch (error) { reportError(error); }
   });
   onWaitingOpenedChange((next) => {
-    try { localStorage.setItem(WAITING_SEEN_KEY, JSON.stringify(next)); } catch (error) { reportError(error); }
+    try {
+      saveWaitingSeen(localStorage, savedOpened, next);
+      savedOpened = next;
+    } catch (error) { reportError(error); }
   });
   onSeenChange((next) => void seenSave(next).catch(reportError));
   onAttentionChange((count) => void setAttention(count).catch(reportError));
@@ -1121,7 +1127,7 @@ async function main() {
     const name = workspace.activeAgent();
     const agent = name ? findAgent(name) : undefined;
     const elsewhere = drawer.showing !== null || getWaitingList().some((w) => w.agent.name === name);
-    tabAsk.update(agent && (tabAsk.inUse || !elsewhere) ? agent : null);
+    tabAsk.update(agent && (tabAsk.inUseFor(agent.name) || !elsewhere) ? agent : null);
   };
   const renderDrawerAsk = () => drawerAsk.update(drawer.showing ? findAgent(drawer.showing) : null);
   /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */
@@ -1140,6 +1146,9 @@ async function main() {
     sidebar.element.querySelectorAll<HTMLElement>(".wait-reply-form[data-agent], .ask-other[data-agent]").forEach((form) => {
       if (form.dataset.agent) names.add(form.dataset.agent);
     });
+    // An answer half typed above the drawer or under a tab is kept while another conversation is in front.
+    const drafts = new Set(draftKeys());
+    for (const agent of getAgents()) if (drafts.has(askIdentity(agent) ?? "")) names.add(agent.name);
     return [...names];
   }
   function reportSleepProtection(): void {
@@ -1169,6 +1178,7 @@ async function main() {
   subscribe(() => drawer.render());
   subscribe(renderDrawerAsk);
   subscribe(renderTabAsk);
+  subscribe(() => pruneDrafts(new Set(getAgents().flatMap((agent) => replyIdentity(agent) ?? []))));
   subscribe(() => watch.render());
   void watch.start().catch(reportError);
   workspace.watchOnScreen(() => {

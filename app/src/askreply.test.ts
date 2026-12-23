@@ -4,6 +4,7 @@ const live = vi.hoisted(() => ({ agents: [] as import("./format").AgentView[] })
 vi.mock("./store", async (original) => ({ ...await original<typeof import("./store")>(), getAgents: () => live.agents }));
 import { invoke } from "@tauri-apps/api/core";
 import { AskReply, MAX_OPTIONS, askIdentity, shownAsk, visibleOptions } from "./askreply";
+import { pruneDrafts } from "./drafts";
 import type { AgentView } from "./format";
 import { setChinese } from "./i18n";
 import { rowKey, taskStatus, waitingList, waitingSummary, type Task } from "./tasks";
@@ -96,6 +97,10 @@ describe("which questions get buttons", () => {
     // Another question, also one asked on the wait that was already opened, is not read.
     expect(waitingList([t], [{ ...agent, ask: { ...ask, id: "other" } }], opened).map((w) => !!w.seen)).toEqual([false]);
     expect(waitingList([t], [agent], recordWaitingOpened({}, done)).map((w) => !!w.seen)).toEqual([false]);
+    // Nor one asked on an old wait with no id whose turn was read in front.
+    const legacy = { ...agent, wait_id: undefined, mark: "parked" as const, last_message: "Shall I?" };
+    expect(waitingList([t], [legacy]).map((w) => !!w.seen)).toEqual([false]);
+    expect(waitingList([t], [{ ...legacy, ask: null }])).toEqual([]);
     // Put to sleep while it waits on the question: still listed, as a question.
     const asleep = { ...agent, status: "exited", exited: true, asleep: true } as AgentView;
     expect(waitingList([t], [asleep]).map((w) => w.agent.name)).toEqual(["a"]);
@@ -117,6 +122,7 @@ describe("the panel", () => {
     vi.stubGlobal("document", { createElement: (tag: string) => new FakeElement(tag.toUpperCase()), addEventListener() {} });
     live.agents = [agent];
     resetPresses();
+    pruneDrafts(new Set());
   });
   afterEach(() => {
     vi.unstubAllGlobals();

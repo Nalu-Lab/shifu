@@ -70,6 +70,18 @@ export function unseenWaitingAgent(agent: AgentView, seen: WaitingSeen): Waiting
   };
 }
 
+/** Saves what changed from `before` to `after` into what is stored now: a second copy of the app shares the storage,
+ *  and what it opened or marked unread meanwhile is not undone. */
+export function saveWaitingSeen(storage: Pick<Storage, "getItem" | "setItem">, before: WaitingSeen, after: WaitingSeen): void {
+  const stored = loadWaitingSeen(storage);
+  for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (before[name] === after[name]) continue;
+    if (after[name]) stored[name] = after[name];
+    else delete stored[name];
+  }
+  storage.setItem(WAITING_SEEN_KEY, JSON.stringify(stored));
+}
+
 /** Local preferences can be absent or come from an interrupted or older write. */
 export function loadWaitingSeen(storage: Pick<Storage, "getItem">): WaitingSeen {
   try {

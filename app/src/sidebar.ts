@@ -1004,7 +1004,7 @@ export class Sidebar {
   private nextErrorId = 0;
   private readonly noticeBox = el("div", "sidebar-error");
   private readonly waitingRows = new Map<string, WaitingRow>();
-  /** A pointer press that began on Waiting for you is still down. */
+  /** A press that began on Waiting for you, of the pointer or of Space or Enter, is still down. */
   private waitingPressed = false;
   /** Tells the store that a row's use ended (`keepWaitingRowsInUse`). */
   private rowUseEnded = () => {};
@@ -1420,7 +1420,11 @@ export class Sidebar {
     window.addEventListener("pointerdown", (e) => {
       this.waitingPressed = e.target instanceof Node && this.waitingBox.contains(e.target);
     }, true);
-    for (const type of ["pointerup", "pointercancel", "dragend", "blur"] as const) {
+    // Space and Enter press a focused button when they come up, or as they go down.
+    this.waitingBox.addEventListener("keydown", (e) => {
+      if (e.key === " " || e.key === "Enter") this.waitingPressed = true;
+    }, true);
+    for (const type of ["pointerup", "keyup", "pointercancel", "dragend", "blur"] as const) {
       window.addEventListener(type, (e) => {
         // A blur inside the page passes here too; only the window's own ends a press.
         if (type === "blur" && e.target !== window) return;
@@ -1428,8 +1432,8 @@ export class Sidebar {
         look();
       }, true);
     }
-    // Cancel and Esc remove the box and put the focus on its Reply… button; Esc closes Not now's times.
-    for (const type of ["focusin", "focusout", "keyup"] as const) this.waitingBox.addEventListener(type, look, true);
+    // Cancel and Esc remove the box and put the focus on its Reply… button.
+    for (const type of ["focusin", "focusout"] as const) this.waitingBox.addEventListener(type, look);
   }
 
   private renderPinned(currentId: string | null): void {

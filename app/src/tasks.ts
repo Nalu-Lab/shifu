@@ -346,8 +346,9 @@ export function waitingList(tasks: readonly Task[], agents: readonly AgentView[]
     if (!unseen) {
       if (unanswered) out.push({ agent, task, seen: true });
     } else {
-      // A question read in place (in front for a moment, not opened from the list) counts as seen too.
-      const read = !agent.wait_id && unseen === agent && agent.mark === "parked" && waitingGroup(agent) === "asked" && !agent.pending_questions?.length;
+      // A question read in place (in front for a moment, not opened from the list) counts as seen too; not one asked
+      // with `shifu ask --you`, which is known by its own id and can come after the turn was read.
+      const read = !agent.wait_id && !agent.ask?.id && unseen === agent && agent.mark === "parked" && waitingGroup(agent) === "asked" && !agent.pending_questions?.length;
       out.push(read ? { agent, task, seen: true } : { agent: unseen, task });
     }
   }

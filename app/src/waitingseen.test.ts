@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentView } from "./format";
 import { nextWaiting, waitingGroup, waitingList, waitingPresentation, type Task } from "./tasks";
-import { loadWaitingSeen, recordWaitingOpened, unseenWaitingAgent, WAITING_SEEN_KEY, type WaitingSeen } from "./waitingseen";
+import { loadWaitingSeen, recordWaitingOpened, saveWaitingSeen, unseenWaitingAgent, WAITING_SEEN_KEY, type WaitingSeen } from "./waitingseen";
 
 const agent = (name: string, overrides: Partial<AgentView> = {}): AgentView => ({
   name, kind: "codex", cwd: "/w", dir_name: "w", branch: null, title: null,
@@ -60,6 +60,19 @@ describe("opening a waiting conversation", () => {
     const opened = recordWaitingOpened({}, approval);
     expect(waitingList([task], [{ ...approval, status: "running", status_since: 2 }], opened)).toEqual([]);
     expect(waitingList([task], [{ ...approval, status_since: 3, waiting_for: "Bash：npm publish" }], opened)[0].seen).toBeUndefined();
+  });
+
+  it("saves only what it changed, so a second copy of the app does not undo what the first did", () => {
+    let stored = "{}";
+    const storage = { getItem: () => stored, setItem: (_: string, value: string) => { stored = value; } };
+    const [a, b] = ["a", "b"].map((name) => agent(name, { status: "needs_reply", last_message: "OK?" }));
+    const first = recordWaitingOpened({}, a);
+    saveWaitingSeen(storage, {}, first);
+    const second = loadWaitingSeen(storage);
+    // `a` is marked unread here, then the other copy, which has not heard, opens `b`.
+    saveWaitingSeen(storage, first, {});
+    saveWaitingSeen(storage, second, recordWaitingOpened(second, b));
+    expect(Object.keys(loadWaitingSeen(storage))).toEqual(["b"]);
   });
 
   it("ignores malformed stored preferences", () => {
