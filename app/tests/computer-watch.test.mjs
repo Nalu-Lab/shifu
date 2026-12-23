@@ -64,6 +64,10 @@ async function start(browser, server, { computer, theme, reducedMotion = "no-pre
   await page.evaluate(`(async () => {
     const state = ${JSON.stringify({ agents: people, file: { current, tasks }, computer, layouts, unread })};
     window.__state = state;
+    // The page's clock for presses, which a scene can move on (settle) or hold (hold).
+    const real = performance.now.bind(performance);
+    const clock = window.__clock = { ahead: 0, held: null };
+    performance.now = () => clock.held ?? real() + clock.ahead;
     const loaded = Date.now();
     for (const a of state.computer.actions ?? []) {
       if (typeof a.at === "string" && a.at.startsWith("ago:")) a.at = new Date(loaded - Number(a.at.slice(4))).toISOString();
@@ -112,6 +116,7 @@ async function start(browser, server, { computer, theme, reducedMotion = "no-pre
           // As computerwatch.rs: Resume names the Stop it was given for; a Stop can fail to write the switch.
           if (args.stopped === false && args.generation !== c.stopGeneration) throw "Stopped again before this Resume";
           if (args.stopped === true && state.failStop) throw "control.json: Permission denied (os error 13)";
+          if (args.stopped === false && state.failResume) throw "control.json: Permission denied (os error 13)";
           if (args.stopped === true) {
             if (!c.stopped) c.stoppedAt = new Date().toISOString();
             c.stopped = true; c.stopGeneration = (Number.isSafeInteger(c.stopGeneration) ? c.stopGeneration : 0) + 1; state.computer.controlError = null;
@@ -166,6 +171,11 @@ async function start(browser, server, { computer, theme, reducedMotion = "no-pre
     await import("/src/main.ts");
   })()`);
   await page.locator(".sidebar .new-task").waitFor({ timeout: 5000 });
+  // The front conversation's terminal takes the keyboard once it is laid out. A scene starts after that, as a person
+  // does: it would take the scene's keys, and close a drawer opened before it.
+  if (tasks.some((t) => t.id === current && t.agents.length)) {
+    await page.waitForFunction(() => document.activeElement?.matches(".xterm-helper-textarea"), null, { timeout: 5000 });
+  }
   return page;
 }
 
@@ -202,6 +212,31 @@ const chip = (page) => page.locator(".watch-chip");
 /** What the button says now: idle, acting, asking, stopped or failed. */
 const state = (page) => chip(page).getAttribute("data-state");
 const panel = (page) => page.locator(".watch-panel");
+/** Holds the page's clock for presses (`performance.now()`) where it is, so a slow machine is no slower for a scene;
+ *  `hold(page, 500)` moves it on by that many milliseconds, and `hold(page, null)` lets it go. */
+const hold = (page, more = 0) => page.evaluate((ms) => {
+  window.__clock.held = ms === null ? null : performance.now() + ms;
+}, more);
+/** What just changed is drawn, and what notices it has run: that comes with the frame. */
+const drawn = (page) => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+/** An answer button takes no press that begins within onetap.ts SETTLE_MS of the cards moving, scrolling or appearing
+ *  with the panel (#457). A scene about something else moves the page's clock past that, with the panel at rest. */
+const settle = async (page) => {
+  await drawn(page);
+  await page.evaluate(async () => {
+    await Promise.all(document.querySelector(".watch-panel").getAnimations().map((slide) => slide.finished));
+    window.__clock.ahead += 700;
+  });
+};
+/** Presses an answer as a person does: brought into view, and a moment later. */
+const tap = async (page, button) => {
+  await button.scrollIntoViewIfNeeded();
+  await settle(page);
+  await button.click();
+};
+/** The answers sent since the last look. */
+const answered = (page) => page.evaluate(() => (window.__calls.computer_grant_answer ?? []).splice(0));
+const centre = (box) => [box.x + box.width / 2, box.y + box.height / 2];
 /** Whether anything is drawn on a canvas. */
 const inked = (page, selector) => page.evaluate((s) => {
   const c = document.querySelector(s);
@@ -570,9 +605,9 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
     await page.waitForTimeout(400);
     await shot(page, `watch-${tone}-requests-panel`);
 
-    await cards.first().locator(".watch-approve").click();
+    await tap(page, cards.first().locator(".watch-approve"));
     await expect.poll(() => cards.count()).toBe(1);
-    await cards.first().locator(".watch-deny").click();
+    await tap(page, cards.first().locator(".watch-deny"));
     await expect.poll(() => page.locator(".watch-approvals-empty").isVisible()).toBe(true);
     expect(await page.evaluate(() => window.__calls.computer_grant_answer)).toEqual([
       { id: "1796637845000-0a1b2c3d", approve: true }, { id: "1796637900000-ffffffff", approve: false },
@@ -588,8 +623,8 @@ scene("a snapshot that lands during a press costs no click, and one that changes
   await page.waitForTimeout(400);
   /** Presses `button`; before the release `change` happens to the record, and a snapshot of it arrives. */
   const press = async (button, change = "") => {
-    const box = await button.boundingBox();
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await settle(page);
+    await page.mouse.move(...centre(await button.boundingBox()));
     await page.mouse.down();
     await page.evaluate(`${change}; window.__push()`);
     await page.waitForTimeout(50);
@@ -679,6 +714,7 @@ scene("Stop always stops, and only a press that began on Resume resumes (#552)",
   expect(await sent()).toEqual([{ stopped: false, generation: 3 }]);
   // Space held down on Stop, the hotkey pressed and let go meanwhile.
   await button.focus();
+  await page.keyboard.down("Space");
   await page.keyboard.down("Space");
   await page.keyboard.down("Control");
   await page.keyboard.down("Alt");
@@ -875,7 +911,7 @@ scene("the button stays in the corner of all four screens: a request comes, is a
     await page.waitForTimeout(300);
     expect(await chip(page).getAttribute("aria-expanded"), screen).toBe("true");
     expect((await panel(page).boundingBox()).y, screen).toBeGreaterThan(asking.bottom);
-    await page.locator(".watch-approve").click();
+    await tap(page, page.locator(".watch-approve"));
     // Answered: the same button in the same place, an icon again, and the panel shows what was approved.
     await expect.poll(() => state(page), screen).toBe("idle");
     expect(await place(page), screen).toEqual(quietly);
@@ -1145,9 +1181,9 @@ scene("what the person answered is in the panel with its time, and nobody acts b
     expect(await chip(page).getAttribute("aria-label")).toBe(waits);
     await chip(page).click();
     const cards = page.locator(".watch-approvals .watch-request");
-    await cards.first().locator(".watch-approve").click();
+    await tap(page, cards.first().locator(".watch-approve"));
     await expect.poll(() => cards.count()).toBe(1);
-    await cards.first().locator(".watch-deny").click();
+    await tap(page, cards.first().locator(".watch-deny"));
     await expect.poll(() => cards.count()).toBe(0);
     const groups = page.locator(".watch-group");
     await expect.poll(() => groups.first().locator(".watch-what").allTextContents()).toEqual([denied]);
@@ -1179,7 +1215,7 @@ scene("what the person answered is in the panel with its time, and nobody acts b
   expect(await note.isVisible()).toBe(false);
   // Scrolled until only the card's buttons show of it, the note comes into view all the same.
   await page.locator(".watch-approve").evaluate((e) => e.scrollIntoView({ block: "start" }));
-  await page.locator(".watch-approve").click();
+  await tap(page, page.locator(".watch-approve"));
   await expect.poll(() => note.textContent()).toBe(failure);
   await expect.poll(() => note.evaluate((e) => {
     const [own, body] = [e.getBoundingClientRect(), e.closest(".watch-body").getBoundingClientRect()];
@@ -1191,9 +1227,211 @@ scene("what the person answered is in the panel with its time, and nobody acts b
   // Until the next answer, which is written.
   await page.evaluate(() => { window.__state.recordFails = null; });
   await ask(page, requests[1]);
-  await page.locator(".watch-deny").click();
+  await tap(page, page.locator(".watch-deny"));
   await expect.poll(() => page.locator(".watch-answer").count()).toBe(1);
   expect(await note.isVisible()).toBe(false);
+});
+
+// One press answers one request, the one it began on (the review of #406): answering a card brings the next one up.
+const [one, two] = [finderAndNotes({ id: "1796637845000-00000001" }), finderAndNotes({ id: "1796637845000-00000002", conversation: "codex-r", title: "Merge the PR" })];
+const refusal = "The list just changed. Nothing was answered.";
+
+for (const [name, button, approve] of [["Approve", ".watch-approve", true], ["Deny", ".watch-deny", false]]) {
+  scene(`a double click on ${name} answers one request, not the next one that comes up under the pointer`, async (open) => {
+    const page = await open({ computer: quiet() });
+    await chip(page).click();
+    const cards = page.locator(".watch-approvals .watch-request");
+    // Its second click soon and late, and a second click at once that the system does not count as a double click's.
+    for (const [second, count, late] of [["double click", 2, false], ["slow double click", 2, true], ["two clicks", 1, false]]) {
+      await ask(page, one, two);
+      await expect.poll(() => cards.count()).toBe(2);
+      await settle(page);
+      const at = centre(await cards.first().locator(button).boundingBox());
+      await page.mouse.move(...at);
+      await hold(page);
+      await page.mouse.down();
+      await page.mouse.up();
+      await expect.poll(() => cards.count()).toBe(1);
+      // The other request's button is where the first one's was.
+      expect(await page.evaluate(([x, y]) => {
+        const under = document.elementFromPoint(x, y);
+        return `${under.closest(".watch-request")?.dataset.id} .${under.className}`;
+      }, at), second).toBe(`${two.id} ${button}`);
+      if (late) await hold(page, 700);
+      await page.mouse.down({ clickCount: count });
+      await page.mouse.up({ clickCount: count });
+      await page.waitForTimeout(50);
+      expect(await answered(page), second).toEqual([{ id: one.id, approve }]);
+      expect(await cards.count(), second).toBe(1);
+      expect(await page.locator(".watch-request-moved").textContent(), second).toBe(refusal);
+      await hold(page, null);
+    }
+    // A press of its own, once it has been there for a moment, answers it.
+    await tap(page, cards.first().locator(button));
+    await expect.poll(() => cards.count()).toBe(0);
+    expect(await answered(page)).toEqual([{ id: two.id, approve }]);
+  });
+}
+
+scene("whatever moves the cards while an answer is held down, it answers nothing and says so; a card that did not change stays the same", async (open) => {
+  const page = await open({ computer: quiet() });
+  await chip(page).click();
+  // Listed oldest first: one above, one below.
+  const [older, newer] = [-60000, 60000].map((ms) => ({ ...two, id: `1796637845000-0000000${ms < 0 ? 3 : 4}`, createdAt: new Date(Date.parse(one.createdAt) + ms).toISOString() }));
+  const card = page.locator(`.watch-request[data-id="${one.id}"]`);
+  const said = card.locator(".watch-request-moved");
+  const event = (name, payload) => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then((all) => all.emit(${JSON.stringify(name)}, ${JSON.stringify(payload)}))`);
+  const scrollTo = (top) => page.locator(".watch-body").evaluate((e, y) => { e.scrollTop = y; }, top);
+  const cards = page.locator(".watch-request");
+  /** Whether the card's button is the very one last pressed. */
+  const same = (answer) => card.locator(answer).evaluate((b) => b === window.__pressed);
+  /** Holds `answer` of the first card through `change`, lets it go and expects no answer; the pointer goes along with
+   *  the button when it `follows`. */
+  const held = async (what, answer, change, { follows = true, moves = true } = {}) => {
+    const button = card.locator(answer);
+    await expect.poll(() => cards.count(), what).toBe(1);
+    await settle(page);
+    await button.evaluate((b) => { window.__pressed = b; });
+    const before = centre(await button.boundingBox());
+    await page.mouse.move(...before);
+    await page.mouse.down();
+    await change();
+    await drawn(page);
+    const after = centre(await button.boundingBox());
+    expect(after[1] !== before[1], what).toBe(moves);
+    if (follows) await page.mouse.move(...after);
+    await page.mouse.up();
+    await page.waitForTimeout(50);
+    expect(await answered(page), what).toEqual([]);
+    // The same button, so its click arrives, in WebKit too: refused, and said so where it was pressed.
+    expect(await same(answer), what).toBe(true);
+    expect(await said.textContent(), what).toBe(follows ? refusal : "");
+  };
+  await ask(page, one);
+  await held("a request above, the pointer still", ".watch-approve", () => ask(page, older, one), { follows: false });
+  await ask(page, one);
+  await held("a request above", ".watch-approve", () => ask(page, older, one));
+  await ask(page, one);
+  await expect.poll(() => cards.count()).toBe(1);
+  // Nor is it made anew when the other one goes, or it would lose what it says.
+  expect(await same(".watch-approve")).toBe(true);
+  expect(await said.textContent()).toBe(refusal);
+  await held("a request below", ".watch-approve", () => ask(page, one, newer), { moves: false });
+  await ask(page, one);
+  await held("a scroll", ".watch-approve", () => scrollTo(6));
+  await scrollTo(0);
+  // A Stop that failed says so above the cards.
+  await held("a note above the cards", ".watch-approve", () => event("computer-stop-failed", "control.json: Permission denied (os error 13)"));
+  // So does a Resume, where a shorter note was: nothing else changes its size. While stopped a request can be denied.
+  await page.evaluate(() => { window.__state.computer.control = { v: 1, stopped: true, stopGeneration: 2 }; window.__state.failResume = true; window.__push(); });
+  await expect.poll(() => card.locator(".watch-approve").isDisabled()).toBe(true);
+  await held("a longer note above the cards", ".watch-deny", () => page.evaluate(() => document.querySelector(".watch-stop").click()));
+  // Nor does a request beside it take the keyboard from it. A press after a moment counts, and takes back what was said.
+  await card.locator(".watch-deny").focus();
+  await ask(page, older, one, newer);
+  await expect.poll(() => cards.count()).toBe(3);
+  expect(await card.locator(".watch-deny").evaluate((b) => document.activeElement === b)).toBe(true);
+  await tap(page, page.locator(`.watch-request[data-id="${older.id}"] .watch-deny`));
+  await expect.poll(() => said.textContent()).toBe("");
+  expect(await answered(page)).toEqual([{ id: older.id, approve: false }]);
+});
+
+scene("half a second after the cards appeared a press answers nothing and says so; a moment later it counts, and so does a click without a press", async (open) => {
+  const page = await open({ computer: quiet({ requests: [one, two] }) });
+  await hold(page);
+  await chip(page).click();
+  await page.waitForTimeout(300);
+  const cards = page.locator(".watch-approvals .watch-request");
+  const approve = cards.first().locator(".watch-approve");
+  const height = (await cards.first().boundingBox()).height;
+  await hold(page, 500);
+  await approve.click();
+  await page.waitForTimeout(50);
+  expect(await answered(page)).toEqual([]);
+  expect(await cards.first().locator(".watch-request-moved").textContent()).toBe(refusal);
+  // Saying so moves nothing, which would have the next press refused as well.
+  expect((await cards.first().boundingBox()).height).toBe(height);
+  await shot(page, "watch-answer-refused");
+  await hold(page, 110);
+  await approve.click();
+  await expect.poll(() => cards.count()).toBe(1);
+  expect(await answered(page)).toEqual([{ id: one.id, approve: true }]);
+  // A screenshot shown large lies over the cards, and a click takes it away: the next one there is no answer either.
+  await hold(page, 700);
+  const at = centre(await approve.boundingBox());
+  await page.locator(".watch-thumb").first().evaluate((e) => e.click());
+  await expect.poll(() => page.locator(".watch-lightbox").isVisible()).toBe(true);
+  await page.mouse.click(...at);
+  expect(await page.locator(".watch-lightbox").isVisible()).toBe(false);
+  await hold(page, 500);
+  await page.mouse.click(...at);
+  await page.waitForTimeout(50);
+  expect(await answered(page)).toEqual([]);
+  expect(await cards.first().locator(".watch-request-moved").textContent()).toBe(refusal);
+  // An assistive tool's click has no press, and counts at once.
+  await page.evaluate(() => document.querySelector(".watch-deny").click());
+  await expect.poll(() => cards.count()).toBe(0);
+  expect(await answered(page)).toEqual([{ id: two.id, approve: false }]);
+});
+
+scene("Enter held down on the button in the corner opens the panel and presses nothing in it", async (open) => {
+  for (const [stopped, sent] of [[true, { stopped: false, generation: 2 }], [false, { stopped: true }]]) {
+    const page = await open({ computer: quiet(stopped ? { control: { v: 1, stopped: true, stoppedAt: new Date().toISOString(), stopGeneration: 2 } } : {}) });
+    const calls = () => page.evaluate(() => window.__calls.computer_control_set ?? []);
+    await chip(page).focus();
+    await page.keyboard.down("Enter");
+    await expect.poll(() => page.locator(".watch-stop").evaluate((b) => document.activeElement === b)).toBe(true);
+    // Its repeats go to what has the keyboard now.
+    for (let i = 0; i < 5; i++) {
+      await page.keyboard.down("Enter");
+      await page.waitForTimeout(30);
+    }
+    await page.keyboard.up("Enter");
+    expect(await panel(page).isVisible()).toBe(true);
+    expect(await calls()).toEqual([]);
+    // A press of its own does what the button says.
+    await page.keyboard.press("Enter");
+    await expect.poll(calls).toEqual([sent]);
+  }
+});
+
+scene("a Resume that did not work says so beside the button, with the sidebar hidden too", async (open) => {
+  const usual = "Stopping also withdrew every permission given. After you resume, each task has to ask again.";
+  const failure = "Resume did not take effect: control.json: Permission denied (os error 13). Computer use is still stopped. Press the button above again; if that fails too, run shifu computer resume in Terminal";
+  const page = await open({ computer: quiet({ control: { v: 1, stopped: true, stoppedAt: new Date().toISOString(), stopGeneration: 2 } }) });
+  await page.getByRole("button", { name: "Hide Sidebar" }).click();
+  await expect.poll(() => page.locator(".sidebar").isVisible()).toBe(false);
+  await page.evaluate(() => { window.__state.failResume = true; });
+  const note = page.locator(".watch-stop-note");
+  const resume = page.locator(".watch-stop");
+  await chip(page).click();
+  expect(await note.textContent()).toBe(usual);
+  await resume.click();
+  await expect.poll(() => note.textContent()).toBe(failure);
+  expect(await note.getAttribute("class")).toContain("fail");
+  expect(await note.isVisible()).toBe(true);
+  // Still stopped, and no more than that: the button in the corner is red only for a Stop that failed.
+  expect(await state(page)).toBe("stopped");
+  expect(await resume.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
+  // Until the panel is opened anew, another Stop comes, or a Resume works.
+  await page.locator(".watch-close").click();
+  await chip(page).click();
+  expect(await note.textContent()).toBe(usual);
+  await resume.click();
+  await expect.poll(() => note.textContent()).toBe(failure);
+  // What that Stop could not withdraw is said beside the next failure too, on a line of its own.
+  const kept = "Stopped, but 1 permissions could not be withdrawn; check them before resuming: mail-x.json: Permission denied (os error 13)";
+  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then((all) => all.emit("computer-stopped", ${JSON.stringify(kept)})).then(() => window.__push())`);
+  await expect.poll(() => note.textContent()).toBe(kept);
+  await resume.click();
+  await expect.poll(() => note.innerText()).toBe(`${failure}\n${kept}`);
+  await page.evaluate(() => { window.__state.failResume = false; });
+  await resume.click();
+  await expect.poll(() => note.textContent()).toBe("Resumed. Earlier permissions stay withdrawn; each task has to ask again.");
+  expect(await note.getAttribute("class")).not.toContain("fail");
+  // Over by then: the next Stop does not bring it back.
+  await resume.click();
+  await expect.poll(() => note.textContent()).toBe(usual);
 });
 
 scene("an approval older than the steps on show is there all the same, below the button for the earlier ones", async (open) => {

@@ -19,8 +19,8 @@ import {
 } from "./computerfeed";
 import { tr } from "./i18n";
 import { MoteCanvas } from "./motes";
-import { SETTLE_MS } from "./onetap";
-import { setParts, setText } from "./settext";
+import { MOVED, SETTLE_MS, bindPress, noteMovedAround, takePress, watchRows } from "./onetap";
+import { setRows, setText } from "./settext";
 
 /** The combination the backend registers (computerwatch.rs `register_hotkey`). */
 export const HOTKEY = "⌃⌥⌘.";
@@ -129,6 +129,8 @@ export class ComputerWatch {
   private revokeError: string | null = null;
   /** The last Stop (button or hotkey) could not write the switch: said in the chip and the panel until a Stop works. */
   private stopFailure: string | null = null;
+  /** Why the last Resume did not work: said in the panel until one does or another Stop comes, or it is closed. */
+  private resumeFailure: string | null = null;
   /** When Stop turned to Resume in front of the person (`performance.now()`). */
   private turnedAt = -Infinity;
   private panelExpiry: number | undefined;
@@ -168,7 +170,7 @@ export class ComputerWatch {
       this.playStop();
       // Stopped, but a permission could not be taken back: the person should know before resuming.
       this.revokeError = payload || null;
-      this.stopFailure = null;
+      this.stopFailure = this.resumeFailure = null;
       if (payload) this.hooks.report(payload);
     });
     // The hotkey was pressed but the switch could not be written (the backend also sent a system notification).
@@ -213,6 +215,8 @@ export class ComputerWatch {
     if (control.stopped) this.resumed = false;
     // Stopped by some other way (the CLI, a later hotkey press): the failure is over.
     if (control.stopped && control.readable) this.stopFailure = null;
+    // Resumed by the command line, or the switch cannot be read and the button is Stop again.
+    else this.resumeFailure = null;
     this.control = control;
     this.controlError = snapshot.controlError ?? null;
     this.hotkey = snapshot.hotkey ?? { registered: false, error: null };
@@ -322,8 +326,14 @@ export class ComputerWatch {
     };
     this.stopButton.addEventListener("pointerdown", () => begin("pointer"));
     for (const over of ["pointerup", "pointercancel"]) window.addEventListener(over, () => end("pointer"), true);
-    // Only the keys that press a button: the hotkey's own come and go while one of them is held.
-    this.stopButton.addEventListener("keydown", (e) => { if ((e.key === " " || e.key === "Enter") && !e.repeat) begin(e.key); });
+    // Only the keys that press a button: the hotkey's own come and go while one of them is held. One held since before
+    // the keyboard came here is no press: Enter on the button in the corner opens the panel, which moves the keyboard to
+    // this button, and the key's repeats would click it.
+    this.stopButton.addEventListener("keydown", (e) => {
+      if (e.key !== " " && e.key !== "Enter") return;
+      if (e.repeat) e.preventDefault();
+      else begin(e.key);
+    });
     this.stopButton.addEventListener("keyup", (e) => end(e.key));
     // Not a press of the mouse: WebKit takes the keyboard from a button as the mouse goes down on it.
     this.stopButton.addEventListener("blur", () => { if (press?.by !== "pointer") press = null; });
@@ -362,6 +372,9 @@ export class ComputerWatch {
 
     const body = el("div", "watch-body");
     body.append(controls, this.approvals, record);
+    // The cards also move when a note comes or goes above them, and when they scroll. The panel opening shows them, and
+    // counts as well: they had no size before.
+    watchRows(this.approvalsList, [body, controls]);
     this.lightbox.hidden = true;
     this.lightbox.tabIndex = -1;
     this.lightbox.setAttribute("role", "dialog");
@@ -408,7 +421,8 @@ export class ComputerWatch {
     this.zoomSeq++;
     this.zoomedFrom = null;
     this.timeline.replaceChildren();
-    this.answerNote.hidden = true;
+    this.forgetPress();
+    this.resumeFailure = null;
     this.chip.setAttribute("aria-expanded", "false");
     if (hadFocus) this.chip.focus({ preventScroll: true });
   }
@@ -440,6 +454,7 @@ export class ComputerWatch {
     if (acting) this.panelExpiry = window.setTimeout(() => this.render(), Math.max(50, acting.until - this.now() + 20));
     // An unreadable switch counts as stopped, but only Stop can rewrite it: the button stays Stop until then.
     const resume = stopped && this.control.readable;
+    const notResumed = resume && this.resumeFailure !== null;
     if (resume && this.panelOpen && !this.stopButton.classList.contains("resume")) this.turnedAt = performance.now();
     this.stopButton.classList.toggle("resume", resume);
     this.stopButton.disabled = this.busy;
@@ -449,11 +464,16 @@ export class ComputerWatch {
       ? tr("agent 又能操作这台 Mac；之前批准的权限不会回来，每个任务要重新申请", "Agents may act on this Mac again; earlier permissions stay withdrawn, so each task asks again")
       : tr("马上停下所有 agent 的电脑操作，并收回所有批准过的权限；agent 本身照常运行", "Stop every agent's computer use at once and withdraw every permission given; the agents keep running");
     this.stopNote.hidden = !(stopped || this.resumed || failed);
-    this.stopNote.classList.toggle("warn", stopped && !!this.revokeError);
-    this.stopNote.classList.toggle("fail", failed);
+    this.stopNote.classList.toggle("warn", stopped && !!this.revokeError && !notResumed);
+    this.stopNote.classList.toggle("fail", failed || notResumed);
     this.stopNote.textContent = failed
       ? tr(`停止没有生效：${this.stopFailure}。再按一次上面的按钮；还不行就在终端运行 shifu computer stop-all`,
         `Stop did not take effect: ${this.stopFailure}. Press the button above again; if that fails too, run shifu computer stop-all in Terminal`)
+      : notResumed
+      ? tr(`恢复没有生效：${this.resumeFailure}。电脑操作仍然停着。再按一次上面的按钮；还不行就在终端运行 shifu computer resume`,
+        `Resume did not take effect: ${this.resumeFailure}. Computer use is still stopped. Press the button above again; if that fails too, run shifu computer resume in Terminal`)
+        // Permissions that Stop could not withdraw are said all the same: the person should know before resuming.
+        + (this.revokeError ? `\n${this.revokeError}` : "")
       : stopped && this.revokeError
       ? this.revokeError
       : stopped
@@ -484,7 +504,7 @@ export class ComputerWatch {
   private renderApprovals(): void {
     this.approvalsEmpty.hidden = this.requests.length > 0;
     const stopped = this.control.stopped;
-    setParts(this.approvalsList, this.requests.map((request) => {
+    setRows(this.approvalsList, this.requests.map((request) => {
       const card = el("div", "watch-request");
       card.dataset.id = request.id;
       const head = el("div", "watch-request-head");
@@ -520,12 +540,21 @@ export class ComputerWatch {
         : request.menubar
           ? tr("只允许它做上面写的这些（App 和菜单栏截图），到期自动收回；你随时可以按停止", "Lets it do only what is listed above (the apps and menu bar screenshots), until it expires; you can press Stop at any time")
           : tr("只允许它操作上面这些 App，到期自动收回；你随时可以按停止", "Lets it operate only the apps above, until it expires; you can press Stop at any time");
-      approve.addEventListener("click", () => void this.answer(request.id, true));
       const deny = el("button", "watch-deny", tr("拒绝", "Deny"));
       deny.type = "button";
       deny.disabled = busy;
-      deny.addEventListener("click", () => void this.answer(request.id, false));
-      actions.append(deny, approve);
+      const moved = el("div", "watch-request-moved");
+      moved.setAttribute("role", "status");
+      // A press answers the request it began on and no other: answering one brings the next card up under the pointer
+      // (onetap.ts). Nor does the second click of a double click answer, however long after the first it comes.
+      for (const [button, yes] of [[approve, true], [deny, false]] as const) {
+        bindPress(button, () => request.id);
+        button.addEventListener("click", (e) => {
+          if (takePress(button, e) !== MOVED && e.detail <= 1) return void this.answer(request.id, yes);
+          moved.textContent = tr("列表刚刚变了，没有答复", "The list just changed. Nothing was answered.");
+        });
+      }
+      actions.append(moved, deny, approve);
       card.append(head);
       if (request.apps.length > 0) card.append(apps);
       if (menubar) card.append(menubar);
@@ -536,10 +565,16 @@ export class ComputerWatch {
     }));
   }
 
+  /** Takes back what the panel said of the last press on a card. */
+  private forgetPress(): void {
+    this.answerNote.hidden = true;
+    this.approvalsList.querySelectorAll(".watch-request-moved").forEach((moved) => { moved.textContent = ""; });
+  }
+
   private async answer(id: string, approve: boolean): Promise<void> {
     if (this.answering.has(id)) return;
     this.answering.add(id);
-    this.answerNote.hidden = true;
+    this.forgetPress();
     this.renderApprovals();
     try {
       const snapshot = await this.fetchApply(computerGrantAnswer(id, approve));
@@ -757,6 +792,8 @@ export class ComputerWatch {
 
   private unzoom(): void {
     this.lightbox.hidden = true;
+    // It lay over the cards: a click there right after was aimed at it, not at them.
+    noteMovedAround(this.approvalsList);
     if (this.zoomedFrom?.isConnected) this.zoomedFrom.focus({ preventScroll: true });
     this.zoomedFrom = null;
   }
@@ -803,8 +840,9 @@ export class ComputerWatch {
       else this.render();
     } catch (error) {
       this.busy = false;
-      // Stop's error means the switch was not written: nothing stopped.
+      // Stop's error means the switch was not written: nothing stopped. Nor did a Resume's error resume anything.
       if (stop) this.stopFailure = String(error);
+      else this.resumeFailure = String(error);
       this.render();
       this.hooks.report(error);
       // A Stop whose permissions were not all taken back is still a Stop: show the switch as it is now.

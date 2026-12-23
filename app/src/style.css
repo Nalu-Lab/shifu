@@ -4727,6 +4727,8 @@ body.fullscreen.side-hidden .team-bar {
 
 .watch-stop-note.fail {
   border: 1px solid color-mix(in srgb, var(--red) 40%, transparent);
+  /* What else is to be said has a line of its own. */
+  white-space: pre-line;
   background: color-mix(in srgb, var(--red) 11%, transparent);
   color: color-mix(in srgb, var(--red) 70%, var(--text));
 }
@@ -4894,6 +4896,18 @@ body.fullscreen.side-hidden .team-bar {
   display: flex;
   justify-content: flex-end;
   gap: 6px;
+}
+
+/* What a refused press says, beside the buttons. The margins keep its lines from making the card taller, which would
+   move the cards below under the pointer once more. */
+.watch-request-moved {
+  flex: 1 1 0;
+  min-width: 0;
+  align-self: center;
+  margin: -12px 0;
+  color: color-mix(in srgb, var(--amber) 45%, var(--text));
+  font-size: 11px;
+  line-height: 1.2;
 }
 
 .watch-approve,

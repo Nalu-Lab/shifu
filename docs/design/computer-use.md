@@ -229,9 +229,11 @@ before it stops. The rule
   leave the tabs only room for one. A click opens the panel, another closes it. The panel has two more ways in: a
   Computer item in the app menu and in the task's menu, with a badge while a grant request waits or Stop is on.
 - **Panel**: the action record as a timeline with before/after thumbnails, newest first, grouped by conversation, with
-  what the person approved and denied among the actions; approval cards (PR D); a large Stop button. Stop sends a short
-  burst of particles inward and the button turns grey until Resume. A global hotkey (Control-Option-Command-period)
-  does the same from anywhere.
+  what the person approved and denied among the actions; approval cards (PR D); a large Stop button. A press on Approve
+  or Deny answers only the request it began on, by the rules of the Waiting rows (`app/src/onetap.ts`). It answers
+  nothing when the cards moved meanwhile or less than 600 ms before (coming into view counts as moving); nor does the
+  second click of a double click. Stop sends a short burst of particles inward and the button turns grey until Resume.
+  A global hotkey (Control-Option-Command-period) does the same from anywhere.
 - **Agent cursor (PR F)**: a transparent, click-through, non-activating panel above other windows, drawn by the
   helper. It shows a soft ring that glides to each action's point and a small spark burst on click, then fades out
   within a second. It never takes focus or moves the real pointer, and screenshots leave it out. Off by default
