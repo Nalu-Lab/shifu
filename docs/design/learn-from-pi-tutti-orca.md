@@ -12,27 +12,24 @@ Ideas only: no code, names, branding or screens are copied. Nothing here is deci
 1. Shifu does not listen when a Claude turn fails or is stopped with Esc. Two missing hook events; a small fix.
 2. Agents have begun to report their own state to the terminal, in one shared format. Shifu could read Codex's today,
    and the others' once tmux 3.9 is out.
-3. Up to six of the 20 conversations waiting on Eddie are finished turns that a lead could take instead. Orca no
-   longer alerts the person for those.
+3. One yes could cover a written plan, with its rights named, instead of one prompt at a time.
 
 ## What was measured
 
-On this Mac, read-only, counts only, 2026-12-23 00:21:
+On this Mac, read-only, counts only, 2026-12-23 00:29:
 
 ```sh
-SHIFU_BIN=$HOME/Applications/Shifu.app/Contents/Resources/bin/shifu python3 -I scripts/design/turn_end_census.py --days 14
+export SHIFU_BIN=$HOME/Applications/Shifu.app/Contents/Resources/bin/shifu
+python3 -I scripts/design/decision_queue_census.py --json
+python3 -I scripts/design/turn_end_census.py --days 14     # and --days 60
+jq -c '[.tasks[] | .mode // "simple"] | group_by(.) | map({(.[0]): length}) | add' ~/.shifu/app/tasks.json
 ```
 
-| Waiting on Eddie: 20 (it was 7 on 2026-12-18) | Finished turn | Question |
-|---|---|---|
-| Alone in its task | 6 | 5 |
-| Lead of a task with several conversations | 2 | 1 |
-| Not the lead | 6 | 0 |
+- **Waiting on Eddie: 21 of 29 conversations**, up from 7 on 2026-12-18: 15 finished turns and 6 questions.
+- **All 23 tasks are in Simple mode.** A Simple task has no lead and nothing reports back by itself
+  (`apply_tasks`, `src/bridge.rs`; `src/report.rs`), so an idea that needs a lead changes nothing for him today.
 
-"Not the lead" follows the app's own rule (`lead_of`, `app/src-tauri/src/taskgoals.rs:316`). It is an upper limit
-for "a worker reporting to a lead": some may be conversations Eddie talks to himself.
-
-| How Claude turns ended without a normal Stop (main conversations) | Last 14 days | Last 60 days (`--days 60`) |
+| How Claude turns ended without a normal Stop (main conversations) | Last 14 days | Last 60 days |
 |---|---|---|
 | Interrupted by the person | 4 | 23 |
 | API error | 0 | 4 (2 login, 2 server) |
@@ -77,11 +74,10 @@ Size: S is one pull request, M two or three, L needs its own plan. "First list" 
 |---|---|---|---|---|
 | 1 | Notice when a Claude turn fails or is stopped | Decision queue; first list 3 | S | Claude Code's hooks, Pi, Orca |
 | 2 | Read the state agents report themselves | Decision queue; first list 3 | Codex S–M now; the rest M after tmux 3.9 | Pi, Herdr, Orca |
-| 3 | A worker's finished turn goes to its lead, its questions still to Eddie | Decision queue, fewer gates | S–M | Orca, Herdr |
-| 4 | One yes for a written plan, with named rights and an end | Fewer gates; first list 5 | M | Tutti, Pi Roam |
-| 5 | Nobody answers a question that is Eddie's | Fewer gates | S | Orca's mistake |
-| 6 | A scheduled run ends as done, failed or nothing to do | Triggers; first list 6 | S on top of triggers | Tutti; Paradev as a counter-example |
-| 7 | "Why does it say that?" for a status | Decision queue | S | Herdr |
+| 3 | One yes for a written plan, with named rights and an end | Fewer gates; first list 5 | M | Tutti, Pi Roam |
+| 4 | Nobody answers a question that is Eddie's | Fewer gates | S | Orca's mistake |
+| 5 | A scheduled run ends as done, failed or nothing to do | Triggers; first list 6 | S on top of triggers | Tutti; Paradev as a counter-example |
+| 6 | "Why does it say that?" for a status | Decision queue | S | Herdr |
 
 ### 1. Notice when a Claude turn fails or is stopped
 
@@ -98,8 +94,8 @@ reading, such a Claude conversation keeps showing as running until its next even
   ([#54884][cx-54884], read on 0.163.0). Idea 2 is the way round it.
 - **Pi**: Shifu reports a failed turn as an ordinary `Stop` with "Error: …" as its text
   (`integrations/pi/shifu-status.mjs`), and does not listen for `ui_prompt_start`, which Pi has had since 0.84.4 for
-  extension dialogs that wait for the user ([events][pi-ext]). Pi's early "finished" and the outdated install command are
-  [#553](https://github.com/Nalu-Lab/shifu/issues/553).
+  extension dialogs that wait for the user ([events][pi-ext]). Pi's early "finished" and the outdated install command
+  are [#553](https://github.com/Nalu-Lab/shifu/issues/553).
 
 **Proof.** Unit tests on the generated settings and on `apply_event`; a mocked scene for the row. What an older Claude
 Code does with an event name it does not know has to be checked first. CodeBuddy shares the list.
@@ -137,36 +133,18 @@ running while they are open (`docs/AGENTS.md`, "Plain agents").
 
 **What can go wrong.** By open user reports, Codex says working while an asynchronous question waits
 ([#70197][cx-70197]), and Claude Code sends two "done" reports for one turn ([#115871][cc-115871]). In
-[#54884][cx-54884] Codex 0.163.0 reported a failed turn as idle; its current source has an error state, but which release
-brought it was not checked.
+[#54884][cx-54884] Codex 0.163.0 reported a failed turn as idle; its current source has an error state, but which
+release brought it was not checked.
 
 **Proof.** A fake agent that prints the sequences, in a private tmux of each version; then the real-agent smoke test.
 
 **Risk to Eddie's rules.** Low. Moving to tmux 3.9 must not end conversations running under the older one.
 
-### 3. A worker's finished turn goes to its lead, its questions still to Eddie
+### 3. One yes for a written plan, with named rights and an end
 
-**What.** In a task with a lead and reports back on, a worker's finished turn is delivered to the lead and does not
-enter "Waiting for you". Approvals and questions still do. If the lead has ended, or does not take the report, the turn
-comes to Eddie as today.
-
-**Why.** Up to six of today's 20 waits are of this kind, all in tasks with reports back on. The report already reaches the
-sender ([report-back.md](report-back.md)); the row in Waiting is a second copy. Orca made a similar change to its alerts in 1.4.246: a worker's finished turn raises no
-banner, push or unread dot ([#36968][or-36968]). Herdr's users ask for a way to mute such workers (22/8), and one warns
-that "an unconditional mute would therefore be too broad for my workflow" ([discussion][he-2529]).
-
-**Might be wrong.** Only a turn that began with a lead's `shifu tell` should be left out. A turn Eddie started himself
-must stay his, wherever the conversation sits.
-
-**Proof.** `waitingList` unit tests (`app/src/tasks.ts:321`) for each case; then the census above, before and after.
-
-**Risk to Eddie's rules.** Low, but it hides something, so the task's own row should still show it. **Open:** Q2.
-
-### 4. One yes for a written plan, with named rights and an end
-
-**What.** A better shape for first-list idea 5. The lead writes a plan: the tasks, who does each, and what each may do
-without asking. Eddie accepts it once, or sends it back with a reason. The yes covers only what is named and ends with
-the plan. An agent cannot accept its own plan.
+**What.** A better shape for first-list idea 5. One conversation writes a plan: the steps, who does each, and what each
+may do without asking. Eddie accepts it once, or sends it back with a reason. The yes covers only what is named and ends
+with the plan. An agent cannot accept its own plan.
 
 **From**
 - Tutti: one plan with an agent, model and permission mode per task; agents "cannot approve their own proposal"
@@ -175,15 +153,16 @@ the plan. An agent cannot accept its own plan.
   end, and can take it back ([target API][pi-roam-api]; some of that document is planned, not shipped).
 
 **A warning from the same place.** Tutti steers every task to full access after that one yes, unless the user asks for
-supervision ([workflows][tu-workflows]). The feature is a Lab option
-that is off by default ([code][tu-flags]). Shifu should take the plan and leave the full access.
+supervision ([workflows][tu-workflows]). The feature is a Lab option that is off by default ([code][tu-flags]). Shifu
+should take the plan and leave the full access.
 
-**Might be wrong.** Shifu cannot limit what a CLI does. It can only decide which prompts a lead may answer.
+**Might be wrong.** Shifu cannot limit what a CLI does. It can only decide who may answer a prompt. That is the lead's
+part in a Team task; Eddie's tasks are all Simple, so either the plan makes a Team task or its writer takes that part.
 
 **Risk to Eddie's rules.** Medium: releases, money, credentials and messages under his name must stay outside any plan.
-**Open:** Q3.
+**Open:** Q2.
 
-### 5. Nobody answers a question that is Eddie's
+### 4. Nobody answers a question that is Eddie's
 
 **What.** When an agent or a lead marks a question as Eddie's, it stays open until he answers or it is withdrawn. No
 time limit turns it into "decide yourself", and the note an asker gets when its wait runs out says so. Work that does
@@ -194,15 +173,16 @@ user's account, a worker "merged its PR before the person had read the question"
 now holds the question open if the coordinator first replies that it is asking the person ([#68851][or-68851]);
 otherwise the worker is still told to decide.
 
-**Where Shifu stands.** `shifu ask --you` has no time limit, which is right. But when `shifu ask` to another conversation
-runs out, its note says only that the answer will come by itself (`unanswered_note`, `src/bridge.rs:879`). It does not
-say "do not decide this yourself", and nothing links it to a question the lead has passed on to Eddie.
+**Where Shifu stands.** `shifu ask --you` has no time limit, which is right. But when `shifu ask` to another
+conversation runs out, its note says only that the answer will come by itself (`unanswered_note`,
+`src/bridge.rs:879`). It does not say "do not decide this yourself", and nothing links it to a question the lead has
+passed on to Eddie.
 
 **Proof.** Unit tests on the note; the wording in the start notes.
 
 **Risk to Eddie's rules.** None; it enforces one. The cost is that some work waits while he is away.
 
-### 6. A scheduled run ends as done, failed or nothing to do
+### 5. A scheduled run ends as done, failed or nothing to do
 
 **What.** For when triggers are built (first-list idea 6). Every run must say how it ended. "Nothing to do" is kept in
 the history and asks for no attention. A run that says nothing counts as failed. Runs missed while the Mac was off are
@@ -214,7 +194,7 @@ once its workspace exists ([automations][pa-auto]).
 
 **Might be wrong.** The agent grades itself, so a false "nothing to do" hides a problem.
 
-### 7. "Why does it say that?" for a status
+### 6. "Why does it say that?" for a status
 
 **What.** `shifu status --why <conversation>`: the event that set the status, where it came from (hook, tmux or the
 agent's own report), and how old it is.
@@ -239,6 +219,7 @@ but it is not" into a bug report with a cause.
 
 | Seen | Where | Why not |
 |---|---|---|
+| A worker's finished turn alerts its lead, not the person | Orca since 1.4.246 ([#36968][or-36968]); asked for in Herdr, 22/8, though one user calls an unconditional mute "too broad" ([discussion][he-2529]) | It needs a lead, so only Team tasks, and Eddie has none. Worth another look if he starts using them. |
 | Keep a list's existing rows in place while it is open | Tutti, off by default on the desktop ([spec][tu-activity]) | Waiting's order already depends only on each record (`app/src/tasks.ts:315`). |
 | Never resend a message blindly | Herdr ([automation][he-auto]) | Shifu's inbox already checks before Enter and stops when unsure (`src/inbox.rs`). |
 | A tip to the agent when its question is hard to read | Orca ([code][or-advice]) | A nice touch, but no evidence that it helps, and its rules fit English best. |
@@ -251,10 +232,9 @@ The recommendations are the Scout's. The first note's ten questions are still hi
 
 1. **Failed turns.** When a turn fails on a limit or a login, notify once, or only list it? *Recommendation:* notify
    once, with the reason. Nothing for his own Esc. (Idea 1; the first note's Q5 for this case.)
-2. **Workers.** May a worker's finished turn go to its lead only, when the lead handed out the work? *Recommendation:*
-   yes, with approvals and questions still coming to him. (Idea 3.)
-3. **One yes for a plan.** Is this what "fewer gates" should be: he accepts a written plan once, with the rights named
-   in it? *Recommendation:* yes, but first only for prompts a lead may *deny*, as the first note's Q6 says. (Idea 4.)
+2. **One yes for a plan.** Is this what "fewer gates" should be: he accepts a written plan once, with the rights named
+   in it? *Recommendation:* yes, but at first the plan may only *deny* prompts by itself, as the first note's Q6 says.
+   (Idea 3.)
 
 ## How Builders may run things
 
@@ -262,8 +242,9 @@ As in the first note: unit tests, Playwright scenes on the mocked backend, and C
 `scripts/dev/isolated-test.sh` with a temporary `SHIFU_HOME` and a private tmux socket. Running real agents to confirm
 ideas 1 and 2 needs Eddie's OK through the Lead, except in the release smoke test he already approved.
 
-**Order.** Idea 1 can start now. Idea 7 helps to check idea 2, so build it first. Idea 2 starts with measuring step one. Ideas 3
-and 4 wait for Q2 and Q3. Ideas 1 and 3 touch what "Waiting for you" lists, where #546 and #547 are open: after those.
+**Order.** Idea 1 can start now. Idea 6 helps to check idea 2, so build it first. Idea 2 starts with measuring step one.
+Idea 3 waits for Q2, idea 5 for triggers. Idea 1 changes what "Waiting for you" lists, where #546 and #547 are open, so
+it comes after them or is agreed with their owner.
 
 ## Not checked
 
