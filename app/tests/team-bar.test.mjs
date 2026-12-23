@@ -53,8 +53,7 @@ async function start(browser, server, state) {
     window.__parked = (cmd) => held[cmd]?.length ?? 0;
     window.__unhold = (cmd) => { const waiting = held[cmd] ?? []; delete held[cmd]; waiting.forEach((go) => go()); };
     let seq = 0;
-    // Newer than any list emitAgents sent before (numbered by the clock), or the app drops it as overtaken.
-    const listed = () => ({ seq: seq = Math.max(seq + 1, Date.now()), agents: copy(state.agents) });
+    const listed = () => ({ seq: ++seq, agents: copy(state.agents) });
     const work = (cmd, args) => {
       switch (cmd) {
         case "agents_list": return listed();
@@ -1789,6 +1788,9 @@ scene("a reply being typed outlives its wait being let rest or snoozed, here or 
   await ownRow.getByRole("button", { name: "Reply…", exact: true }).click();
   await box(ownRow).fill(text);
   await own.evaluate(`window.__unhold("rest_wait")`);
+  await expect.poll(() => own.evaluate(`window.__state.agents.some((a) => a.rested)`)).toBe(true);
+  // The watcher's next list (`emitAgents` numbers its lists past the ones the fake `agents_list` answers with).
+  await emitAgents(own, "(a) => a");
   await refused(own, ownRow);
 
   // The rest is in the home, but this window has not heard: the backend refuses, and the text stays.
