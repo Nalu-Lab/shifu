@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentView } from "./format";
-import { addPickedFolder, dismissWaitingFor, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initWaitingOpened, markUnread, receiveAgents, setActiveAgent, setAgents, setTaskFile, setTaskPinned, setWindowFocused, subscribe } from "./store";
+import { addPickedFolder, dismissWaitingFor, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initWaitingOpened, markUnread, onWaitingOpenedChange, receiveAgents, setActiveAgent, setAgents, setTaskFile, setTaskPinned, setWindowFocused, subscribe } from "./store";
+import type { WaitingSeen } from "./waitingseen";
 
 const agent = (name: string): AgentView => ({
   name, kind: "codex", cwd: "/w", dir_name: "w", branch: null, title: name, status: "needs_reply",
@@ -19,15 +20,25 @@ describe("which conversation counts as seen", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  it("records the exact wait read in place without reading its same-second replacement", () => {
-    const turn = { ...agent("a"), wait_id: "A", wait_kind: "turn_question" as const, session_id: "s", last_message: "Which branch?" };
+  it("records a finished turn left in front as opened; a question there only once the person opens it, and not its same-second replacement", () => {
+    let kept: WaitingSeen = {};
+    onWaitingOpenedChange((next) => { kept = next; });
+    const turn = { ...agent("a"), wait_id: "A", wait_kind: "turn_done" as const, session_id: "s" };
     setAgents([turn]);
     setActiveAgent("a");
     vi.advanceTimersByTime(5000);
-    expect(getWaitingList()[0].seen).toBe(true);
-    setActiveAgent(null);
-    setAgents([{ ...turn, wait_id: "B" }]);
-    expect(getWaitingList()[0].seen).not.toBe(true);
+    const finished = kept.a.keys;
+    expect(finished).toHaveLength(1);
+    const seen = () => getWaitingList().map((w) => !!w.seen);
+    const question = { ...turn, wait_id: "B", wait_kind: "turn_question" as const, last_message: "Which branch?" };
+    setAgents([question]);
+    vi.advanceTimersByTime(5000);
+    expect([kept.a.keys, seen()]).toEqual([finished, [false]]);
+    dismissWaitingFor("a");
+    expect(seen()).toEqual([true]);
+    setAgents([{ ...question, wait_id: "C" }]);
+    vi.advanceTimersByTime(5000);
+    expect(seen()).toEqual([false]);
   });
 
   it("a panel passed through while another opens keeps its 在等你 row", () => {

@@ -1,7 +1,7 @@
 import { workbenchOnlyText } from "./attacherror";
 import { markAgents, recordViewed, type Seen } from "./attention";
 import type { AgentView, AgentsSnapshot } from "./format";
-import { type AwaitingSignoff, type Task, type TaskFile, signoffRows, waitingList } from "./tasks";
+import { type AwaitingSignoff, type Task, type TaskFile, signoffRows, waitingGroup, waitingList } from "./tasks";
 import { type WaitingSeen, forgetWaitingOpened, recordWaitingOpened } from "./waitingseen";
 import { isSnoozed } from "./snooze";
 
@@ -90,9 +90,10 @@ function refresh(): void {
   const waiting = windowFocused && viewed ? rawAgents.find((agent) => agent.name === viewed) : undefined;
   const now = Date.now() / 1000;
   let opened = waitingOpened;
-  // A timestamp alone cannot tell two consecutive questions in the same second apart. A snoozed wait is not marked
-  // opened by being looked at: it comes back unseen when its time comes.
-  if (waiting?.status === "needs_reply" && waiting.wait_id && !waiting.pending_questions?.length && !isSnoozed(waiting, now)) {
+  // A finished turn in front is recorded as opened, by its wait: a timestamp alone cannot tell two in the same second
+  // apart. A question is not: it may be covered there or scrolled away, and once opened it can leave the list, so only
+  // the person's own opening counts (`dismissWaitingFor`). Nor is a snoozed wait: it comes back unseen at its time.
+  if (waiting?.status === "needs_reply" && waitingGroup(waiting) === "new" && waiting.wait_id && !waiting.pending_questions?.length && !isSnoozed(waiting, now)) {
     opened = recordWaitingOpened(opened, waiting);
   }
   // Snoozed here, from the CLI or from the phone: whatever said it was opened before is forgotten (step 5).

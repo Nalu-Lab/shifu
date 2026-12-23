@@ -140,11 +140,11 @@ describe("with the conversations that were read hidden (Appearance)", () => {
   const rows = (a: AgentView, opened: WaitingSeen, hide = true) => waitingList([task], [a], opened, undefined, hide).map((row) => !!row.seen);
   const question = agent("a", { kind: "claude", status: "needs_reply", wait_id: "A", last_message: "OK?" });
 
-  it("a question that was opened, or read in front, leaves, and the next one shows; without the switch it stays", () => {
+  it("a question that was opened leaves, and the next one shows; without the switch it stays, as one that was only in front does", () => {
     const opened = recordWaitingOpened({}, question);
     expect([rows(question, {}), rows(question, opened), rows(question, opened, false)]).toEqual([[false], [], [true]]);
     expect(rows({ ...question, wait_id: "B" }, opened)).toEqual([false]);
-    expect(rows({ ...question, wait_id: undefined, mark: "parked" }, {})).toEqual([]);
+    for (const wait_id of ["A", undefined]) expect(rows({ ...question, wait_id, mark: "parked" }, {})).toEqual([false]);
   });
 
   it("an approval stays, by the agent's own status, whatever its row shows", () => {
@@ -172,15 +172,15 @@ describe("with the conversations that were read hidden (Appearance)", () => {
 describe("seen rows stay until answered (#422)", () => {
   const rows = (list: ReturnType<typeof waitingList>) => list.map((row) => [row.agent.name, !!row.seen]);
 
-  it("knows a question read in place as seen, leaves it in its place, and keeps groups in order", () => {
+  it("does not take a question that was only in front for seen, leaves it in its place, and keeps groups in order", () => {
     const task: Task = { id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a", "b", "c", "d"] };
-    const readInPlace = agent("a", { kind: "claude", status: "needs_reply", mark: "parked", last_message: "Merge it now?", status_since: 1 });
+    const inFront = agent("a", { kind: "claude", status: "needs_reply", mark: "parked", last_message: "Merge it now?", status_since: 1 });
     const askedLater = agent("b", { kind: "claude", status: "needs_reply", mark: "new", last_message: "Which branch?", status_since: 5 });
     const approval = agent("c", { status: "needs_approval", waiting_for: "Bash：git push", status_since: 9 });
     const done = agent("d", { kind: "claude", status: "needs_reply", mark: "new", last_message: "Done.", status_since: 2 });
-    const all = [readInPlace, askedLater, approval, done];
-    expect(rows(waitingList([task], all))).toEqual([["c", false], ["a", true], ["b", false], ["d", false]]);
-    // A finished reply read in place is no longer waiting at all (as before).
+    const all = [inFront, askedLater, approval, done];
+    expect(rows(waitingList([task], all))).toEqual([["c", false], ["a", false], ["b", false], ["d", false]]);
+    // A finished reply that was in front is no longer waiting at all (as before).
     expect(rows(waitingList([task], [{ ...done, mark: "parked" }]))).toEqual([]);
   });
 

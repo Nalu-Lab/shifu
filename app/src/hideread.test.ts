@@ -2,9 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentView } from "./format";
 import { chooseHideRead, loadHideRead } from "./hideread";
 import { nudgeNotice } from "./notify";
-import { attentionCount, dismissWaitingFor, getHideRead, getWaitingList, initSeen, onError, setAgents, setHideRead, setTaskFile } from "./store";
+import { attentionCount, dismissWaitingFor, findAgent, getHideRead, getWaitingList, initSeen, initWaitingOpened, onError, setActiveAgent, setAgents, setHideRead, setTaskFile, setWindowFocused } from "./store";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 describe("the switch that hides the conversations that were read", () => {
   it("is off until turned on, applies at once to the list, the badge and the daily nudge, and is remembered", () => {
@@ -26,6 +29,31 @@ describe("the switch that hides the conversations that were read", () => {
     chooseHideRead(false);
     loadHideRead();
     expect(counted()).toEqual([1, 1, true]);
+  });
+
+  it("a question in front stays until the person opens it, and a new one is listed again; an approval stays, opened too", () => {
+    vi.useFakeTimers();
+    initSeen({});
+    initWaitingOpened({});
+    setWindowFocused(true);
+    setActiveAgent("a");
+    setHideRead(true);
+    // In front for five seconds, which reads it as far as its name in the sidebar goes.
+    const waits = (wait_id: string, over: Partial<AgentView> = {}) => {
+      setAgents([{ name: "a", kind: "claude", status: "needs_reply", status_since: 1, wait_id, last_message: "Which branch?", ...over } as AgentView]);
+      vi.advanceTimersByTime(5000);
+    };
+    const listed = () => getWaitingList().map((w) => w.agent.wait_id);
+    waits("A");
+    expect([findAgent("a")?.mark, listed(), attentionCount()]).toEqual(["parked", ["A"], 1]);
+    dismissWaitingFor("a");
+    expect([listed(), attentionCount()]).toEqual([[], 0]);
+    waits("B");
+    expect(listed()).toEqual(["B"]);
+    waits("C", { status: "needs_approval", waiting_for: "Bash：git push" });
+    dismissWaitingFor("a");
+    expect(listed()).toEqual(["C"]);
+    setActiveAgent(null);
   });
 
   it("applies when it cannot be saved, and says so", () => {

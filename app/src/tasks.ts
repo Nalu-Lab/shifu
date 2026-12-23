@@ -258,7 +258,7 @@ export const taskNeedsYou = (task: Task, agents: readonly AgentView[]): boolean 
 export interface Waiting {
   agent: WaitingAgent;
   task: Task;
-  /** Opened, or looked at, but not answered yet (#422): an approval or a question stays listed, in its place, until its
+  /** Opened by the person, but not answered yet (#422): an approval or a question stays listed, in its place, until its
    *  state changes; a question not with `hideRead` (`waitingList`). A finished reply leaves the list once opened. */
   seen?: boolean;
   /** Not waiting: the sidebar still shows the row for the text typed in it (sidebar.ts `shownWaiting`). */
@@ -321,12 +321,12 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
 
 /** "在等你": approvals first, then questions, then finished replies; in each, the longest wait first. The order depends
  *  only on each record (state, `status_since`, name), so rows do not jump about between polls or as one is opened. An
- *  approval or a question that was opened, or a question that stayed in front long enough to count as read (`mark`
- *  "parked"), stays as a seen row until it is answered. With `hideRead` (the switch in Appearance) such a question
- *  leaves; an approval, which its agent is blocked on, stays all the same.
- *  A finished reply that asks nothing leaves once opened. A wait put aside with "Not now" is left out until its time
- *  (`nowSecs`; snooze.ts), and one let rest ("Done, let it rest") for good. The Dock badge counts this list (store.ts);
- *  a row the sidebar only keeps in place (sidebar.ts `shownWaiting`) is not on it. */
+ *  approval or a question that the person opened while it waited (`opened`) stays as a seen row until it is answered;
+ *  one that was only in front of them (`mark` "parked") is not a seen row. With `hideRead` (the switch in Appearance) an
+ *  opened question leaves; an approval, which its agent is blocked on, stays all the same.
+ *  A finished reply that asks nothing leaves once opened, or in front. A wait put aside with "Not now" is left out until
+ *  its time (`nowSecs`; snooze.ts), and one let rest ("Done, let it rest") for good. The Dock badge counts this list
+ *  (store.ts); a row the sidebar only keeps in place (sidebar.ts `shownWaiting`) is not on it. */
 export function waitingList(tasks: readonly Task[], agents: readonly AgentView[], opened: WaitingSeen = {},
   nowSecs = Date.now() / 1000, hideRead = false): Waiting[] {
   const out: Waiting[] = [];
@@ -347,12 +347,7 @@ export function waitingList(tasks: readonly Task[], agents: readonly AgentView[]
     const unanswered = waitingGroup(agent) !== "new";
     if (!unseen) {
       if (unanswered) out.push({ agent, task, seen: true });
-    } else {
-      // A question read in place (in front for a moment, not opened from the list) counts as seen too; not one that
-      // `shifu ask --you` asked, which can come after its turn was read.
-      const read = !agent.wait_id && !agent.ask?.id && unseen === agent && agent.mark === "parked" && waitingGroup(agent) === "asked" && !agent.pending_questions?.length;
-      out.push(read ? { agent, task, seen: true } : { agent: unseen, task });
-    }
+    } else out.push({ agent: unseen, task });
   }
   return inWaitingOrder(hideRead ? out.filter((w) => !w.seen || w.agent.status === "needs_approval") : out);
 }

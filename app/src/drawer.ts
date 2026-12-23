@@ -108,7 +108,8 @@ export class AgentDrawer {
   /** Shows `name` in the drawer, replacing whatever was there. `answer`: opened to answer what it waits for. */
   show(name: string, answer = false): void {
     if (this.agent === name) {
-      // Chosen again: a close already on its way after an answer stays on its way.
+      // Chosen again: a close already on its way after an answer stays on its way. What it asked since counts as opened,
+      // as a click on the row of the tab in front does.
       if (answer && !this.answering) {
         this.answeringFrom = this.hooks.find(name)?.status ?? null;
         this.askedAt = Date.now();
@@ -117,6 +118,7 @@ export class AgentDrawer {
       this.answering ||= answer;
       this.panel?.focus();
       this.render();
+      this.hooks.opened(name);
       return;
     }
     this.close(false);

@@ -300,8 +300,9 @@ async function main() {
     // The sidebar selects immediately, but its saved layout may still be loading.
     else await showingTask;
   };
-  /** The conversation the user just opened from the sidebar. One whose process is gone (Mac restarted, tmux quit)
-   *  comes back on its own here; the others wait until they are opened (Eddie 11-22). */
+  /** The conversation the user just opened: called only when it is on screen in front of them because they chose it,
+   *  since a question can leave Waiting for you once opened. One whose process is gone (Mac restarted, tmux quit) comes
+   *  back on its own here; the others wait until they are opened (Eddie 11-22). */
   const openedByUser = (name: string) => {
     dismissWaitingFor(name);
     resumeExited(name);
@@ -356,7 +357,9 @@ async function main() {
       : runningMember(task, getAgents(), workspace.activeAgent(), getAgentOrder()[id]);
     if (door && door.name !== workspace.activeAgent()) workspace.open(door.name);
     const opened = workspace.activeAgent();
-    if (opened) openedByUser(opened);
+    // The drawer stays open over it: what it waits for was not seen.
+    if (opened && drawer.showing) resumeExited(opened);
+    else if (opened) openedByUser(opened);
   };
   /** A click on a conversation (a request of its own), or the end of a flow that holds `nav`. */
   const focusAgent = async (taskId: string, name: string, nav = beginNav()) => {
@@ -1054,6 +1057,7 @@ async function main() {
       if (workspace.api.getPanel(name)) {
         drawer.close(false);
         workspace.open(name);
+        if (workspace.activeAgent() === name) openedByUser(name);
         focusSoon(name);
       } else drawer.show(name, true);
     },
@@ -1092,7 +1096,10 @@ async function main() {
       const task = getCurrentTask();
       return task && workspace.shown === task.id ? task.agents : [];
     },
-    openAsTab: (name) => workspace.open(name),
+    openAsTab: (name) => {
+      workspace.open(name);
+      if (workspace.activeAgent() === name) openedByUser(name);
+    },
     opened: openedByUser,
     changed: () => {
       renderDrawerAsk();
