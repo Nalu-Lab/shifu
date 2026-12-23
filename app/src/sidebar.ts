@@ -22,6 +22,7 @@ import { RoleSaves } from "./roles";
 import { showRecord } from "./record";
 import { CurrentRowReveal } from "./sidebarreveal";
 import { watchRows } from "./onetap";
+import { setText } from "./settext";
 import { whileShown } from "./visibility";
 import {
   isOwnedDir,
@@ -148,7 +149,7 @@ class PinnedRow {
   /** `waiting`: how many things wait for 用户 elsewhere (only the project manager shows it). */
   update(currentId: string | null, waiting = 0): void {
     const task = this.dir === null ? undefined : getTasks().find((t) => t.project === this.dir);
-    this.note.textContent = waiting ? String(waiting) : "";
+    setText(this.note, waiting ? String(waiting) : "");
     this.note.hidden = waiting === 0;
     this.note.title = waitingText(waiting);
     const status = task ? taskStatus(task, getAgents()) : null;
@@ -240,7 +241,7 @@ class HeldMark {
     this.element.hidden = !text;
     this.element.title = text;
     this.element.setAttribute("aria-label", text);
-    this.count.textContent = count > 1 ? String(count) : "";
+    setText(this.count, count > 1 ? String(count) : "");
   }
 }
 
@@ -255,7 +256,7 @@ class NewMark {
   set(count: number): void {
     const text = count ? tr(`你不在时有 ${count} 条新记录`, `${count} new in the record since you looked`) : "";
     this.element.hidden = !count;
-    this.element.textContent = count ? String(count) : "";
+    setText(this.element, count ? String(count) : "");
     this.element.title = text;
     this.element.setAttribute("aria-label", text);
   }
@@ -373,12 +374,12 @@ class Row {
     this.dot.className = `dot s-${status}`;
     paintMark(this.mark, agent);
     this.element.classList.toggle("active", highlight);
-    this.name.textContent = label;
+    setText(this.name, label);
     // A task's row (#423): the name has the first line to itself but for the age; the state word starts the
     // second, then the conversation's title unless it nearly repeats the name.
     const conversation = agentLabel(agent);
     const subline = this.taskHooks ? rowSubline(agent, now, label) : "";
-    if (this.session.textContent !== subline) this.session.textContent = subline;
+    setText(this.session, subline);
     this.session.title = conversation;
     this.session.hidden = !subline;
     // The session name is only a hover away.
@@ -388,12 +389,12 @@ class Row {
     const held = heldText(agent, now);
     this.held.set(agent.held?.count ?? 0, held);
     this.element.title = [head, hint && `${statusLabel(status)}${tr("：", ": ")}${hint}`, held].filter(Boolean).join("\n");
-    this.where.textContent = agent.branch ? `${agent.dir_name}  ${agent.branch}` : agent.dir_name;
+    setText(this.where, agent.branch ? `${agent.dir_name}  ${agent.branch}` : agent.dir_name);
     this.where.title = agent.cwd;
-    this.state.textContent = statusLine(agent, now);
-    this.stateRight.textContent = ageText(now - agent.status_since);
+    setText(this.state, statusLine(agent, now));
+    setText(this.stateRight, ageText(now - agent.status_since));
     const text = agent.last_message?.replace(/\s+/g, " ").trim() ?? "";
-    this.message.textContent = text;
+    setText(this.message, text);
     this.message.hidden = displayKey(agent, now) === "asked" || !text || (!!this.taskHooks && !highlight);
   }
 }
@@ -526,13 +527,13 @@ class WaitingRow {
     this.dot.className = `dot s-${status}`;
     // Opened but not answered yet (#422): still listed, drawn quieter than the ones not looked at.
     this.element.classList.toggle("seen", !!waiting.seen);
-    this.task.textContent = agentLabel(waiting.agent);
+    setText(this.task, agentLabel(waiting.agent));
     paintMark(this.kind, waiting.agent);
     // A background question can arrive long after the agent entered its current state.
     this.age.hidden = status === "asked" && !!waiting.agent.pending_questions?.length;
-    this.ageNow.textContent = ageText(now - waiting.agent.status_since);
+    setText(this.ageNow, ageText(now - waiting.agent.status_since));
     const room = tr("00 分钟", "just now");
-    if (this.ageRoom.textContent !== room) this.ageRoom.textContent = room;
+    setText(this.ageRoom, room);
     // Not now shown or gone, the age shown or hidden, another mark: placed again now, as the sizes `metaRoom` watches
     // may not change (Not now gone and back before the next frame, or the action line as wide as before).
     const placedFor = [this.notNow.element.hidden, this.age.hidden, this.kind.dataset.kind, room].join("|");
@@ -540,7 +541,7 @@ class WaitingRow {
       this.placedFor = placedFor;
       this.placeMeta();
     }
-    this.what.textContent = line;
+    setText(this.what, line);
     this.what.hidden = !line;
     this.element.title = [`${statusLabel(status)}  ${waiting.agent.name}`, full].filter(Boolean).join("\n");
   }
@@ -570,9 +571,9 @@ class SignoffRowView {
   update(row: SignoffRow, now: number): void {
     this.row = row;
     const { line, how } = signoffText(row);
-    this.task.textContent = taskLabel(row.task, getAgents());
-    this.age.textContent = ageText(now - row.signoff.at);
-    this.what.textContent = line;
+    setText(this.task, taskLabel(row.task, getAgents()));
+    setText(this.age, ageText(now - row.signoff.at));
+    setText(this.what, line);
     this.element.title = [this.task.textContent, line, how].join("\n");
     this.open.setAttribute("aria-label", tr(`打开任务 ${this.task.textContent}`, `Open task ${this.task.textContent}`));
   }
@@ -831,10 +832,10 @@ class TaskView {
     this.progressBox.hidden = progress === null;
     const text = progress?.text ?? "";
     const detail = progress?.detail ?? "";
-    if (this.progressLabel.textContent !== text) this.progressLabel.textContent = text;
+    setText(this.progressLabel, text);
     if (this.progressDetail.textContent !== detail) {
       this.progressLabel.title = detail;
-      this.progressDetail.textContent = detail;
+      setText(this.progressDetail, detail);
     }
     const receipts = progress?.receipts ?? [];
     if (receipts.length || this.receiptButtons.size) {
@@ -847,7 +848,7 @@ class TaskView {
       receipts.forEach((receipt, i) => {
         const button = buttons[i];
         const label = receipts.length === 1 ? tr("在 Finder 中显示回执", "Show Receipt in Finder") : tr(`显示 ${receipt.agent} 的回执`, `Show ${receipt.agent}'s Receipt`);
-        if (button.textContent !== label) button.textContent = label;
+        setText(button, label);
         button.value = receipt.path;
         button.title = receipt.path;
         button.setAttribute("aria-label", `${label}${tr("，", ", ")}${receipt.id}`);
@@ -884,7 +885,7 @@ class TaskView {
     const status = taskStatus(task, agents, ctx.now);
     this.dot.className = `dot s-${status ?? "none"}`;
     this.head.classList.toggle("current", current);
-    this.nameBox.textContent = label;
+    setText(this.nameBox, label);
     const hint = status === "unready" || status === "asked" ? `${statusLabel(status)}${tr("：", ": ")}${statusHint(status)}` : "";
     const expandable = mine.length > 1;
     // Team (#355): folded until unfolded, the open task too: its tabs are on screen, and the sidebar stays one line
@@ -897,7 +898,7 @@ class TaskView {
     if (line) {
       paintMark(this.foldMark, line.lead);
       const state = statusLabel(line.leadKey);
-      if (this.foldText.textContent !== state) this.foldText.textContent = state;
+      setText(this.foldText, state);
       const shown = JSON.stringify(line.counts);
       if (shown !== this.foldShown) {
         this.foldShown = shown;
@@ -993,7 +994,7 @@ class ProjectView {
   }
 
   update(project: Project, collapsed: boolean, ctx: Ctx): void {
-    this.name.textContent = project.name;
+    setText(this.name, project.name);
     // A folder just picked for a new task, with no task in it yet (see `withPickedFolders`).
     const empty = project.tasks.length === 0;
     this.element.classList.toggle("no-tasks", empty);
@@ -1557,7 +1558,7 @@ export class Sidebar {
     if (signoffs.length) children.push(this.signoffLabel, this.signoffHow, ...signoffViews.map((v) => v.element));
     if (allSignoffs.length > SIGNOFFS_SHOWN) {
       const more = this.signoffsAll ? tr("收起", "Show fewer") : tr(`显示全部 ${allSignoffs.length} 个`, `Show all ${allSignoffs.length}`);
-      if (this.signoffMore.textContent !== more) this.signoffMore.textContent = more;
+      setText(this.signoffMore, more);
       this.signoffMore.setAttribute("aria-expanded", String(this.signoffsAll));
       children.push(this.signoffMore);
     }

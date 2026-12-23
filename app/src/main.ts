@@ -163,6 +163,7 @@ import { AskReply, shownAsk } from "./askreply";
 import { watchRows } from "./onetap";
 import { pauseAnimationsWhileAway, whileShown } from "./visibility";
 import { reportHidden } from "./backendhidden";
+import { setText } from "./settext";
 import { SinceLooked } from "./since";
 import { showRecord } from "./record";
 /** How often the sidebar's "new since you looked" counts are read while the window is shown (#373). */
@@ -1133,7 +1134,7 @@ async function main() {
     const read = !!agent && !!ask && wasOpened(agent) && !getWaitingList().some((w) => w.agent.name === agent.name);
     tabAsk.hidden = !read;
     if (!read) return;
-    tabAskText.textContent = tabAskText.title = ask.question;
+    setText(tabAskText, tabAskText.title = ask.question);
     tabAskShow.onclick = () => {
       setSidebarHidden(false);
       markUnread(agent.name);

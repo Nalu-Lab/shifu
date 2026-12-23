@@ -5,6 +5,7 @@ import { agentRename, agentsList, claudeReadFolders } from "./api";
 import { type AgentView, agentLabel, displayKey, needsYou, STARTUP_CHECK_SECS, statusHint, statusLabel, statusLine } from "./format";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
+import { setText } from "./settext";
 import { specOf } from "./models";
 import { pinItem, unreadItem } from "./marks";
 import { restartConversation } from "./launchfailure";
@@ -179,7 +180,7 @@ export class AgentTab implements ITabRenderer {
       const agent = findAgent(name);
       const status = agent ? displayKey(agent) : "exited";
       this.dot.className = `dot s-${status}`;
-      this.title.textContent = agent ? agentLabel(agent) : name;
+      setText(this.title, agent ? agentLabel(agent) : name);
       // The tab is the conversation's one place in the window (#386): who leads and who needs the person show here,
       // as they did on its chip. The mark is drawn from an attribute so the tab's text stays its name.
       const lead = !!agent && leadsTeam(name);

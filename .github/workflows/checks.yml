@@ -66,7 +66,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: brew install tmux
-      - run: cargo test --locked
+      # All of it, also after a file that failed: a failure here is seen only after the merge.
+      - run: cargo test --locked --no-fail-fast
       # Here the file system records creation times, so the smoke test's removal is exercised too.
       - run: python3 scripts/dev/test_smoke_agent_files.py
 
