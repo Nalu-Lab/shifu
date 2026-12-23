@@ -1,8 +1,7 @@
-import { recordWaitingOpened } from "./waitingseen";
 import { describe, expect, it } from "vitest";
 import type { AgentView, Mark, Status } from "./format";
 import { setChinese } from "./i18n";
-import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, folded, leadFirst, leadOrder, runningMember, rowKey, taskDoor, taskLead, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
+import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, folded, leadFirst, leadOrder, rowKey, runningMember, taskDoor, taskLead, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
 
 function agent(name: string, status: Status, since = 1, mark?: Mark, title: string | null = null): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title, status, status_since: since, last_message: null, exited: status === "exited", mark };
@@ -173,13 +172,12 @@ describe("taskStatus", () => {
     expect(waitingList([t], [blocked])).toEqual([]);
   });
 
-  it("keeps a read follow-up on its own row, and in the waiting area only when read questions are kept", () => {
+  it("keeps a read follow-up in the waiting area without adding unread attention", () => {
     const followup = { ...agent("a", "needs_reply", 1, "parked"), last_message: "继续吗？" };
     expect(taskStatus(t, [followup])).toBe("asked");
     expect(taskNeedsYou(t, [followup])).toBe(false);
     expect(rowKey(followup)).toBe("asked");
-    expect(waitingList([t], [followup])).toEqual([]);
-    expect(waitingList([t], [followup], {}, undefined, true).map(w => w.agent.name)).toEqual(["a"]);
+    expect(waitingList([t], [followup]).map(w => w.agent.name)).toEqual(["a"]);
     expect(taskStatus(t, [followup, agent("b", "running")])).toBe("running");
     expect(taskStatus(t, [followup, agent("b", "needs_approval")])).toBe("needs_approval");
   });
@@ -194,7 +192,7 @@ describe("taskStatus", () => {
           expect(taskNeedsYou(t, members)).toBe(mark === "new");
           // The question comes first whichever waited longer: it blocks on the user, the result can wait.
           const expected = mark === "new" ? [followup, completed] : [followup];
-          expect(waitingList([t], members, {}, undefined, true).map(w => w.agent.name)).toEqual(expected.map(a => a.name));
+          expect(waitingList([t], members).map(w => w.agent.name)).toEqual(expected.map(a => a.name));
         }
       }
     }
@@ -228,24 +226,22 @@ describe("waitingList", () => {
     expect(got.map((w) => w.agent.name)).toEqual(["b1", "a1"]);
   });
 
-  it("takes a question off once it is read; kept, it stays until the user answers", () => {
+  it("keeps a question after it is read and removes it once the user answers", () => {
     const question = { ...agent("a1", "needs_reply", 30, "new"), waiting_for: "选 A 还是 B？" };
     expect(waitingList(tasks, [question]).map(w => w.agent.name)).toEqual(["a1"]);
     const read = { ...question, mark: "parked" as const };
-    expect(waitingList(tasks, [read])).toEqual([]);
-    const kept = (agents: AgentView[]) => waitingList(tasks, agents, {}, undefined, true);
-    expect(kept([read]).map(w => [w.agent.name, w.seen])).toEqual([["a1", true]]);
+    expect(waitingList(tasks, [read]).map(w => w.agent.name)).toEqual(["a1"]);
     expect(taskNeedsYou(tasks[0], [read])).toBe(false);
-    expect(kept([{ ...read, status: "running" as const, waiting_for: null }])).toEqual([]);
-    expect(kept([{ ...read, last_message: "完成了。", waiting_for: "完成了。" }])).toEqual([]);
+    expect(waitingList(tasks, [{ ...read, status: "running" as const, waiting_for: null }])).toEqual([]);
+    expect(waitingList(tasks, [{ ...read, last_message: "完成了。", waiting_for: "完成了。" }])).toEqual([]);
   });
 
-  it("can keep read questions from any local agent while excluding read completions and sample questions", () => {
+  it("keeps read questions from any local agent while excluding read completions and sample questions", () => {
     for (const kind of ["codex", "claude", "kimi"]) {
       const question = { ...agent("a1", "needs_reply", 30, "parked"), kind, waiting_for: "请回答“要用哪份？”" };
       const completed = { ...agent("a2", "needs_reply", 1, "parked"), kind, last_message: "完成了。" };
       const example = { ...agent("b1", "needs_reply", 1, "parked"), kind, last_message: "可以这样问：\n“设备编号是多少？”" };
-      expect(waitingList(tasks, [example, completed, question], {}, undefined, true).map(w => w.agent.name)).toEqual(["a1"]);
+      expect(waitingList(tasks, [example, completed, question]).map(w => w.agent.name)).toEqual(["a1"]);
     }
   });
 
@@ -254,8 +250,6 @@ describe("waitingList", () => {
     expect(waitingList(tasks, [running]).map(w => w.agent.name)).toEqual(["a1"]);
     expect(waitingPresentation(running)).toEqual({ status: "asked", text: "先做哪个版本？\n要合并吗？" });
     expect(taskStatus(tasks[0], [running])).toBe("running");
-    // Opened, it leaves the list; its own row says that it asks.
-    expect(waitingList(tasks, [running], recordWaitingOpened({}, running))).toEqual([]);
     expect(rowKey(running)).toBe("asked");
     expect(taskNeedsYou(tasks[0], [running])).toBe(false);
     const partlyAnswered = { ...running, pending_questions: ["要合并吗？"] };

@@ -24,7 +24,6 @@ vi.mock("./store", () => ({
   getPinnedTasks: () => new Set(),
   markUnread: () => undefined,
   setTaskPinned: () => undefined,
-  wasOpened: () => false,
   receiveAgents: () => undefined,
   reportError: () => undefined,
   subscribe: () => () => undefined,

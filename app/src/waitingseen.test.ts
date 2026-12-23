@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentView } from "./format";
 import { nextWaiting, waitingGroup, waitingList, waitingPresentation, type Task } from "./tasks";
-import { loadWaitingSeen, recordWaitingOpened, saveWaitingSeen, unseenWaitingAgent, WAITING_SEEN_KEY, type WaitingSeen } from "./waitingseen";
+import { forgetWaitingOpened, loadWaitingSeen, recordWaitingOnScreen, recordWaitingOpened, saveWaitingSeen, unseenWaitingAgent, WAITING_SEEN_KEY, type WaitingSeen } from "./waitingseen";
 
 const agent = (name: string, overrides: Partial<AgentView> = {}): AgentView => ({
   name, kind: "codex", cwd: "/w", dir_name: "w", branch: null, title: null,
@@ -9,26 +9,20 @@ const agent = (name: string, overrides: Partial<AgentView> = {}): AgentView => (
 });
 const task: Task = { id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a", "b"] };
 
-/** "Keep read questions in Waiting for you" (Appearance). */
-const keep = true;
-
 describe("opening a waiting conversation", () => {
-  it("takes an opened question off the list, or keeps it as seen, and leaves the other conversation unseen", () => {
+  // Until #422 an opened question left the list; it now stays, seen, until it is answered.
+  it("keeps an opened question listed as seen, and the other conversation unseen", () => {
     const a = agent("a", { status: "needs_reply", mark: "parked", last_message: "继续吗？" });
     const b = agent("b", { status: "needs_approval", waiting_for: "允许执行吗？" });
     const seen = recordWaitingOpened({}, a);
     const rows = (list: ReturnType<typeof waitingList>) => list.map((row) => [row.agent.name, !!row.seen]);
-    expect(rows(waitingList([task], [a, b], seen))).toEqual([["b", false]]);
-    expect(rows(waitingList([task], [a, b], seen, undefined, keep))).toEqual([["b", false], ["a", true]]);
+    expect(rows(waitingList([task], [a, b], seen))).toEqual([["b", false], ["a", true]]);
     expect(a.last_message).toBe("继续吗？");
     expect(a.status).toBe("needs_reply");
     // A new turn that asks again is unseen.
     expect(rows(waitingList([task], [{ ...a, status_since: 2, mark: "new" }, b], seen))).toEqual([["b", false], ["a", false]]);
     // Answered: it leaves.
-    expect(rows(waitingList([task], [{ ...a, status: "running", status_since: 3 }, b], seen, undefined, keep))).toEqual([["b", false]]);
-    // A question tool's prompt is one without a question mark too.
-    const tool = { ...a, wait_id: "w", wait_kind: "question_tool" as const, waiting_for: "Choose a target branch", last_message: null };
-    expect(rows(waitingList([task], [tool], recordWaitingOpened({}, tool), undefined, keep))).toEqual([["a", true]]);
+    expect(rows(waitingList([task], [{ ...a, status: "running", status_since: 3 }, b], seen))).toEqual([["b", false]]);
   });
 
   it("keeps opened async questions hidden through partial answers and shows a same-text new call", () => {
@@ -80,6 +74,7 @@ describe("opening a waiting conversation", () => {
 
   it("ignores malformed stored preferences", () => {
     expect(loadWaitingSeen({ getItem: () => "{" })).toEqual({});
+    expect(loadWaitingSeen({ getItem: () => JSON.stringify({ a: { session: "s", keys: [], onScreen: [2] }, b: { session: "s", keys: [], onScreen: "b" } }) })).toEqual({});
     expect(loadWaitingSeen({ getItem: () => JSON.stringify({ a: { session: 1, keys: [] }, b: { session: "s", keys: [2] } }) })).toEqual({});
   });
 });
@@ -103,16 +98,16 @@ describe("waiting store openings", () => {
     store.dismissWaitingFor("missing");
     expect(store.getWaitingList()).toHaveLength(2);
     store.dismissWaitingFor("a");
-    // Opened, not answered: gone from the list, and not back with the next poll or after a restart.
+    // Opened, not answered (#422): still listed, after the unseen one.
     const rows = () => store.getWaitingList().map((row) => [row.agent.name, !!row.seen]);
-    expect(rows()).toEqual([["b", false]]);
+    expect(rows()).toEqual([["b", false], ["a", true]]);
     store.setCurrent(null);
     store.setCurrent("t");
     store.setAgents([a, b]);
-    expect(rows()).toEqual([["b", false]]);
+    expect(rows()).toEqual([["b", false], ["a", true]]);
     store.initWaitingOpened(loadWaitingSeen({ getItem: () => JSON.stringify(persisted) }));
     store.setAgents([a, b]);
-    expect(rows()).toEqual([["b", false]]);
+    expect(rows()).toEqual([["b", false], ["a", true]]);
     store.setAgents([{ ...a, pending_question_ids: ["new-call:0"] }, b]);
     expect(store.getWaitingList().map((row) => row.agent.name)).toEqual(["a", "b"]);
   });
@@ -155,20 +150,71 @@ describe("previously opened states", () => {
   });
 });
 
+describe("a question leaves once it was opened and on screen", () => {
+  const rows = (a: AgentView, seen: WaitingSeen, keepRead = false) => waitingList([task], [a], seen, undefined, keepRead).map((row) => !!row.seen);
+  /** `a`, opened, is on screen. */
+  const look = (a: AgentView, seen: WaitingSeen = {}) => recordWaitingOnScreen(recordWaitingOpened(seen, a), a);
+  const question = agent("a", { kind: "claude", status: "needs_reply", wait_id: "A", last_message: "OK?" });
+
+  it("neither one alone, and never an approval; kept, it stays dimmed; its next question is new", () => {
+    expect(rows(question, recordWaitingOpened({}, question))).toEqual([true]);
+    expect(rows(question, recordWaitingOnScreen({}, question))).toEqual([false]);
+    expect(rows(question, look(question))).toEqual([]);
+    expect(rows(question, look(question), true)).toEqual([true]);
+    expect(rows({ ...question, wait_id: "B" }, look(question))).toEqual([false]);
+    // Asked again in the same words, with no id, in a new session under the same name.
+    const old = agent("a", { pending_questions: ["OK?"] });
+    expect([rows(old, look(old)), rows({ ...old, session_id: "s2" }, look(old))]).toEqual([[], [false]]);
+    // The prompt of a question tool is a question without its mark too.
+    const tool: AgentView = { ...question, wait_kind: "question_tool", waiting_for: "Choose a target branch", last_message: null };
+    expect([rows(tool, recordWaitingOpened({}, tool)), rows(tool, look(tool))]).toEqual([[true], []]);
+  });
+
+  it("is saved, by its own id for a `shifu ask --you` question: one asked on a wait that was on screen before is not gone, one put to sleep does not come back", () => {
+    const ask = { id: "ask-1", question: "Merge?", options: [] };
+    const before = look(question);
+    const asked = { ...question, ask };
+    expect(rows(asked, before)).toEqual([true]);
+    const saved = JSON.stringify(look(asked, before));
+    const loaded = loadWaitingSeen({ getItem: () => saved });
+    expect(rows(asked, loaded)).toEqual([]);
+    const asleep: AgentView = { ...asked, status: "exited", exited: true, asleep: true, wait_id: undefined };
+    expect(rows(asleep, loaded)).toEqual([]);
+    expect(rows(asleep, before)).toEqual([true]);
+  });
+
+  it("goes by each of Codex's questions, and stays gone when it is opened again", () => {
+    const codex = (...ids: string[]) => agent("a", { pending_questions: ids.map(() => "Which?"), pending_question_ids: ids });
+    const first = look(codex("q-1"));
+    const both = codex("q-1", "q-2");
+    // The new one is listed alone; opened under something, it stays, dimmed.
+    expect(waitingList([task], [both], recordWaitingOnScreen(first, both))[0].agent.pending_question_ids).toEqual(["q-2"]);
+    expect(rows(both, recordWaitingOpened(first, both))).toEqual([true]);
+    const all = look(both, first);
+    expect(rows(both, all)).toEqual([]);
+    expect(rows(codex("q-2"), recordWaitingOpened(all, codex("q-2")))).toEqual([]);
+  });
+
+  it("is forgotten with the opening when the wait is snoozed", () => {
+    const back = forgetWaitingOpened(look(question), question);
+    expect(rows(question, back)).toEqual([false]);
+    expect(rows(question, recordWaitingOpened(back, question))).toEqual([true]);
+  });
+});
+
 describe("seen rows stay until answered (#422)", () => {
   const rows = (list: ReturnType<typeof waitingList>) => list.map((row) => [row.agent.name, !!row.seen]);
 
-  it("dims a question read in place when it is kept, lists unseen before seen within a group, and keeps groups in order", () => {
+  it("dims a question read in place, lists unseen before seen within a group, and keeps groups in order", () => {
     const task: Task = { id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a", "b", "c", "d"] };
     const readInPlace = agent("a", { kind: "claude", status: "needs_reply", mark: "parked", last_message: "Merge it now?", status_since: 1 });
     const askedLater = agent("b", { kind: "claude", status: "needs_reply", mark: "new", last_message: "Which branch?", status_since: 5 });
     const approval = agent("c", { status: "needs_approval", waiting_for: "Bash：git push", status_since: 9 });
     const done = agent("d", { kind: "claude", status: "needs_reply", mark: "new", last_message: "Done.", status_since: 2 });
     const all = [readInPlace, askedLater, approval, done];
-    expect(rows(waitingList([task], all, {}, undefined, keep))).toEqual([["c", false], ["b", false], ["a", true], ["d", false]]);
-    expect(rows(waitingList([task], all))).toEqual([["c", false], ["b", false], ["d", false]]);
+    expect(rows(waitingList([task], all))).toEqual([["c", false], ["b", false], ["a", true], ["d", false]]);
     // A finished reply read in place is no longer waiting at all (as before).
-    expect(rows(waitingList([task], [{ ...done, mark: "parked" }], {}, undefined, keep))).toEqual([]);
+    expect(rows(waitingList([task], [{ ...done, mark: "parked" }]))).toEqual([]);
   });
 
   it("⌘J goes to the next row after the one in front, unseen first, wrapping; nowhere when nothing waits", () => {
@@ -192,8 +238,6 @@ describe("seen rows stay until answered (#422)", () => {
     expect(next(openedB, "a")).toBe("c");
     // Everything opened: it steps through the seen rows in list order, wrapping.
     const openedAll = [a, b, c].reduce(recordWaitingOpened, {} as WaitingSeen);
-    // (The question `c`, read, is not one of them.)
-    expect(next(openedAll, "b")).toBe("a");
     expect(next(openedAll, "a")).toBe("b");
     expect(next(openedAll, "c")).toBe("a");
     expect(next(openedAll, "elsewhere")).toBe("a");
@@ -219,22 +263,14 @@ describe("seen rows stay until answered (#422)", () => {
     store.dismissWaitingFor("c");
     expect(rows(store.getWaitingList())).toEqual([["a", false], ["b", false]]);
     expect(badge).toBe(2);
-    // Opening an approval keeps it, seen, on both; opening a question takes it off both.
+    // Opening an approval and a question keeps both, seen, on the list and on the badge.
     store.dismissWaitingFor("a");
     store.dismissWaitingFor("b");
-    expect(rows(store.getWaitingList())).toEqual([["a", true]]);
-    expect(badge).toBe(1);
-    // The switch in Appearance brings it back, seen, at once, and takes it off again.
-    store.setKeepReadQuestions(true);
     expect(rows(store.getWaitingList())).toEqual([["a", true], ["b", true]]);
     expect(badge).toBe(2);
-    store.setKeepReadQuestions(false);
-    expect(badge).toBe(1);
-    store.setKeepReadQuestions(true);
     // Approved: gone from both.
     store.setAgents([{ ...approval, status: "running", status_since: 2 }, question, done]);
     expect(rows(store.getWaitingList())).toEqual([["b", true]]);
     expect(badge).toBe(1);
-    store.setKeepReadQuestions(false);
   });
 });

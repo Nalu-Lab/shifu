@@ -119,7 +119,6 @@ import {
   initWaitingOpened,
   markUnread,
   setInView,
-  wasOpened,
   initPinnedTasks,
   onWaitingOpenedChange,
   getAgents,
@@ -1119,11 +1118,11 @@ async function main() {
     hasDraft: () => drawerAsk.draftOf !== null,
     dropDraft: () => drawerAsk.dropDraft(),
   });
-  // What was not on screen was not read (store.ts): the conversation looked at is the drawer's, else the tab in front,
-  // and nothing lies over the middle of its terminal, whatever that would be (a page, a guide, a remote Mac).
-  setInView((name) => {
-    if (name !== (drawer.showing ?? workspace.activeAgent())) return false;
-    const terminal = drawer.terminal ?? workspace.api.activePanel!.view.content.element;
+  // Only a question that was on screen leaves Waiting for you (store.ts): nothing lies over the middle of the terminal in
+  // front (the drawer's, else the tab's), whatever that would be (a page, a guide, a remote Mac).
+  setInView(() => {
+    const terminal = drawer.terminal ?? workspace.api.activePanel?.view.content.element;
+    if (!terminal) return false;
     const at = terminal.getBoundingClientRect();
     return terminal.contains(document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2));
   });
@@ -1141,7 +1140,8 @@ async function main() {
   const renderTabAsk = () => {
     const agent = drawer.showing ? undefined : findAgent(workspace.activeAgent() ?? "");
     const ask = shownAsk(agent);
-    const read = !!agent && !!ask && wasOpened(agent) && !getWaitingList().some((w) => w.agent.name === agent.name);
+    const listed = (keepRead?: boolean) => getWaitingList(keepRead).some((w) => w.agent.name === agent?.name);
+    const read = !!agent && !!ask && !listed() && listed(true);
     tabAsk.hidden = !read;
     if (!read) return;
     setText(tabAskText, tabAskText.title = ask.question);

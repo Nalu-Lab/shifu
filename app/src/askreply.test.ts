@@ -4,8 +4,8 @@ const live = vi.hoisted(() => ({ agents: [] as import("./format").AgentView[] })
 vi.mock("./store", async (original) => ({ ...await original<typeof import("./store")>(), getAgents: () => live.agents }));
 import { invoke } from "@tauri-apps/api/core";
 import { AskReply, MAX_OPTIONS, askIdentity, shownAsk, visibleOptions } from "./askreply";
-import type { AgentView } from "./format";
 import { onError } from "./store";
+import type { AgentView } from "./format";
 import { setChinese } from "./i18n";
 import { rowKey, taskStatus, waitingList, waitingSummary, type Task } from "./tasks";
 import { recordWaitingOpened } from "./waitingseen";
@@ -84,32 +84,19 @@ describe("which questions get buttons", () => {
     expect(visibleOptions({ ...ask, options: [] })).toEqual({ shown: [], more: 0 });
   });
 
-  it("a row on an ask is a question on the Waiting list: its line is the question, and it leaves once read", () => {
+  it("a row on an ask is a question on the Waiting list: its line is the question, and it stays once opened", () => {
     const t: Task = { id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a"] };
     expect(waitingSummary(agent).status).toBe("asked");
     expect(waitingSummary({ ...agent, ask: { ...ask, question: "Merge\n  PR 12?" } }).line).toBe("Merge PR 12?");
-    // Opened: it leaves, as a finished turn that asks nothing does; kept (Appearance), it stays, seen.
+    // Opened: a finished turn that asks nothing leaves; one waiting on a question to the person stays, seen.
     const done = { ...agent, ask: null, last_message: "Done." };
     expect(waitingList([t], [done], recordWaitingOpened({}, done))).toEqual([]);
-    const opened = recordWaitingOpened({}, agent);
-    expect(waitingList([t], [agent], opened)).toEqual([]);
-    expect(waitingList([t], [agent], opened, undefined, true).map((w) => [w.agent.name, w.seen])).toEqual([["a", true]]);
-    // Another question, also one asked on the wait that was already opened, is not read.
-    expect(waitingList([t], [{ ...agent, ask: { ...ask, id: "other" } }], opened).map((w) => !!w.seen)).toEqual([false]);
-    expect(waitingList([t], [agent], recordWaitingOpened({}, done)).map((w) => !!w.seen)).toEqual([false]);
-    // Nor one asked on an old wait with no id whose turn was read in front.
-    const legacy = { ...agent, wait_id: undefined, mark: "parked" as const, last_message: "Shall I?" };
-    expect(waitingList([t], [legacy]).map((w) => !!w.seen)).toEqual([false]);
-    expect(waitingList([t], [{ ...legacy, ask: null }])).toEqual([]);
+    expect(waitingList([t], [agent], recordWaitingOpened({}, agent)).map((w) => [w.agent.name, w.seen])).toEqual([["a", true]]);
     // Put to sleep while it waits on the question: still listed, as a question.
     const asleep = { ...agent, status: "exited", exited: true, asleep: true } as AgentView;
     expect(waitingList([t], [asleep]).map((w) => w.agent.name)).toEqual(["a"]);
-    // Asleep, it has no wait id: read before or not is told by the question, not by an older turn that was opened.
-    const noWait = { ...asleep, wait_id: undefined };
-    expect(waitingList([t], [noWait], opened)).toEqual([]);
-    expect(waitingList([t], [noWait], recordWaitingOpened({}, { ...done, wait_id: "older" })).map((w) => !!w.seen)).toEqual([false]);
-    // Its own row still says that it waits, however it was read.
-    for (const a of [{ ...agent, mark: "parked" as const }, noWait]) {
+    // Its own row says that it asks, however it was read: there it is found once it left the list.
+    for (const a of [{ ...agent, mark: "parked" as const }, { ...asleep, wait_id: undefined }]) {
       expect(rowKey(a)).toBe("asked");
       expect(taskStatus(t, [a])).toBe("asked");
     }
@@ -704,7 +691,7 @@ describe("the panel", () => {
     expect(errors).toEqual([]);
     panel.update(agent);
     option(panel, "Yes, merge").click();
-    // Its question was read: the row goes as the press ends (sidebar.ts).
+    // Its question was read: the row goes once the pointer has left (sidebar.ts).
     Object.assign(panel.element, { isConnected: false });
     await flush();
     expect(errors.join()).toMatch(/Your answer to “a” was not sent/);

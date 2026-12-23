@@ -37,10 +37,10 @@ describe("在等你 order", () => {
     expect(names([before[0], before[1], approval("c", 40)])).toEqual(["c", "a", "b"]);
   });
 
-  it("counts a running Codex conversation's open question as a question, and a read question as nothing to list", () => {
+  it("counts a running Codex conversation's open question as a question, and a read question still as one", () => {
     const codex = agent("a", { kind: "codex", status: "running", status_since: 1, pending_questions: ["先做哪个？"] });
     const readQuestion = { ...question("b", 5), mark: "parked" as const };
-    expect(names([finished("c", 1), codex, readQuestion, approval("d", 100)])).toEqual(["d", "a", "c"]);
+    expect(names([finished("c", 1), codex, readQuestion, approval("d", 100)])).toEqual(["d", "a", "b", "c"]);
   });
 
   it("an opened approval with a new question waiting is grouped by the question", () => {
@@ -113,14 +113,14 @@ describe("the conversation in front, and a restart", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  it("an approval in front stays in 在等你; a question or a finished result in front is seen", () => {
+  it("an approval or a question in front stays in 在等你; a finished result in front is seen", () => {
     store.setActiveAgent("a");
     store.setAgents([approval("a", 10)]);
     vi.advanceTimersByTime(5000);
     expect(store.getWaitingList().map((w) => w.agent.name)).toEqual(["a"]);
     store.setAgents([question("a", 20)]);
     vi.advanceTimersByTime(5000);
-    expect(store.getWaitingList()).toEqual([]);
+    expect(store.getWaitingList().map((w) => w.agent.name)).toEqual(["a"]);
     store.setAgents([finished("a", 30)]);
     vi.advanceTimersByTime(5000);
     expect(store.getWaitingList()).toEqual([]);

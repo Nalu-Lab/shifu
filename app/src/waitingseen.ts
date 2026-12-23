@@ -2,7 +2,10 @@ import type { AgentView } from "./format";
 
 export interface WaitingSeenEntry {
   session: string | null;
+  /** What was opened. */
   keys: string[];
+  /** What of it was also on screen in front of the person. Not in what 0.4.34 and before it saved. */
+  onScreen?: string[];
 }
 
 export type WaitingSeen = Record<string, WaitingSeenEntry>;
@@ -26,21 +29,39 @@ export function waitingKeys(agent: AgentView): { state: string | null; questions
   return { state, questions };
 }
 
-/** The `shifu ask --you` question it shows, by its own id: one asked on a wait that was already opened is not read, and
- *  a conversation put to sleep has no wait id left to know its question by. */
-const askKey = (agent: AgentView): string | null =>
-  agent.ask?.id && (agent.status === "needs_reply" || agent.asleep) ? `ask:${agent.ask.id}` : null;
+/** What is known of the session `agent` is in now. */
+const entryOf = (seen: WaitingSeen, agent: AgentView): WaitingSeenEntry | undefined =>
+  seen[agent.name]?.session === (agent.session_id ?? null) ? seen[agent.name] : undefined;
 
 export function recordWaitingOpened(seen: WaitingSeen, agent: AgentView): WaitingSeen {
   const { state, questions } = waitingKeys(agent);
-  const ask = askKey(agent);
-  const keys = [...(state ? [state] : []), ...(ask ? [ask] : []), ...questions];
+  const keys = [...(state ? [state] : []), ...questions];
   if (keys.length === 0) return seen;
-  const previous = seen[agent.name];
-  const session = agent.session_id ?? null;
-  const known = previous?.session === session ? previous.keys : [];
-  if (keys.length === known.length && keys.every((key) => known.includes(key))) return seen;
-  return { ...seen, [agent.name]: { session, keys } };
+  const known = entryOf(seen, agent) ?? { session: agent.session_id ?? null, keys: [] };
+  if (keys.length === known.keys.length && keys.every((key) => known.keys.includes(key))) return seen;
+  return { ...seen, [agent.name]: { ...known, keys } };
+}
+
+/** What a row shows, each by its key. A `shifu ask --you` question has its own id: it can come on a wait that was on
+ *  screen without it, and it still waits, with no wait id left, once the conversation is put to sleep. */
+function shownKeys(agent: WaitingAgent): string[] {
+  const { state, questions } = waitingKeys(agent);
+  const ask = agent.ask?.id && (agent.status === "needs_reply" || agent.asleep) ? [`ask:${agent.ask.id}`] : [];
+  return [...(agent.waiting_state_seen ? [] : [...(state ? [state] : []), ...ask]), ...questions];
+}
+
+/** `agent` is on screen in front of the person: so is what of it was opened. */
+export function recordWaitingOnScreen(seen: WaitingSeen, agent: AgentView): WaitingSeen {
+  const entry = entryOf(seen, agent);
+  if (!entry) return seen;
+  const onScreen = shownKeys(agent).filter((key) => entry.keys.includes(key) || key.startsWith("ask:"));
+  return onScreen.every((key) => entry.onScreen?.includes(key)) ? seen : { ...seen, [agent.name]: { ...entry, onScreen } };
+}
+
+/** Whether all that a row shows was opened and on screen. */
+export function wasOnScreen(agent: WaitingAgent, seen: WaitingSeen): boolean {
+  const onScreen = entryOf(seen, agent)?.onScreen;
+  return !!onScreen && shownKeys(agent).every((key) => onScreen.includes(key));
 }
 
 /** Forgets that the wait `agent` shows now was opened, so it comes back unseen when its snooze ends (decision queue
@@ -49,7 +70,8 @@ export function forgetWaitingOpened(seen: WaitingSeen, agent: AgentView): Waitin
   const entry = seen[agent.name];
   const { state } = waitingKeys(agent);
   if (!entry || !state || !entry.keys.includes(state)) return seen;
-  return { ...seen, [agent.name]: { ...entry, keys: entry.keys.filter((key) => key !== state) } };
+  const others = (keys: string[]) => keys.filter((key) => key !== state);
+  return { ...seen, [agent.name]: { ...entry, keys: others(entry.keys), onScreen: entry.onScreen && others(entry.onScreen) } };
 }
 
 /** A waiting row can contain only the newly arrived questions from the same conversation. */
@@ -58,8 +80,7 @@ export function unseenWaitingAgent(agent: AgentView, seen: WaitingSeen): Waiting
   if (!entry || entry.session !== (agent.session_id ?? null)) return agent;
   const keys = waitingKeys(agent);
   const remaining = keys.questions.map((key, index) => ({ key, index })).filter(({ key }) => !entry.keys.includes(key));
-  const ask = askKey(agent);
-  const stateUnseen = (keys.state !== null && !entry.keys.includes(keys.state)) || (ask !== null && !entry.keys.includes(ask));
+  const stateUnseen = keys.state !== null && !entry.keys.includes(keys.state);
   if (!stateUnseen && remaining.length === 0) return null;
   if (remaining.length === keys.questions.length && stateUnseen) return agent;
   return {
@@ -91,7 +112,7 @@ export function loadWaitingSeen(storage: Pick<Storage, "getItem">): WaitingSeen 
       if (!entry || typeof entry !== "object") return false;
       const value = entry as Partial<WaitingSeenEntry>;
       return (value.session === null || typeof value.session === "string")
-        && Array.isArray(value.keys) && value.keys.every((key) => typeof key === "string");
+        && [value.keys, value.onScreen ?? []].every((keys) => Array.isArray(keys) && keys.every((key) => typeof key === "string"));
     });
     return Object.fromEntries(entries) as WaitingSeen;
   } catch {

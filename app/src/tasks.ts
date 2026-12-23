@@ -1,4 +1,4 @@
-import { type WaitingSeen, type WaitingAgent, unseenWaitingAgent } from "./waitingseen";
+import { type WaitingSeen, type WaitingAgent, unseenWaitingAgent, wasOnScreen } from "./waitingseen";
 import { isSnoozed } from "./snooze";
 import { tr } from "./i18n";
 import { type AgentView, approvalSummary, clip, displayKey, needsYou, sortAgents, statusLabel, waitingFor, type ViewKey } from "./format";
@@ -258,11 +258,11 @@ export const taskNeedsYou = (task: Task, agents: readonly AgentView[]): boolean 
 export interface Waiting {
   agent: WaitingAgent;
   task: Task;
-  /** Opened, or looked at, but not answered yet (#422): an approval stays listed, dimmed, after the unseen rows of
-   *  its group, until its state changes. A question does so only with `waitingList`'s `keepRead`; it leaves the list
-   *  once read, as a finished reply does. */
+  /** Opened, or looked at, but not answered yet (#422): an approval or a question stays listed, dimmed, after the
+   *  unseen rows of its group, until its state changes. A finished reply leaves the list once opened instead, and a
+   *  question once it was also on screen (`waitingList`). */
   seen?: boolean;
-  /** Not waiting: the sidebar still shows the row for the person who is at it (sidebar.ts `shownWaiting`). */
+  /** Not waiting: the sidebar still shows the row for the text typed in it (sidebar.ts `shownWaiting`). */
   kept?: true;
 }
 
@@ -322,10 +322,11 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
 
 /** "在等你": approvals first, then questions, then finished replies; in each, the unseen before the seen (#422),
  *  then the longest wait first. The order depends only on each record (state, `status_since`, name) and on what
- *  was opened, so rows do not jump about between polls. An approval that was opened stays as a seen row until it is
- *  answered: the agent is blocked on it. A question that was opened, or stayed in front long enough to count as read
- *  (`mark` "parked"), leaves the list, unless `keepRead` (the switch in Appearance) keeps it as a seen row. A finished
- *  reply that asks nothing leaves once opened. A wait put aside with "Not now" is left out until its time
+ *  was opened, so rows do not jump about between polls. An approval or a question that was opened, or a question
+ *  that stayed in front long enough to count as read (`mark` "parked"), stays as a seen row until it is answered;
+ *  a finished reply that asks nothing leaves once opened, and a question once it was opened and on screen in front of
+ *  the person (`wasOnScreen`), unless `keepRead` (the switch in Appearance) keeps it: an approval does not, as the
+ *  agent is blocked on it. A wait put aside with "Not now" is left out until its time
  *  (`nowSecs`; snooze.ts), and one let rest ("Done, let it rest") for good. The Dock badge counts this list (store.ts);
  *  a row the sidebar goes on showing for the person who is at it (sidebar.ts `shownWaiting`) is not on it. */
 export function waitingList(tasks: readonly Task[], agents: readonly AgentView[], opened: WaitingSeen = {},
@@ -349,13 +350,12 @@ export function waitingList(tasks: readonly Task[], agents: readonly AgentView[]
     if (!unseen) {
       if (unanswered) out.push({ agent, task, seen: true });
     } else {
-      // A question read in place (in front for a moment, not opened from the list) counts as seen too; not one asked
-      // with `shifu ask --you`, which is known by its own id and can come after the turn was read.
-      const read = !agent.wait_id && !agent.ask?.id && unseen === agent && agent.mark === "parked" && waitingGroup(agent) === "asked" && !agent.pending_questions?.length;
+      // A question read in place (in front for a moment, not opened from the list) counts as seen too.
+      const read = !agent.wait_id && unseen === agent && agent.mark === "parked" && waitingGroup(agent) === "asked" && !agent.pending_questions?.length;
       out.push(read ? { agent, task, seen: true } : { agent: unseen, task });
     }
   }
-  return inWaitingOrder(out.filter((w) => !w.seen || keepRead || waitingGroup(w.agent) === "needs_approval"));
+  return inWaitingOrder(keepRead ? out : out.filter((w) => !wasOnScreen(w.agent, opened)));
 }
 
 /** Sorts the rows of `waitingList` in place, in its order. */

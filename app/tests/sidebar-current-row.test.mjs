@@ -56,7 +56,6 @@ async function start(browser, server, { current, chinese = false, width = 248, h
   await page.evaluate(`(async () => {
     localStorage.setItem("shifu.fontSizes", JSON.stringify({ terminal: 14, sidebar: 100, sidebarWidth: ${width} }));
     const state = ${JSON.stringify(state)};
-    if (state.keepRead) localStorage.setItem("shifu.keepReadQuestions", "1");
     if (state.signoffs) localStorage.setItem("shifu.showSignoffs", "1");
     if (state.pmKind) localStorage.setItem("shifu.pmKind", state.pmKind);
     const now = Math.floor(Date.now() / 1000);
@@ -381,9 +380,6 @@ scene("after clicks in the sidebar, ⌘J, a notification and a search still brin
   const side = await page.locator(".sidebar .side-scroll").boundingBox();
   const toTop = async () => {
     await page.mouse.move(side.x + 60, side.y + 200);
-    // Not while a glide of ours still runs, which may outlast the row coming into view: Chromium drops the turn of the
-    // wheel then, and WebKit's glide goes on after it.
-    await page.waitForTimeout(1000);
     await page.mouse.wheel(0, -3000);
     await expect.poll(() => scrollTop(page)).toBe(0);
     await page.waitForTimeout(2200);
@@ -449,8 +445,7 @@ scene("a click on a pinned role's row cut by the top edge, whose task opens afte
 });
 
 scene("a click on the task a glide of ours is heading for stops the glide where it is (#491)", async (open) => {
-  // Its row in Waiting for you stays once the notification opened it.
-  const page = await open({ current: "t20", state: { ...waitingBackend(), keepRead: true } });
+  const page = await open({ current: "t20", state: waitingBackend() });
   await waitRow(page, "Beta question").waitFor();
   const side = await page.locator(".sidebar .side-scroll").boundingBox();
   await page.mouse.move(side.x + 60, side.y + 200);

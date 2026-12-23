@@ -19,7 +19,6 @@ describe("which conversation counts as seen", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
-    vi.unstubAllGlobals();
     setInView(() => true);
   });
 
@@ -31,112 +30,103 @@ describe("which conversation counts as seen", () => {
     expect(getWaitingList()).toEqual([]);
     setActiveAgent(null);
     setAgents([{ ...turn, wait_id: "B" }]);
-    expect(getWaitingList().map((w) => !!w.seen)).toEqual([false]);
+    expect(getWaitingList()[0].seen).not.toBe(true);
   });
 
-  it("reads nothing that is not in view, asks only with something to record, and again each settle time while the window is in front", () => {
+  const question = (wait_id?: string) => ({ ...agent("a"), wait_id, wait_kind: "turn_question", last_message: "Shall I?" }) as AgentView;
+  const approval = (wait_id: string) => ({ ...agent("a"), status: "needs_approval", wait_id, wait_kind: "approval", waiting_for: "Bash：git push" }) as AgentView;
+  /** The rows of the list: dimmed or not. */
+  const dimmed = () => getWaitingList().map((w) => !!w.seen);
+
+  it("a question opened under something stays, dimmed, until it was in view; asked only while there is that to record and the window is in front", () => {
     let visible = true;
-    const inView = vi.fn((_: string) => visible);
+    const inView = vi.fn(() => visible);
     setInView(inView);
-    const rows = () => getWaitingList().map((w) => !!w.seen);
-    const question = { ...agent("a"), wait_id: "A", wait_kind: "turn_question", last_message: "Shall I?" } as AgentView;
-    setAgents([{ ...question, status: "running", wait_id: undefined }]);
+    setAgents([{ ...question(), status: "running" }]);
     setActiveAgent("a");
     vi.advanceTimersByTime(5000);
-    inView.mockClear();
+    expect(inView).not.toHaveBeenCalled();
     // Something comes over it, and then it asks.
     visible = false;
-    setAgents([question]);
-    expect(inView).toHaveBeenCalledTimes(1);
-    setAgents([{ ...question }]);
+    setAgents([question("A")]);
+    expect(dimmed()).toEqual([true]);
     vi.advanceTimersByTime(1499);
     expect(inView).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(3001);
     expect(inView).toHaveBeenCalledTimes(4);
-    expect(rows()).toEqual([false]);
+    expect(dimmed()).toEqual([true]);
     // Another window in front: no more asking, and no timer left.
     setWindowFocused(false);
-    vi.advanceTimersByTime(1500);
-    expect(vi.getTimerCount()).toBe(0);
-    setWindowFocused(true);
     visible = true;
+    vi.advanceTimersByTime(5000);
+    expect([dimmed(), vi.getTimerCount()]).toEqual([[true], 0]);
+    setWindowFocused(true);
     vi.advanceTimersByTime(1499);
-    expect(rows()).toEqual([false]);
+    expect(dimmed()).toEqual([true]);
     vi.advanceTimersByTime(1);
-    expect(rows()).toEqual([]);
-    // Nothing new to record: neither a layout nor a timer.
+    expect(dimmed()).toEqual([]);
+    // Nothing more to record, for it or for a finished reply, which goes once opened: neither a layout nor a timer.
     inView.mockClear();
-    setAgents([{ ...question }]);
-    expect(inView).not.toHaveBeenCalled();
-    expect(vi.getTimerCount()).toBe(0);
-    // A finished reply goes by the same rule.
-    visible = false;
-    setAgents([{ ...agent("a"), wait_id: "B", wait_kind: "turn_done", status_since: 200 } as AgentView]);
-    vi.advanceTimersByTime(5000);
-    expect([rows(), findAgent("a")?.mark]).toEqual([[false], "new"]);
-    visible = true;
-    vi.advanceTimersByTime(1500);
-    expect([rows(), findAgent("a")?.mark]).toEqual([[], "parked"]);
+    setAgents([question("A")]);
+    setAgents([{ ...agent("a"), wait_id: "B", wait_kind: "turn_done" } as AgentView]);
+    expect([dimmed(), inView.mock.calls.length, vi.getTimerCount()]).toEqual([[], 0, 0]);
   });
 
-  it("what the person opens is read at once, in the next frame, or once it comes into view, whatever it waits on", () => {
-    const frames: (() => void)[] = [];
-    vi.stubGlobal("requestAnimationFrame", (run: () => void) => frames.push(run));
-    let visible: string | null = null;
-    setInView((name) => name === visible);
-    const approval = (name: string, wait: string) => ({ ...agent(name), status: "needs_approval", wait_id: wait, wait_kind: "approval", waiting_for: "Bash：git push" }) as AgentView;
-    const seen = () => getWaitingList().map((w) => !!w.seen);
-    /** Opens `a`; `inNextFrame`: what is in view by then. */
-    const open = (agents: AgentView[], inNextFrame: string | null) => {
-      setAgents(agents);
-      visible = null;
-      dismissWaitingFor("a");
-      visible = inNextFrame;
-      frames.splice(0).forEach((run) => run());
-    };
-    setActiveAgent("a");
-    open([approval("a", "A")], "a");
-    expect(seen()).toEqual([true]);
-    // Something lies over it: opened once nothing does. The next one, which only comes in front, is not.
-    open([approval("a", "B")], null);
+  it("what 0.4.34 marked as opened only dims a question, until it is in view", () => {
+    initWaitingOpened({ a: { session: null, keys: ["needs_reply:wait:A"] } });
+    setAgents([question("A")]);
     vi.advanceTimersByTime(5000);
-    expect(seen()).toEqual([false]);
-    visible = "a";
+    expect(dimmed()).toEqual([true]);
+    setActiveAgent("a");
     vi.advanceTimersByTime(1500);
-    expect(seen()).toEqual([true]);
-    setAgents([approval("a", "C")]);
+    expect(dimmed()).toEqual([]);
+    // One with no wait id, known only as read in front, stays dimmed.
+    setAgents([question()]);
     vi.advanceTimersByTime(5000);
-    expect(seen()).toEqual([false]);
-    // Opened while another one is in front, or left for another one before it was in view: neither is opened by that.
-    const both = [approval("a", "D"), approval("b", "E")];
-    setActiveAgent("b");
-    open(both, "b");
-    vi.advanceTimersByTime(5000);
-    expect(seen()).toEqual([false, false]);
-    setActiveAgent("a");
-    open(both, null);
-    setActiveAgent("b");
-    visible = "b";
-    vi.advanceTimersByTime(5000);
-    expect(seen()).toEqual([false, false]);
+    expect(dimmed()).toEqual([true]);
   });
 
-  it("marked unread in front, a question stays listed until it is opened anew", () => {
-    const turn = { ...agent("a"), wait_id: "A", wait_kind: "turn_question", last_message: "Shall I?" } as AgentView;
-    setAgents([turn]);
+  it("an opening counts for the wait that was opened, under something or behind another window, and dims it at once", () => {
+    setInView(() => false);
+    setAgents([approval("A")]);
     setActiveAgent("a");
+    dismissWaitingFor("a");
+    expect(dimmed()).toEqual([true]);
+    setAgents([approval("B")]);
+    setInView(() => true);
     vi.advanceTimersByTime(5000);
-    expect(getWaitingList()).toEqual([]);
-    markUnread("a");
+    expect(dimmed()).toEqual([false]);
+    // An approval stays, opened and in view.
+    dismissWaitingFor("a");
+    vi.advanceTimersByTime(5000);
+    expect(dimmed()).toEqual([true]);
+    // A question opened from a notification leaves once the window has been in front for a moment.
     setWindowFocused(false);
-    setWindowFocused(true);
-    setAgents([{ ...turn }]);
+    setAgents([question("C")]);
+    dismissWaitingFor("a");
     vi.advanceTimersByTime(5000);
-    expect(getWaitingList().map((w) => !!w.seen)).toEqual([false]);
-    setActiveAgent(null);
+    expect(dimmed()).toEqual([true]);
+    setWindowFocused(true);
+    vi.advanceTimersByTime(1500);
+    expect(dimmed()).toEqual([]);
+    // Marked unread it is back, and stays until it is opened again, in front all the while.
+    markUnread("a");
+    vi.advanceTimersByTime(5000);
+    expect(dimmed()).toEqual([false]);
+    dismissWaitingFor("a");
+    expect(dimmed()).toEqual([true]);
+    vi.advanceTimersByTime(1500);
+    expect(dimmed()).toEqual([]);
+  });
+
+  it("a background question of Codex in front stays until it is opened", () => {
+    setAgents([{ ...agent("a"), status: "running", pending_questions: ["Which branch?"], pending_question_ids: ["q-1"] }]);
     setActiveAgent("a");
     vi.advanceTimersByTime(5000);
-    expect(getWaitingList()).toEqual([]);
+    expect(dimmed()).toEqual([false]);
+    dismissWaitingFor("a");
+    vi.advanceTimersByTime(1500);
+    expect(dimmed()).toEqual([]);
   });
 
   it("a panel passed through while another opens keeps its 在等你 row", () => {

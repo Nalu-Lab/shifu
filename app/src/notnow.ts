@@ -39,8 +39,8 @@ export class NotNow {
   };
 
   /** `hasDraft` says whether the row holds an answer typed and not sent: the row leaves the list when snoozed, and its
-   *  editors with it, so it is not snoozed until the draft is sent or cancelled. `onClose`: its times closed. */
-  constructor(private readonly hasDraft: () => boolean = () => false, private readonly onClose: () => void = () => {}) {
+   *  editors with it, so it is not snoozed until the draft is sent or cancelled. */
+  constructor(private readonly hasDraft: () => boolean = () => false) {
     this.element.className = "wait-snooze";
     this.element.hidden = true;
     this.status.className = "wait-snooze-status";
@@ -77,11 +77,6 @@ export class NotNow {
       e.stopPropagation();
       if (e.key === "Escape" && !this.menu.hidden) { e.preventDefault(); this.close(); this.open.focus(); }
     });
-  }
-
-  /** Its times are open. */
-  get isOpen(): boolean {
-    return !this.menu.hidden;
   }
 
   update(agent: AgentView): void {
@@ -203,10 +198,7 @@ export class NotNow {
 
   private close(): void {
     // Closing shows the rows the menu covered: a click aimed at the menu must not land on an answer under it (#457).
-    if (!this.menu.hidden) {
-      noteMovedAround(this.element);
-      this.onClose();
-    }
+    if (!this.menu.hidden) noteMovedAround(this.element);
     overRows(this.menu, false);
     this.menu.hidden = true;
     this.open.setAttribute("aria-expanded", "false");
