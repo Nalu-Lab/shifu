@@ -46,8 +46,8 @@ export const parts = [
     "tests/end-command.test.mjs": 63,
     // New with #563, from its pull request's run.
     "tests/question-stays.test.mjs": 9,
-    // The sidebar's two views and the icon strip: an estimate from a run on a Mac.
-    "tests/bell.test.mjs": 60,
+    // The sidebar's two views and the icon strip, from its pull request's run.
+    "tests/bell.test.mjs": 33,
   },
 ];
 

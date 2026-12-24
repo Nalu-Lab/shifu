@@ -9,6 +9,7 @@
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
 import { createServer } from "vite";
+import { openBell, openProjects } from "./open-bell.mjs";
 
 const connector = process.env.SHIFU_TEST_CONNECTOR;
 
@@ -88,7 +89,7 @@ async function start(browser, server) {
     await import("/src/main.ts");
   })()`);
   await page.locator(".sidebar .new-task").waitFor({ timeout: 10000 });
-  await page.locator(".dot.s-needs_approval").first().waitFor({ timeout: 5000 });
+  await page.locator(".projects .dot.s-needs_approval").first().waitFor({ timeout: 5000 });
   // The keyboard leaves the terminal: its blinking cursor is xterm's own, not one of Shifu's indicators.
   await page.evaluate("document.activeElement?.blur()");
   return page;
@@ -136,7 +137,13 @@ it.skipIf(!connector)("endless animations do not restyle the page, and decoratio
     expect(running).toContain("dot-spin");
     expect(running).toContain("dot-pulse");
     // Before: the approval pulse grew a box-shadow, ~60 restyles a second for as long as one conversation waited.
-    if (counts(browser)) expect(await recalcsPerSecond(page, 3000)).toBeLessThan(10);
+    // In each of the sidebar's views, whose rows both have the pulse.
+    if (counts(browser)) for (const view of [openBell, openProjects]) {
+      await view(page);
+      await page.waitForTimeout(300);
+      expect(await endless(page)).toContain("dot-pulse");
+      expect(await recalcsPerSecond(page, 3000)).toBeLessThan(10);
+    }
 
     // The window goes to the background, as WebKit reports it: the page loses focus and hears `blur`.
     await blur(page);
