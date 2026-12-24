@@ -181,7 +181,7 @@ shifu new codex ~/Workspace/game --task 游戏 --project ~/Workspace
 | 记录 Git 工作区接续、恢复已退出的会话 | [`workspace` / `resume`](docs/WORKSPACES.md) |
 | 使用百炼 Token Plan 运行 Qwen Code | [Qwen 设置](docs/QWEN.md)，需另备 Qwen CLI 和自己的密钥 |
 | 使用 Step Plan 订阅运行 StepFun | [StepFun 设置](docs/STEPFUN.md)，需另备 Node/Pi 和自己的密钥 |
-| 添加动物伙伴 | 点侧栏顶上的猫，再点「添加 Bot」，直接选一只，或点「随机动物」再决定是否加入。加入后它的图标在左边图标栏里，右键可重命名或移除 |
+| 添加动物伙伴 | 点侧栏顶上的动物头像（「我的 Bot」），再点「添加 Bot」，直接选一只，或点「随机动物」再决定是否加入。加入后它的图标在左边图标栏里，右键可重命名或移除 |
 
 </details>
 
