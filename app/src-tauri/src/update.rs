@@ -305,8 +305,9 @@ fn sync_helper(bundled: &Path, installed: &Path, computer_home: &Path, cli: &str
         run(Command::new(cli).args(["computer", "stop"]))?;
         let backups = computer_home.join("backups");
         std::fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
-        // One previous copy is kept.
-        remove_old_copies(&backups).map_err(|e| e.to_string())?;
+        // One previous copy is kept. Earlier ones were signed as the bundled helper is, or with the old certificate.
+        let shipped: Vec<String> = designated(bundled).into_iter().chain([old_release_requirement()]).collect();
+        remove_old_copies(&backups, &shipped).map_err(|e| e.to_string())?;
         let backup = backups.join(format!("app-update-{}", now_secs()));
         // A folder of its own: one that is there already is not this update's.
         std::fs::create_dir(&backup).map_err(|e| e.to_string())?;
@@ -322,17 +323,18 @@ fn sync_helper(bundled: &Path, installed: &Path, computer_home: &Path, cli: &str
     result.map(|backup| Some(Replaced { backup, new_signature }))
 }
 
-/// Removes the earlier helper copies `sync_helper` made, and nothing else in `backups`. Only a helper whose signature is
-/// intact is deleted with its contents: a file added to it, or changed, breaks the signature. The folder around it,
+/// Removes the earlier helper copies `sync_helper` left in `backups`, and nothing of the person's: with its contents goes
+/// only a helper that is whole and meets one of the signing requirements `shipped`, so exactly what Shifu gave out. One
+/// with a file added or changed, or built and signed by somebody else, stays. The folder around it,
 /// `app-update-<Unix seconds>`, goes when nothing is left in it.
-fn remove_old_copies(backups: &Path) -> std::io::Result<()> {
+fn remove_old_copies(backups: &Path, shipped: &[String]) -> std::io::Result<()> {
     for old in std::fs::read_dir(backups)?.flatten() {
         let named = old.file_name().to_str().and_then(|n| n.strip_prefix("app-update-"))
             .is_some_and(|at| !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit()));
         // Of the entry itself: a link is not a folder here.
         if !named || !old.file_type().is_ok_and(|t| t.is_dir()) { continue; }
         let helper = old.path().join(HELPER);
-        if !helper.is_symlink() && satisfies(&helper, &format!("identifier \"{HELPER_ID}\"")) {
+        if !helper.is_symlink() && shipped.iter().any(|requirement| satisfies(&helper, requirement)) {
             let _ = std::fs::remove_dir_all(&helper);
         }
         let _ = std::fs::remove_dir(old.path());
@@ -480,9 +482,13 @@ mod tests {
         assert_eq!(r, Ok(None));
     }
 
-    /// A small bundle with the helper's name and identifier, signed ad hoc.
-    fn signed_helper(folder: &Path) -> PathBuf {
+    /// A small bundle with the helper's name and identifier, signed ad hoc; with `own`, one with a resource of the person's.
+    fn signed_helper(folder: &Path, own: bool) -> PathBuf {
         let app = folder.join(HELPER);
+        if own {
+            std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+            std::fs::write(app.join("Contents/Resources/shot.png"), "mine").unwrap();
+        }
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         std::fs::copy("/usr/bin/true", app.join("Contents/MacOS/shifu-computer-use-macos")).unwrap();
         std::fs::write(app.join("Contents/Info.plist"), format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key>\
@@ -501,25 +507,31 @@ mod tests {
             file
         };
         // What updates leave: a copy, and a folder when one was interrupted.
-        signed_helper(&at("app-update-1"));
+        let copy = signed_helper(&at("app-update-1"), false);
+        // The test's stand-in for the release certificate: the requirement that only this build meets.
+        let out = Command::new("/usr/bin/codesign").args(["-d", "-r-"]).arg(&copy).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        let shipped = [text.lines().find_map(|l| l.trim_start_matches("# ").strip_prefix("designated => ")).unwrap().to_string()];
         std::fs::create_dir_all(at("app-update-2")).unwrap();
         // A picture beside a copy: the copy goes, the picture stays.
         let beside = put(at("app-update-3/shot.png"));
-        let copy_beside = signed_helper(&at("app-update-3"));
+        let copy_beside = signed_helper(&at("app-update-3"), false);
         // Everything else stays whole.
         let link_to_folder = at("app-update-4");
         let link_to_helper = at("app-update-5").join(HELPER);
         let stays = [
             put(at("app-update-keep/shot.png")),
             put(at("app-update-/shot.png")),
-            signed_helper(&at("app-update-mine")),
-            put(signed_helper(&at("app-update-6")).join("Contents/Resources/shot.png")),
-            put(signed_helper(&at("app-update-7")).join("shot.png")),
+            signed_helper(&at("app-update-mine"), false),
+            // Built and signed by the person, under the helper's name and identifier.
+            signed_helper(&at("app-update-12"), true).join("Contents/Resources/shot.png"),
+            put(signed_helper(&at("app-update-6"), false).join("Contents/Resources/shot.png")),
+            put(signed_helper(&at("app-update-7"), false).join("shot.png")),
             put(at("app-update-8").join(HELPER)),
             put(at("app-update-9").join(HELPER).join("shot.png")),
             put(at("app-update-10/.DS_Store/shot.png")),
             put(at("app-update-11")),
-            signed_helper(&at("manual-0.4.12")).join("Contents/Info.plist"),
+            signed_helper(&at("manual-0.4.12"), false).join("Contents/Info.plist"),
             link_to_folder.clone(),
             link_to_helper.clone(),
         ];
@@ -527,7 +539,7 @@ mod tests {
         std::fs::create_dir_all(at("app-update-5")).unwrap();
         std::os::unix::fs::symlink(at("manual-0.4.12").join(HELPER), &link_to_helper).unwrap();
 
-        remove_old_copies(&backups).unwrap();
+        remove_old_copies(&backups, &shipped).unwrap();
 
         assert!(!at("app-update-1").exists() && !at("app-update-2").exists());
         assert!(!copy_beside.exists() && beside.is_file());
