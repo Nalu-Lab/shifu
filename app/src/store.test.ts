@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentView } from "./format";
 import { loadHideRead } from "./hideread";
-import { addPickedFolder, attentionCount, dismissWaitingFor, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initUnreadHold, initWaitingOpened, markUnread, onWaitingOpenedChange, receiveAgents, setActiveAgent, setAgents, setCovered, setHideRead, setTaskFile, setTaskPinned, setWindowFocused, subscribe, windowRestored } from "./store";
+import { currentlyNeeding, nextNotices } from "./notify";
+import { addPickedFolder, attentionCount, dismissWaitingFor, dropPickedFolder, findAgent, getAgents, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initUnreadHold, initWaitingOpened, markUnread, onWaitingOpenedChange, receiveAgents, setActiveAgent, setAgents, setCovered, setHideRead, setTaskFile, setTaskPinned, setWindowFocused, subscribe, windowRestored } from "./store";
 import { nextWaiting } from "./tasks";
 import type { WaitingSeen } from "./waitingseen";
 
@@ -57,6 +58,29 @@ describe("which conversation counts as seen", () => {
     setActiveAgent("b");
     vi.advanceTimersByTime(5000);
     expect(getWaitingList()).toEqual([]);
+  });
+
+  it("a question that takes the place of a reply they read is new, and so is a turn that fails after it", () => {
+    // As the hook records them, with no work seen in between: each a wait with an ID and a time of its own.
+    const waits = (n: number, over: Partial<AgentView>) => setAgents([{ ...agent("b"), wait_id: `w-${n}`, status_since: 100 + n, ...over }]);
+    waits(1, { wait_kind: "turn_done" });
+    setActiveAgent("b");
+    vi.advanceTimersByTime(5000);
+    expect(getWaitingList()).toEqual([]);
+    setWindowFocused(false);
+    let notified = currentlyNeeding(getAgents());
+    const comes = (n: number, over: Partial<AgentView>) => {
+      waits(n, over);
+      const next = nextNotices(notified, getAgents(), false);
+      notified = next.notified;
+      return [getWaitingList().length, next.notices.map((notice) => notice.body)];
+    };
+    expect(comes(2, { wait_kind: "question_tool", waiting_for: "Which region?" })).toEqual([1, ["Which region?"]]);
+    setWindowFocused(true);
+    vi.advanceTimersByTime(5000);
+    setWindowFocused(false);
+    expect(findAgent("b")?.mark).toBe("parked");
+    expect(comes(3, { wait_kind: "turn_done", last_message: "API Error: overloaded" })).toEqual([1, ["API Error: overloaded"]]);
   });
 
   it("标为未读 brings a seen reply back, and it stays unread while it is still in front", () => {

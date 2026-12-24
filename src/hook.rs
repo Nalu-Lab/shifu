@@ -276,7 +276,7 @@ fn ends_in_words(event: &str, input: &HookInput) -> bool {
     !input.from_sub_agent && (event == "Stop" || (event == "StopFailure" && input.last_message.is_some()))
 }
 
-/// 事件作用到 agent 上，返回新值。状态变了才更新 `status_since`。
+/// 事件作用到 agent 上，返回新值。状态变了，或者换了一条回复或提问，才更新 `status_since`。
 pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> Agent {
     // A sub-agent working in the background says nothing about whether the agent itself waits for you.
     // Kimi Code's /new ends the old session after the new one started: that end is not the agent's.
@@ -388,6 +388,11 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
         next.pending_work = false;
     }
     next.wait = wait_after(agent, &next, event, input);
+    // The app knows by this time which reply the person has read: one that takes the place of another, with no work seen
+    // in between, is not read yet.
+    if status == Status::NeedsReply && next.wait.seq != agent.wait.seq {
+        next.status_since = now;
+    }
     next
 }
 
@@ -1716,9 +1721,13 @@ mod tests {
         assert_eq!([done.status, asked.status, again.status], [Status::NeedsReply; 3]);
         assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2], "{ids:?}");
         assert_eq!([wait_of(&asked).0, wait_of(&again).0], [WaitKind::QuestionTool, WaitKind::TurnQuestion]);
+        // Each has a time of its own, by which the app knows that it was not read with the one before.
+        assert_eq!([done.status_since, asked.status_since, again.status_since], [300, 301, 302]);
+        let prompted = apply_event(&asked, "PermissionRequest", &parse_input(r#"{"session_id":"s","tool_name":"AskUserQuestion","tool_input":{"question":"Go?"}}"#), 309);
+        assert_eq!((prompted.status_since, wait_of(&prompted)), (301, wait_of(&asked)), "the same question reported again");
         // Codex's Esc after a finished turn reports the same turn again: same wait.
         let esc = apply_event(&again, "Interrupt", &parse_input(r#"{"session_id":"s"}"#), 303);
-        assert_eq!(wait_of(&esc), wait_of(&again));
+        assert_eq!((esc.status_since, wait_of(&esc)), (302, wait_of(&again)));
     }
 
     #[test]

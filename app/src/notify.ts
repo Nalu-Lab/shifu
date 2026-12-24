@@ -13,7 +13,8 @@ export interface Notice {
   title: string;
   body: string;
   /** Set for a new reply of a Claude agent whose session is known: Jev's verdict is asked before it is sent
-   *  (APP-SPEC-C1). `since` is the reply's `status_since`. Approvals, Codex and unknown sessions never wait. */
+   *  (APP-SPEC-C1). `since` is the reply's `status_since`. Approvals, a question tool's question, Codex and unknown
+   *  sessions never wait: Jev judges finished turns. */
   jev?: { session: string; since: number };
 }
 
@@ -38,7 +39,7 @@ export function bodyOf(agent: Pick<AgentView, "status" | "last_message" | "waiti
 
 function noticeOf(a: AgentView): Notice {
   const notice: Notice = { agent: a.name, title: agentLabel(a), body: bodyOf(a) };
-  const askJev = a.kind === "claude" && a.status === "needs_reply" && a.session_id;
+  const askJev = a.kind === "claude" && a.status === "needs_reply" && a.wait_kind !== "question_tool" && a.session_id;
   return askJev ? { ...notice, jev: { session: a.session_id as string, since: a.status_since } } : notice;
 }
 

@@ -203,8 +203,8 @@ export function taskDoor(task: Task, agents: readonly AgentView[], order?: reado
  *  the others are in each state, most urgent first. `text` says it in words (the line's tooltip and what a screen
  *  reader reads), e.g. "Running  +3: 1 needs your approval, 2 done". Null for a task of one conversation. */
 export interface Folded {
-  /** Whom it speaks of, and a click on it opens: a Team task's lead; in a Simple one who asks the person something, else
-   *  who works. When nobody does, its first, and not `opens`: the task opens as it was left. */
+  /** Whom it speaks of, and a click on it opens: a Team task's lead; in a Simple one who asks the person something that
+   *  they did not put aside, else who works. When nobody does, its first, and not `opens`: the task opens as it was left. */
   lead: AgentView;
   opens: boolean;
   leadKey: ViewKey;
@@ -214,7 +214,7 @@ export interface Folded {
 
 export function folded(task: Task, agents: readonly AgentView[], order: readonly string[] | undefined, nowSecs: number): Folded | null {
   const all = leadFirst(task, agents, order);
-  const asks = (agent: AgentView) => agent.status === "needs_approval" || rowKey(agent, nowSecs) === "asked";
+  const asks = (agent: AgentView) => !isSnoozed(agent, nowSecs) && (agent.status === "needs_approval" || rowKey(agent, nowSecs) === "asked");
   const door = isTeam(task) ? all[0] : all.find(asks) ?? all.find((agent) => agent.status === "running");
   const lead = door ?? all[0];
   const others = all.filter((agent) => agent !== lead);

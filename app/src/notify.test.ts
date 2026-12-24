@@ -42,9 +42,10 @@ describe("nextNotices", () => {
       agent("approve", "needs_approval", 8, { session_id: "s-approve" }),
       agent("nosession", "needs_reply", 9, { mark: "new" }),
       agent("codex", "needs_reply", 10, { kind: "codex", session_id: "s-codex", mark: "new" }),
+      agent("menu", "needs_reply", 11, { session_id: "s-menu", mark: "new", wait_kind: "question_tool" }),
     ];
     const jev = Object.fromEntries(nextNotices(new Set(), list, false).notices.map((n) => [n.agent, n.jev]));
-    expect(jev).toEqual({ reply: { session: "s-reply", since: 7 }, approve: undefined, nosession: undefined, codex: undefined });
+    expect(jev).toEqual({ reply: { session: "s-reply", since: 7 }, approve: undefined, nosession: undefined, codex: undefined, menu: undefined });
   });
 
   it("announces a question that took the place of a finished reply, once", () => {

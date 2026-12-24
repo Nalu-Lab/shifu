@@ -124,6 +124,13 @@ describe("folded", () => {
     expect(of({ "claude-trip": asks("claude-trip"), "kimi-trip": agent("kimi-trip", "needs_approval") }, ["kimi-trip"])[0]).toBe("kimi-trip");
     expect(of({ "claude-trip": agent("claude-trip", "running"), "qwen-trip": agent("qwen-trip", "running") })).toEqual(["claude-trip", true, "运行中  +3：1 运行中，2 空闲"]);
     expect(of({ "claude-trip": agent("claude-trip", "needs_reply", 1, "new") })).toEqual(["codex-trip", false, "空闲  +3：1 做完了，2 空闲"]);
+    // Not now: until its time comes, or for good without anyone at work.
+    const later = (over: AgentView, snoozed_until = 11) => ({ ...over, snoozed_until });
+    for (const wait of [agent("kimi-trip", "needs_approval"), asks("kimi-trip")]) {
+      expect(of({ "claude-trip": agent("claude-trip", "running"), "kimi-trip": later(wait) }).slice(0, 2)).toEqual(["claude-trip", true]);
+      expect(of({ "claude-trip": agent("claude-trip", "running"), "kimi-trip": later(wait, 10) }).slice(0, 2)).toEqual(["kimi-trip", true]);
+      expect(of({ "kimi-trip": later(wait) }).slice(0, 2)).toEqual(["codex-trip", false]);
+    }
   });
 
   it("says a Team task's lead's state and counts the others, most urgent first", () => {
