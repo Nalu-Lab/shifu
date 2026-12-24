@@ -5,7 +5,7 @@
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
 import { createServer } from "vite";
-import { openBell } from "./open-bell.mjs";
+import { openBell, openProjects } from "./open-bell.mjs";
 
 const connector = process.env.SHIFU_TEST_CONNECTOR;
 
@@ -360,8 +360,8 @@ scene("questions that ⌘J opens under the Setup Checklist stay listed; without 
   await page.locator(".setup-overlay").getByRole("button", { name: "Close", exact: true }).click();
   await page.waitForTimeout(2000);
   expect(await listed(page)).toEqual(two);
+  await openProjects(page);
   await page.locator(".task-row, .row-task", { hasText: "Ship the release" }).first().click();
-  await page.mouse.move(700, 400);
   await expect.poll(() => listed(page)).toEqual(["Login bug"]);
 });
 
@@ -393,6 +393,7 @@ scene("a question the person has read leaves as they add a conversation with ⌘
   await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-added");
   await expect.poll(() => listed(page)).toEqual(both);
   // The task's row unfolds its conversations.
+  await openProjects(page);
   await page.locator(".task-row", { hasText: "Ship the release" }).click();
   await page.locator(".dv-tab", { hasText: "Release plan" }).click();
   await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-lead");
