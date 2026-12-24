@@ -177,6 +177,7 @@ shifu new codex ~/Workspace/game --task 游戏 --project ~/Workspace
 | 查看全局或在会话中传话 | 左侧「项目经理」；传话仍需本人明确授权 |
 | 查看每日分析 | 左侧「每日分析」，数据来源按自己的环境配置；[定时触发与漏跑补偿](docs/DAILY-ANALYSIS.md) |
 | 离开后按已批准目标跟进现有 Codex 会话 | [轻量后台托管](docs/AUTOPILOT.md)，脚本配置目标、授权与截止时间；新预发布包也包含该入口 |
+| 添加每日分析，或让一个任务有组长、其他对话向它汇报（团队模式） | 先在「外观」勾选「显示团队模式和每日分析」（已经在用其中一个的，本来就勾着）。之后「每日分析」在「我的 Bot」的「添加 Bot」里，「打开团队模式」在任务的右键菜单里 |
 | 给正在工作的原会话追加输入、查看本轮实际成果 | 持久输入队列和按回执统计的任务进度；停滞时提醒原总控调整。[配置与限制](docs/AUTOPILOT.md#追加输入与成果进度037-预发布)；需配套更新 App/CLI |
 | 记录 Git 工作区接续、恢复已退出的会话 | [`workspace` / `resume`](docs/WORKSPACES.md) |
 | 使用百炼 Token Plan 运行 Qwen Code | [Qwen 设置](docs/QWEN.md)，需另备 Qwen CLI 和自己的密钥 |

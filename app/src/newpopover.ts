@@ -19,6 +19,7 @@ import {
 } from "./models";
 import { markFor, vendorIcon } from "./vendoricons";
 import { permissionOptions, hintOf } from "./permissions";
+import { teamDailyOffered } from "./teamdaily";
 import { tr } from "./i18n";
 
 /** The agent a new task starts with: the one last picked here or in the first-run guide, kept across restarts. */
@@ -299,6 +300,10 @@ export function permissionPicker(): HTMLElement {
  *  default. Filled in once the saved choice is read; a change is saved at once and applies to tasks made from then
  *  on. A task's own mode is switched on its menu. */
 export function modePicker(): HTMLElement {
+  // Not offered (teamdaily.ts), it is there only while new tasks start in Team mode, to turn that off.
+  const field = document.createElement("div");
+  const offer = (team: boolean) => { field.hidden = !teamDailyOffered(team); };
+  offer(false);
   const box = document.createElement("div");
   box.className = "perm-picker mode-picker";
   const sel = document.createElement("select");
@@ -318,17 +323,19 @@ export function modePicker(): HTMLElement {
   };
   sel.addEventListener("change", () => {
     paint();
-    teamDefaultSet(sel.value === "team").catch(reportError);
+    teamDefaultSet(sel.value === "team").then(() => offer(sel.value === "team")).catch(reportError);
   });
   teamDefaultGet()
     .then((team) => {
+      offer(team === true);
       sel.value = team === true ? "team" : "simple";
       sel.disabled = false;
       paint();
     })
     .catch(reportError);
   box.append(wrap, hint);
-  return box;
+  field.append(label(tr("模式（新任务）", "Mode (new tasks)")), box);
+  return field;
 }
 
 type AddAgent = (kind: string) => Promise<void>;
@@ -488,7 +495,6 @@ export async function showNewTaskPopover(anchor: HTMLElement, opts: NewTaskOptio
     agentPicker(),
     label(tr("权限（所有对话）", "Permissions (all conversations)")),
     permissionPicker(),
-    label(tr("模式（新任务）", "Mode (new tasks)")),
     modePicker(),
     foot,
   );

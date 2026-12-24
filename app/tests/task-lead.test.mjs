@@ -86,6 +86,8 @@ async function start(browser, server, state) {
         case "language_get": return "en";
         case "ui_chinese": return false;
         case "guide_done_get": return true;
+        // These scenes are about what Team mode does, so it is offered (team-daily-switch.test.mjs has the switch).
+        case "show_team_daily_get": return true;
         case "team_intro_seen_get": return state.introSeen ?? null;
         case "team_intro_seen_set": state.introSeen = true; return null;
         case "team_default_set": state.teamDefault = args.team; return null;

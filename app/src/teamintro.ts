@@ -9,6 +9,7 @@ import { type AgentView, agentLabel } from "./format";
 import { tr } from "./i18n";
 import { reportError, subscribe } from "./store";
 import { type Task, isTeam, leadFirst, taskLabel } from "./tasks";
+import { onTeamDailyChange, teamDailyOffered } from "./teamdaily";
 
 /** One task whose lead can be chosen: its conversations as the sidebar lists them, the lead first. */
 export interface LeadChoice {
@@ -131,6 +132,7 @@ export interface TeamIntroOptions {
 
 /** The "New: Team mode" pop-up. Returns a function that closes it. */
 export function showTeamIntro(host: HTMLElement, opts: TeamIntroOptions): () => void {
+  if (!teamDailyOffered()) return () => {};
   const card = el("section", "lead-card team-intro");
   const title = tr("新功能：团队模式", "New: Team mode");
   card.setAttribute("role", "region");
@@ -186,8 +188,10 @@ export function showTeamIntro(host: HTMLElement, opts: TeamIntroOptions): () => 
   const close = () => {
     if (closed) return;
     closed = true;
+    stop();
     card.remove();
   };
+  const stop = onTeamDailyChange(() => { if (!teamDailyOffered()) close(); });
   later.addEventListener("click", close);
   on.addEventListener("click", () => {
     // The card stays open while work goes on: the tasks as they are now, a task made meanwhile included and one
