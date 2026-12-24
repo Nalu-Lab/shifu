@@ -10,7 +10,7 @@ afterEach(() => {
 });
 
 describe("the switch that hides the conversations that were read", () => {
-  it("is off until turned on, applies at once to the list, the badge and the daily nudge, and is remembered", () => {
+  it("is on unless turned off, applies at once to the list, the badge and the daily nudge, and is remembered", () => {
     const saved = new Map<string, string>();
     vi.stubGlobal("localStorage", { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => void saved.set(k, v) });
     initSeen({});
@@ -18,17 +18,19 @@ describe("the switch that hides the conversations that were read", () => {
     setAgents([{ name: "a", kind: "claude", status: "needs_reply", status_since: 1, wait_id: "A", last_message: "Which branch?" } as AgentView]);
     dismissWaitingFor("a");
     const counted = () => [getWaitingList().length, attentionCount(), nudgeNotice(getWaitingList(), 1e6) !== null];
-    loadHideRead();
-    expect(counted()).toEqual([1, 1, true]);
-    chooseHideRead(true);
-    expect(counted()).toEqual([0, 0, false]);
-    // The next start.
+    // Never touched, and nothing is written for it.
     setHideRead(false);
     loadHideRead();
-    expect(counted()).toEqual([0, 0, false]);
-    chooseHideRead(false);
-    loadHideRead();
-    expect(counted()).toEqual([1, 1, true]);
+    expect([counted(), saved.size]).toEqual([[0, 0, false], 0]);
+    for (const [hide, stored, rows] of [[false, "0", [1, 1, true]], [true, "1", [0, 0, false]]] as const) {
+      chooseHideRead(hide);
+      expect(counted()).toEqual(rows);
+      expect([...saved.values()]).toEqual([stored]);
+      // The next start.
+      setHideRead(!hide);
+      loadHideRead();
+      expect(counted()).toEqual(rows);
+    }
   });
 
   it("a question in front stays until the person opens it, and a new one is listed again; an approval stays, opened too", () => {

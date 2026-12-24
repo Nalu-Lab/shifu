@@ -1,11 +1,11 @@
 /** "Hide conversations I've read from Waiting for you" (Appearance; Eddie, 2026-12-23): off, a question stays in the list
- *  until it is answered; on, it leaves once it was opened (tasks.ts `waitingList`). Approvals always stay. */
+ *  until it is answered; on (the default), it leaves once it was opened (tasks.ts `waitingList`). Approvals always stay. */
 import { reportError, setHideRead } from "./store";
 import { storedItem } from "./storedjson";
 
 const KEY = "shifu.hideReadQuestions";
 
-export const loadHideRead = (): void => setHideRead(storedItem(KEY) === "1");
+export const loadHideRead = (): void => setHideRead(storedItem(KEY) !== "0");
 
 /** Applied at once, also when it cannot be saved for the next start. */
 export function chooseHideRead(hide: boolean): void {

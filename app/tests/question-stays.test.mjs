@@ -47,7 +47,7 @@ async function open(browser, server, now, hideRead) {
   await page.goto(server.resolvedUrls.local[0] + "question-stays-fixture");
   await page.evaluate(`(async () => {
     const state = ${JSON.stringify(sample)};
-    if (${!!hideRead}) localStorage.setItem("shifu.hideReadQuestions", "1");
+    if (${hideRead !== undefined}) localStorage.setItem("shifu.hideReadQuestions", ${JSON.stringify(hideRead ? "1" : "0")});
     const copy = (v) => JSON.parse(JSON.stringify(v));
     let seq = 0;
     const listed = () => ({ seq: ++seq, agents: copy(state.agents) });
@@ -74,6 +74,13 @@ async function open(browser, server, now, hideRead) {
           return { phase: "queued", input: "answer-1" };
         }
         case "ask_answer_status": return "queued";
+        case "agent_resume": (window.__resumed ??= []).push(args.name); return null;
+        case "task_add_agent": {
+          // Its command has ended by the time the list is read.
+          state.agents.push({ ...state.agents[0], name: "claude-added", title: "Added", session_id: "s-added", status: "exited", exited: true });
+          state.file.tasks.find((t) => t.id === args.id).agents.push("claude-added");
+          return { file: copy(state.file), agent: "claude-added" };
+        }
         case "roles_get": return { shown: [], present: [] };
         case "projects_scan": return { projects: [], protected_left: [], partial: false };
         case "permissions_get": return "own";
@@ -97,7 +104,8 @@ async function open(browser, server, now, hideRead) {
   return openBell(page);
 }
 
-function scene(name, now, body, hideRead = false) {
+/** `hideRead`: the setting as it is stored; without it, as it is for someone who never touched it. */
+function scene(name, now, body, hideRead) {
   it.skipIf(!connector)(name, async () => {
     const browser = await createRequire(import.meta.url)(connector).connect();
     const server = await appServer();
@@ -212,7 +220,7 @@ scene("a later turn that ends on a question of its own: that is below the button
   // That wait over, the row is the next one alone.
   await does(page, waits("C", { ask: null, wait_kind: "turn_question", waiting_for: "And the notes?", last_message: "And the notes?" }));
   await expect.poll(lines).toEqual(["And the notes?"]);
-});
+}, false);
 
 for (const gone of ["answered in the drawer", "taken back"]) {
   scene(`text typed for a question that is then ${gone} stays under that question, and what its conversation says itself is below; an approval shows alone`, () => ended("A", "I asked you which one."), async (page) => {
@@ -243,7 +251,7 @@ for (const gone of ["answered in the drawer", "taken back"]) {
     await page.locator(".side-search-input").focus();
     await expect.poll(lines).toEqual([other]);
     await expect.poll(() => row(page).locator(".wait-reply-quick:visible").count()).toBeGreaterThan(0);
-  });
+  }, false);
 }
 
 scene("an approval that comes while a typed answer is on its way shows at once", () => ended("A", "I asked you which one."), async (page) => {
@@ -331,4 +339,66 @@ scene("an answer half typed keeps its text and the keyboard through a turn that 
   await page.keyboard.press("Enter");
   await expect.poll(() => answers(page)).toEqual([{ ...answer, paneId: "%2", waitId: "B", text: "Neither yet: wait for #12" }]);
   await expect.poll(() => row(page).locator(".ask-reply:visible").count()).toBe(1);
+});
+
+// By default a question leaves once the person has seen it and goes on: not one that was only opened behind a page.
+const menu = (page, item) => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "${item}"))`);
+const front = (page) => page.evaluate("import('/src/store.ts').then((s) => s.getActiveAgent())");
+const quiet = () => asker({ ask: null });
+
+scene("questions that ⌘J opens under the Setup Checklist stay listed; without it, one leaves once it was in front of the person and they go on", quiet, async (page) => {
+  const two = ["Login bug", "Changelog"];
+  await expect.poll(() => listed(page)).toEqual(two);
+  await menu(page, "setup-check");
+  await page.locator(".setup-overlay").waitFor();
+  for (const name of ["claude-old", "claude-new"]) {
+    await menu(page, "jump");
+    await expect.poll(() => front(page), { timeout: 5000 }).toBe(name);
+  }
+  await page.waitForTimeout(2000);
+  expect(await listed(page)).toEqual(two);
+  await page.locator(".setup-overlay").getByRole("button", { name: "Close", exact: true }).click();
+  await page.waitForTimeout(2000);
+  expect(await listed(page)).toEqual(two);
+  await page.locator(".task-row, .row-task", { hasText: "Ship the release" }).first().click();
+  await page.mouse.move(700, 400);
+  await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+});
+
+scene("a question opened from its notification leaves, though the window has yet to say that it is in front", quiet, async (page) => {
+  await page.evaluate("document.hasFocus = () => false; window.dispatchEvent(new Event('blur'))");
+  expect(await listed(page)).toEqual(["Login bug", "Changelog"]);
+  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("notify-jump", { agent: "claude-old" }))`);
+  await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-old");
+  await expect.poll(() => listed(page)).toEqual(["Changelog"]);
+});
+
+scene("a question the person has read leaves as they add a conversation with ⌘T, reopen a tab with ⇧⌘T or drag one in; a command that has ended is not run again", quiet, async (page) => {
+  const said = "Which branch?";
+  const both = ["Login bug", "Changelog"];
+  const leadAsks = async (wait_id) => {
+    await does(page, view("claude-lead", "Release plan", { status: "needs_reply", status_since: ago(5), pane_id: "%9", wait_id, wait_kind: "turn_question", turn_done: true, waiting_for: said, last_message: said }));
+    await page.waitForTimeout(2000);
+    expect(await listed(page)).toEqual([...both, "Release plan"]);
+  };
+  await leadAsks("Q");
+  await menu(page, "new");
+  await page.locator(".add-pop .agent-item").first().click();
+  await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-added");
+  await expect.poll(() => listed(page)).toEqual(both);
+  await menu(page, "close");
+  await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-lead");
+  await leadAsks("R");
+  await menu(page, "reopen-closed");
+  await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-added");
+  await expect.poll(() => listed(page)).toEqual(both);
+  // The task's row unfolds its conversations.
+  await page.locator(".task-row", { hasText: "Ship the release" }).click();
+  await page.locator(".dv-tab", { hasText: "Release plan" }).click();
+  await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-lead");
+  await leadAsks("S");
+  await page.locator('.sidebar .row[data-agent="codex-r"]').dragTo(page.locator(".term-panel:visible"));
+  await expect.poll(() => front(page), { timeout: 5000 }).toBe("codex-r");
+  await expect.poll(() => listed(page)).toEqual(both);
+  expect(await page.evaluate("window.__resumed ?? []")).toEqual([]);
 });
