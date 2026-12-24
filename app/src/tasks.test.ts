@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentView, Mark, Status } from "./format";
 import { setChinese } from "./i18n";
-import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, folded, leadFirst, leadOrder, rowKey, runningMember, taskDoor, taskLead, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
+import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, folded, leadFirst, leadOrder, rowKey, rowSaid, runningMember, taskDoor, taskLead, taskLabel, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
 
 function agent(name: string, status: Status, since = 1, mark?: Mark, title: string | null = null): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title, status, status_since: since, last_message: null, exited: status === "exited", mark };
@@ -150,7 +150,6 @@ describe("taskStatus", () => {
     for (const waiting of [agent("a", "needs_reply", 1, "new"), agent("a", "needs_approval"),
       { ...agent("a", "needs_reply", 1, "new"), last_message: "继续吗？" }]) {
       expect(taskStatus(t, [waiting, agent("b", "running")])).toBe("running");
-      expect(taskNeedsYou(t, [waiting, agent("b", "running")])).toBe(true);
       expect(waitingList([t], [waiting, agent("b", "running")]).map(w => w.agent.name)).toEqual(["a"]);
     }
   });
@@ -168,7 +167,6 @@ describe("taskStatus", () => {
     expect(taskStatus(t, [blocked, agent("b", "starting", 1050)], 1110)).toBe("unready");
     expect(taskStatus(t, [blocked, agent("b", "running")], 1110)).toBe("running");
     expect(taskStatus(t, [agent("a", "idle"), agent("b", "needs_approval")], 1110)).toBe("needs_approval");
-    expect(taskNeedsYou(t, [blocked])).toBe(false);
     expect(waitingList([t], [blocked])).toEqual([]);
   });
 
@@ -176,7 +174,6 @@ describe("taskStatus", () => {
     const followup = { ...agent("a", "needs_reply", 1, "parked"), last_message: "继续吗？" };
     expect(taskStatus(t, [followup])).toBe("asked");
     expect(rowKey(followup)).toBe("asked");
-    expect(taskNeedsYou(t, [followup])).toBe(false);
     expect(waitingList([t], [followup]).map(w => w.agent.name)).toEqual(["a"]);
     expect(taskStatus(t, [followup, agent("b", "running")])).toBe("running");
     expect(taskStatus(t, [followup, agent("b", "needs_approval")])).toBe("needs_approval");
@@ -189,7 +186,6 @@ describe("taskStatus", () => {
         const completed = { ...agent("b", "needs_reply", since, mark), last_message: "已经完成。" };
         for (const members of [[completed, followup], [followup, completed]]) {
           expect(taskStatus(t, members)).toBe("asked");
-          expect(taskNeedsYou(t, members)).toBe(mark === "new");
           // The question comes first whichever waited longer: it blocks on the user, the result can wait.
           const expected = mark === "new" ? [followup, completed] : [followup];
           expect(waitingList([t], members).map(w => w.agent.name)).toEqual(expected.map(a => a.name));
@@ -231,7 +227,6 @@ describe("waitingList", () => {
     expect(waitingList(tasks, [question]).map(w => w.agent.name)).toEqual(["a1"]);
     const read = { ...question, mark: "parked" as const };
     expect(waitingList(tasks, [read]).map(w => w.agent.name)).toEqual(["a1"]);
-    expect(taskNeedsYou(tasks[0], [read])).toBe(false);
     expect(waitingList(tasks, [{ ...read, status: "running" as const, waiting_for: null }])).toEqual([]);
     expect(waitingList(tasks, [{ ...read, last_message: "完成了。", waiting_for: "完成了。" }])).toEqual([]);
   });
@@ -251,7 +246,6 @@ describe("waitingList", () => {
     expect(waitingPresentation(running)).toEqual({ status: "asked", text: "先做哪个版本？\n要合并吗？" });
     expect(taskStatus(tasks[0], [running])).toBe("running");
     expect(rowKey(running)).toBe("asked");
-    expect(taskNeedsYou(tasks[0], [running])).toBe(false);
     const partlyAnswered = { ...running, pending_questions: ["要合并吗？"] };
     expect(waitingPresentation(partlyAnswered)).toEqual({ status: "asked", text: "要合并吗？" });
     expect(waitingList(tasks, [partlyAnswered])).toHaveLength(1);
@@ -275,15 +269,40 @@ describe("waitingList", () => {
   });
 });
 
-describe("taskNeedsYou", () => {
-  const t = task("t", "/w", 1, ["a", "b"]);
-  it("is true with an approval or a new reply, in any task", () => {
-    expect(taskNeedsYou(t, [agent("a", "running"), agent("b", "needs_approval")])).toBe(true);
-    expect(taskNeedsYou(t, [agent("a", "needs_reply", 1, "new")])).toBe(true);
+describe("rowSaid", () => {
+  const t = task("t", "/w", 1, ["a"]);
+  const said = (view: Partial<AgentView>, listed = true) => {
+    const a = { ...agent("a", "needs_reply"), ...view };
+    const wait = waitingList([t], [a])[0];
+    // The list is what decides: the case says whether it is on it.
+    expect(!!wait).toBe(listed);
+    return rowSaid(a, wait);
+  };
+  const reply = "## **Done.** See `notes.md`\n\nThe queue survives a restart.\n41 tests pass.";
+  it("says what it waits for while it is in Waiting for you: the approval in words, the question, the closing line", () => {
+    setChinese(false);
+    expect(said({ status: "needs_approval", waiting_for: "Bash：git push `origin` **main**" })).toBe("Run: git push `origin` **main**");
+    expect(said({ status: "needs_approval", waiting_for: null })).toBe("Needs your approval for an action");
+    expect(said({ last_message: reply, waiting_for: "Merge it now?" })).toBe("Merge it now?");
+    expect(said({ last_message: reply, waiting_for: "41 tests pass." })).toBe("41 tests pass.");
+    expect(said({ status: "running", last_message: reply, ask: { id: "q", question: "Which\nregion?", options: [] } })).toBe("Which region?");
+    expect(said({ kind: "codex", status: "running", last_message: reply, pending_questions: ["Which branch?", "Squash?"], pending_question_ids: ["1", "2"] })).toBe("Which branch?");
+    setChinese(true);
+    expect(said({ status: "needs_approval", waiting_for: "Bash：git push" })).toBe("要运行：git push");
   });
-  it("is false with only parked replies or other states", () => {
-    expect(taskNeedsYou(t, [agent("a", "needs_reply", 1, "parked"), agent("b", "idle")])).toBe(false);
-    expect(taskNeedsYou(t, [agent("x", "needs_approval")])).toBe(false);
+  it("then the first line of its reply that says something, without Markdown marks", () => {
+    const read = { mark: "parked" as const, waiting_for: "41 tests pass." };
+    expect(said({ ...read, last_message: reply }, false)).toBe("Done. See notes.md");
+    expect(said({ ...read, last_message: "\n---\n> 已经完成。\n下一步？\n好" }, false)).toBe("已经完成。");
+    for (const last_message of [null, "", " \n"]) expect(said({ ...read, waiting_for: null, last_message }, false)).toBe("");
+  });
+  it("shows a question its tool still asks, not the reply of the turn before", () => {
+    const asked = { ...agent("a", "needs_reply"), wait_kind: "question_tool" as const, last_message: reply, waiting_for: "Which region?" };
+    expect(rowSaid(asked, undefined)).toBe("Which region?");
+  });
+  it("is empty in every other state: the last message is the turn before", () => {
+    for (const status of ["running", "starting", "idle", "exited"] as const) expect(said({ status, last_message: reply }, false)).toBe("");
+    expect(rowSaid({ ...agent("a", "needs_approval"), last_message: reply }, undefined)).toBe("");
   });
 });
 

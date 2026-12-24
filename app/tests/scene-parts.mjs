@@ -48,6 +48,8 @@ export const parts = [
     "tests/question-stays.test.mjs": 9,
     // The sidebar's two views and the icon strip, from its pull request's run.
     "tests/bell.test.mjs": 33,
+    // The rows under the projects. An estimate until its pull request's run.
+    "tests/project-rows.test.mjs": 40,
   },
 ];
 

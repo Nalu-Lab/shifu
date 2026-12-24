@@ -401,11 +401,10 @@ button {
   margin-top: auto;
 }
 
-/* How many conversations wait for you, the Dock badge's number; amber when one is stopped at an approval. */
-.bell-count {
-  position: absolute;
-  top: -4px;
-  right: -3px;
+/* How many conversations wait for you: on the bell (the Dock badge's number) and on a folded project. Amber when one is
+   stopped at an approval. */
+.wait-count {
+  flex: none;
   min-width: 16px;
   padding: 0 4px;
   border-radius: 8px;
@@ -416,11 +415,17 @@ button {
   line-height: 16px;
   text-align: center;
   font-variant-numeric: tabular-nums;
+}
+
+.bell-count {
+  position: absolute;
+  top: -4px;
+  right: -3px;
   pointer-events: none;
 }
 
 /* Amber is the same in every theme, so its text is dark in all of them. */
-.bell-count.approval {
+.wait-count.approval {
   background: var(--amber);
   color: #1d1a16;
 }
@@ -835,13 +840,18 @@ body.fullscreen.side-hidden .team-bar {
   color: var(--text-3);
 }
 
+/* The projects' list, from edge to edge. A row's height is set here and by `.two-line` alone, so nothing in it (a mark, a
+   long name, the field it is renamed in) moves the rows below it. */
+.side-scroll.projects {
+  padding-inline: 0;
+}
+
 .project-row {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-height: 30px;
-  padding: 3px 4px 3px 8px;
-  border-radius: var(--radius);
+  height: 25px;
+  padding: 0 4px 0 10px;
   color: var(--text-2);
   cursor: grab;
   user-select: none;
@@ -875,6 +885,10 @@ body.fullscreen.side-hidden .team-bar {
   white-space: nowrap;
 }
 
+.project-row .wait-count {
+  margin-right: 6px;
+}
+
 .project-add {
   opacity: 0;
 }
@@ -884,22 +898,72 @@ body.fullscreen.side-hidden .team-bar {
   opacity: 1;
 }
 
-.task-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px 6px 24px;
-  border-radius: var(--radius);
+.task-row,
+.row {
+  height: 25px;
+  padding: 4px 10px 4px 12px;
   cursor: default;
   transition: background var(--ease);
 }
 
-.task-row:hover {
+.two-line {
+  height: 38px;
+  padding-block: 3px;
+}
+
+:is(.task-row, .row):hover {
   background: var(--bg-hover);
 }
 
-.task-row.current {
+:is(.task-row.current, .row.active) {
   background: var(--bg-active);
+}
+
+.row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 17px;
+  line-height: 17px;
+}
+
+:is(.task-name, .row-name) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row :is(.row-mark-box, .row-mark) {
+  width: 12px;
+  height: 12px;
+}
+
+.row-age {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+/* The second line, under the name: dot 8px + mark 12px, each with a gap of 6px. */
+.row-words {
+  height: 15px;
+  padding-left: 32px;
+  font-size: 12px;
+  line-height: 15px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.needs-you :is(.task-name, .row-name) {
+  font-weight: 700;
+}
+
+.needs-you .row-words {
+  color: var(--text);
 }
 
 .task-disclosure {
@@ -936,20 +1000,20 @@ body.fullscreen.side-hidden .team-bar {
   position: relative;
 }
 
+/* In the row's margin, left of the dot, so it takes nothing from the name. A pinned task's pin always shows. */
 .task-reorder-handle {
   position: absolute;
-  top: 3px;
-  left: 2px;
+  top: 1px;
+  left: 0;
   display: grid;
   place-items: center;
-  width: 19px;
+  width: 12px;
   height: 22px;
   padding: 0;
   border: 0;
-  border-radius: var(--radius);
   background: transparent;
   color: var(--text-3);
-  opacity: 0.65;
+  opacity: 0;
   cursor: grab;
 }
 
@@ -962,9 +1026,8 @@ body.fullscreen.side-hidden .team-bar {
   user-select: none;
 }
 
-.task-reorder-handle:hover,
-.task-reorder-handle:focus-visible {
-  background: var(--bg-hover);
+:is(.task-row, .task-solo):hover ~ .task-reorder-handle,
+.task-reorder-handle:is(:hover, :focus-visible, [data-pinned="true"]) {
   opacity: 1;
 }
 
@@ -991,7 +1054,7 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 .task[data-sidebar-insert]::after {
-  inset-inline-start: 24px;
+  inset-inline-start: 12px;
 }
 
 [data-sidebar-insert="before"]::after {
@@ -1002,23 +1065,10 @@ body.fullscreen.side-hidden .team-bar {
   bottom: 0;
 }
 
-.task-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.task.unread .task-name,
-.task.unread .row-task .row-name {
-  font-weight: 600;
-}
-
-/* A task's agents sit under it: each dot lines up with the start of the task's name (24px + 8px dot + 8px gap),
+/* A task's agents sit under it: each dot lines up with the start of the task's name (12px + 8px dot + 6px gap),
    so they read as its children, not as more tasks (11-09 用户). */
-.task-agents {
-  padding-left: 30px;
+.task-agents .row {
+  padding-left: 26px;
 }
 
 .task-edit,
@@ -1046,63 +1096,14 @@ body.fullscreen.side-hidden .team-bar {
   border-color: var(--line-focus);
 }
 
-.row {
-  padding: 8px 10px;
-  border-radius: var(--radius);
-  cursor: default;
-  transition: background var(--ease);
-}
-
-.row:hover {
-  background: var(--bg-hover);
-}
-
-.row.active {
-  background: var(--bg-active);
-}
-
-.row-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.row-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.row-task {
-  padding: 6px 10px 6px 24px;
-}
-
-.row-task.active {
-  background: var(--bg-active);
-}
-
-.row-head .row-state {
-  font-size: 12px;
-  color: var(--text-2);
-}
-
-/* A folded task of several conversations (#355): one line under its name, aligned with it (24px + dot 8px + gap 8px):
-   the lead's mark and state, then what the others do. Clicking it opens the lead. */
+/* A folded task of several conversations (#355), under its name: the one that needs the person most, or the lead's mark
+   and state, then what the others do. Clicking it opens the task. */
 .task-fold {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: -3px;
-  padding: 0 10px 5px 40px;
-  font-size: 12px;
-  color: var(--text-2);
-  cursor: default;
+  padding-left: 14px;
 }
-
-.task-fold[hidden] { display: none; }
 
 .task-fold:hover { color: var(--text); }
 
@@ -1139,13 +1140,15 @@ body.fullscreen.side-hidden .team-bar {
 
 .row-lead[hidden] { display: none; }
 
-/* The task record button (#359): only while the task row is hovered or has focus inside it. */
+/* The task record button (#359): only while the task row is hovered or has focus inside it. Until then its room, 20px
+   and a gap of 6px, is the name's. */
 .task-record-button {
   display: grid;
   flex: none;
   place-items: center;
   width: 20px;
   height: 18px;
+  margin-left: -26px;
   padding: 0;
   border: 0;
   border-radius: var(--radius);
@@ -1156,7 +1159,7 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 .task-row:hover .task-record-button,
-.task-record-button:focus-visible { opacity: 1; }
+.task-record-button:focus-visible { margin-left: 0; opacity: 1; }
 
 .task-record-button:hover { background: var(--bg-pressed); }
 
@@ -1221,45 +1224,6 @@ body.fullscreen.side-hidden .team-bar {
   gap: 2px;
   font-size: 11px;
   color: var(--text-2);
-}
-
-/* Under the name: dot 8px + gap 8px + mark 14px + gap 8px. */
-.row-sub,
-.row-session,
-.row-msg {
-  padding-left: 38px;
-  font-size: 12px;
-  color: var(--text-2);
-}
-
-.row-sub {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 2px;
-}
-
-.row-where {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: pre;
-}
-
-.row-state {
-  flex: none;
-}
-
-.row-session,
-.row-msg {
-  margin-top: 2px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.row-msg {
-  color: var(--text-3);
 }
 
 .sidebar-error {
@@ -2631,8 +2595,7 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 .sidebar-errors[hidden],
-.sidebar-error[hidden],
-.row-msg[hidden] {
+.sidebar-error[hidden] {
   display: none;
 }
 
@@ -3637,7 +3600,7 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 /* Receipt-based progress is secondary to the task name and approval state. */
-.task-progress { margin: 0 12px 6px 42px; font-size: 12px; color: var(--text-2); }
+.task-progress { margin: 0 12px 6px 28px; font-size: 12px; color: var(--text-2); }
 .task-progress.attention { color: var(--text); }
 .task-progress[hidden] { display: none; }
 .task-progress-label { cursor: pointer; }
@@ -3680,7 +3643,7 @@ body.fullscreen.side-hidden .team-bar {
 
 /* A folder just picked for a new task, with no task yet: say so, and keep its "+" in view. */
 .project-empty-note {
-  padding: 2px 8px 6px 28px;
+  padding: 2px 8px 6px 26px;
   color: var(--text-3);
   font-size: 12px;
 }

@@ -1,7 +1,7 @@
 import { type WaitingSeen, type WaitingAgent, unseenWaitingAgent } from "./waitingseen";
 import { isSnoozed } from "./snooze";
 import { tr } from "./i18n";
-import { type AgentView, approvalSummary, clip, displayKey, needsYou, shownAsk, sortAgents, statusLabel, waitSince, waitingFor, type ViewKey } from "./format";
+import { type AgentView, approvalSummary, clip, displayKey, needsYou, plainLine, shownAsk, sortAgents, statusLabel, waitSince, waitingFor, type ViewKey } from "./format";
 
 /** Mirrors `Task` / `TaskFile` in app/src-tauri/src/tasks.rs. */
 export interface Task {
@@ -251,10 +251,6 @@ export function taskLabel(task: Task, agents: readonly AgentView[]): string {
   return task.name;
 }
 
-/** A task with an agent that needs the user (approval or a new reply): its name is bold. */
-export const taskNeedsYou = (task: Task, agents: readonly AgentView[]): boolean =>
-  taskAgents(task, agents).some(needsYou);
-
 export interface Waiting {
   agent: WaitingAgent;
   task: Task;
@@ -323,6 +319,18 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
   // The line under a question starts with the word for the turn it is about.
   const line = items.map((item, i) => clip(item, SUMMARY_CHARS, (approval && i === 0) || (agent.ask_seen && i === 1) ? "start" : "end")).join("\n");
   return { status, line, full: items.join("\n") };
+}
+
+/** What a conversation said last, for its row under the projects: the first line, whole, of what it waits for (`wait`, its
+ *  row in Waiting for you), else of the reply its turn ended with. Empty when neither is so: `last_message` is then an
+ *  earlier turn's. */
+export function rowSaid(agent: AgentView, wait: Waiting | undefined, nowSecs?: number): string {
+  const text = wait ? waitingSummary(wait.agent, nowSecs).full
+    : agent.status !== "needs_reply" ? ""
+    // Its question tool is still up, read but not answered: the turn has not ended.
+    : agent.wait_kind === "question_tool" ? agent.waiting_for
+    : agent.last_message?.split("\n").map(plainLine).join("\n");
+  return text?.split("\n").find((line) => line.trim())?.trim() ?? "";
 }
 
 /** "在等你": approvals first, then questions, then finished replies; in each, the longest wait first. The order depends
