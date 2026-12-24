@@ -23,6 +23,7 @@ import { showRecord } from "./record";
 import { CurrentRowReveal } from "./sidebarreveal";
 import { watchRows } from "./onetap";
 import { setText } from "./settext";
+import { isSnoozed } from "./snooze";
 import { whileShown } from "./visibility";
 import {
   isOwnedDir,
@@ -1089,8 +1090,10 @@ export class Sidebar {
   private hits: Hit[] = [];
   private searchSeq = 0;
   private searchTimer: number | undefined;
-  /** Brings the current task's row into view when the current task changes (#423). */
+  /** Brings the current task's row into view when the current task changes (#423), and its icon if it is a role's or a
+   *  bot's. */
   private readonly reveal: CurrentRowReveal;
+  private readonly iconReveal = new CurrentRowReveal(this.botSection, () => Array.from(this.botSection.querySelectorAll<HTMLElement>(".pm-row.active")));
   /** `actions` for the projects' rows: what a row opens is first told to `reveal` as the task it asked for, so a
    *  click there does not scroll the list (#491). The rows of Waiting for you and of a search keep `actions`: what they
    *  opened is brought into view when the projects are shown again. */
@@ -1525,7 +1528,8 @@ export class Sidebar {
     describe(this.bell, count ? waitingText(count) : tr("在等你", "Waiting for you"), "");
     setText(this.bellCount, count ? String(count) : "");
     this.bellCount.hidden = count === 0;
-    this.bellCount.classList.toggle("approval", getWaitingList().some((w) => waitingGroup(w.agent) === "needs_approval"));
+    // Also when its row shows a question asked since; not for an approval that was put off.
+    this.bellCount.classList.toggle("approval", getWaitingList().some(({ agent }) => agent.status === "needs_approval" && !isSnoozed(agent, nowSecs())));
   }
 
   private render(): void {
@@ -1548,6 +1552,7 @@ export class Sidebar {
       shown.mark.set(held.count, held.text);
       describe(row, shown.name, held.text, shown.purpose, held.text);
     });
+    this.iconReveal.rendered(getCurrentId());
     // Folded again once no more than SIGNOFFS_SHOWN are left (none while they are hidden in Appearance), also while a
     // search hides the list.
     const allSignoffs = getSignoffRows();

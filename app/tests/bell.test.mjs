@@ -171,7 +171,7 @@ const becomes = (page, name, over) => page.evaluate(`(() => {
 const works = (page, name) => page.evaluate(`(() => {
   const agent = window.__state.agents.find((a) => a.name === ${JSON.stringify(name)});
   Object.assign(agent, { status: "running", turn_done: false, status_since: Math.floor(Date.now() / 1000) });
-  for (const key of ["wait_id", "wait_kind", "waiting_for"]) delete agent[key];
+  for (const key of ["wait_id", "wait_kind", "waiting_for", "pending_questions", "pending_question_ids"]) delete agent[key];
   return window.__push();
 })()`);
 const box = (locator) => locator.evaluate((e) => { const { top, bottom, left, right } = e.getBoundingClientRect(); return { top, bottom, left, right }; });
@@ -294,6 +294,19 @@ scene("the bell has the Dock badge's number: amber with an approval among them, 
     await shot(page, `nothing-${colours === LIGHT ? "light" : "dark"}`);
     await page.close();
   }
+  // Codex can ask something while it is stopped at an approval: once that was opened its row shows the question, and
+  // the approval is still among them. One put off is not.
+  const page = await open(sample());
+  const amber = () => bell(page).locator(".bell-count").evaluate((e) => e.classList.contains("approval"));
+  await bell(page).click();
+  await page.locator(".wait-task", { hasText: "Upgrade dependencies" }).click();
+  await expect.poll(() => page.evaluate(`import("/src/store.ts").then((m) => m.getWaitingList().find((w) => w.agent.name === "deps").seen)`)).toBe(true);
+  await becomes(page, "deps", { pending_questions: ["Which branch?"], pending_question_ids: ["call-1:0"] });
+  await expect.poll(() => page.locator(".wait-row", { hasText: "Upgrade dependencies" }).innerText()).toContain("Which branch?");
+  expect([await page.locator(".waiting .wait-group").allTextContents(), await number(page), await amber()]).toEqual([["Needs reply", "Done"], "7", true]);
+  await becomes(page, "deps", { snoozed_until: ago(-HOUR) });
+  await expect.poll(amber).toBe(false);
+  expect(await number(page)).toBe("7");
   const chinese = await open({ ...sample({ chinese: true }), agents: [agent("limiter", "限流", MIN)] });
   await bell(chinese).click();
   expect(await chinese.locator(".waiting").innerText()).toBe("没有事在等你");
@@ -423,7 +436,10 @@ scene("Progress, the roles and the bots are icons with their names as tooltips, 
 });
 
 scene("in the smallest window many bots scroll inside their part of the strip: the bell above them and the update button below stay", async (open) => {
-  const page = await open(withBots(14), { width: 720, height: 480 });
+  const state = withBots(14);
+  state.agents.push(agent("cat13", "Night list", MIN, { cwd: "/h/bots/cat13" }));
+  state.file.tasks.push({ ...task("cat13", "", "Cat 13", ["cat13"]), project: "/h/bots/cat13" });
+  const page = await open(state, { width: 720, height: 480 });
   await expect.poll(() => number(page)).toBe("8");
   const inWindow = async (button) => { const b = await box(button); return b.top >= 0 && b.bottom <= 480 && await button.evaluate((e) => { const r = e.getBoundingClientRect(); return e.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); }); };
   const part = page.locator(".resident-section");
@@ -435,6 +451,13 @@ scene("in the smallest window many bots scroll inside their part of the strip: t
       expect(await inWindow(icon(page, end ? "Cat 13" : "Progress"))).toBe(true);
     }
     if (!hidden) await shot(page, "smallest-projects");
+    // What a notification opens is brought into view there too: the last bot, then the project manager above.
+    for (const [name, label] of [["cat13", "Cat 13"], ["pm", "Project Manager"]]) {
+      await part.evaluate((e, end) => { e.scrollTop = end; }, name === "pm" ? 9999 : 0);
+      expect(await inWindow(icon(page, label))).toBe(false);
+      await page.evaluate(`window.__emit("notify-jump", { agent: "${name}" })`);
+      await expect.poll(() => inWindow(icon(page, label))).toBe(true);
+    }
   }
   // Neither view is cut at the sidebar's edge there.
   for (const view of ["waiting", "projects"]) {
@@ -515,12 +538,12 @@ const random = (seed) => () => {
 
 /** All of it read at once: what shows, what the bell says, and the list it speaks of. */
 const look = (page) => page.evaluate(`(async () => {
-  const [{ getWaitingList }, { waitingGroup }] = await Promise.all([import("/src/store.ts"), import("/src/tasks.ts")]);
+  const { getWaitingList } = await import("/src/store.ts");
   const list = getWaitingList();
   const [first, bell, count] = [".side-toggle", ".waiting-bell", ".bell-count"].map((s) => document.querySelector(".tool-rail " + s));
   const names = (keep) => [...document.querySelectorAll(".sidebar > .side-scroll")].filter(keep).map((b) => b.className.replace("side-scroll ", ""));
   const drawn = (e) => e.getClientRects().length > 0;
-  return { list: list.length, approval: list.some((w) => waitingGroup(w.agent) === "needs_approval"), rows: document.querySelectorAll(".waiting .wait-row:not(.signoff-row)").length,
+  return { list: list.length, approval: list.some((w) => w.agent.status === "needs_approval"), rows: document.querySelectorAll(".waiting .wait-row:not(.signoff-row)").length,
     views: window.__views, shown: names((b) => !b.hidden), onScreen: names(drawn), pressed: [first, bell].map((b) => b.getAttribute("aria-pressed")),
     number: drawn(count) ? count.textContent : "", amber: drawn(count) && count.classList.contains("approval"), label: bell.getAttribute("aria-label"), badge: window.__calls.set_attention.at(-1).count };
 })()`);
@@ -528,7 +551,7 @@ const look = (page) => page.evaluate(`(async () => {
 // The rule: only the person's press changes which view the sidebar shows, and the bell's number is always the number of
 // rows in `getWaitingList`. Everything else that can happen, in an order nobody chose. These three seeds reach all 24
 // states between them.
-for (const seed of process.env.BELL_SEED ? process.env.BELL_SEED.split(",").map(Number) : [1, 200, 203]) {
+for (const seed of process.env.BELL_SEED ? process.env.BELL_SEED.split(",").map(Number) : [1, 2, 12]) {
   scene(`a random walk (seed ${seed}): only the person's press changes the view, and the bell has the waiting list's number and colour`, async (open) => {
     const next = random(seed);
     const pick = (all) => all[Math.floor(next() * all.length)];
@@ -545,7 +568,8 @@ for (const seed of process.env.BELL_SEED ? process.env.BELL_SEED.split(",").map(
     const shows = () => rule.query ? "search-results" : rule.view;
     const views = [shows()];
     const names = await page.evaluate("window.__state.agents.map((a) => a.name)");
-    const waiting = () => page.evaluate("window.__state.agents.filter((a) => a.wait_id).map((a) => a.name)");
+    const codex = await page.evaluate("window.__state.agents.filter((a) => a.kind === 'codex').map((a) => a.name)");
+    const waiting = () => page.evaluate("window.__state.agents.filter((a) => a.wait_id || a.pending_questions).map((a) => a.name)");
     let waits = 0;
     const arrives = (status, wait_kind, said) => becomes(page, pick(names), { status, wait_kind, wait_id: `n-${++waits}`, turn_done: wait_kind !== "approval",
       waiting_for: said, last_message: said, exited: false, status_since: ago(Math.floor(next() * 900)) });
@@ -558,6 +582,7 @@ for (const seed of process.env.BELL_SEED ? process.env.BELL_SEED.split(",").map(
       "a question comes": [4, () => arrives("needs_reply", "turn_question", "Which one?")],
       "an approval comes": [3, () => arrives("needs_approval", "approval", "Bash：npm test")],
       "a turn finishes": [4, () => arrives("needs_reply", "turn_done", "Done.")],
+      "Codex asks, whatever it does": [3, () => becomes(page, pick(codex), { pending_questions: ["Which branch?"], pending_question_ids: [`call-${++waits}:0`] })],
       "one is answered elsewhere": [4, async () => { const all = await waiting(); if (all.length) await works(page, pick(all)); }],
       "all are answered": [1, async () => { for (const name of await waiting()) await works(page, name); }],
       "one ends": [1, () => becomes(page, pick(names), { status: "exited", exited: true, wait_id: undefined, wait_kind: undefined })],
