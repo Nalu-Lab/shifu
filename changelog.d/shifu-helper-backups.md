@@ -1,0 +1,2 @@
+- 修复：更新电脑操作的助手时，`~/.shifu/computer/backups/` 里名字以 `app-update-` 开头的文件夹会全部删掉，连你自己放的也在内。现在只删更新时自己留下的旧助手，里面有别的文件就不动。只需更新 App。
+- Fixed: when an update replaced the Computer Use helper, every folder in `~/.shifu/computer/backups/` whose name begins with `app-update-` was deleted, also one of your own. Now only the earlier helper copies that updates made are removed, and a folder with anything else in it is left alone. App update only.
