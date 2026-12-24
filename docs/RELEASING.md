@@ -279,7 +279,7 @@ leaf[subject.OU] = "<TEAMID>"`, where `<TEAMID>` is compiled into the app from `
 (the staged copy is checked again before it is moved in). Both checks are `codesign --verify -R=…`, so they rest on
 the signatures, not on what the bundles say about themselves. The previous helper is kept in
 `~/.shifu/computer/backups/app-update-<seconds>` (the next replacement removes that copy's
-files by name if its signature says it is as Shifu shipped it; a folder goes only when it is empty), and the app shows one notice that macOS will ask for Accessibility and
+signed files, by name, if its signature is intact and Shifu's, and the folders that are then empty; Apple's ticket stays), and the app shows one notice that macOS will ask for Accessibility and
 Screen Recording again. Helpers with any other signature (built from source, ad-hoc) are left alone, as before.
 
 The docs, site and release notes for the switch shipped with 0.4.7 (#199), the first notarized release; the one-time

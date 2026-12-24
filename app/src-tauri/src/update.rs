@@ -322,8 +322,7 @@ fn sync_helper(bundled: &Path, installed: &Path, computer_home: &Path, cli: &str
     result.map(|backup| Some(Replaced { backup, new_signature }))
 }
 
-/// Everything a helper that Shifu shipped consists of: its files, and its folders, innermost first. Notarized ones also
-/// have Apple's ticket, `Contents/CodeResources`.
+/// What the signature of a helper that Shifu shipped covers: its files, and their folders, innermost first.
 const HELPER_FILES: [&str; 5] = [
     "Contents/_CodeSignature/CodeResources", "Contents/MacOS/shifu-computer-use-macos", "Contents/Resources/icon.icns",
     "Contents/Resources/Orca-LICENSE", "Contents/Info.plist",
@@ -335,9 +334,9 @@ fn shipped_requirements(bundled: &Path) -> Vec<String> {
     designated(bundled).into_iter().chain([old_release_requirement()]).collect()
 }
 
-/// Removes the earlier helper copies `sync_helper` left in `backups`, and nothing of the person's. Only a copy that is as
-/// Shifu shipped it, by its signature, is touched, and then only the files listed above, one by one. No folder is ever
-/// removed with something in it, so whatever else is in the copy or beside it stays.
+/// Clears the earlier helper copies `sync_helper` left in `backups`: in a copy whose signature is intact and Shifu's, the
+/// files that signature covers, one by one, and then every folder that is empty. Whatever else is in the copy or beside
+/// it stays, Apple's notarization ticket (`Contents/CodeResources`, under 2 KB) among it.
 fn remove_old_copies(backups: &Path, shipped: &[String]) -> std::io::Result<()> {
     for old in std::fs::read_dir(backups)?.flatten() {
         let named = old.file_name().to_str().and_then(|n| n.strip_prefix("app-update-"))
@@ -349,9 +348,6 @@ fn remove_old_copies(backups: &Path, shipped: &[String]) -> std::io::Result<()> 
         let linked = helper.is_symlink() || folders.iter().any(|folder| folder.is_symlink());
         if !linked && shipped.iter().any(|requirement| satisfies(&helper, requirement)) {
             for file in HELPER_FILES { let _ = std::fs::remove_file(helper.join(file)); }
-            // The signature does not cover the ticket: it is known by how every ticket begins.
-            let ticket = helper.join("Contents/CodeResources");
-            if std::fs::read(&ticket).is_ok_and(|t| t.starts_with(b"s8ch")) { let _ = std::fs::remove_file(&ticket); }
             for folder in &folders { let _ = std::fs::remove_dir(folder); }
             let _ = std::fs::remove_dir(&helper);
         }
@@ -537,19 +533,20 @@ mod tests {
             from
         };
 
-        // What updates leave goes: a copy, one with Apple's ticket, one of the old certificate, an interrupted one.
-        let goes = ["app-update-1", "app-update-2", "app-update-3", "app-update-4"].map(at);
+        // What updates leave goes: a copy, one of the old certificate, an interrupted one.
+        let goes = ["app-update-1", "app-update-2", "app-update-3"].map(at);
         let copy = signed_helper(&goes[0], "shipped");
-        put(signed_helper(&goes[1], "shipped").join("Contents/CodeResources"), "s8ch and more");
-        let older = signed_helper(&goes[2], "shipped with the old certificate");
-        std::fs::create_dir_all(&goes[3]).unwrap();
+        let older = signed_helper(&goes[1], "shipped with the old certificate");
+        std::fs::create_dir_all(&goes[2]).unwrap();
+        // So do the signed files of a copy with something else in it; what the signature does not cover stays.
+        let emptied = ["app-update-10", "app-update-11", "app-update-12"].map(|name| at(name).join(HELPER));
 
         let manual = shipped("manual-0.4.12");
         let mut stays = vec![
-            // The person's files in a copy that is otherwise as shipped. The signature covers none of these places.
-            put(shipped("app-update-10").join("Contents/_MASReceipt/shot.png"), "mine"),
-            put(shipped("app-update-11").join("Contents/PkgInfo"), "mine"),
-            put(shipped("app-update-12").join("Contents/CodeResources"), "mine"),
+            // The places in a copy that its signature does not cover; the first is the ticket's.
+            put(shipped("app-update-10").join("Contents/CodeResources"), "s8ch"),
+            put(shipped("app-update-11").join("Contents/_MASReceipt/shot.png"), "mine"),
+            put(shipped("app-update-12").join("Contents/PkgInfo"), "mine"),
             // In places it covers, and beside a copy.
             put(shipped("app-update-13").join("Contents/Resources/shot.png"), "mine"),
             put(shipped("app-update-14").join("Contents/Resources/icon.icns"), "mine"),
@@ -580,6 +577,9 @@ mod tests {
         remove_old_copies(&backups, &[requirement_of(&copy), requirement_of(&older)]).unwrap();
 
         for path in &goes { assert!(!path.exists(), "{} is still there", path.display()); }
+        for file in emptied.iter().flat_map(|copy| HELPER_FILES.map(|file| copy.join(file))) {
+            assert!(!file.exists(), "{} is still there", file.display());
+        }
         assert!(!at("app-update-16").join(HELPER).exists());
         for path in &stays { assert!(path.exists(), "{} is gone", path.display()); }
         std::fs::remove_dir_all(&backups).unwrap();
