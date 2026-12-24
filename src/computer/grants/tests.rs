@@ -86,10 +86,13 @@ fn an_approved_grant_is_bound_to_the_stop_generation_and_a_stop_voids_it_for_goo
 fn a_permission_does_not_hold_again_after_the_switch_was_damaged_or_lost() {
     // What happened to `control.json` since the approval, and whether a Stop or a Resume mends it.
     for (case, damage, stop) in [("damaged, then Stop", Some("{\"v\":1,\"sto"), true), ("damaged, then Resume", Some("{\"v\":1,\"sto"), false),
-        ("its count damaged, then Resume", Some(r#"{"stopped":true,"stopGeneration":"x"}"#), false), ("deleted, then Stop", None, true)] {
+        ("its count damaged, then Resume", Some(r#"{"stopped":true,"stopGeneration":"x"}"#), false), ("deleted, then Stop", None, true),
+        ("damaged before any Stop, then Resume", Some("{\"v\":1,\"sto"), false)] {
         let dir = temp("damaged");
-        record::stop_all(&dir, noon()).unwrap();
-        record::resume(&dir, noon(), |_| Ok(())).unwrap();
+        if !case.contains("before any Stop") {
+            record::stop_all(&dir, noon()).unwrap();
+            record::resume(&dir, noon(), |_| Ok(())).unwrap();
+        }
         let asked = request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap();
         approve(&dir, &id_of(&asked), noon()).unwrap();
         let held = || find(&dir, &[tk("a")], record::read_control(&dir).unwrap().generation, noon());

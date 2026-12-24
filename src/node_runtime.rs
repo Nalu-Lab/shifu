@@ -234,18 +234,13 @@ pub struct Status {
     /// A version whose folder is there but cannot be used (see `Layout::broken`); install or update replaces it.
     pub broken: Option<String>,
     pub dir: PathBuf,
-    /// The programs agents installed with it put in its `bin` (they go when it is removed).
+    /// The commands of the agents installed with it (they go when it is removed).
     pub agents: Vec<String>,
 }
 
 pub fn status(layout: &Layout) -> Status {
-    let mut agents: Vec<String> = fs::read_dir(layout.npm_bin())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.starts_with('.'))
-        .collect();
+    let mut agents: Vec<String> = layout.folder(NPM_GLOBAL).iter().flat_map(|prefix| commands(prefix))
+        .filter_map(|(_, link)| Some(link.file_name()?.to_string_lossy().into_owned())).collect();
     agents.sort();
     Status { supported: platform().is_some(), version: layout.version(), broken: layout.broken(), dir: layout.root.clone(), agents }
 }
@@ -756,26 +751,49 @@ fn package(link: &Path, up: &str) -> Option<PathBuf> {
     (normal && names.len() > len).then(|| names[..len].iter().collect())
 }
 
-/// Deletes the agents from `prefix`, npm's `--prefix` folder: the packages with a command there, which is a link npm made
-/// (`bin/codex` → `../lib/node_modules/@openai/codex/…`), those links and their manual pages, and the folders this leaves
-/// empty. npm keeps no list of what it put there, so everything else may be somebody's, and stays.
+/// Whether `dir`, in `prefix`, or a folder on the way there is a link: what is in it is then somewhere else.
+fn linked(prefix: &Path, dir: &Path) -> bool {
+    dir.ancestors().take_while(|at| *at != prefix).any(Path::is_symlink)
+}
+
+/// What is in `dir`, a folder in `prefix`; nothing when that is `linked`.
+fn within(prefix: &Path, dir: &Path) -> Vec<PathBuf> {
+    if linked(prefix, dir) {
+        return Vec::new();
+    }
+    fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect()
+}
+
+/// The links npm made in `dir`, a folder in its `--prefix` folder, each after the `package` it leads into, `up` from there
+/// (`bin/codex` → `../lib/node_modules/@openai/codex/…`). npm makes real folders: through one that is `linked`, a link
+/// leads to something it did not put there.
+fn npm_links(prefix: &Path, dir: &Path, up: &str) -> Vec<(PathBuf, PathBuf)> {
+    let here = |name: &Path| prefix.join("lib/node_modules").join(name).parent().is_some_and(|folder| !linked(prefix, folder));
+    within(prefix, dir).into_iter().filter_map(|link| Some((package(&link, up)?, link))).filter(|(name, _)| here(name)).collect()
+}
+
+/// The commands of the agents installed in `prefix`, each after its package.
+fn commands(prefix: &Path) -> Vec<(PathBuf, PathBuf)> {
+    npm_links(prefix, &prefix.join("bin"), "../lib/node_modules")
+}
+
+/// Deletes the agents from `prefix`: the packages with one of the `commands`, those commands and the packages' manual
+/// pages, and the folders this leaves empty. npm keeps no list of what it put there, so everything else may be somebody's,
+/// and stays.
 fn remove_agents(prefix: &Path) -> std::io::Result<()> {
-    let within = |dir: &Path| -> Vec<PathBuf> { fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect() };
     let gone = |done: std::io::Result<()>| done.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) });
     let modules = prefix.join("lib/node_modules");
-    let manuals = within(&prefix.join("share/man"));
-    let commands = within(&prefix.join("bin")).into_iter().map(|link| (package(&link, "../lib/node_modules"), link));
-    let pages = manuals.iter().flat_map(|dir| within(dir)).map(|link| (package(&link, "../../../lib/node_modules"), link));
-    let packages: std::collections::BTreeSet<PathBuf> = commands.clone().filter_map(|(package, _)| package).collect();
+    let manuals = within(prefix, &prefix.join("share/man"));
+    let commands = commands(prefix);
+    let pages: Vec<_> = manuals.iter().flat_map(|dir| npm_links(prefix, dir, "../../../lib/node_modules")).collect();
+    let packages: std::collections::BTreeSet<&PathBuf> = commands.iter().map(|(package, _)| package).collect();
     for package in &packages { gone(fs::remove_dir_all(modules.join(package)))?; }
     // After the packages: a link still there says which of them is left when that fails.
-    for (_, link) in commands.chain(pages).filter(|(package, _)| package.as_ref().is_some_and(|name| packages.contains(name))) {
-        gone(fs::remove_file(link))?;
-    }
+    for (_, link) in commands.iter().chain(&pages).filter(|(package, _)| packages.contains(package)) { gone(fs::remove_file(link))?; }
     let scopes = packages.iter().filter(|name| name.components().count() == 2).filter_map(|name| name.parent()).map(|scope| modules.join(scope));
     let folders = ["lib/node_modules", "lib", "share/man", "share", "bin", ""].map(|name| prefix.join(name));
     // Only an empty folder can be deleted this way.
-    for dir in scopes.chain(manuals).chain(folders) { let _ = fs::remove_dir(dir); }
+    for dir in scopes.chain(manuals).chain(folders).filter(|dir| !linked(prefix, dir)) { let _ = fs::remove_dir(dir); }
     Ok(())
 }
 
@@ -843,7 +861,7 @@ pub const USAGE: &str = "用法: shifu node install|update|remove|status [--json
   放在 ~/.shifu/runtime，用它把 npm 类 Agent 装进 ~/.shifu/runtime/npm-global。不用 sudo，不改系统、
   Homebrew 或你的 npm 设置；你自己装的 Node 和 Agent 总是优先。
   install  没装就下载（装好后不再联网）     update  换成最新的 LTS 版，已装的 Agent 保留
-  remove   删掉 Shifu 的 Node 和 npm-global 里的一切     status  看装了哪个版本
+  remove   删掉 Shifu 的 Node 和用它装的 Agent，别的留着并告诉你     status  看装了哪个版本
   下载慢时可设 SHIFU_NODE_MIRROR=https://…（同样的目录结构）：只从镜像下载压缩包，校验值仍从 nodejs.org 取。";
 
 pub const USAGE_EN: &str = "usage: shifu node install|update|remove|status [--json]
@@ -852,7 +870,7 @@ pub const USAGE_EN: &str = "usage: shifu node install|update|remove|status [--js
   No sudo, and nothing changes in the system, Homebrew or your npm config; a Node or agent you installed always wins.
   install  download it if it is not there (no network needed after that)
   update   move to the newest LTS, keeping the agents installed with it
-  remove   delete Shifu's Node and everything in npm-global
+  remove   delete Shifu's Node and the agents installed with it; anything else is left, and named
   status   show which version is installed
   For a faster download, set SHIFU_NODE_MIRROR=https://… (same folder layout): only the tarball comes from the
   mirror; its checksum is still read from nodejs.org.";
@@ -1262,8 +1280,7 @@ mod tests {
         assert_eq!(fs::read_to_string(layout.root.join(replaced(0)).join(format!("node-{VERSION}/lib/half"))).unwrap(), "half", "and kept");
 
         // bin/node is gone, or is there and cannot be executed: broken, and the agents installed with it stay.
-        fs::create_dir_all(layout.npm_bin()).unwrap();
-        fs::write(layout.npm_bin().join("codex"), "").unwrap();
+        npm_install(&layout, "@openai/codex", "codex");
         for (i, verb) in [install, update].into_iter().enumerate() {
             if i == 0 {
                 fs::remove_file(dir.join("bin/node")).unwrap();
@@ -1682,12 +1699,36 @@ mod tests {
         for (link, target) in links { std::os::unix::fs::symlink(target, layout.npm_bin().join(link)).unwrap(); }
         install(&layout, &fixture.options()).unwrap();
         npm_install(&layout, "@openai/codex", "codex");
+        // Named as what goes: only what does.
+        assert_eq!(status(&layout).agents, ["codex"]);
         assert_eq!(remove(&layout).unwrap(), Some(Removed { version: VERSION.into(), kept: vec![prefix.clone()] }));
         for file in files { assert_eq!(fs::read_to_string(prefix.join(file)).unwrap(), "mine", "{file}"); }
         for (link, target) in links { assert_eq!(fs::read_link(layout.npm_bin().join(link)).unwrap(), Path::new(target)); }
         assert_eq!((entries(&layout.root), entries(&layout.npm_bin())), (vec!["npm-global".to_string()], ["folder", "out", "run.sh", "scope", "tool"].map(String::from).to_vec()));
         assert_eq!((entries(&prefix.join("lib/node_modules/@openai")), entries(&prefix.join("share/man/man1"))), (vec!["notes.txt".to_string()], vec!["mine.1".to_string()]));
         fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn remove_does_not_go_through_a_folder_that_is_a_link() {
+        let listing = |dir: &Path| String::from_utf8(Command::new("ls").arg("-lAR").arg(dir).output().unwrap().stdout).unwrap();
+        for folder in ["bin", "lib", "lib/node_modules", "lib/node_modules/@me", "share", "share/man", "share/man/man1"] {
+            let work = temp("linked");
+            let fixture = Fixture::start();
+            fixture.release(&work, VERSION, None);
+            let layout = Layout::for_home(work.join("home"));
+            install(&layout, &fixture.options()).unwrap();
+            npm_install(&layout, "@me/tool", "tool");
+            // As npm has it, but one folder is a link to a folder of the person's with the same in it; for `share`, that is empty.
+            let (inside, theirs) = (layout.npm_prefix().join(folder), work.join("theirs"));
+            fs::rename(&inside, &theirs).unwrap();
+            if folder == "share" { fs::remove_dir_all(theirs.join("man/man1")).unwrap(); }
+            std::os::unix::fs::symlink(&theirs, &inside).unwrap();
+            let before = listing(&theirs);
+            assert_eq!(remove(&layout).unwrap(), Some(Removed { version: VERSION.into(), kept: vec![layout.npm_prefix()] }), "{folder}");
+            assert_eq!((listing(&theirs), fs::read_link(&inside).unwrap()), (before, theirs), "{folder}");
+            fs::remove_dir_all(&work).unwrap();
+        }
     }
 
     #[test]

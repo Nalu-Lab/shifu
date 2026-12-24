@@ -45,6 +45,8 @@ async function start(browser, server, state) {
     const state = ${JSON.stringify({ clis, agents: [], ...state })};
     window.__calls = {};
     window.__seq = [];
+    const npm = state.clis.npm;
+    window.__installNode = () => { state.clis.node.version = "v24.11.0"; state.clis.npm = npm; };
     const copy = (v) => JSON.parse(JSON.stringify(v));
     const held = {};
     window.__hold = (cmd) => { held[cmd] ??= []; };
@@ -326,6 +328,13 @@ scene("removing Shifu's Node.js says in the checklist what was left, and opens i
   expect(await paths.evaluateAll((all) => all.filter((el) => el.getBoundingClientRect().right > el.closest(".setup-check").getBoundingClientRect().right + 1).length)).toBe(0);
   await paths.last().click();
   expect(await calls(page, "path_open")).toBe(1);
+  // Installed again without closing the checklist: those folders are in use, and no longer offered for deleting.
+  await nodeRow(page).getByRole("button", { name: "Install" }).click();
+  await back(page).waitFor({ timeout: 5000 });
+  await page.evaluate("window.__installNode()");
+  // The checklist comes back by itself when it sees that.
+  await nodeRow(page).getByRole("button", { name: "Remove…" }).waitFor({ timeout: 10000 });
+  expect(await checklist(page).getByText("Still there").count()).toBe(0);
 });
 
 scene("the Welcome Guide's Skip is greyed while Start is still creating the task, and the guide is marked done once", fresh(), async (page) => {

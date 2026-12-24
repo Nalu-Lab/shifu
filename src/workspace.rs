@@ -764,20 +764,10 @@ fn landed(cwd: &Path, commit: &str, base: &str) -> Res<bool> {
     Ok(merged.lines().next() == Some(value(cwd, &["rev-parse", &format!("{base}^{{tree}}")])?.as_str()))
 }
 
-/// The files in `dir`, a clean workspace at the commit `before`, that Git ignores and that merging `branch` would write
-/// over. `git merge` does so without a word (`--no-overwrite-ignore` holds only for a fast-forward), so the result is
-/// checked out first, by the command that refuses, and taken back.
-fn in_the_way(dir: &Path, before: &str, branch: &str) -> Res<Vec<String>> {
-    let trial = git_output(dir, &["merge-tree", "--write-tree", before, branch])?;
-    // 1: with conflicts, which are in the tree as the merge would leave them.
-    if !matches!(trial.status.code(), Some(0 | 1)) {
-        return Err(crate::trf!("分不清合并会不会盖掉 {} 里被 git 忽略的文件（需要 Git 2.38 或更新）：{}", "Cannot tell whether the merge would write over files git ignores in {} (this needs Git 2.38 or later): {}",
-            dir.display(), String::from_utf8_lossy(&trial.stderr).lines().next().unwrap_or_default()));
-    }
-    let tree = String::from_utf8_lossy(&trial.stdout).lines().next().unwrap_or_default().to_owned();
-    let result = value(dir, &["commit-tree", &tree, "-p", before, "-m", "trial"])?;
-    let there = git_output(dir, &["checkout", "-q", "--no-overwrite-ignore", "--detach", &result])?;
-    git(dir, &["reset", "-q", "--hard", before])?;
+/// Goes to `commit` in the workspace `dir`. What is there and not committed stays: where Git would have to write over some
+/// of it, nothing moves, and the answer is those files.
+fn go(dir: &Path, commit: &str) -> Res<Vec<String>> {
+    let there = git_output(dir, &["checkout", "-q", "--no-overwrite-ignore", "--detach", commit])?;
     if there.status.success() {
         return Ok(Vec::new());
     }
@@ -785,6 +775,43 @@ fn in_the_way(dir: &Path, before: &str, branch: &str) -> Res<Vec<String>> {
     let said = String::from_utf8_lossy(&there.stderr).into_owned();
     let files: Vec<String> = said.lines().filter_map(|line| line.strip_prefix('\t')).map(str::to_owned).collect();
     if files.is_empty() { Err(said.trim().to_owned()) } else { Ok(files) }
+}
+
+/// Goes back to `before` after `branch` was tried in the workspace `dir`. Changes there that are not committed, in files of
+/// that branch, stop the merge: nobody can tell a check's from a person's.
+fn go_back(dir: &Path, before: &str, branch: &str) -> Res<()> {
+    let files = go(dir, before)?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    Err(crate::trf!(
+        "集成工作区 {} 里，{branch} 也改到的文件有还没提交的改动：{}。可能是检查写的，也可能是你的，所以留着没动；合并停在这里，这次没有合入任何分支。在那里提交、复制或撤销它们，再重新合并；也可以只写出要合并的分支，先不合 {branch}。",
+        "In the integration workspace {}, files that {branch} changes too have changes that are not committed: {}. A check may have made them, or you, so they were left as they are. The merge stops here and merged nothing. Commit, copy or undo them there and merge again, or name the branches to merge without {branch}.",
+        dir.display(), files.join(", ")
+    ))
+}
+
+/// The files in the workspace `dir`, at commit `before`, that merging `branch` would write over. `git merge` itself writes
+/// over a file it ignores without a word, with `--no-overwrite-ignore` too unless it only moves forward. So the result is
+/// made first, without touching the workspace, and checked out there. A Git too old for that stops the merge, unless the
+/// workspace is one this merge made (not `kept`).
+fn in_the_way(dir: &Path, before: &str, branch: &str, kept: bool) -> Res<Vec<String>> {
+    let trial = git_output(dir, &["merge-tree", "--write-tree", "--allow-unrelated-histories", before, branch])?;
+    // 1: with conflicts, which are in the tree as the merge would leave them.
+    if !matches!(trial.status.code(), Some(0 | 1)) {
+        if !kept {
+            return Ok(Vec::new());
+        }
+        return Err(crate::trf!("分不清合并会不会盖掉 {} 里被 git 忽略的文件（需要 Git 2.38 或更新）：{}\n更新 Git，或者那里没有要留的东西时用 git worktree remove 删掉它，再重新合并。", "Cannot tell whether the merge would write over files git ignores in {} (this needs Git 2.38 or later): {}\nUpdate Git, or remove that workspace with git worktree remove when nothing in it is needed, and merge again.",
+            dir.display(), String::from_utf8_lossy(&trial.stderr).lines().next().unwrap_or_default()));
+    }
+    let tree = String::from_utf8_lossy(&trial.stdout).lines().next().unwrap_or_default().to_owned();
+    let result = value(dir, &["commit-tree", &tree, "-p", before, "-m", "trial"])?;
+    let files = go(dir, &result)?;
+    if files.is_empty() {
+        go_back(dir, before, branch)?;
+    }
+    Ok(files)
 }
 
 /// Other workspaces still working (task note, not yet merged) whose scope overlaps `scope`.
@@ -912,7 +939,7 @@ struct MergeReport {
     conflicts: Vec<Skipped>,
     check_failed: Vec<Skipped>,
     changed_after_ready: Vec<Skipped>,
-    /// Skipped for the `files` in the integration workspace that Git ignores and the merge would write over.
+    /// Skipped for the `files` in the integration workspace that are not committed and the merge would write over.
     would_overwrite: Vec<Skipped>,
     head: String,
     main_updated: bool,
@@ -980,21 +1007,21 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
 
     for branch in candidates {
         let before = value(&integ, &["rev-parse", "HEAD"])?;
-        let files = if kept { in_the_way(&integ, &before, &branch)? } else { Vec::new() };
+        let files = in_the_way(&integ, &before, &branch, kept)?;
         if !files.is_empty() {
             report.would_overwrite.push(Skipped { branch, files, ..Default::default() });
             continue;
         }
         let merged = git_output(&integ, &["merge", "--no-ff", "--no-edit", "-m", &format!("merge {branch}"), &branch])?;
         if !merged.status.success() {
-            let files = git(&integ, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
-            let _ = git(&integ, &["merge", "--abort"]);
-            git(&integ, &["reset", "-q", "--hard", &before])?;
-            report.conflicts.push(Skipped {
-                branch,
-                files: files.lines().map(str::to_owned).collect(),
-                detail: String::from_utf8_lossy(&merged.stdout).lines().last().unwrap_or("").to_owned(),
-            });
+            let files: Vec<String> = git(&integ, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default().lines().map(str::to_owned).collect();
+            // This keeps changes that are not committed. With such a change in its way Git does not begin, and there is nothing to undo.
+            if git(&integ, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
+                git(&integ, &["merge", "--abort"])?;
+            }
+            let said = String::from_utf8_lossy(if files.is_empty() { &merged.stderr } else { &merged.stdout }).into_owned();
+            let detail = if files.is_empty() { said.split_whitespace().collect::<Vec<_>>().join(" ") } else { said.lines().last().unwrap_or("").to_owned() };
+            report.conflicts.push(Skipped { branch, files, detail });
             continue;
         }
         fold_changelog(&integ)?;
@@ -1010,7 +1037,7 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
             }
         }
         if let Some(detail) = failed {
-            git(&integ, &["reset", "-q", "--hard", &before])?;
+            go_back(&integ, &before, &branch).map_err(|e| crate::trf!("检查未过\t{branch}\n{detail}\n{e}", "Check failed\t{branch}\n{detail}\n{e}"))?;
             report.check_failed.push(Skipped { branch, detail, ..Default::default() });
             continue;
         }
@@ -1038,13 +1065,13 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
         println!("{}", crate::trf!("已合并\t{b}", "Merged\t{b}"));
     }
     for s in &report.conflicts {
-        println!("{}", crate::trf!("冲突，跳过\t{}\t{}", "Conflict, skipped\t{}\t{}", s.branch, s.files.join(", ")));
+        println!("{}", crate::trf!("冲突，跳过\t{}\t{}", "Conflict, skipped\t{}\t{}", s.branch, if s.files.is_empty() { s.detail.clone() } else { s.files.join(", ") }));
     }
     for s in &report.check_failed {
         println!("{}", crate::trf!("检查未过，跳过\t{}\n{}", "Check failed, skipped\t{}\n{}", s.branch, s.detail));
     }
     for s in &report.would_overwrite {
-        println!("{}", crate::trf!("会盖掉集成工作区里被 git 忽略的文件，跳过\t{}\t{}", "Would write over files git ignores in the integration workspace, skipped\t{}\t{}", s.branch, s.files.join(", ")));
+        println!("{}", crate::trf!("会盖掉集成工作区里没有提交的文件，跳过\t{}\t{}", "Would write over files in the integration workspace that are not committed, skipped\t{}\t{}", s.branch, s.files.join(", ")));
     }
     for s in &report.changed_after_ready {
         println!("{}", crate::trf!("标记后有新提交，跳过\t{}", "New commits after marking, skipped\t{}", s.branch));

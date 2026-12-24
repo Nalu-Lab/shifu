@@ -636,6 +636,50 @@ fn a_merge_does_not_write_over_a_file_git_ignores_in_the_integration_workspace()
 }
 
 #[test]
+fn a_merge_keeps_changes_in_the_integration_workspace_that_are_not_committed() {
+    let repo = Repo::new();
+    for file in ["beside.txt", "one.txt", "two.txt", "four.txt"] { fs::write(repo.root.join(file), "main\n").unwrap(); }
+    commit_all(&repo.root, "files");
+    for (name, file) in [("first", "one.txt"), ("clash", "one.txt"), ("second", "two.txt"), ("edited", "four.txt"), ("failing", "bad.txt"), ("third", "three.txt")] {
+        let (tree, _) = repo.scoped(name, file);
+        fs::write(tree.join(file), format!("from {name}\n")).unwrap();
+        commit_all(&tree, name);
+    }
+    let merge = |branches: &[&str], check: &str| {
+        let branches = branches.iter().flat_map(|name| ["--branch".to_string(), format!("shifu/{name}")]);
+        let args: Vec<String> = ["merge".to_string()].into_iter().chain(branches).chain(["--check", check, "--json"].map(String::from)).collect();
+        run(&repo.root, &args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let report = |out: &Output| -> Value { assert!(out.status.success(), "{out:?}"); serde_json::from_slice(&out.stdout).unwrap() };
+
+    // While the first branch is checked, somebody changes two files there; nobody does so again.
+    let changed = repo.dir.join("changed");
+    let once = format!("test -e '{0}' || {{ touch '{0}'; echo mine > beside.txt; echo mine > four.txt; }}", changed.display());
+    let done = report(&merge(&["first", "clash", "second", "edited"], &once));
+    let kept = PathBuf::from(done["integration"].as_str().unwrap());
+    let read = |tree: &Path, file: &str| fs::read_to_string(tree.join(file)).unwrap();
+    assert_eq!(done["merged"], serde_json::json!(["shifu/first", "shifu/second"]), "{done}");
+    assert_eq!((&done["conflicts"][0]["branch"], &done["conflicts"][0]["files"]), (&"shifu/clash".into(), &serde_json::json!(["one.txt"])));
+    assert_eq!((&done["would_overwrite"][0]["branch"], &done["would_overwrite"][0]["files"]), (&"shifu/edited".into(), &serde_json::json!(["four.txt"])));
+    assert_eq!([read(&kept, "beside.txt"), read(&kept, "four.txt")], ["mine\n"; 2]);
+    assert_eq!(["one.txt", "two.txt", "four.txt", "beside.txt"].map(|file| read(&repo.root, file)), ["from first\n", "from second\n", "main\n", "main\n"]);
+
+    // A check that fails: what is changed beside its branch stays, and the next branch is merged.
+    git(&kept, &["checkout", "-q", "--", "."]);
+    let done = report(&merge(&["failing", "third"], "test ! -e bad.txt || { echo mine > beside.txt; false; }"));
+    assert_eq!((&done["check_failed"][0]["branch"], &done["merged"]), (&"shifu/failing".into(), &serde_json::json!(["shifu/third"])), "{done}");
+    assert_eq!((read(&kept, "beside.txt").as_str(), kept.join("bad.txt").exists(), read(&repo.root, "three.txt").as_str()), ("mine\n", false, "from third\n"));
+
+    // In a file of that branch: the merge stops and says which.
+    git(&kept, &["checkout", "-q", "--", "."]);
+    let main = git(&repo.root, &["rev-parse", "main"]);
+    let out = merge(&["failing"], "echo mine > bad.txt; echo the check said no; false");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && ["shifu/failing", "bad.txt", "the check said no"].iter().all(|part| said.contains(part)), "{out:?}");
+    assert_eq!((read(&kept, "bad.txt").as_str(), git(&repo.root, &["rev-parse", "main"])), ("mine\n", main));
+}
+
+#[test]
 fn merge_skips_conflicts_failed_checks_and_branches_changed_after_ready() {
     let repo = Repo::new();
     let (a, _) = repo.scoped("first", "src.txt");

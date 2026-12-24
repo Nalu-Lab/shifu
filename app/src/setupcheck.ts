@@ -442,6 +442,8 @@ export function checklistElement(report: CliReport, overlay: HTMLElement | null,
   const box = document.createElement("div");
   box.className = "setup-check";
   box.append(rowsElement(setupChecks(report, extras), overlay, repaint));
+  // Installed again, Node.js uses those folders: they are not for deleting any more.
+  if (overlay && report.node?.version) leftBehind.delete(overlay);
   const kept = (overlay && leftBehind.get(overlay)) ?? [];
   if (kept.length > 0) box.append(keptNote(kept));
   const line = agentsOf(report).some((a) => a.path !== null) ? missingLine(splitAgents(report).missing) : pageLinks(report);
