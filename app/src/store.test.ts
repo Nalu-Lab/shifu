@@ -84,6 +84,9 @@ describe("a question the person has seen leaves once they open another conversat
   const working = (name: string, over: Partial<AgentView> = {}): AgentView => ({ ...agent(name), kind: "claude", session_id: `s-${name}`, status: "running", last_message: null, ...over } as AgentView);
   const asking = (name: string, wait_id = `q-${name}`, over: Partial<AgentView> = {}) =>
     working(name, { status: "needs_reply", wait_id, wait_kind: "turn_question", last_message: "Which branch?", ...over });
+  /** A question asked with `shifu ask --you`: open while its conversation works, and through its next turns. */
+  const ask = { id: "ask-1", question: "Merge?", options: [], at: 1 } as unknown as AgentView["ask"];
+  const ended = { ask, status: "needs_reply", wait_id: "f", wait_kind: "turn_done", last_message: "Done." } as const;
   /** The whole list, `changed` in place of the conversations of the same name. */
   const now = (...changed: AgentView[]) => setAgents(NAMES.map((name) => changed.find((a) => a.name === name) ?? findAgent(name) ?? working(name)));
   const listed = () => getWaitingList().map((w) => w.agent.name);
@@ -232,11 +235,10 @@ describe("a question the person has seen leaves once they open another conversat
   });
 
   it("a question the conversation asks while it works leaves too; what its turn ended with while they were away does not", () => {
-    const ask = { id: "ask-1", question: "Merge?", options: [], at: 1 } as unknown as AgentView["ask"];
     now(working("a", { ask }), working("b", { kind: "codex", pending_questions: ["Which one?"], pending_question_ids: ["call:0"] }));
     pass(1500);
     setWindowFocused(false);
-    now(working("a", { ask, status: "needs_reply", wait_id: "f", wait_kind: "turn_done", last_message: "Done." }));
+    now(working("a", ended));
     setWindowFocused(true);
     opens.tab("b");
     expect(getWaitingList().map((w) => [w.agent.name, !!w.agent.ask_seen])).toEqual([["a", true]]);
@@ -246,12 +248,20 @@ describe("a question the person has seen leaves once they open another conversat
     expect(listed()).toEqual([]);
   });
 
-  it("a row that left does not come back when they open yet another one: what its turn ended with was in front since", () => {
-    const ask = { id: "ask-1", question: "Merge?", options: [], at: 1 } as unknown as AgentView["ask"];
+  it.each(each)("no row stays for what a turn ended with in front of them just before they left, under a question they had read (%s)", (_, open) => {
+    now(asking("a", "q", { ask }));
+    pass(1500);
+    now(working("a", ended));
+    pass(1000);
+    open("b");
+    expect(listed()).toEqual([]);
+  });
+
+  it("nor does a row that left come back for it as they open yet another one", () => {
     now(working("a", { ask }));
     pass(1500);
     opens.drawer("b");
-    now(working("a", { ask, status: "needs_reply", wait_id: "f", wait_kind: "turn_done", last_message: "Done." }));
+    now(working("a", ended));
     expect(listed()).toEqual(["a"]);
     // The drawer closes behind a page.
     setCovered(true);
@@ -260,6 +270,16 @@ describe("a question the person has seen leaves once they open another conversat
     expect(listed()).toEqual([]);
     opens.tab("c");
     expect(listed()).toEqual([]);
+  });
+
+  it("what a turn ended with as they left is not taken for read with the question above it, where the view is settling again", () => {
+    now(working("a", { ask }), asking("c", "q-c", { snoozed_until: Date.now() / 1000 + 3 }));
+    // A wait put aside is back, in another conversation.
+    pass(3100);
+    now(working("a", ended));
+    pass(100);
+    opens.tab("b");
+    expect(getWaitingList().map((w) => [w.agent.name, !!w.agent.ask_seen])).toEqual([["a", true], ["c", false]]);
   });
 
   it("of two, one that came as they left stays", () => {
@@ -286,6 +306,8 @@ describe("a question the person has seen leaves once they open another conversat
   class Rule {
     /** What each conversation waits for, and until when it is put aside. */
     readonly waits = new Map<string, { id: string; kind: "question" | "approval" | "turn"; aside: number }>();
+    /** What it asked while it worked (`shifu ask --you`): that stays open through its next turns. */
+    readonly asks = new Map<string, string>();
     /** The waits that are over for the person, though nobody answered them. */
     private readonly over = new Set<string>();
     front: string | null = null;
@@ -293,8 +315,8 @@ describe("a question the person has seen leaves once they open another conversat
     covered = false;
     private held: string | null = null;
     private clock = 0;
-    /** The question before their eyes and how long it has been there; the last one that was there for 1.5 seconds. */
-    private look = { id: "", ms: 0 };
+    /** The questions before their eyes and how long they have been there; the last that were there for 1.5 seconds. */
+    private look = { ids: "", ms: 0 };
     private saw = "";
     /** How long this conversation has been in front in this window: what a finished turn goes by, as before. */
     private view = 0;
@@ -303,11 +325,17 @@ describe("a question the person has seen leaves once they open another conversat
 
     aside = (name: string) => (this.waits.get(name)?.aside ?? 0) > this.clock;
     private of = (name: string) => this.saw.startsWith(`${name}:`);
+    /** What a conversation shows that it asks: nothing under an approval. */
+    private questions(name: string): string[] {
+      const wait = this.waits.get(name);
+      return wait?.kind === "approval" ? [] : [this.asks.get(name) ?? "", wait?.kind === "question" ? wait.id : ""].filter(Boolean);
+    }
     private follow(): void {
-      const wait = this.front !== null && this.focused && this.front !== this.held && !this.aside(this.front) ? this.waits.get(this.front) : undefined;
-      const id = wait?.kind === "question" && !this.covered ? wait.id : "";
-      if (id !== this.look.id) this.look = { id, ms: 0 };
-      if (id && this.look.ms >= 1500) this.saw = id;
+      const name = this.front !== null && this.focused && this.front !== this.held && !this.aside(this.front) ? this.front : "";
+      const ids = this.covered ? "" : this.questions(name).join();
+      if (ids !== this.look.ids) this.look = { ids, ms: 0 };
+      if (ids && this.look.ms >= 1500) this.saw = ids;
+      const wait = this.waits.get(name);
       if (wait?.kind === "turn" && this.view >= 1500) this.over.add(wait.id);
     }
     passes(ms: number): void {
@@ -317,7 +345,7 @@ describe("a question the person has seen leaves once they open another conversat
         this.follow();
         this.clock += 10;
         // The view settles again when what was put aside is back.
-        if ([...this.waits.values()].some((w) => w.aside === this.clock)) this.view = 0;
+        if ([...this.waits.values()].some((w) => w.aside === this.clock)) this.view = this.look.ms = 0;
         this.follow();
       }
     }
@@ -329,22 +357,23 @@ describe("a question the person has seen leaves once they open another conversat
     }
     opened(name: string): void {
       if (this.saw && !this.of(name)) {
-        if (this.listed().includes(this.saw)) this.movedOn++;
-        this.over.add(this.saw);
+        const before = this.listed().length;
+        this.saw.split(",").forEach((id) => this.over.add(id));
+        this.movedOn += before - this.listed().length;
       }
       this.saw = "";
       if (!this.aside(name)) {
         if (this.held === name) this.held = null;
-        this.over.add(this.waits.get(name)?.id ?? "");
+        [this.waits.get(name)?.id ?? "", ...this.questions(name)].forEach((id) => this.over.add(id));
       }
       this.follow();
     }
     /** Marked unread, or put aside for so long. */
     again(name: string, aside?: number): void {
-      const wait = this.waits.get(name)!;
-      if (aside) wait.aside = this.clock + aside;
+      const wait = this.waits.get(name);
+      [wait?.id ?? "", ...(aside ? this.questions(name) : [this.asks.get(name) ?? ""])].forEach((id) => this.over.delete(id));
+      if (aside) wait!.aside = this.clock + aside;
       else this.held = name;
-      this.over.delete(wait.id);
       if (this.of(name)) this.saw = "";
       this.follow();
     }
@@ -352,11 +381,18 @@ describe("a question the person has seen leaves once they open another conversat
       this.waits.set(name, { id, kind, aside: 0 });
       this.follow();
     }
-    answered(name: string): void {
+    asked(name: string, id: string): void {
       this.waits.delete(name);
+      this.asks.set(name, id);
       this.follow();
     }
-    listed = () => [...this.waits].filter(([name, w]) => !this.aside(name) && (w.kind === "approval" || !this.over.has(w.id))).map(([, w]) => w.id).sort();
+    answered(name: string, what: "waits" | "asks"): void {
+      this[what].delete(name);
+      this.follow();
+    }
+    /** The conversations that still wait for the person. */
+    listed = () => NAMES.filter((name) => !this.aside(name) && (this.waits.get(name)?.kind === "approval"
+      || [this.waits.get(name)?.id, this.asks.get(name)].some((id) => id && !this.over.has(id))));
   }
 
   it("holds whatever happens in whatever order: no question they have seen is listed once they moved on, and none they have not is missing", () => {
@@ -387,17 +423,26 @@ describe("a question the person has seen leaves once they open another conversat
       const front = (name: string | null) => { setActiveAgent(name); rule.set({ front: name }); };
       const opened = (name: string) => { dismissWaitingFor(name); rule.opened(name); };
       const cover = (covered: boolean) => { setCovered(covered); rule.set({ covered }); };
+      /** The conversation as the backend sends it now, with what it asked that is still open. */
+      const shows = (name: string, view: AgentView) => now({ ...view, ask: rule.asks.has(name) ? { id: rule.asks.get(name)!, question: "Merge?", options: [], at: 1 } : null } as AgentView);
       const act: Record<string, () => string | void> = {
         "time passes": () => { const ms = one([100, 500, 1400, 1500, 1600, 4000, 8000]); wait(ms); return `${ms} ms`; },
         "a wait comes up": () => {
           const [name, kind] = [one([rule.front ?? "a", one(NAMES)]), one(["question", "question", "question", "approval", "turn"] as const)];
           const id = `${name}:${++turn}`;
           rule.arrives(name, id, kind);
-          now(asking(name, id, { status_since: 1000 + turn, ...(kind === "turn" ? { wait_kind: "turn_done", last_message: "Done." }
+          shows(name, asking(name, id, { status_since: 1000 + turn, ...(kind === "turn" ? { wait_kind: "turn_done", last_message: "Done." }
             : kind === "approval" ? { status: "needs_approval", wait_kind: undefined, waiting_for: "Bash：git push" } : {}) }));
           return `${kind} ${id}`;
         },
-        "it is answered": () => { const name = one(NAMES); rule.answered(name); now(working(name, { status_since: 1000 + ++turn })); return name; },
+        "it asks and works on": () => {
+          const name = one([rule.front ?? "a", one(NAMES)]);
+          rule.asked(name, `${name}:ask-${++turn}`);
+          shows(name, working(name, { status_since: 1000 + turn }));
+          return `${name}:ask-${turn}`;
+        },
+        "it is answered": () => { const name = one(NAMES); rule.answered(name, "waits"); shows(name, working(name, { status_since: 1000 + ++turn })); return name; },
+        "what it asked is answered": () => { const name = one(NAMES); rule.answered(name, "asks"); shows(name, findAgent(name)!); return name; },
         "the person opens": () => {
           const name = one(NAMES);
           const other = one(NAMES);
@@ -418,16 +463,18 @@ describe("a question the person has seen leaves once they open another conversat
         "a page covers it, or goes": () => { cover(!rule.covered); return String(rule.covered); },
         "marked unread": () => {
           const name = one(NAMES);
-          if (!rule.waits.has(name) || rule.aside(name)) return;
+          if (!(rule.waits.has(name) || rule.asks.has(name)) || rule.aside(name)) return;
           rule.again(name);
           markUnread(name);
           return name;
         },
         "Not now": () => {
           const name = one(NAMES);
-          if (!rule.listed().includes(rule.waits.get(name)?.id ?? "")) return;
+          if (!rule.listed().includes(name) || !rule.waits.has(name)) return;
           // One at a time, and never two ends 1.5 seconds apart: then a finished turn goes by which timer runs first.
           if (NAMES.some(rule.aside)) return;
+          // A finished turn that was seen under an open question does not come back once that is answered.
+          if (rule.asks.has(name) && rule.waits.get(name)!.kind === "turn") return;
           const ms = one([2000, 4000, 20_000]);
           // The store wakes 50 ms after the time; the list is never compared in between.
           rule.again(name, ms - 10);
@@ -443,9 +490,9 @@ describe("a question the person has seen leaves once they open another conversat
         const back = !rule.focused ? "the window comes and goes" : rule.covered ? "a page covers it, or goes" : null;
         const name = back && below(3) === 0 ? back : one(deck);
         steps.push(`${name}: ${act[name]() ?? "-"}`);
-        const listed = getWaitingList().map((w) => w.agent.wait_id!).sort();
+        const list = listed();
         const should = rule.listed();
-        expect({ seenButListed: listed.filter((id) => !should.includes(id)), unseenButMissing: should.filter((id) => !listed.includes(id)) },
+        expect({ seenButListed: list.filter((name) => !should.includes(name)), unseenButMissing: should.filter((name) => !list.includes(name)) },
           `seed ${seed}, after\n  ${steps.slice(-12).join("\n  ")}`).toEqual({ seenButListed: [], unseenButMissing: [] });
       }
       movedOn += rule.movedOn;

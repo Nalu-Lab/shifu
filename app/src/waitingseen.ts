@@ -38,14 +38,15 @@ export function waitingKeys(agent: AgentView): { state: string | null; asks: str
 }
 
 /** `inFront`: a finished turn that was only in front of the person, which opens no question. That, and an opening while
- *  an approval or a menu covers the open question (`menuUp`), leaves the question read or unread, as it was. */
-export function recordWaitingOpened(seen: WaitingSeen, agent: AgentView, inFront = false): WaitingSeen {
+ *  an approval or a menu covers the open question (`menuUp`), leaves the question read or unread, as it was.
+ *  `now`: the conversation as it is, where `agent` is as it was a while ago; a turn recorded since stays recorded. */
+export function recordWaitingOpened(seen: WaitingSeen, agent: AgentView, inFront = false, now = agent): WaitingSeen {
   const { state, asks, questions } = waitingKeys(agent);
   const previous = seen[agent.name];
   const session = agent.session_id ?? null;
   const known = previous?.session === session ? previous.keys : [];
   const keys = [...new Set([...(state ? [state] : []), ...(inFront ? [] : asks),
-    ...known.filter((key) => key === `ask:${agent.ask?.id}`), ...questions])];
+    ...known.filter((key) => key === `ask:${agent.ask?.id}` || key === waitingKeys(now).state), ...questions])];
   if (keys.length === 0) return seen;
   if (keys.length === known.length && keys.every((key) => known.includes(key))) return seen;
   return { ...seen, [agent.name]: { session, keys } };

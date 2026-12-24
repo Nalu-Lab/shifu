@@ -1,6 +1,5 @@
 /** "Hide conversations I've read from Waiting for you" (Appearance; Eddie, 2026-12-23): off, a question stays in the list
- *  until it is answered; on, as it is unless turned off, it leaves once it was opened (tasks.ts `waitingList`). Approvals
- *  always stay. */
+ *  until it is answered; on (the default), it leaves once it was opened (tasks.ts `waitingList`). Approvals always stay. */
 import { reportError, setHideRead } from "./store";
 import { storedItem } from "./storedjson";
 

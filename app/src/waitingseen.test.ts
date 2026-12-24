@@ -136,6 +136,16 @@ describe("previously opened states", () => {
     expect(refreshed.a.keys).toEqual(["asked:question:q:1"]);
     expect(unseenWaitingAgent(partial, refreshed)).toBeNull();
   });
+
+  it("a conversation recorded as it was a while ago keeps the turn recorded since, if it still shows that one, in the same session", () => {
+    const ask = { id: "K", question: "Merge?", options: [], at: 1 } as unknown as AgentView["ask"];
+    const before = agent("a", { ask });
+    const now = { ...before, status: "needs_reply" as const, wait_id: "f", wait_kind: "turn_done" as const };
+    const seen = recordWaitingOpened({}, now, true);
+    expect(recordWaitingOpened(seen, before, false, now).a.keys).toEqual(["ask:K", "needs_reply:wait:f"]);
+    expect(recordWaitingOpened(seen, before, false, { ...now, wait_id: "g" }).a.keys).toEqual(["ask:K"]);
+    expect(recordWaitingOpened(seen, { ...before, session_id: "s0" }, false, now).a).toEqual({ session: "s0", keys: ["ask:K"] });
+  });
 });
 
 describe("with the conversations that were read hidden (Appearance)", () => {

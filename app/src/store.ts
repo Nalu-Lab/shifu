@@ -191,10 +191,9 @@ export function initWaitingOpened(initial: WaitingSeen): void {
 /** Called only after a user-requested opening succeeded. Polling and active-panel restoration do not dismiss. With read
  *  questions hidden, the one they had read in the conversation they came from counts as opened too. */
 export function dismissWaitingFor(name: string): void {
-  // The drawer says what was opened before the panel in front changes: what is there is noted now, and not again then.
+  // The drawer says what was opened before the panel in front changes.
   noteRead();
-  front.since = performance.now();
-  if (hideRead && lastRead && lastRead.name !== name) recordOpened(lastRead);
+  if (hideRead && lastRead && lastRead.name !== name) recordOpened(lastRead, findAgent(lastRead.name));
   lastRead = undefined;
   const agent = agents.find((a) => a.name === name);
   if (!agent || isSnoozed(agent, Date.now() / 1000)) return;
@@ -203,8 +202,8 @@ export function dismissWaitingFor(name: string): void {
   recordOpened(agent);
 }
 
-function recordOpened(agent: AgentView): void {
-  const next = recordWaitingOpened(waitingOpened, agent);
+function recordOpened(agent: AgentView, now = agent): void {
+  const next = recordWaitingOpened(waitingOpened, agent, false, now);
   if (next === waitingOpened) return;
   waitingOpened = next;
   waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
@@ -284,8 +283,10 @@ export function setCovered(on: boolean): void {
   refresh();
 }
 
-/** Restart the wait before the panel in front counts as seen. */
+/** Restart the wait before the panel in front counts as seen, and what is asked there as read. */
 function settle(): void {
+  noteRead();
+  front.since = performance.now();
   viewSettled = false;
   clearTimeout(settleTimer);
   settleTimer = setTimeout(() => {
