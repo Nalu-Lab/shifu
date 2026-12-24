@@ -136,6 +136,7 @@ import {
   receiveAgents,
   setActiveAgent,
   setAwaitingSignoffs,
+  setCovered,
   setCurrent,
   setTaskFile,
   setWindowFocused,
@@ -887,6 +888,12 @@ async function main() {
     sidebar.setProgressActive(false);
     window.clearInterval(progressTimer);
   }
+
+  // Progress, a remote Mac and a guide lie over the conversation in front.
+  const covers = new MutationObserver(() => setCovered(!progress.element.hidden || body.inert || !!document.querySelector("body > .guide:not([hidden])")));
+  covers.observe(progress.element, { attributeFilter: ["hidden"] });
+  covers.observe(body, { attributeFilter: ["inert"] });
+  covers.observe(document.body, { childList: true });
 
   const undoNotice = document.createElement("div");
   undoNotice.className = "undo-close";

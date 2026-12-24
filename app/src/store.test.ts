@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentView } from "./format";
-import { addPickedFolder, dismissWaitingFor, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initWaitingOpened, markUnread, onWaitingOpenedChange, receiveAgents, setActiveAgent, setAgents, setTaskFile, setTaskPinned, setWindowFocused, subscribe } from "./store";
+import { loadHideRead } from "./hideread";
+import { addPickedFolder, attentionCount, dismissWaitingFor, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initWaitingOpened, markUnread, onWaitingOpenedChange, receiveAgents, setActiveAgent, setAgents, setCovered, setHideRead, setTaskFile, setTaskPinned, setWindowFocused, subscribe } from "./store";
+import { nextWaiting } from "./tasks";
 import type { WaitingSeen } from "./waitingseen";
 
 const agent = (name: string): AgentView => ({
@@ -20,7 +22,9 @@ describe("which conversation counts as seen", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  it("records a finished turn left in front as opened; a question there only once the person opens it, and not its same-second replacement", () => {
+  it("records a finished turn left in front as opened; a question there, while they are still in it, only once the person opens it, and not its same-second replacement", () => {
+    // The switch off: a question that was opened stays listed, as a seen row.
+    setHideRead(false);
     let kept: WaitingSeen = {};
     onWaitingOpenedChange((next) => { kept = next; });
     const turn = { ...agent("a"), wait_id: "A", wait_kind: "turn_done" as const, session_id: "s" };
@@ -72,6 +76,380 @@ describe("which conversation counts as seen", () => {
     setActiveAgent("b");
     vi.advanceTimersByTime(5000);
     expect(findAgent("b")?.mark).toBe("parked");
+  });
+});
+
+describe("a question the person has seen leaves once they open another conversation themselves", () => {
+  const NAMES = ["a", "b", "c", "d"];
+  const working = (name: string, over: Partial<AgentView> = {}): AgentView => ({ ...agent(name), kind: "claude", session_id: `s-${name}`, status: "running", last_message: null, ...over } as AgentView);
+  const asking = (name: string, wait_id = `q-${name}`, over: Partial<AgentView> = {}) =>
+    working(name, { status: "needs_reply", wait_id, wait_kind: "turn_question", last_message: "Which branch?", ...over });
+  /** The whole list, `changed` in place of the conversations of the same name. */
+  const now = (...changed: AgentView[]) => setAgents(NAMES.map((name) => changed.find((a) => a.name === name) ?? findAgent(name) ?? working(name)));
+  const listed = () => getWaitingList().map((w) => w.agent.name);
+  const pass = (ms: number) => vi.advanceTimersByTime(ms);
+  /** The person opens `name`, in each order the window tells the store (main.ts): a tab or a row of the task on screen, the
+   *  drawer, and a row of another task, whose restored layout has `d` in front for a moment. */
+  const opens = {
+    tab: (name: string) => { setActiveAgent(name); dismissWaitingFor(name); },
+    drawer: (name: string) => { dismissWaitingFor(name); setActiveAgent(name); },
+    task: (name: string) => { setActiveAgent(null); pass(200); setActiveAgent("d"); pass(200); setActiveAgent(name); dismissWaitingFor(name); },
+  };
+  const each = Object.entries(opens);
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal("localStorage", { getItem: () => null });
+    setWindowFocused(true);
+    setCovered(false);
+    setActiveAgent(null);
+    // Whatever a test before this one had in front is forgotten.
+    dismissWaitingFor("nobody");
+    initSeen({});
+    initWaitingOpened({});
+    setTaskFile({ current: null, tasks: [{ id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: NAMES }] });
+    setAgents([]);
+    // Nothing is stored: as the switch is for everyone who never touched it.
+    loadHideRead();
+    opens.tab("a");
+    now();
+    pass(5000);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it.each(each)("it stays while they are in its conversation, and leaves the list and the badge as they open another one (%s)", (_, open) => {
+    now(asking("a"));
+    pass(60_000);
+    now(asking("a"));
+    expect([listed(), attentionCount()]).toEqual([["a"], 1]);
+    open("b");
+    expect([listed(), attentionCount()]).toEqual([[], 0]);
+    // Its next question is a new one.
+    now(asking("a", "next"));
+    expect(listed()).toEqual(["a"]);
+  });
+
+  it.each(each)("it stays when it came too late to be seen before they left, however long the next one takes to open (%s)", (_, open) => {
+    pass(60_000);
+    now(asking("a"));
+    pass(1499);
+    open("b");
+    pass(60_000);
+    open("c");
+    expect(listed()).toEqual(["a"]);
+  });
+
+  it.each(each)("it stays when it came while the window was in the background, and they come back straight into another one (%s)", (_, open) => {
+    setWindowFocused(false);
+    now(asking("a"));
+    pass(60_000);
+    setWindowFocused(true);
+    open("b");
+    expect(listed()).toEqual(["a"]);
+  });
+
+  it.each(each)("it leaves when they had seen it before the window went to the background (%s)", (_, open) => {
+    now(asking("a"));
+    pass(1500);
+    setWindowFocused(false);
+    pass(60_000);
+    expect(listed()).toEqual(["a"]);
+    setWindowFocused(true);
+    open("b");
+    expect(listed()).toEqual([]);
+  });
+
+  it.each([
+    ["an agent opened or moved a tab", () => setActiveAgent("b")],
+    ["its conversation's tab closed, with none left in front", () => setActiveAgent(null)],
+    ["a layout came back", () => { setActiveAgent(null); setActiveAgent("b"); }],
+    ["the list was read again", () => now(asking("a"))],
+  ])("it stays when the move was not theirs: %s", (_, move) => {
+    now(asking("a"));
+    pass(5000);
+    move();
+    pass(5000);
+    expect(listed()).toEqual(["a"]);
+    // They have seen it: it leaves with the next conversation they open.
+    opens.tab("c");
+    expect(listed()).toEqual([]);
+  });
+
+  it.each(each)("it stays when they marked it as unread (%s)", (_, open) => {
+    now(asking("a"));
+    pass(5000);
+    markUnread("a");
+    pass(5000);
+    open("b");
+    expect(listed()).toEqual(["a"]);
+    open("c");
+    expect(listed()).toEqual(["a"]);
+  });
+
+  it.each(each)("put aside with Not now, it is back at its time (%s)", (_, open) => {
+    now(asking("a"));
+    pass(5000);
+    now(asking("a", "q-a", { snoozed_until: Date.now() / 1000 + 3600 }));
+    pass(5000);
+    open("b");
+    expect(listed()).toEqual([]);
+    pass(3600_000);
+    expect(listed()).toEqual(["a"]);
+  });
+
+  it.each(each)("it stays when it came up under a page that covers the conversation; one seen before that leaves (%s)", (_, open) => {
+    now(asking("a", "seen"));
+    pass(1500);
+    setCovered(true);
+    pass(60_000);
+    setCovered(false);
+    open("b");
+    expect(listed()).toEqual([]);
+    open("a");
+    setCovered(true);
+    now(asking("a", "under it"));
+    pass(60_000);
+    setCovered(false);
+    open("b");
+    expect(listed()).toEqual(["a"]);
+  });
+
+  it.each(each)("an approval stays until it is answered, and a finished turn leaves by being in front, as before (%s)", (_, open) => {
+    now(working("a", { status: "needs_approval", wait_id: "p", waiting_for: "Bash：git push" }));
+    pass(5000);
+    open("b");
+    now(working("b", { status: "needs_reply", wait_id: "f", wait_kind: "turn_done", last_message: "Done." }));
+    expect(listed()).toEqual(["a", "b"]);
+    pass(5000);
+    expect(listed()).toEqual(["a"]);
+    open("c");
+    expect(listed()).toEqual(["a"]);
+  });
+
+  it("a question the conversation asks while it works leaves too; what its turn ended with while they were away does not", () => {
+    const ask = { id: "ask-1", question: "Merge?", options: [], at: 1 } as unknown as AgentView["ask"];
+    now(working("a", { ask }), working("b", { kind: "codex", pending_questions: ["Which one?"], pending_question_ids: ["call:0"] }));
+    pass(1500);
+    setWindowFocused(false);
+    now(working("a", { ask, status: "needs_reply", wait_id: "f", wait_kind: "turn_done", last_message: "Done." }));
+    setWindowFocused(true);
+    opens.tab("b");
+    expect(getWaitingList().map((w) => [w.agent.name, !!w.agent.ask_seen])).toEqual([["a", true]]);
+    now(working("b", { kind: "codex", pending_questions: ["And this?"], pending_question_ids: ["call:1"] }));
+    pass(1500);
+    opens.tab("a");
+    expect(listed()).toEqual([]);
+  });
+
+  it("a row that left does not come back when they open yet another one: what its turn ended with was in front since", () => {
+    const ask = { id: "ask-1", question: "Merge?", options: [], at: 1 } as unknown as AgentView["ask"];
+    now(working("a", { ask }));
+    pass(1500);
+    opens.drawer("b");
+    now(working("a", { ask, status: "needs_reply", wait_id: "f", wait_kind: "turn_done", last_message: "Done." }));
+    expect(listed()).toEqual(["a"]);
+    // The drawer closes behind a page.
+    setCovered(true);
+    setActiveAgent("a");
+    pass(1500);
+    expect(listed()).toEqual([]);
+    opens.tab("c");
+    expect(listed()).toEqual([]);
+  });
+
+  it("of two, one that came as they left stays", () => {
+    now(asking("a"));
+    pass(5000);
+    now(asking("a", "newer"));
+    pass(1000);
+    opens.tab("b");
+    expect(getWaitingList().map((w) => w.agent.wait_id)).toEqual(["newer"]);
+  });
+
+  it("with the switch off nothing changes: it stays, not seen, so ⌘J still goes there first", () => {
+    setHideRead(false);
+    now(asking("a"), asking("c", "q-c", { status_since: 200 }));
+    pass(5000);
+    opens.tab("c");
+    opens.tab("b");
+    expect(getWaitingList().map((w) => [w.agent.name, !!w.seen])).toEqual([["a", false], ["c", true]]);
+    expect(nextWaiting(getWaitingList(), "b")?.agent.name).toBe("a");
+  });
+
+  /** The rule by itself, with nothing of the store: what still waits for a person who looks at one conversation at a time. All
+   *  times are in ms. */
+  class Rule {
+    /** What each conversation waits for, and until when it is put aside. */
+    readonly waits = new Map<string, { id: string; kind: "question" | "approval" | "turn"; aside: number }>();
+    /** The waits that are over for the person, though nobody answered them. */
+    private readonly over = new Set<string>();
+    front: string | null = null;
+    focused = true;
+    covered = false;
+    private held: string | null = null;
+    private clock = 0;
+    /** The question before their eyes and how long it has been there; the last one that was there for 1.5 seconds. */
+    private look = { id: "", ms: 0 };
+    private saw = "";
+    /** How long this conversation has been in front in this window: what a finished turn goes by, as before. */
+    private view = 0;
+    /** Questions that left because the person had moved on. */
+    movedOn = 0;
+
+    aside = (name: string) => (this.waits.get(name)?.aside ?? 0) > this.clock;
+    private of = (name: string) => this.saw.startsWith(`${name}:`);
+    private follow(): void {
+      const wait = this.front !== null && this.focused && this.front !== this.held && !this.aside(this.front) ? this.waits.get(this.front) : undefined;
+      const id = wait?.kind === "question" && !this.covered ? wait.id : "";
+      if (id !== this.look.id) this.look = { id, ms: 0 };
+      if (id && this.look.ms >= 1500) this.saw = id;
+      if (wait?.kind === "turn" && this.view >= 1500) this.over.add(wait.id);
+    }
+    passes(ms: number): void {
+      for (; ms > 0; ms -= 10) {
+        this.look.ms += 10;
+        this.view += 10;
+        this.follow();
+        this.clock += 10;
+        // The view settles again when what was put aside is back.
+        if ([...this.waits.values()].some((w) => w.aside === this.clock)) this.view = 0;
+        this.follow();
+      }
+    }
+    set(change: Partial<Pick<Rule, "front" | "focused" | "covered">>): void {
+      if (change.front !== undefined && change.front !== this.front) [this.held, this.view] = [null, 0];
+      if (change.focused && !this.focused) this.view = 0;
+      Object.assign(this, change);
+      this.follow();
+    }
+    opened(name: string): void {
+      if (this.saw && !this.of(name)) {
+        if (this.listed().includes(this.saw)) this.movedOn++;
+        this.over.add(this.saw);
+      }
+      this.saw = "";
+      if (!this.aside(name)) {
+        if (this.held === name) this.held = null;
+        this.over.add(this.waits.get(name)?.id ?? "");
+      }
+      this.follow();
+    }
+    /** Marked unread, or put aside for so long. */
+    again(name: string, aside?: number): void {
+      const wait = this.waits.get(name)!;
+      if (aside) wait.aside = this.clock + aside;
+      else this.held = name;
+      this.over.delete(wait.id);
+      if (this.of(name)) this.saw = "";
+      this.follow();
+    }
+    arrives(name: string, id: string, kind: "question" | "approval" | "turn"): void {
+      this.waits.set(name, { id, kind, aside: 0 });
+      this.follow();
+    }
+    answered(name: string): void {
+      this.waits.delete(name);
+      this.follow();
+    }
+    listed = () => [...this.waits].filter(([name, w]) => !this.aside(name) && (w.kind === "approval" || !this.over.has(w.id))).map(([, w]) => w.id).sort();
+  }
+
+  it("holds whatever happens in whatever order: no question they have seen is listed once they moved on, and none they have not is missing", () => {
+    let movedOn = 0;
+    for (let seed = 1; seed <= 40; seed++) {
+      let state = seed;
+      /** A whole number below `n` (mulberry32). */
+      const below = (n: number): number => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return Math.floor((((t ^ (t >>> 14)) >>> 0) / 2 ** 32) * n);
+      };
+      const one = <T,>(of: readonly T[]): T => of[below(of.length)];
+      setActiveAgent(null);
+      dismissWaitingFor("nobody");
+      initSeen({});
+      initWaitingOpened({});
+      setWindowFocused(true);
+      setCovered(false);
+      setAgents([]);
+      pass(3000);
+      now();
+      const rule = new Rule();
+      const steps: string[] = [];
+      let turn = 0;
+      const wait = (ms: number) => { pass(ms); rule.passes(ms); };
+      const front = (name: string | null) => { setActiveAgent(name); rule.set({ front: name }); };
+      const opened = (name: string) => { dismissWaitingFor(name); rule.opened(name); };
+      const cover = (covered: boolean) => { setCovered(covered); rule.set({ covered }); };
+      const act: Record<string, () => string | void> = {
+        "time passes": () => { const ms = one([100, 500, 1400, 1500, 1600, 4000, 8000]); wait(ms); return `${ms} ms`; },
+        "a wait comes up": () => {
+          const [name, kind] = [one([rule.front ?? "a", one(NAMES)]), one(["question", "question", "question", "approval", "turn"] as const)];
+          const id = `${name}:${++turn}`;
+          rule.arrives(name, id, kind);
+          now(asking(name, id, { status_since: 1000 + turn, ...(kind === "turn" ? { wait_kind: "turn_done", last_message: "Done." }
+            : kind === "approval" ? { status: "needs_approval", wait_kind: undefined, waiting_for: "Bash：git push" } : {}) }));
+          return `${kind} ${id}`;
+        },
+        "it is answered": () => { const name = one(NAMES); rule.answered(name); now(working(name, { status_since: 1000 + ++turn })); return name; },
+        "the person opens": () => {
+          const name = one(NAMES);
+          const other = one(NAMES);
+          const way = one(["tab", "drawer", "drawer over another", "other task"]);
+          // The page that covers the conversations goes as one is opened, before or after the store hears of it.
+          const uncover = below(2);
+          if (uncover) cover(false);
+          if (way === "other task") { front(null); wait(100 * below(20)); front(other); wait(100 * below(20)); }
+          if (way === "drawer over another") front(other);
+          if (way.startsWith("drawer")) opened(name);
+          front(name);
+          if (!way.startsWith("drawer")) opened(name);
+          if (!uncover) cover(false);
+          return `${name} (${way})`;
+        },
+        "an agent brings forward": () => { const name = one([...NAMES, null]); front(name); return String(name); },
+        "the window comes and goes": () => { const focused = !rule.focused; setWindowFocused(focused); rule.set({ focused }); return focused ? "in front" : "away"; },
+        "a page covers it, or goes": () => { cover(!rule.covered); return String(rule.covered); },
+        "marked unread": () => {
+          const name = one(NAMES);
+          if (!rule.waits.has(name) || rule.aside(name)) return;
+          rule.again(name);
+          markUnread(name);
+          return name;
+        },
+        "Not now": () => {
+          const name = one(NAMES);
+          if (!rule.listed().includes(rule.waits.get(name)?.id ?? "")) return;
+          // One at a time, and never two ends 1.5 seconds apart: then a finished turn goes by which timer runs first.
+          if (NAMES.some(rule.aside)) return;
+          const ms = one([2000, 4000, 20_000]);
+          // The store wakes 50 ms after the time; the list is never compared in between.
+          rule.again(name, ms - 10);
+          now({ ...findAgent(name)!, snoozed_until: (Date.now() + ms - 60) / 1000 });
+          return `${name} for ${ms} ms`;
+        },
+        "the list is read again": () => now(),
+      };
+      const weights = { "time passes": 9, "a wait comes up": 6, "the person opens": 6, "Not now": 2 } as Record<string, number>;
+      const deck = Object.keys(act).flatMap((name) => Array<string>(weights[name] ?? 1).fill(name));
+      for (let step = 0; step < 500; step++) {
+        // The window is away, or covered, for a few steps at a time.
+        const back = !rule.focused ? "the window comes and goes" : rule.covered ? "a page covers it, or goes" : null;
+        const name = back && below(3) === 0 ? back : one(deck);
+        steps.push(`${name}: ${act[name]() ?? "-"}`);
+        const listed = getWaitingList().map((w) => w.agent.wait_id!).sort();
+        const should = rule.listed();
+        expect({ seenButListed: listed.filter((id) => !should.includes(id)), unseenButMissing: should.filter((id) => !listed.includes(id)) },
+          `seed ${seed}, after\n  ${steps.slice(-12).join("\n  ")}`).toEqual({ seenButListed: [], unseenButMissing: [] });
+      }
+      movedOn += rule.movedOn;
+    }
+    // The walk does reach what it is for.
+    expect(movedOn).toBeGreaterThan(200);
   });
 });
 

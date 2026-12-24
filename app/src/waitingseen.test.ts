@@ -73,6 +73,8 @@ describe("waiting store openings", () => {
     const task: Task = { id: "t", project: "/w", name: "Task", auto_name: false, created_at: 1, agents: ["a", "b"] };
     store.initSeen({});
     store.initWaitingOpened({});
+    // The switch off: a question that was opened stays, as a seen row.
+    store.setHideRead(false);
     store.setTaskFile({ tasks: [task], current: "t" });
     store.setAgents([a, b]);
     store.setActiveAgent("a");
@@ -243,6 +245,8 @@ describe("a `shifu ask --you` question that outlives its turn, and what a later 
       store = await import("./store");
       store.initSeen({});
       store.initWaitingOpened({});
+      // The switch off: a question that was opened stays, as a seen row.
+      store.setHideRead(false);
       store.setWindowFocused(true);
       store.setActiveAgent(null);
       store.setTaskFile({ current: "t", tasks: [task] });
@@ -335,6 +339,8 @@ describe("seen rows stay until answered (#422)", () => {
     store.onAttentionChange((count) => { badge = count; });
     store.initSeen({});
     store.initWaitingOpened({});
+    // The switch off: a question that was opened stays, as a seen row.
+    store.setHideRead(false);
     store.setTaskFile({ tasks: [task], current: "t" });
     store.setAgents([]);
     expect(badge).toBe(0);
