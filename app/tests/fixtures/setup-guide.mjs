@@ -87,6 +87,7 @@ async function start(browser, server, state) {
         case "setup_tab_idle": return false;
         case "clis_detect": return copy(state.clis);
         case "guide_done_get": return state.guideDone;
+        case "show_team_daily_get": return state.showTeamDaily ?? null;
         case "plugin:dialog|open": return state.pick ?? null;
         case "pm_dir": return "/h/pm";
         case "daily_dir": return "/h/daily";
@@ -348,7 +349,7 @@ const twoAgents = {
   tmux: "/bin/tmux", shell_read: true,
 };
 
-scene("the Welcome Guide offers Simple and Team, Simple first; Team makes the agent step the lead of each task Start makes", { ...fresh(), clis: twoAgents }, async (page) => {
+scene("the Welcome Guide offers Simple and Team, Simple first; Team makes the agent step the lead of each task Start makes", { ...fresh(), clis: twoAgents, showTeamDaily: true }, async (page) => {
   await guide(page).waitFor({ timeout: 5000 });
   const modes = guide(page).getByRole("radiogroup", { name: "Mode" });
   expect(await modes.getByRole("radio", { checked: true }).locator(".guide-mode-name").textContent()).toBe("Simple");
@@ -373,7 +374,7 @@ scene("the Welcome Guide offers Simple and Team, Simple first; Team makes the ag
   expect(await page.evaluate("localStorage.getItem('shifu.defaultKind')")).toBe("codex");
 });
 
-scene("the Welcome Guide's Start with Simple, as preselected, saves Simple as the default", { ...fresh(), clis: twoAgents }, async (page) => {
+scene("the Welcome Guide's Start with Simple, as preselected, saves Simple as the default", { ...fresh(), clis: twoAgents, showTeamDaily: true }, async (page) => {
   await guide(page).waitFor({ timeout: 5000 });
   await guide(page).getByRole("button", { name: "Choose Folder…" }).click();
   if (process.env.SHIFU_SHOTS) await page.screenshot({ path: `${process.env.SHIFU_SHOTS}/8-guide-simple.png` });

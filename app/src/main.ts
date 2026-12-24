@@ -67,6 +67,7 @@ import {
   teamIntroSeenSet,
   teamDefaultSet,
   taskSetTeam,
+  showTeamDailyGet,
   taskGoalsGet,
   taskSetCurrent,
   tasksLoad,
@@ -94,6 +95,7 @@ import { currentlyNeeding, dailyNudger, nextNotices, type Notice, type Notified,
 import { closeNewPopover, currentDefaultKind, setDefaultKind, showAddAgentPopover, showNewTaskPopover } from "./newpopover";
 import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { type TeamPlan, showLeadCard, showTeamIntro, teamIntroAtStart } from "./teamintro";
+import { setTeamDailyShown, teamDailyOffered } from "./teamdaily";
 import { ensurePermissionsChosen } from "./permissions";
 import { type RelaunchAction, relaunchAllowed, relaunchCommand, setRelaunch, showRelaunchBusy } from "./launchfailure";
 import { endSetupWait, setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
@@ -176,6 +178,7 @@ async function main() {
   // The page follows the language chosen in Shifu → Language, else the Mac's (i18n.ts, language.ts).
   setChinese(await uiChinese().catch(() => true));
   initLanguage(await languageGet().catch(() => "system" as const));
+  setTeamDailyShown((await showTeamDailyGet().catch(() => false)) === true);
   applyStoredTheme();
   applyStoredFontSizes();
   // The picker uses last launch's list until this answers (a couple of seconds).
@@ -1328,7 +1331,8 @@ async function main() {
   // Once after updating to the version with two modes: every task is Simple now, so the pop-up says what Team
   // mode adds and offers it back (teamintro.ts). Saved as seen whether shown or not needed. A failed read shows
   // nothing, as for the guide.
-  void teamIntroSeenGet().catch(() => true).then((seen) => {
+  // While Team mode is not offered (teamdaily.ts) it is neither shown nor counted as seen.
+  if (teamDailyOffered()) void teamIntroSeenGet().catch(() => true).then((seen) => {
     // Any task counts here, a role's too: its conversations change mode as well.
     const now = teamIntroAtStart(seen, guideShown, getTasks().filter((t) => !t.setup).length);
     if (now === "none") return;
