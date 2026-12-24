@@ -410,10 +410,12 @@ async function main() {
       const here = getCurrentId();
       if (here) void persistCurrent(here);
     }
-    if (!agent) return;
+    if (agent) await openLaunched(nav, taskId, agent, place);
+  };
+  /** Opens the tab of the conversation that request `nav` started; in front, the person has gone on to it. */
+  const openLaunched = async (nav: number, taskId: string, agent: string, place?: Place) => {
     const focus = () => isLatestNav(nav);
-    const opened = await placeTab(taskId, agent, focus, place);
-    if (opened && focus() && workspace.activeAgent() === agent) openedByUser(agent);
+    if (await placeTab(taskId, agent, focus, place) && focus() && workspace.activeAgent() === agent) openedByUser(agent);
   };
   /** Tasks whose delete is under way, with what has to wait for its outcome: the conversation clicked in it while
    *  its dock was empty, and the tabs of conversations that finished starting in it. If the delete fails they are
@@ -530,7 +532,7 @@ async function main() {
     await syncTasks();
     // Every conversation that started gets its tab in its task, also the earlier of two started in a row and one
     // whose task the user left meanwhile; only the latest request's tab comes to the front (#317).
-    await placeTab(id, agent, () => isLatestNav(nav), { group, direction });
+    await openLaunched(nav, id, agent, { group, direction });
   };
 
   /** Which agent each pinned role is (its model is remembered per agent, like everywhere else). Asked the first
