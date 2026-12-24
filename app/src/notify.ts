@@ -1,9 +1,9 @@
 /**
  * Background notifications (APP-SPEC-B4). An agent that becomes "waiting for approval" or "new reply" gets one
- * macOS notification, and only when the window is not in front. `notified` holds `<name>|<status_since>` of
- * every such state already dealt with, so the same change never notifies twice.
+ * macOS notification, and only when the window is not in front. `notified` holds which wait of which agent was
+ * already dealt with, so the same one never notifies twice.
  */
-import { type AgentView, agentLabel, needsYou, waitSince } from "./format";
+import { type AgentView, agentLabel, lastReply, needsYou, waitSince } from "./format";
 import { tr } from "./i18n";
 import type { Waiting } from "./tasks";
 
@@ -13,7 +13,8 @@ export interface Notice {
   title: string;
   body: string;
   /** Set for a new reply of a Claude agent whose session is known: Jev's verdict is asked before it is sent
-   *  (APP-SPEC-C1). `since` is the reply's `status_since`. Approvals, Codex and unknown sessions never wait. */
+   *  (APP-SPEC-C1). `since` is the reply's `status_since`. Approvals, a question tool's question, Codex and unknown
+   *  sessions never wait: Jev judges finished turns. */
   jev?: { session: string; since: number };
 }
 
@@ -21,13 +22,16 @@ export type Notified = ReadonlySet<string>;
 
 const BODY_MAX = 80;
 
-const keyOf = (a: Pick<AgentView, "name" | "status_since">) => `${a.name}|${a.status_since}`;
+/** One wait can replace another without a change of status: a question asked after a finished reply. */
+const keyOf = (a: Pick<AgentView, "name" | "status_since" | "wait_id">) => `${a.name}|${a.wait_id ?? a.status_since}`;
 
-/** Approval states say so, with what is to be approved when known; a reply shows its start, cut short; no text at
- *  all reads "答完了". */
-export function bodyOf(agent: Pick<AgentView, "status" | "last_message" | "waiting_for">): string {
+/** Approval states say so, with what is to be approved when known; a question tool's question is itself, and one that is
+ *  not known is said to be one; a reply shows its start, cut short; no text at all reads "答完了". */
+export function bodyOf(agent: Pick<AgentView, "status" | "last_message" | "waiting_for" | "wait_kind" | "silent">): string {
   if (agent.status === "needs_approval") return agent.waiting_for ? tr(`等你批准　${agent.waiting_for}`, `Needs your approval: ${agent.waiting_for}`) : tr("等你批准", "Needs your approval");
-  const text = (agent.last_message ?? "").replace(/\s+/g, " ").trim();
+  if (agent.wait_kind === "question_tool" && !agent.waiting_for) return tr("有问题问你", "Has a question for you");
+  // A turn can end on its question to the person (`shifu ask --you`) without another word.
+  const text = (lastReply(agent) || agent.waiting_for || "").replace(/\s+/g, " ").trim();
   if (!text) return tr("答完了", "Done");
   const chars = [...text];
   return chars.length <= BODY_MAX ? text : `${chars.slice(0, BODY_MAX).join("")}…`;
@@ -35,7 +39,7 @@ export function bodyOf(agent: Pick<AgentView, "status" | "last_message" | "waiti
 
 function noticeOf(a: AgentView): Notice {
   const notice: Notice = { agent: a.name, title: agentLabel(a), body: bodyOf(a) };
-  const askJev = a.kind === "claude" && a.status === "needs_reply" && a.session_id;
+  const askJev = a.kind === "claude" && a.status === "needs_reply" && a.wait_kind !== "question_tool" && a.session_id;
   return askJev ? { ...notice, jev: { session: a.session_id as string, since: a.status_since } } : notice;
 }
 

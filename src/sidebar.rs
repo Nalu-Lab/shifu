@@ -513,7 +513,7 @@ mod cursor_tests {
             last_message: None, waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+            label: None, turn_done: false, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
         };
         Item { entry: Entry { agent, status: Status::Running, window: window.map(str::to_string) }, branch: None }
     }
@@ -557,7 +557,7 @@ mod tests {
                     last_message: msg.map(str::to_string), waiting_for: None, approval: None,
                     model: None,
                     effort: None,
-                    label: None, turn_done: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+                    label: None, turn_done: false, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
                 },
                 status,
                 window: Some(window.to_string()),

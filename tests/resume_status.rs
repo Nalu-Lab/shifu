@@ -34,7 +34,7 @@ fn fixture(scenario: &str) {
         session_id: if scenario == "fresh" { None } else { Some("saved-conversation".into()) },
         last_message: Some("Previous work finished".into()),
         waiting_for: None, approval: None,
-        model: Some("test-model".into()), effort: Some("high".into()), label: Some("Keep my label".into()), turn_done: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+        model: Some("test-model".into()), effort: Some("high".into()), label: Some("Keep my label".into()), turn_done: false, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
     };
     agent::save(&record).unwrap();
     // As saved: every save raises the record's revision.
@@ -103,7 +103,7 @@ fn asleep_fixture(scenario: &str) {
         name: NAME.into(), kind: Kind::Codex, command: "codex".into(), cwd: home.to_string_lossy().into(), created_at: 100,
         status: Status::Exited, status_since: 100, pane_id: Some("%old".into()), window_id: Some("@old".into()),
         session_id: Some("saved-conversation".into()), last_message: Some("Done".into()), waiting_for: None, approval: None,
-        model: None, effort: None, label: None, turn_done: false, prompted: Some(true), asleep: true, pending_work: false, rev: 0, wait: Default::default(),
+        model: None, effort: None, label: None, turn_done: false, silent: false, prompted: Some(true), asleep: true, pending_work: false, rev: 0, wait: Default::default(),
     };
     agent::save(&Agent { name: "codex-ended".into(), asleep: false, ..record.clone() }).unwrap();
     agent::save(&record).unwrap();
@@ -150,7 +150,7 @@ fn lost_server_fixture(scenario: &str) {
         name: name.into(), kind, command: kind.as_str().into(), cwd: home.to_string_lossy().into(), created_at: 100,
         status, status_since: since, pane_id: Some(pane.into()), window_id: Some("@old".into()),
         session_id: session.map(Into::into), last_message: Some("Previous work finished".into()), waiting_for: None, approval: None,
-        model: None, effort: None, label: None, turn_done: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+        model: None, effort: None, label: None, turn_done: false, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
     };
     // Made by this version (`prompted` known) and never given a turn, or given one whose hook named no session.
     let untouched = |name: &str, kind: Kind, pane: &str| Agent { last_message: None, prompted: Some(false), ..record(name, kind, pane, Status::Starting, 100, None) };
@@ -243,7 +243,7 @@ fn identity_fixture(scenario: &str) {
         name: NAME.into(), kind: Kind::Codex, command: "codex".into(), cwd: home.to_string_lossy().into(), created_at: 100,
         status: Status::Exited, status_since: 100, pane_id: Some("%old".into()), window_id: Some("@old".into()),
         session_id: session.map(Into::into), last_message: None, waiting_for: None, approval: None,
-        model: None, effort: None, label: None, turn_done: false, prompted: Some(false), asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+        model: None, effort: None, label: None, turn_done: false, silent: false, prompted: Some(false), asleep: false, pending_work: false, rev: 0, wait: Default::default(),
     };
     let load = || agent::load(NAME).unwrap().unwrap();
     let launch = || fs::read_to_string(home.join("launch.txt")).unwrap_or_default();

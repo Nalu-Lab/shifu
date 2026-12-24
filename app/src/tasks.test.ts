@@ -110,12 +110,33 @@ describe("taskDoor", () => {
 });
 
 describe("folded", () => {
-  const trip = task("trip", "/w", 1, ["codex-trip", "claude-trip", "kimi-trip", "qwen-trip"]);
+  const simple = task("trip", "/w", 1, ["codex-trip", "claude-trip", "kimi-trip", "qwen-trip"]);
+  const trip: Task = { ...simple, mode: "team" };
 
-  it("says the lead's state and counts the others, most urgent first", () => {
+  it("speaks of who asks in a Simple task, else of who works; when nobody does, of the first, whom a click does not open", () => {
+    const of = (over: Record<string, AgentView>, order?: string[]) => {
+      const got = folded(simple, simple.agents.map((name) => over[name] ?? agent(name, "idle")), order, 10)!;
+      return [got.lead.name, got.opens, got.text];
+    };
+    // Read, and not answered yet.
+    const asks = (name: string) => ({ ...agent(name, "needs_reply", 1, "parked"), last_message: "继续吗？", wait_kind: "turn_question" as const });
+    expect(of({ "claude-trip": agent("claude-trip", "running"), "kimi-trip": asks("kimi-trip") })).toEqual(["kimi-trip", true, "待回复  +3：1 运行中，2 空闲"]);
+    expect(of({ "claude-trip": asks("claude-trip"), "kimi-trip": agent("kimi-trip", "needs_approval") }, ["kimi-trip"])[0]).toBe("kimi-trip");
+    expect(of({ "claude-trip": agent("claude-trip", "running"), "qwen-trip": agent("qwen-trip", "running") })).toEqual(["claude-trip", true, "运行中  +3：1 运行中，2 空闲"]);
+    expect(of({ "claude-trip": agent("claude-trip", "needs_reply", 1, "new") })).toEqual(["codex-trip", false, "空闲  +3：1 做完了，2 空闲"]);
+    // Not now: until its time comes, or for good without anyone at work.
+    const later = (over: AgentView, snoozed_until = 11) => ({ ...over, snoozed_until });
+    for (const wait of [agent("kimi-trip", "needs_approval"), asks("kimi-trip")]) {
+      expect(of({ "claude-trip": agent("claude-trip", "running"), "kimi-trip": later(wait) }).slice(0, 2)).toEqual(["claude-trip", true]);
+      expect(of({ "claude-trip": agent("claude-trip", "running"), "kimi-trip": later(wait, 10) }).slice(0, 2)).toEqual(["kimi-trip", true]);
+      expect(of({ "kimi-trip": later(wait) }).slice(0, 2)).toEqual(["codex-trip", false]);
+    }
+  });
+
+  it("says a Team task's lead's state and counts the others, most urgent first", () => {
     const members = [agent("codex-trip", "running"), agent("claude-trip", "needs_reply", 1, "new"), agent("kimi-trip", "needs_approval"), agent("qwen-trip", "needs_reply", 1, "new")];
     const got = folded(trip, members, undefined, 10);
-    expect([got?.lead.name, got?.leadKey, got?.counts]).toEqual(["codex-trip", "running", [["needs_approval", 1], ["new", 2]]]);
+    expect([got?.lead.name, got?.opens, got?.leadKey, got?.counts]).toEqual(["codex-trip", true, "running", [["needs_approval", 1], ["new", 2]]]);
     expect(folded(trip, members, undefined, 10)?.text).toBe("运行中  +3：1 等你批准，2 做完了");
     setChinese(false);
     try {
@@ -287,6 +308,12 @@ describe("rowSaid", () => {
     expect(said({ last_message: reply, waiting_for: "41 tests pass." })).toBe("41 tests pass.");
     expect(said({ status: "running", last_message: reply, ask: { id: "q", question: "Which\nregion?", options: [] } })).toBe("Which region?");
     expect(said({ kind: "codex", status: "running", last_message: reply, pending_questions: ["Which branch?", "Squash?"], pending_question_ids: ["1", "2"] })).toBe("Which branch?");
+    // A question that is not worded as one, and a turn that was cut short: never the reply of the turn before.
+    for (const waiting_for of ["Pick one:", "请选择分支："])
+      expect(said({ last_message: reply, wait_kind: "question_tool", waiting_for })).toBe(waiting_for);
+    // Nor when the tool did not say its question, in a record from before `silent` too.
+    for (const over of [{}, { silent: true }]) expect(said({ last_message: "Deployed.", wait_kind: "question_tool", waiting_for: null, ...over })).toBe("");
+    expect(said({ last_message: reply, silent: true })).toBe("");
     setChinese(true);
     expect(said({ status: "needs_approval", waiting_for: "Bash：git push" })).toBe("要运行：git push");
   });
@@ -295,11 +322,16 @@ describe("rowSaid", () => {
     expect(said({ ...read, last_message: reply }, false)).toBe("Done. See notes.md");
     expect(said({ ...read, last_message: "\n---\n> 已经完成。\n下一步？\n好" }, false)).toBe("已经完成。");
     for (const last_message of [null, "", " \n"]) expect(said({ ...read, waiting_for: null, last_message }, false)).toBe("");
+    expect(said({ ...read, waiting_for: null, last_message: reply, silent: true }, false)).toBe("");
   });
   it("keeps the sign, the flag or the issue number a reply begins with: only a mark with a space after it is Markdown", () => {
     const read = (last_message: string) => said({ mark: "parked", waiting_for: "More.", last_message: `${last_message}\nMore.` }, false);
-    for (const line of ["-17% vs. yesterday.", "--dry-run is on.", "#587 is ready.", "+3 tests"]) expect(read(line)).toBe(line);
-    for (const line of ["- Ready", "* Ready", "### Ready", "> Ready", ">- **Ready**", "---\nReady", "* * *\nReady"]) expect(read(line)).toBe("Ready");
+    for (const line of ["-17% vs. yesterday.", "--dry-run is on.", "#587 is ready.", "+3 tests", ">=90% coverage", "__init__.py is gone"]) expect(read(line)).toBe(line);
+    // "__" is bold around words, and part of a name. As in src/hook.rs.
+    for (const [line, plain] of [["__Sources:__", "Sources:"], ["- __Next step:__ proceed?", "Next step: proceed?"], ["__init__.py and `__main__` are gone", "__init__.py and __main__ are gone"],
+      ["See __one__, (__two words__) and __**three**__.", "See __one__, (two words) and three."], ["请看__来源：__第 2 条", "请看来源：第 2 条"], ["a__b c__d", "a__b c__d"],
+      ["__ spaced __", "__ spaced __"], ["one __open and __two", "one __open and __two"], ["___x y___", "_x y_"], ["____", "____"]]) expect(read(line)).toBe(plain);
+    for (const line of ["- Ready", "* Ready", "### Ready", "> Ready", ">Ready", ">- **Ready**", "---\nReady", "* * *\nReady"]) expect(read(line)).toBe("Ready");
   });
   it("shows a question that is read and still open, not the reply of the turn before", () => {
     const read = { ...agent("a", "needs_reply"), mark: "parked" as const, last_message: reply, waiting_for: "region?" };

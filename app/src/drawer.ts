@@ -53,6 +53,7 @@ export class AgentDrawer {
   readonly top = el("div", "agent-drawer-top");
   private panel: TerminalPanel | null = null;
   private agent: string | null = null;
+  private hadKeyboard = false;
   /** Opened by "Answer": it closes by itself once the conversation's status moves on from `answeringFrom`, the one
    *  it was opened on. A reply that only became seen keeps its status, so the drawer stays for the answer (#412). */
   private answering = false;
@@ -107,6 +108,12 @@ export class AgentDrawer {
     return this.agent;
   }
 
+  /** Whether it had the keyboard since it opened. Until then the terminal under it may be getting it: a task that comes
+   *  on screen focuses its tab a frame later, also when it came for this drawer. */
+  get settled(): boolean {
+    return this.hadKeyboard;
+  }
+
   /** Shows `name` in the drawer, replacing whatever was there. `answer`: opened to answer what it waits for. */
   show(name: string, answer = false): void {
     if (this.agent === name) {
@@ -125,6 +132,7 @@ export class AgentDrawer {
     }
     this.close(false);
     this.agent = name;
+    this.hadKeyboard = false;
     this.answering = answer;
     this.answeringFrom = answer ? this.hooks.find(name)?.status ?? null : null;
     this.askedAt = Date.now();
@@ -142,8 +150,13 @@ export class AgentDrawer {
     this.render();
     this.hooks.opened(name);
     this.hooks.changed();
+    const from = document.activeElement;
     requestAnimationFrame(() => {
-      if (this.panel === panel) panel.focus();
+      if (this.panel !== panel) return;
+      // Not out of a field that the person went to meanwhile.
+      const at = document.activeElement;
+      if (at === from || !(at instanceof HTMLInputElement)) panel.focus();
+      this.hadKeyboard = true;
     });
   }
 

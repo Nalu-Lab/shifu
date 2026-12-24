@@ -86,6 +86,10 @@ pub struct Agent {
     /// it. Only such a conversation is offered for closing to free memory (#285).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turn_done: bool,
+    /// `last_message` is from an earlier turn: the one that began since, or that it waits after, has said nothing. Set by
+    /// the hooks as a turn begins and ends; a record from before this field never has it, and its words count as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
     /// Whether it was ever given a turn: `Some(false)` from its creation, `Some(true)` from the first hook that only
     /// a turn sends (a prompt, a tool call, an approval, a finished or stopped turn; `hook::TURN_EVENTS`), kept from
     /// then on through every status change, resume and lost tmux server. `None` in records written before it
@@ -739,10 +743,11 @@ pub struct Entry {
     pub window: Option<String>,
 }
 
-/// Within 等你回复, a question to the user comes before a finished turn, as in the app's 在等你: the hook's
-/// `waiting_for` (the question asked, or the reply's closing line) ends on a question mark.
+/// Within 等你回复, a question to the user comes before a finished turn, as in the app's 在等你: a question tool's, or a
+/// closing line (`waiting_for`) that ends on a question mark.
 fn asks_question(agent: &Agent, status: Status) -> bool {
-    status == Status::NeedsReply && agent.waiting_for.as_deref().is_some_and(crate::status::ends_on_question)
+    status == Status::NeedsReply && (agent.wait_shown(status).0 == crate::status::WaitKind::QuestionTool
+        || agent.waiting_for.as_deref().is_some_and(crate::status::ends_on_question))
 }
 
 /// 等你批准 → 等你回复（先问题、后做完的）→ 运行中 → 启动中/空闲 → 已退出；同组内等得最久的在上。
@@ -954,7 +959,7 @@ mod tests {
             last_message: None, waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+            label: None, turn_done: false, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
         }
     }
 
@@ -1112,9 +1117,13 @@ mod tests {
         let mut quoted = sample("example", Status::NeedsReply, 20, "%3");
         quoted.waiting_for = Some("Which option do you prefer?".into());
         let approve = sample("approve", Status::NeedsApproval, 99, "%4");
-        let order: Vec<String> = sorted_entries(vec![done, asking, approve, quoted], &live(&["%1", "%2", "%3", "%4"]))
+        // A question tool's question is one without a question mark too.
+        let mut menu = sample("menu", Status::NeedsReply, 60, "%5");
+        menu.waiting_for = Some("Pick a branch:".into());
+        menu.wait.current = Some(Wait { id: "M".into(), kind: crate::status::WaitKind::QuestionTool, key: "menu".into(), event: "PreToolUse".into(), call: None });
+        let order: Vec<String> = sorted_entries(vec![done, menu, asking, approve, quoted], &live(&["%1", "%2", "%3", "%4", "%5"]))
             .into_iter().map(|e| e.agent.name).collect();
-        assert_eq!(order, ["approve", "example", "asking", "done"]);
+        assert_eq!(order, ["approve", "example", "asking", "menu", "done"]);
     }
 
     #[test]

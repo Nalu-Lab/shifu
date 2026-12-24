@@ -94,6 +94,8 @@ export const ShifuStatus = async () => {
           if (p.status?.type === "busy" && !busy.has(sid)) {
             busy.add(sid);
             failed.delete(sid);
+            // The reply of the turn before is not this one's: it may fail before it says a word.
+            texts.delete(lastAssistant.get(sid));
             hook("UserPromptSubmit", { session_id: sid });
           }
           return;

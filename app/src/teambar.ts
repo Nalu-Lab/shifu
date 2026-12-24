@@ -5,10 +5,10 @@
  *  behind does the same. "Only the lead" closes the task's other tabs; their conversations keep running, one click
  *  away in the bar. */
 import { agentPeek } from "./api";
-import { type AgentView, type ViewKey, agentLabel, displayKey, needsYou, statusLine, waitingFor } from "./format";
+import { type AgentView, type ViewKey, agentLabel, displayKey, needsYou, statusLine } from "./format";
 import { tr } from "./i18n";
 import { setText } from "./settext";
-import { type Task, isTeam, leadFirst, taskLead } from "./tasks";
+import { type Task, type Waiting, isTeam, leadFirst, taskLead, waitingPresentation } from "./tasks";
 
 export interface TeamChip {
   name: string;
@@ -22,8 +22,6 @@ export interface TeamChip {
   tab: boolean;
   /** Its state and for how long, as the sidebar's tooltip says it. */
   line: string;
-  /** What it waits on the person for (the question, the command to approve), when it does. */
-  waiting: string;
 }
 
 /** The task's conversations as the sidebar lists them, the lead first; the bar shows a chip for those without a
@@ -43,7 +41,6 @@ export function teamChips(task: Task, agents: readonly AgentView[], order: reado
     onScreen: onScreen.includes(agent.name),
     tab: tabs.includes(agent.name),
     line: statusLine(agent, nowSecs),
-    waiting: needsYou(agent) ? waitingFor(agent) : "",
   }));
 }
 
@@ -76,6 +73,8 @@ export interface TeamHooks {
   answer(name: string): void;
   /** The conversation in the drawer, if any: what it waits for is in front of the person already. */
   drawerShowing(): string | null;
+  /** The rows of Waiting for you, in its order. */
+  waiting(): readonly Waiting[];
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ""): HTMLElementTagNameMap[K] {
@@ -201,15 +200,20 @@ export class TeamBar {
     this.onlyLeadButton.disabled = others.length === 0;
     // Another conversation waits on the person, and its screen is not in front of them: say so here.
     const drawer = this.hooks.drawerShowing();
-    const waiting = this.shown.filter((chip) => chip.needsYou && !chip.lead && !chip.onScreen && chip.name !== drawer);
+    // The rows of Waiting for you, in its order: the first is the one the task's own row names.
+    const waiting = this.hooks.waiting().flatMap(({ agent }) => {
+      const chip = this.shown.find((shown) => shown.name === agent.name);
+      return chip && !chip.lead && !chip.onScreen && chip.name !== drawer ? [{ agent, chip }] : [];
+    });
     const first = waiting[0];
     this.asks.hidden = !first;
-    this.asking = first?.name ?? null;
+    this.asking = first?.chip.name ?? null;
     if (first) {
-      (this.asks.firstChild as HTMLElement).className = `dot s-${first.key}`;
+      const { status, text } = waitingPresentation(first.agent);
+      (this.asks.firstChild as HTMLElement).className = `dot s-${status}`;
       const more = waiting.length > 1 ? tr(`（还有 ${waiting.length - 1} 个）`, ` (+${waiting.length - 1} more)`) : "";
       // What it waits for when that is known, else its state ("Needs your approval 3m").
-      setText(this.askText, `${first.label}${tr("：", ": ")}${first.waiting || first.line}${more}`);
+      setText(this.askText, `${first.chip.label}${tr("：", ": ")}${text.split("\n")[0] || first.chip.line}${more}`);
       this.askText.title = this.askText.textContent ?? "";
     }
     if (this.peek) this.paintHead(this.peek.name);

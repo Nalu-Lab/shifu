@@ -163,13 +163,13 @@ scene("a folded task of several names the conversation that needs the person, el
   const fold = taskEl(page, "t-release").locator(".task-fold");
   const needs = "Review release PR: Needs your approval for an action";
   await expect.poll(() => fold.innerText()).toBe(needs);
-  expect(await fold.getAttribute("aria-label")).toBe(needs);
+  expect(await fold.getAttribute("aria-label")).toBe(`${needs}. Click to open the lead.`);
   // Approved: it goes back to work.
   await page.evaluate(`(() => {
     window.__state.agents.find((a) => a.name === "codex-r").status = "running";
     return import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: 1e6, agents: window.__state.agents }));
   })()`);
-  await expect.poll(() => fold.getAttribute("aria-label")).toBe("Lead Release plan: Running  +3: 1 running, 1 idle, 1 stopped. Click to open the lead, or first a conversation that needs you.");
+  await expect.poll(() => fold.getAttribute("aria-label")).toBe("Lead Release plan: Running  +3: 1 running, 1 idle, 1 stopped. Click to open the lead.");
   expect(await fold.locator(".task-fold-counts .dot").evaluateAll((dots) => dots.map((d) => d.className))).toEqual(["dot s-running", "dot s-idle", "dot s-parked"]);
   expect(await taskEl(page, "t-docs").locator(".task-fold").textContent()).toBe("Idle+11");
   // Folded: none of its conversation rows are shown, and a task of one has no folded line.
@@ -236,9 +236,9 @@ const tabTitles = (page) => page.evaluate("[...document.querySelectorAll('.dv-ta
 
 scene("a task with no mode recorded is Simple: no lead, team bar or drawer, every conversation a tab", async (open) => {
   const page = await open(simple());
-  // Folded until it is opened, its second line names no lead; clicking it opens it unfolded, its rows in their dragged
-  // order with no Lead tag.
-  expect(await taskEl(page, "t-docs").locator(".task-fold").getAttribute("aria-label")).toBe("Docs outline: Idle  +1: 1 running");
+  // Folded until it is opened, its second line names who works, no lead; clicking it opens it unfolded, its rows in
+  // their dragged order with no Lead tag.
+  expect(await taskEl(page, "t-docs").locator(".task-fold").getAttribute("aria-label")).toBe("Docs examples: Running  +1: 1 idle");
   await taskEl(page, "t-release").locator(".task-row").click();
   const rows = taskEl(page, "t-release").locator(".task-agents .row");
   await expect.poll(() => rows.count()).toBe(4);

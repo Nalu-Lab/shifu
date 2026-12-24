@@ -564,7 +564,7 @@ pub(crate) fn create_agent_in(
         last_message: None, waiting_for: None, approval: None,
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
-        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, silent: false, prompted: Some(false), asleep: false, pending_work: false, rev: 0, wait: Default::default(),
     })?;
     let name = record.name.clone();
     // Publish membership before the child can run its startup hook. Release the task lock before tmux.

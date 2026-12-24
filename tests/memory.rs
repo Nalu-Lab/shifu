@@ -153,7 +153,7 @@ fn conversation_env(socket: &str, home: &Path, name: &str, status: Status, sessi
         status, status_since: 1, window_id: Some(window.into()), pane_id: Some(pane.into()), session_id: session.map(Into::into),
         last_message: Some("done".into()), waiting_for: None, approval: None, model: None, effort: None, label: None,
         // As the new hook writes a finished turn.
-        turn_done: status == Status::NeedsReply, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+        turn_done: status == Status::NeedsReply, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
     };
     agent::save(&record).unwrap();
     (agent::load(name).unwrap().unwrap(), pid)

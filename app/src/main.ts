@@ -119,6 +119,7 @@ import {
   dismissWaitingFor,
   dropPickedFolder,
   getPickedFolders,
+  initUnreadHold,
   initWaitingOpened,
   markUnread,
   initPinnedTasks,
@@ -142,11 +143,13 @@ import {
   setTaskFile,
   setWindowFocused,
   subscribe,
+  windowRestored,
 } from "./store";
 import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
+const UNREAD_HOLD_KEY = "shifu.unread-in-front";
 /** Saved by an older or interrupted write, or absent: then nothing is pinned. */
 function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
   try {
@@ -198,6 +201,12 @@ async function main() {
   pauseAnimationsWhileAway();
   reportHidden((hidden) => void windowHiddenSet(hidden).catch(reportError));
   initWaitingOpened(loadWaitingSeen(localStorage));
+  initUnreadHold(localStorage.getItem(UNREAD_HOLD_KEY), (name) => {
+    try {
+      if (name === null) localStorage.removeItem(UNREAD_HOLD_KEY);
+      else localStorage.setItem(UNREAD_HOLD_KEY, name);
+    } catch (error) { reportError(error); }
+  });
   initPinnedTasks(loadPinnedTasks(localStorage), (ids) => {
     try { localStorage.setItem(PINNED_TASKS_KEY, JSON.stringify(ids)); } catch (error) { reportError(error); }
   });
@@ -363,16 +372,17 @@ async function main() {
     // Team, one window per task (#369): it opens on its lead; what another conversation waits for shows in the
     // lead's window (the team bar's line). Opening is the user's own click, so an exited lead resumes below, as a
     // click on its row would. Simple, as before: the active conversation if it works, else the first one working. The row
-    // of a task of one conversation is that conversation's own: collapsed, it opens from there, whatever it is doing.
-    const collapsed = task.agents.length === 1 && !workspace.api.getPanel(task.agents[0]) ? findAgent(task.agents[0]) : undefined;
-    const door = isTeam(task)
-      ? taskLead(task, getAgents(), getAgentOrder()[id])
-      : collapsed ?? runningMember(task, getAgents(), workspace.activeAgent(), getAgentOrder()[id]);
+    // of a task of one conversation is that conversation's own: it opens from there, whatever it is doing.
+    const door = isTeam(task) ? taskLead(task, getAgents(), getAgentOrder()[id])
+      : task.agents.length === 1 ? findAgent(task.agents[0])
+      : runningMember(task, getAgents(), workspace.activeAgent(), getAgentOrder()[id]);
+    // Nothing stays over it: the drawer goes, and a file's tab in front of it goes behind.
+    const over = drawer.showing !== null;
+    drawer.close(false);
     if (door && door.name !== workspace.activeAgent()) workspace.open(door.name);
     const opened = workspace.activeAgent();
-    // The drawer stays open over it: what it waits for was not seen.
-    if (opened && drawer.showing) resumeExited(opened);
-    else if (opened) openedByUser(opened);
+    if (opened && over) focusSoon(opened);
+    if (opened) openedByUser(opened);
   };
   /** A click on a conversation (a request of its own), or the end of a flow that holds `nav`. */
   const focusAgent = async (taskId: string, name: string, nav = beginNav()) => {
@@ -930,7 +940,7 @@ async function main() {
     const task = taskOfAgent(getTasks(), name);
     if (!task) return;
     if (expected !== undefined && task.id !== expected) throw new Error(tr("这个对话已经不在这个任务里了", "That conversation is no longer in this task"));
-    await taskMakeLead(task.id, leadOrder(task, getAgents(), getAgentOrder()[task.id], name));
+    await taskMakeLead(task.id, leadOrder(task, getAgents(), sidebar.listed(task.id) ?? getAgentOrder()[task.id], name));
     await syncTasks();
   }
   const taskState = () => ({ tasks: getTasks(), agents: getAgents(), orders: getAgentOrder() });
@@ -1088,6 +1098,7 @@ async function main() {
       } else drawer.show(name, true);
     },
     drawerShowing: () => drawer.showing,
+    waiting: getWaitingList,
   });
   dock.prepend(teamBar.element);
   // A conversation with a tab has no chip (#386): hovering its tab, when another is in front, shows its last lines.
@@ -1202,9 +1213,11 @@ async function main() {
   dockArea.append(drawer.element);
   dockArea.append(watch.panel);
   // A click or the keyboard landing anywhere in the dock outside the drawer (a tab header, the visible part of the
-  // terminal under it) chooses that window: the drawer goes, and that one is looked at and typed into.
+  // terminal under it) chooses that window: the drawer goes, and that one is looked at and typed into. The keyboard that
+  // comes to the tab under it while it opens is no choice (`settled`).
   const leaveDrawer = (e: Event) => {
-    if (drawer.showing && e.target instanceof Node && !drawer.element.contains(e.target)) drawer.close(false);
+    if (!drawer.showing || !(e.target instanceof Node) || drawer.element.contains(e.target)) return;
+    if (e.type === "pointerdown" || drawer.settled) drawer.close(false);
   };
   dockArea.addEventListener("pointerdown", leaveDrawer, true);
   dockArea.addEventListener("focusin", leaveDrawer, true);
@@ -1296,6 +1309,7 @@ async function main() {
   // sidebar: a task picked there in that moment keeps the view (#317).
   if (file.current && isLatestNav(startup)) await showTask(file.current);
   startupShown = true;
+  windowRestored();
   memoryBar.restored();
   // A restored role task: its folder's instructions are brought up to date before anything new starts there.
   // The task list changed on disk (#415): another Shifu command or a conversation may have written it, and the

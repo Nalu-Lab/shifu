@@ -42,9 +42,18 @@ describe("nextNotices", () => {
       agent("approve", "needs_approval", 8, { session_id: "s-approve" }),
       agent("nosession", "needs_reply", 9, { mark: "new" }),
       agent("codex", "needs_reply", 10, { kind: "codex", session_id: "s-codex", mark: "new" }),
+      agent("menu", "needs_reply", 11, { session_id: "s-menu", mark: "new", wait_kind: "question_tool" }),
     ];
     const jev = Object.fromEntries(nextNotices(new Set(), list, false).notices.map((n) => [n.agent, n.jev]));
-    expect(jev).toEqual({ reply: { session: "s-reply", since: 7 }, approve: undefined, nosession: undefined, codex: undefined });
+    expect(jev).toEqual({ reply: { session: "s-reply", since: 7 }, approve: undefined, nosession: undefined, codex: undefined, menu: undefined });
+  });
+
+  it("announces a question that took the place of a finished reply, once", () => {
+    const done = agent("a", "needs_reply", 3, { mark: "new", wait_id: "w-1", last_message: "Deployed." });
+    const asked = { ...done, wait_id: "w-2", wait_kind: "question_tool" as const, waiting_for: "Which region?" };
+    const first = nextNotices(currentlyNeeding([]), [done], false);
+    const second = nextNotices(first.notified, [asked], false);
+    expect([first, second, nextNotices(second.notified, [asked], false)].map((next) => next.notices.map((n) => n.body))).toEqual([["Deployed."], ["Which region?"], []]);
   });
 
   it("parked, running and exited agents are not announced", () => {
@@ -61,6 +70,16 @@ describe("bodyOf", () => {
     expect(bodyOf(agent("a", "needs_reply", 1))).toBe("答完了");
     expect(bodyOf(agent("a", "needs_approval", 1))).toBe("等你批准");
     expect(bodyOf(agent("a", "needs_approval", 1, { waiting_for: "Bash：npm publish" }))).toBe("等你批准　Bash：npm publish");
+  });
+  it("says a question tool's question, and never the reply of the turn before", () => {
+    const base = { status: "needs_reply" as const, last_message: "Deployed." };
+    expect(bodyOf({ ...base, wait_kind: "question_tool", waiting_for: "Pick one:" })).toBe("Pick one:");
+    // The tool did not say its question.
+    for (const silent of [true, false]) expect(bodyOf({ ...base, wait_kind: "question_tool", waiting_for: null, silent })).toBe("有问题问你");
+    expect(bodyOf({ ...base, waiting_for: null, silent: true })).toBe("答完了");
+    // It ended on its question to the person, without another word.
+    expect(bodyOf({ ...base, wait_kind: "turn_question", waiting_for: "Which color?", silent: true })).toBe("Which color?");
+    expect(bodyOf({ ...base, waiting_for: "Deployed." })).toBe("Deployed.");
   });
 });
 
