@@ -113,7 +113,19 @@ describe("one line on what happened", () => {
     const asks = `${long}要我现在合并吗？`;
     const end = `…${asks.slice(-71)}`;
     expect(row(asks)).toEqual({ status: "asked", line: end, full: asks });
-    expect(row(`${long}选一个：`, { wait_kind: "question_tool" }).line).toBe(`…${`${long}选一个：`.slice(-71)}`);
+    // A question tool's words are kept from their beginning.
+    expect(row(long.slice(0, 200), { wait_kind: "question_tool" }).line).toBe(`…${long.slice(129, 200)}`);
+  });
+
+  it("never shows the middle of a line as its beginning: one of the hooks' limit keeps its end", () => {
+    const said = `Do not deploy the build to production ${"or to the test machines ".repeat(60)}yet. Keep the earlier release.`;
+    for (const limit of [200, 1000]) {
+      const kept = [...said].slice(-limit).join("");
+      const old = agent("a", { mark: "new", status: "needs_reply", last_message: said.slice(0, 300), waiting_for: kept });
+      expect(waitingSummary(old)).toEqual({ status: "new", line: `…${kept.slice(-71).trimStart()}`, full: kept });
+      // One character less is a whole line.
+      expect(waitingSummary({ ...old, waiting_for: said.slice(0, limit - 1) }).line).toBe(clip(said, 72, "start"));
+    }
   });
 
   it("puts the approval above a Codex conversation's open questions, each on its own line", () => {

@@ -227,6 +227,13 @@ export function approvalSummary(what: string): string {
   return detail ? tr(`要用 ${name}：${detail}`, `Use ${name}: ${detail}`) : tr(`要用 ${name}`, `Use ${name}`);
 }
 
+/** Whether `line` is a closing line that can lack its beginning, which may be a "not": the hooks keep the last 1,000
+ *  characters of a longer one (hook.rs `CLOSING_LINE_CHARS`), and kept 200 until 0.4.36. */
+export function cutInFront(agent: Pick<AgentView, "status" | "waiting_for" | "wait_kind">, line: string): boolean {
+  const kept = agent.status === "needs_reply" && agent.wait_kind !== "question_tool" ? agent.waiting_for ?? "" : "";
+  return [200, 1000].includes([...kept].length) && line.trim() === kept.trim();
+}
+
 /** One line of at most `max` characters, whitespace collapsed. A command, a path or a result is cut at its end; a
  *  question keeps its end ("…要我现在合并吗？"). */
 export function clip(text: string, max: number, keep: "start" | "end"): string {
