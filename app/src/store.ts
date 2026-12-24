@@ -216,7 +216,9 @@ export function markUnread(name: string): void {
   const { [name]: _opened, ...restOpened } = waitingOpened;
   seen = restSeen;
   waitingOpened = restOpened;
-  unreadHold = name;
+  // One marked elsewhere leaves the one in front as it is.
+  if (name === activeAgent) unreadHold = name;
+  else if (name === lastRead?.name) lastRead = undefined;
   seenListeners.forEach((l) => l(seen));
   waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
   refresh();

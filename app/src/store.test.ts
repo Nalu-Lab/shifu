@@ -194,6 +194,25 @@ describe("a question the person has seen leaves once they open another conversat
     expect(listed()).toEqual(["a"]);
   });
 
+  it.each([["a question", asking("a")], ["a finished turn", working("a", { ...ended, ask: null })]])("marked as unread in front, it stays when they mark another one too: %s", (_, view) => {
+    now(view, asking("d"));
+    pass(5000);
+    markUnread("a");
+    markUnread("d");
+    pass(5000);
+    opens.tab("b");
+    expect(listed().sort()).toEqual(["a", "d"]);
+  });
+
+  it("it stays when they marked it as unread once the view had moved on without them", () => {
+    now(asking("a"));
+    pass(5000);
+    setActiveAgent("d");
+    markUnread("a");
+    opens.tab("b");
+    expect(listed()).toEqual(["a"]);
+  });
+
   it.each(each)("put aside with Not now, it is back at its time (%s)", (_, open) => {
     now(asking("a"));
     pass(5000);
@@ -373,7 +392,7 @@ describe("a question the person has seen leaves once they open another conversat
       const wait = this.waits.get(name);
       [wait?.id ?? "", ...(aside ? this.questions(name) : [this.asks.get(name) ?? ""])].forEach((id) => this.over.delete(id));
       if (aside) wait!.aside = this.clock + aside;
-      else this.held = name;
+      else if (name === this.front) this.held = name;
       if (this.of(name)) this.saw = "";
       this.follow();
     }
@@ -390,6 +409,15 @@ describe("a question the person has seen leaves once they open another conversat
       this[what].delete(name);
       this.follow();
     }
+    /** What is in front as the view goes on from it, for the walk's count. */
+    leaves(): string {
+      const name = this.front ?? "";
+      if (!this.waits.has(name) && !this.asks.has(name)) return "nothing";
+      if (this.aside(name)) return "put aside";
+      if (name === this.held) return "marked unread";
+      if (!this.questions(name).length) return this.waits.get(name)!.kind;
+      return !this.focused ? "question, window away" : this.covered ? "question, covered" : this.look.ms < 1500 ? "question, too short" : "question, seen";
+    }
     /** The conversations that still wait for the person. */
     listed = () => NAMES.filter((name) => !this.aside(name) && (this.waits.get(name)?.kind === "approval"
       || [this.waits.get(name)?.id, this.asks.get(name)].some((id) => id && !this.over.has(id))));
@@ -397,6 +425,7 @@ describe("a question the person has seen leaves once they open another conversat
 
   it("holds whatever happens in whatever order: no question they have seen is listed once they moved on, and none they have not is missing", () => {
     let movedOn = 0;
+    const reached: Record<string, number> = {};
     for (let seed = 1; seed <= 40; seed++) {
       let state = seed;
       /** A whole number below `n` (mulberry32). */
@@ -419,6 +448,7 @@ describe("a question the person has seen leaves once they open another conversat
       const rule = new Rule();
       const steps: string[] = [];
       let turn = 0;
+      const count = (who: string) => { const state = `${who}: ${rule.leaves()}`; reached[state] = (reached[state] ?? 0) + 1; };
       const wait = (ms: number) => { pass(ms); rule.passes(ms); };
       const front = (name: string | null) => { setActiveAgent(name); rule.set({ front: name }); };
       const opened = (name: string) => { dismissWaitingFor(name); rule.opened(name); };
@@ -449,6 +479,7 @@ describe("a question the person has seen leaves once they open another conversat
           const way = one(["tab", "drawer", "drawer over another", "other task"]);
           // The page that covers the conversations goes as one is opened, before or after the store hears of it.
           const uncover = below(2);
+          count("the person");
           if (uncover) cover(false);
           if (way === "other task") { front(null); wait(100 * below(20)); front(other); wait(100 * below(20)); }
           if (way === "drawer over another") front(other);
@@ -458,7 +489,7 @@ describe("a question the person has seen leaves once they open another conversat
           if (!uncover) cover(false);
           return `${name} (${way})`;
         },
-        "an agent brings forward": () => { const name = one([...NAMES, null]); front(name); return String(name); },
+        "an agent brings forward": () => { const name = one([...NAMES, null]); count("an agent"); front(name); return String(name); },
         "the window comes and goes": () => { const focused = !rule.focused; setWindowFocused(focused); rule.set({ focused }); return focused ? "in front" : "away"; },
         "a page covers it, or goes": () => { cover(!rule.covered); return String(rule.covered); },
         "marked unread": () => {
@@ -497,8 +528,11 @@ describe("a question the person has seen leaves once they open another conversat
       }
       movedOn += rule.movedOn;
     }
-    // The walk does reach what it is for.
+    // The walk does reach what it is for: whoever moves the view on, from each of these, and more than a few times.
     expect(movedOn).toBeGreaterThan(200);
+    const states = ["nothing", "approval", "turn", "marked unread", "put aside", "question, seen", "question, too short", "question, covered", "question, window away"];
+    expect(Object.keys(reached).sort()).toEqual(["an agent", "the person"].flatMap((who) => states.map((state) => `${who}: ${state}`)).sort());
+    expect(Math.min(...Object.values(reached)), JSON.stringify(reached)).toBeGreaterThan(5);
   });
 });
 
