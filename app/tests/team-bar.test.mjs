@@ -5,6 +5,7 @@
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
 import { createServer } from "vite";
+import { openBell, openProjects } from "./open-bell.mjs";
 
 const connector = process.env.SHIFU_TEST_CONNECTOR;
 
@@ -34,7 +35,8 @@ const clis = { agents: ["claude", "codex", "kimi", "qwen"].map((kind) => ({ kind
  *  conversation that is running is refused, as the native one does. `__hold("agent_resume")` makes later resumes
  *  wait until `__unhold`; `__parked` counts the ones waiting. `cmd + ":return"` holds back only the answer.
  *  `again`: a page the app ran on, for its next start (a scene's `open(state, page)`), with what it kept in local
- *  storage. */
+ *  storage. The sidebar shows Waiting for you, which most scenes read: one that presses a project's row goes to the
+ *  projects first (`openProjects`). */
 async function start(browser, server, state, again) {
   const page = again ?? await browser.newPage();
   await page.setViewportSize({ width: 1200, height: 700 });
@@ -184,7 +186,7 @@ async function start(browser, server, state, again) {
     await import("/src/main.ts");
   })()`);
   await page.locator(".sidebar .new-task").waitFor({ timeout: 5000 });
-  return page;
+  return openBell(page);
 }
 
 /** Tab to the next control. WebKit on macOS passes over buttons unless Option is held, or Keyboard navigation is on in
@@ -268,6 +270,7 @@ scene("a task of several shows its team over the tabs, the lead first; a task of
   await expect.poll(() => page.locator(".team-chip .team-chip-name").allTextContents()).toEqual(everyTitle);
   expect(await chip(page, "Release plan").locator(".row-lead").isVisible()).toBe(true);
   // The task of one conversation is its own door: no bar.
+  await openProjects(page);
   await taskEl(page, "t-solo").locator(".row-task").click();
   await expect.poll(() => bar(page).isHidden()).toBe(true);
 });
@@ -396,7 +399,8 @@ scene("a peek whose reads are slower than its refresh still shows them, one read
 scene("with the sidebar hidden, the team bar leaves the window buttons' corner free", async (open) => {
   const page = await open({ ...state(), agents: [{ ...agentView("claude-r", "A") }, ...agents().slice(1)] });
   await chip(page, "Review release PR").waitFor();
-  await page.locator('[aria-label="Hide Sidebar"]').click();
+  await openProjects(page);
+  await page.locator(".side-toggle").click();
   await expect.poll(() => page.evaluate("document.body.classList.contains('side-hidden')")).toBe(true);
   const hit = await page.evaluate(`(() => {
     const label = document.querySelector(".team-chip .team-chip-name");
@@ -463,6 +467,7 @@ scene("what another conversation waits for shows in the lead's window; Answer op
   expect(await drawerShows(page)).toBe(null);
   await chip(page, "Changelog").click();
   await inDrawer(page, "Changelog");
+  await openProjects(page);
   await taskEl(page, "t-solo").locator(".row-task").click();
   await expect.poll(() => drawerShows(page)).toBe(null);
 });
@@ -510,6 +515,8 @@ scene("an update replaces nothing on screen, so a press it lands in keeps its ta
   await inDrawer(page, "Smoke tests");
   await expect.poll(() => page.locator(".team-asks").isVisible()).toBe(true);
   expect(await page.locator(".limits").isVisible()).toBe(true);
+  await expect.poll(() => replacedByUpdate(page, "claude-s")).toEqual([]);
+  await openProjects(page);
   const age = taskEl(page, "t-solo").locator(".row-state:visible").first();
   const before = await age.textContent();
   await expect.poll(() => replacedByUpdate(page, "claude-s")).toEqual([]);
@@ -738,6 +745,7 @@ scene("a report reaching the lead runs in the background: the task, the conversa
   await typeInDrawer(page, "k");
   await expect.poll(() => lastKeyTo(page)).toBe(3);
   // In another task when it comes: that task stays on screen.
+  await openProjects(page);
   await taskEl(page, "t-solo").locator(".row-task").click();
   await expect.poll(current).toBe("t-solo");
   await expect.poll(active).toBe("claude-s");
@@ -1039,7 +1047,9 @@ scene("the switch in Appearance hides a question that was read from the list, th
   const page = await open(sample);
   const both = [["Changelog", false], ["Review release PR", false]];
   await expect.poll(() => waitRows(page)).toEqual(both);
+  await openProjects(page);
   await taskEl(page, "t-release").locator(".task-disclosure").click();
+  await openBell(page);
   for (const title of ["Changelog", "Review release PR"]) {
     await waitRow(page, title).locator(".wait-task").click();
     await inDrawer(page, title);
@@ -1068,6 +1078,7 @@ scene("the switch in Appearance hides a question that was read from the list, th
   // Its own row says that it asks, and opens it, to be answered above the drawer.
   const own = taskEl(page, "t-release").locator('[data-agent="codex-r"]');
   expect(await own.locator(".dot").getAttribute("class")).toContain("s-asked");
+  await openProjects(page);
   await own.click();
   await inDrawer(page, "Review release PR");
   await settle(page);
@@ -1090,8 +1101,8 @@ scene("with read questions hidden, opening one moves nothing under the pointer: 
   await page.mouse.click(x, y);
   expect(await rows[0].locator(".wait-reply-open").isVisible()).toBe(true);
   expect(await rows[1].getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("half a thought");
-  // On the way to a task below, which would move up.
-  const below = taskEl(page, "t-release").locator(".task-row");
+  // On the way to the row below, which would move up.
+  const below = rows[1].locator(".wait-task");
   const at = centre(await below.boundingBox());
   await page.mouse.move(...at);
   await page.waitForTimeout(300);
@@ -1152,7 +1163,8 @@ scene("with read questions hidden, one line under the tab's terminal has the que
   await page.evaluate("window.__unhold('answer_ask')");
   await expect.poll(() => notices(page)).toEqual([expect.stringMatching(/^Your answer to “codex-r” was not sent \(no luck\)/)]);
   expect(await line.locator("span").textContent()).toBe(asked.question);
-  // Also when the list is behind what a search found, in a sidebar that is hidden.
+  // Also when the projects show, behind what a search found, in a sidebar that is hidden.
+  await openProjects(page);
   await page.locator(".side-search input").fill("release");
   await expect.poll(() => page.locator(".search-row").count()).toBeGreaterThan(0);
   await page.locator(".side-toggle").click();
@@ -1214,7 +1226,7 @@ const leavesOnceAway = async (page) => {
 scene("with read questions hidden, a question that comes while the Progress page covers its tab stays listed, after a restart too, until it is opened", async (open) => {
   const page = await open(quietTeam());
   await frontIs(page, "Release plan");
-  await page.locator(".nav-row", { hasText: "Progress" }).click();
+  await page.locator(".tool-rail").getByRole("button", { name: "Progress" }).click();
   expect(await page.evaluate("!!document.elementFromPoint(700, 400).closest('.progress-page')")).toBe(true);
   await asks(page, "claude-r", "Release plan");
   // The next start, with its tab in front and nothing over it.
@@ -1238,6 +1250,7 @@ scene("with read questions hidden, a conversation that was read and collapsed op
   await tab(page, "Login bug").locator(".dv-default-tab-action").click();
   await page.getByRole("menuitem", { name: /Collapse, Keep Running/ }).click();
   await expect.poll(() => tabTitles(page)).toEqual([]);
+  await openProjects(page);
   await taskEl(page, "t-solo").locator(".row-task").click();
   await frontIs(page, "Login bug");
 });
@@ -1263,15 +1276,18 @@ scene("with read questions hidden, a click on the task leaves its lead's questio
   await asks(page, "claude-r", "Release plan");
   // The folded task's second line opens its lead.
   const line = taskEl(page, "t-release").locator(".task-fold");
+  await openProjects(page);
   await line.click();
   await staysListed(page, "Release plan");
   expect(await drawerShows(page)).toBe("Review release PR");
+  await openBell(page);
   await waitRow(page, "Release plan").locator(".wait-task").click();
   await expect.poll(() => drawerShows(page)).toBe(null);
   await leavesOnceAway(page);
   await chip(page, "Review release PR").click();
   await inDrawer(page, "Review release PR");
   await emitAgents(page, `(a) => a.name === "claude-r" ? { ...a, status: "exited", exited: true } : a`);
+  await openProjects(page);
   await line.click();
   await expect.poll(() => page.evaluate("(window.__calls.agent_resume ?? []).map((c) => c.name)")).toEqual(["claude-r"]);
 });
@@ -1332,6 +1348,7 @@ scene("a conversation an agent moved into a Team task never opened before gets i
   const placed = state();
   placed.file = { ...placed.file, current: "t-solo", pending_cli_tabs: { "kimi-r": "t-release" } };
   const page = await open(placed);
+  await openProjects(page);
   await taskEl(page, "t-release").locator(".task-row").click();
   await expect.poll(() => tabTitles(page), { timeout: 8000 }).toEqual(["Release plan", "Changelog"]);
 });
@@ -2142,9 +2159,10 @@ const openFinished = async (open, lower) => {
 scene("Done, let it rest ends a finished turn's wait: the row leaves the list and the badge, its next wait shows, and the list does not jump", async (open) => {
   const page = await openFinished(open);
   await page.setViewportSize({ width: 1200, height: 420 });
+  await roomBelow(page);
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   const row = waitRow(page, "Review release PR");
-  const top = () => page.evaluate(`document.querySelector(".side-scroll").scrollTop`);
+  const top = () => page.evaluate(`document.querySelector(".waiting").scrollTop`);
   await scrollTo(page, 10);
   await settle(page);
   const [height, scrolled] = [(await row.boundingBox()).height, await top()];
@@ -2163,7 +2181,7 @@ scene("Done, let it rest ends a finished turn's wait: the row leaves the list an
   await expect.poll(() => listed(page)).toEqual(["Login bug"]);
   await expect.poll(() => badge(page)).toBe(1);
   // Opening the menu may bring it into view; the row leaving moves nothing but what the shorter list has to.
-  const most = await page.evaluate(`(() => { const s = document.querySelector(".side-scroll"); return s.scrollHeight - s.clientHeight; })()`);
+  const most = await page.evaluate(`(() => { const s = document.querySelector(".waiting"); return s.scrollHeight - s.clientHeight; })()`);
   expect(scrolled).toBeGreaterThan(0);
   expect(await top()).toBe(Math.min(at, most));
   await shot(page, "rested");
@@ -2565,7 +2583,7 @@ for (const where of ["the sidebar's Other", "the drawer's Other"]) scene(`text i
 const drawerGoes = {
   "its ×": ({ page }) => page.locator(".agent-drawer-close").click(),
   "Open as tab": ({ page }) => page.locator(".agent-drawer-tab").click(),
-  "another task on screen": ({ page }) => taskEl(page, "t-solo").locator(".row-task").click(),
+  "another task on screen": ({ page }) => openProjects(page).then(() => taskEl(page, "t-solo").locator(".row-task").click()),
   "the tab under it chosen": ({ page }) => tab(page, "Release plan").click(),
   "its conversation gone": ({ page }) => page.evaluate(`window.__state.agents = window.__state.agents.filter((a) => a.name !== "codex-r"); import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: Date.now(), agents: window.__state.agents }))`),
 };
@@ -2658,7 +2676,7 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
     expect(got.on, at).toEqual(lines === 1 ? [0, 0, 0, 0] : [0, 0, 1, 1]);
     // The sign line above: nothing past the sidebar's edge, and no option broken across lines.
     const hint = await page.locator(".waiting .signoff-how").evaluate((h) => ({
-      right: Math.max(...[...h.querySelectorAll("span")].map((w) => w.getBoundingClientRect().right)) - document.querySelector(".side-scroll").getBoundingClientRect().right,
+      right: Math.max(...[...h.querySelectorAll("span")].map((w) => w.getBoundingClientRect().right)) - document.querySelector(".waiting").getBoundingClientRect().right,
       flags: [...h.querySelectorAll(".signoff-flag")].map((f) => f.getClientRects().length),
     }));
     expect(hint.right, at).toBeLessThanOrEqual(1);
@@ -2681,17 +2699,20 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
 });
 
 // Found by the headless check of 0.4.30 (Eddie asked for these fixes directly, 2026-12-16).
-const scrollBy = (page, dy) => page.evaluate(`new Promise((done) => { const s = document.querySelector(".side-scroll"); s.addEventListener("scroll", () => requestAnimationFrame(() => done(s.scrollTop)), { once: true }); s.scrollTop += ${dy}; })`);
-const scrollTo = (page, top) => page.evaluate(`document.querySelector(".side-scroll").scrollTop = ${top}`);
+const scrollBy = (page, dy) => page.evaluate(`new Promise((done) => { const s = document.querySelector(".waiting"); s.addEventListener("scroll", () => requestAnimationFrame(() => done(s.scrollTop)), { once: true }); s.scrollTop += ${dy}; })`);
+const scrollTo = (page, top) => page.evaluate(`document.querySelector(".waiting").scrollTop = ${top}`);
+/** Room to scroll under the last row, as more rows after it would give. */
+const roomBelow = (page) => page.addStyleTag({ content: '.waiting::after { content: ""; display: block; height: 400px; }' });
 
 scene("a scroll that leaves Not now under the pointer does not refuse the next pick in its times; one that brings another row under it does", async (open) => {
   const page = await open(twoFinished());
   await page.setViewportSize({ width: 1200, height: 420 });
+  await roomBelow(page);
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   const row = waitRow(page, "Review release PR");
   const notNow = row.getByRole("button", { name: "Not now", exact: true });
   // The row high in the list, with room to scroll back: its times open below it, in view.
-  const lift = await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60);
+  const lift = await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 60);
   await scrollTo(page, lift);
   await settle(page);
   const [x, y] = centre(await notNow.boundingBox());
@@ -2699,7 +2720,7 @@ scene("a scroll that leaves Not now under the pointer does not refuse the next p
   await expect.poll(() => row.locator(".wait-snooze-menu").isVisible()).toBe(true);
   // The list scrolls a few pixels under the still pointer, as WebKit does to bring a focused button into view: the
   // pointer is still on Not now, so the pick right after it is not refused.
-  const before = await page.evaluate(`document.querySelector(".side-scroll").scrollTop`);
+  const before = await page.evaluate(`document.querySelector(".waiting").scrollTop`);
   expect(await scrollBy(page, -4)).toBe(before - 4);
   expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.textContent`)).toBe("Not now");
   await row.getByRole("menuitem", { name: "In an hour" }).click();
@@ -2710,15 +2731,16 @@ scene("a scroll that leaves Not now under the pointer does not refuse the next p
   // nothing, and one after a moment answers the row now there.
   const again = await open(twoFinished());
   await again.setViewportSize({ width: 1200, height: 300 });
+  await roomBelow(again);
   await expect.poll(() => listed(again)).toEqual(["Review release PR", "Login bug"]);
   const upperYes = waitRow(again, "Review release PR").getByRole("button", { name: "Yes, go ahead", exact: true });
   const lowerYes = waitRow(again, "Login bug").getByRole("button", { name: "Yes, go ahead", exact: true });
-  await scrollTo(again, await upperYes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 20));
+  await scrollTo(again, await upperYes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 20));
   await settle(again);
   const [ux, uy] = centre(await upperYes.boundingBox());
   const gap = (await lowerYes.boundingBox()).y - (await upperYes.boundingBox()).y;
   await again.mouse.move(ux, uy);
-  const from = await again.evaluate(`document.querySelector(".side-scroll").scrollTop`);
+  const from = await again.evaluate(`document.querySelector(".waiting").scrollTop`);
   // WebKit scrolls by whole pixels.
   expect(Math.abs(await scrollBy(again, gap) - from - gap)).toBeLessThanOrEqual(1);
   expect(await again.evaluate(`document.elementFromPoint(${ux}, ${uy})?.closest(".wait-row")?.querySelector(".wait-task")?.textContent`)).toBe("Login bug");
@@ -2734,11 +2756,12 @@ scene("a scroll that leaves Not now under the pointer does not refuse the next p
   // pointer; once that has settled, a scroll brings Login bug's Yes back under it: that scroll is the rows moving too.
   const third = await open(twoFinished({ snoozed_until: nowSecs() + 3600 }));
   await third.setViewportSize({ width: 1200, height: 300 });
+  await roomBelow(third);
   await expect.poll(() => listed(third)).toEqual(["Login bug"]);
   // As in WebKit, the list does not hold the row in place when one comes back above it.
-  await third.evaluate(`document.querySelector(".side-scroll").style.overflowAnchor = "none"`);
+  await third.evaluate(`document.querySelector(".waiting").style.overflowAnchor = "none"`);
   const loginYes = waitRow(third, "Login bug").getByRole("button", { name: "Yes, go ahead", exact: true });
-  await scrollTo(third, await loginYes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 20));
+  await scrollTo(third, await loginYes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 20));
   await settle(third);
   const [lx, ly] = centre(await loginYes.boundingBox());
   await third.mouse.move(lx, ly);
@@ -2756,11 +2779,12 @@ scene("a scroll that leaves Not now under the pointer does not refuse the next p
 
 scene("a press after a scroll and before the scroll's event, on the row the scroll brought under the pointer, sends nothing", async (open) => {
   const page = await open(twoFinished());
+  await roomBelow(page);
   await page.setViewportSize({ width: 1200, height: 300 });
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   const upperYes = waitRow(page, "Review release PR").getByRole("button", { name: "Yes, go ahead", exact: true });
   const lowerYes = waitRow(page, "Login bug").getByRole("button", { name: "Yes, go ahead", exact: true });
-  await scrollTo(page, await upperYes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 20));
+  await scrollTo(page, await upperYes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 20));
   await settle(page);
   const [ux, uy] = centre(await upperYes.boundingBox());
   const gap = (await lowerYes.boundingBox()).y - (await upperYes.boundingBox()).y;
@@ -2769,7 +2793,7 @@ scene("a press after a scroll and before the scroll's event, on the row the scro
   // The scroll and the press in one go: the browser sends the scroll's event at its next frame, after the press (Codex
   // saw this in WebKit, where the reply went to Login bug).
   const pressed = await page.evaluate(`(() => {
-    const s = document.querySelector(".side-scroll");
+    const s = document.querySelector(".waiting");
     let scrolledFirst = false;
     s.addEventListener("scroll", () => { scrolledFirst = true; }, { once: true });
     s.scrollTop += ${gap};
@@ -2797,14 +2821,14 @@ scene("a scroll under a pointer resting beside a row's buttons is the rows movin
   const row = waitRow(page, "Login bug");
   const yes = row.getByRole("button", { name: "Yes, go ahead", exact: true });
   const stop = row.getByRole("button", { name: "Stop…", exact: true });
-  await scrollTo(page, await stop.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60));
+  await scrollTo(page, await stop.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 60));
   await settle(page);
   // Stop… starts the line under Yes, go ahead.
   const [s, y] = [await stop.boundingBox(), await yes.boundingBox()];
   expect(Math.abs(s.x - y.x)).toBeLessThan(2);
   const gap = Math.round(s.y - y.y);
   expect(gap).toBeGreaterThan(10);
-  expect(await page.evaluate(`document.querySelector(".side-scroll").scrollTop`)).toBeGreaterThanOrEqual(gap);
+  expect(await page.evaluate(`document.querySelector(".waiting").scrollTop`)).toBeGreaterThanOrEqual(gap);
   // The pointer rests just left of Stop…, on the row and on no button.
   const sy = s.y + s.height / 2;
   await page.mouse.move(s.x - 1, sy);
@@ -2824,7 +2848,7 @@ scene("a scroll that leaves Stop… under the pointer is the rows moving: Yes, g
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   const row = waitRow(page, "Login bug");
   const stop = row.getByRole("button", { name: "Stop…", exact: true });
-  await scrollTo(page, await stop.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60));
+  await scrollTo(page, await stop.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 60));
   await settle(page);
   // The pointer rests low on Stop…; the list scrolls back far enough to leave Stop… under it, and Yes, go ahead comes
   // where the top of Stop… was.
@@ -2848,7 +2872,7 @@ scene("an answer button spares no scroll: Yes, kept under the pointer by a small
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   const row = waitRow(page, "Login bug");
   const yes = row.getByRole("button", { name: "Yes, go ahead", exact: true });
-  await scrollTo(page, await yes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60));
+  await scrollTo(page, await yes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 60));
   await settle(page);
   const [x, y] = centre(await yes.boundingBox());
   await page.mouse.move(x, y);
@@ -2866,7 +2890,7 @@ scene("a scroll spared for Not now is not spared once its row shows another wait
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   const row = waitRow(page, "Login bug");
   const notNow = row.getByRole("button", { name: "Not now", exact: true });
-  await scrollTo(page, await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60));
+  await scrollTo(page, await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 60));
   await settle(page);
   const [x, y] = centre(await notNow.boundingBox());
   await page.mouse.move(x, y);
@@ -2886,7 +2910,7 @@ scene("Not now pressed again just after a scroll that moved the rows says so and
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   const row = waitRow(page, "Login bug");
   const notNow = row.getByRole("button", { name: "Not now", exact: true });
-  await scrollTo(page, await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60));
+  await scrollTo(page, await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 60));
   await settle(page);
   await page.mouse.click(...centre(await notNow.boundingBox()));
   await expect.poll(() => row.locator(".wait-snooze-menu").isVisible()).toBe(true);
@@ -2906,7 +2930,7 @@ for (const [press, kept] of [["Send", "sends nothing"], ["Cancel", "keeps the dr
     await page.setViewportSize({ width: 1200, height: 600 });
     await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
     const [upper, lower] = [waitRow(page, "Review release PR"), waitRow(page, "Login bug")];
-    await scrollTo(page, await upper.evaluate((r) => r.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 10));
+    await scrollTo(page, await upper.evaluate((r) => r.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 10));
     await lower.getByRole("button", { name: "Reply…", exact: true }).click();
     await lower.getByRole("textbox").fill("half a thought");
     const target = lower.getByRole("button", { name: press, exact: true });
@@ -3028,7 +3052,7 @@ for (const [width, size] of [[180, 100], [180, 150], [248, 150]]) {
     await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
     const lower = waitRow(page, "Login bug");
     const reply = lower.getByRole("button", { name: "Reply…", exact: true });
-    const side = page.locator(".side-scroll");
+    const side = page.locator(".waiting");
     const sideways = () => side.evaluate((s) => s.scrollWidth - s.clientWidth);
     // At 180 px and 150 % a task row's state already reaches 2 px past the edge, before any editor opens.
     const before = await sideways();
@@ -3060,13 +3084,13 @@ scene("Show all from the keyboard takes it to the first sign-off it shows; Show 
   expect(await page.evaluate(`document.activeElement?.closest(".signoff-row")?.querySelector(".wait-task")?.textContent`)).toBe("Signed task 26");
   // At the foot of all thirty, folded from the keyboard: the toggle, now under the newest three, is in view. As in
   // WebKit, the list does not hold the toggle in place when the rows above it go.
-  await page.evaluate(`document.querySelector(".side-scroll").style.overflowAnchor = "none"`);
+  await page.evaluate(`document.querySelector(".waiting").style.overflowAnchor = "none"`);
   await more.focus();
   expect(await more.textContent()).toBe("Show fewer");
   await page.keyboard.press("Enter");
   await expect.poll(() => rows.count()).toBe(3);
   await settle(page);
-  const [side, toggle] = [await page.locator(".side-scroll").boundingBox(), await more.boundingBox()];
+  const [side, toggle] = [await page.locator(".waiting").boundingBox(), await more.boundingBox()];
   expect(toggle.y).toBeGreaterThanOrEqual(side.y - 1);
   expect(toggle.y + toggle.height).toBeLessThanOrEqual(side.y + side.height + 1);
 });
@@ -3082,7 +3106,7 @@ scene("in the narrowest sidebar at the largest text the times stay inside the si
   await notNow.click();
   const items = row.getByRole("menuitem");
   await expect.poll(() => items.count()).toBeGreaterThan(1);
-  const side = await page.locator(".side-scroll").boundingBox();
+  const side = await page.locator(".waiting").boundingBox();
   for (const item of await items.all()) {
     const [box, whole] = [await item.boundingBox(), await item.evaluate((i) => i.scrollWidth <= i.clientWidth)];
     expect(box.x, await item.textContent()).toBeGreaterThanOrEqual(side.x - 1);
@@ -3099,7 +3123,7 @@ scene("a scroll that leaves Yes under the pointer after its row's wait was repla
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   const row = waitRow(page, "Login bug");
   const yes = row.getByRole("button", { name: "Yes, go ahead", exact: true });
-  await scrollTo(page, await yes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60));
+  await scrollTo(page, await yes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 60));
   await settle(page);
   const [x, y] = centre(await yes.boundingBox());
   await page.mouse.move(x, y);
@@ -3118,11 +3142,12 @@ scene("a scroll that leaves Yes under the pointer after its row's wait was repla
 
 scene("a scroll that leaves one of the times under the pointer spares nothing: the one beside it, picked just after, snoozes nothing", async (open) => {
   const page = await open(twoFinished());
+  await roomBelow(page);
   await page.setViewportSize({ width: 1200, height: 300 });
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   const row = waitRow(page, "Review release PR");
   const notNow = row.getByRole("button", { name: "Not now", exact: true });
-  await scrollTo(page, await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 20));
+  await scrollTo(page, await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 20));
   await settle(page);
   await notNow.click();
   const hour = row.getByRole("menuitem", { name: "In an hour" });
@@ -3133,7 +3158,7 @@ scene("a scroll that leaves one of the times under the pointer spares nothing: t
   await settle(page);
   // The list scrolls under the pointer, which stays on In an hour; where the rest of it was is now the next time.
   const d = Math.round(h.height - 4);
-  const from = await page.evaluate(`document.querySelector(".side-scroll").scrollTop`);
+  const from = await page.evaluate(`document.querySelector(".waiting").scrollTop`);
   expect(await scrollBy(page, d)).toBe(from + d);
   const at = (y) => page.evaluate(`document.elementFromPoint(${x}, ${y})?.textContent`);
   expect(await at(h.y + 2)).toBe("In an hour");
@@ -3147,6 +3172,7 @@ scene("a scroll that leaves one of the times under the pointer spares nothing: t
 
 scene("at the largest sidebar text the times open where they fit as drawn, or else downwards, brought into view", async (open) => {
   const page = await open(twoFinished());
+  await roomBelow(page);
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes({ sidebar: 150 }))`);
   const row = waitRow(page, "Login bug");
@@ -3165,19 +3191,19 @@ scene("at the largest sidebar text the times open where they fit as drawn, or el
   await expect.poll(() => menu.isVisible()).toBe(false);
   // Room above between the two, and almost none below (a short window first, so that the list can scroll that far).
   await page.setViewportSize({ width: 1200, height: 400 });
-  const above = () => notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top);
+  const above = () => notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top);
   const want = (drawn + own) / 2;
-  for (let i = 0; i < 3; i++) await scrollTo(page, await page.evaluate(`document.querySelector(".side-scroll").scrollTop`) + (await above() - want) * own / drawn);
+  for (let i = 0; i < 3; i++) await scrollTo(page, await page.evaluate(`document.querySelector(".waiting").scrollTop`) + (await above() - want) * own / drawn);
   expect(await above()).toBeGreaterThan(own + 4);
   expect(await above()).toBeLessThan(drawn - 4);
-  const room = await notNow.evaluate((b) => document.querySelector(".side-scroll").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
+  const room = await notNow.evaluate((b) => document.querySelector(".waiting").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
   await page.setViewportSize({ width: 1200, height: Math.round(400 - room + 4) });
   expect(await above()).toBeLessThan(drawn - 4);
   await settle(page);
   await notNow.click();
   await expect.poll(() => menu.isVisible()).toBe(true);
   expect(await menu.getAttribute("class")).not.toContain("up");
-  const side = await page.locator(".side-scroll").boundingBox();
+  const side = await page.locator(".waiting").boundingBox();
   await expect.poll(() => menu.getByRole("menuitem").evaluateAll((items, [top, bottom]) =>
     items.every((i) => i.getBoundingClientRect().top >= top - 1 && i.getBoundingClientRect().bottom <= bottom + 1), [side.y, side.y + side.height])).toBe(true);
 });
@@ -3208,7 +3234,7 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   const lowRow = waitRow(low, "Review release PR");
   const lowNotNow = lowRow.getByRole("button", { name: "Not now", exact: true });
   // The window just tall enough to show the button at the sidebar's foot.
-  const room = await lowNotNow.evaluate((b) => document.querySelector(".side-scroll").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
+  const room = await lowNotNow.evaluate((b) => document.querySelector(".waiting").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
   await low.setViewportSize({ width: 1200, height: Math.round(480 - room + 4) });
   await settle(low);
   await lowNotNow.click();
@@ -3219,7 +3245,7 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   await lowRow.getByRole("menuitem", { name: "In an hour" }).click();
   const lowStatus = lowRow.locator(".wait-snooze-status");
   await expect.poll(() => lowStatus.textContent()).toMatch(/list just changed\. nothing was sent/i);
-  const side = await low.locator(".side-scroll").boundingBox();
+  const side = await low.locator(".waiting").boundingBox();
   await expect.poll(async () => { const b = await lowStatus.boundingBox(); return b.y >= side.y && b.y + b.height <= side.y + side.height + 1; }).toBe(true);
 
   // So is the backend's own refusal, when the wait changed before the list heard of it.
@@ -3228,7 +3254,7 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   await expect.poll(() => listed(late)).toEqual(["Review release PR", "Login bug"]);
   const lateRow = waitRow(late, "Review release PR");
   const lateNotNow = lateRow.getByRole("button", { name: "Not now", exact: true });
-  const lateRoom = await lateNotNow.evaluate((b) => document.querySelector(".side-scroll").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
+  const lateRoom = await lateNotNow.evaluate((b) => document.querySelector(".waiting").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
   await late.setViewportSize({ width: 1200, height: Math.round(480 - lateRoom + 4) });
   await settle(late);
   await lateNotNow.click();
@@ -3238,7 +3264,7 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   const lateStatus = lateRow.locator(".wait-snooze-status");
   await expect.poll(() => lateStatus.textContent()).toMatch(/the wait changed\. nothing was snoozed/i);
   expect(await snoozeCalls(late)).toHaveLength(1);
-  const lateSide = await late.locator(".side-scroll").boundingBox();
+  const lateSide = await late.locator(".waiting").boundingBox();
   await expect.poll(async () => { const b = await lateStatus.boundingBox(); return b.y >= lateSide.y && b.y + b.height <= lateSide.y + lateSide.height + 1; }).toBe(true);
 
   // And a failure the sidebar's footer reports: the footer takes room from the list first, the message stays in view.
@@ -3248,7 +3274,7 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   const failedRow = waitRow(failed, "Login bug");
   const failedNotNow = failedRow.getByRole("button", { name: "Not now", exact: true });
   await failedNotNow.scrollIntoViewIfNeeded();
-  const failedRoom = await failedNotNow.evaluate((b) => document.querySelector(".side-scroll").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
+  const failedRoom = await failedNotNow.evaluate((b) => document.querySelector(".waiting").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
   await failed.setViewportSize({ width: 1200, height: Math.round(480 - failedRoom + 4) });
   await settle(failed);
   await failedNotNow.click();
@@ -3259,7 +3285,7 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   await expect.poll(() => failedStatus.textContent()).toMatch(/could not snooze it/i);
   await expect.poll(() => failed.locator(".sidebar-error", { hasText: "disk full" }).count()).toBeGreaterThan(0);
   await failed.waitForTimeout(100);
-  const failedSide = await failed.locator(".side-scroll").boundingBox();
+  const failedSide = await failed.locator(".waiting").boundingBox();
   const failedBox = await failedStatus.boundingBox();
   expect(failedBox.y).toBeGreaterThanOrEqual(failedSide.y);
   expect(failedBox.y + failedBox.height).toBeLessThanOrEqual(failedSide.y + failedSide.height + 1);
@@ -3272,13 +3298,13 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   await draftRow.getByRole("button", { name: "Reply…", exact: true }).click();
   await draftRow.getByRole("textbox", { name: "Reply text" }).fill("Build the beta first");
   const draftNotNow = draftRow.getByRole("button", { name: "Not now", exact: true });
-  const draftRoom = await draftNotNow.evaluate((b) => document.querySelector(".side-scroll").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
+  const draftRoom = await draftNotNow.evaluate((b) => document.querySelector(".waiting").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
   await drafted.setViewportSize({ width: 1200, height: Math.round(480 - draftRoom + 4) });
   await settle(drafted);
   await draftNotNow.click();
   const draftStatus = draftRow.locator(".wait-snooze-status");
   await expect.poll(() => draftStatus.textContent()).toMatch(/send or cancel the reply you started first/i);
-  const draftSide = await drafted.locator(".side-scroll").boundingBox();
+  const draftSide = await drafted.locator(".waiting").boundingBox();
   await expect.poll(async () => { const b = await draftStatus.boundingBox(); return b.y >= draftSide.y && b.y + b.height <= draftSide.y + draftSide.height + 1; }).toBe(true);
   expect(await snoozeCalls(drafted)).toHaveLength(0);
 
@@ -3288,7 +3314,7 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   await expect.poll(() => listed(moved)).toEqual(["Review release PR", "Login bug"]);
   const movedRow = waitRow(moved, "Review release PR");
   const movedNotNow = movedRow.getByRole("button", { name: "Not now", exact: true });
-  const movedRoom = await movedNotNow.evaluate((b) => document.querySelector(".side-scroll").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
+  const movedRoom = await movedNotNow.evaluate((b) => document.querySelector(".waiting").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
   await moved.setViewportSize({ width: 1200, height: Math.round(480 - movedRoom + 4) });
   await settle(moved);
   await emitAgents(moved, leaves("claude-s"));
@@ -3297,7 +3323,7 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   const movedStatus = movedRow.locator(".wait-snooze-status");
   await expect.poll(() => movedStatus.textContent()).toMatch(/list just changed\. nothing was sent/i);
   expect(await movedRow.locator(".wait-snooze-menu").isVisible()).toBe(false);
-  const movedSide = await moved.locator(".side-scroll").boundingBox();
+  const movedSide = await moved.locator(".waiting").boundingBox();
   await expect.poll(async () => { const b = await movedStatus.boundingBox(); return b.y >= movedSide.y && b.y + b.height <= movedSide.y + movedSide.height + 1; }).toBe(true);
 });
 
@@ -3500,7 +3526,7 @@ scene("the daily nudge leaves Notification Center once no wait over a day old is
   await emitAgents(third, leaves("codex-r"));
   await expect.poll(() => listed(third)).toEqual(["Login bug"]);
   // As in WebKit, the list does not hold the row in place when one comes back above it.
-  await third.evaluate(`document.querySelector(".side-scroll").style.overflowAnchor = "none"`);
+  await third.evaluate(`document.querySelector(".waiting").style.overflowAnchor = "none"`);
   expect(await nudgeRemoves(third)).toEqual([]);
   await emitAgents(third, leaves("claude-s"));
   await expect.poll(() => nudgeRemoves(third)).toEqual([{ agents: ["@nudge"] }]);

@@ -7,6 +7,7 @@
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
 import { createServer } from "vite";
+import { openBell, openProjects } from "./open-bell.mjs";
 
 const connector = process.env.SHIFU_TEST_CONNECTOR;
 
@@ -143,10 +144,10 @@ function scene(name, body) {
 const shots = process.env.SHIFU_SHOTS;
 const shot = async (page, name) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png` }); };
 const emit = (page, event, payload) => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit(${JSON.stringify(event)}, ${JSON.stringify(payload)}))`);
-const scrollTop = (page) => page.locator(".sidebar .side-scroll").evaluate((el) => Math.round(el.scrollTop));
-/** Whether the task's own line is wholly inside the sidebar's scrolled area. */
+const scrollTop = (page, view = "projects") => page.locator(`.sidebar .${view}`).evaluate((el) => Math.round(el.scrollTop));
+/** Whether the task's own line is wholly inside the projects' scrolled area. */
 const inView = (page, id) => page.evaluate((id) => {
-  const box = document.querySelector(".sidebar .side-scroll").getBoundingClientRect();
+  const box = document.querySelector(".sidebar .projects").getBoundingClientRect();
   const task = document.querySelector(`.task[data-task-id="${id}"]`);
   const line = [...task.children].find((el) => el.matches(".task-solo, .task-row") && el.getBoundingClientRect().height > 0);
   const r = line.getBoundingClientRect();
@@ -176,7 +177,7 @@ scene("the current task's row comes into view when the current task changes, not
   expect(await scrollTop(page)).toBe(before);
 
   // The person scrolls to the bottom; a change of task right after leaves the list where they put it.
-  const side = await page.locator(".sidebar .side-scroll").boundingBox();
+  const side = await page.locator(".sidebar .projects").boundingBox();
   await page.mouse.move(side.x + 60, side.y + 200);
   await page.mouse.wheel(0, 3000);
   await expect.poll(() => inView(page, "t0")).toBe(true);
@@ -214,10 +215,10 @@ scene("a quick switch away and back leaves the current row in view", async (open
 scene("a change while the sidebar is hidden comes into view when it is shown again", async (open) => {
   const page = await open({ current: "t20" });
   await expect.poll(() => inView(page, "t20"), { timeout: 5000 }).toBe(true);
-  await page.getByRole("button", { name: "Hide Sidebar" }).click();
+  await page.locator(".side-toggle").click();
   await emit(page, "notify-jump", { agent: "a0" });
   await page.waitForTimeout(3500);
-  await page.getByRole("button", { name: "Show Sidebar" }).click();
+  await page.locator(".side-toggle").click();
   await expect.poll(() => inView(page, "t0"), { timeout: 3000 }).toBe(true);
 });
 
@@ -289,8 +290,7 @@ scene("at the narrowest sidebar a long name keeps its room: the age on the right
 });
 
 /** Three conversations at the bottom of the list ask the person something (the one in t0 offers the one-tap
- *  answers), and t2 awaits a sign-off: their rows in Waiting for you are at the top of the list, their tasks far
- *  below it. The other conversations wait for nothing. */
+ *  answers), and t2 awaits a sign-off. The other conversations wait for nothing. */
 function waitingBackend() {
   const state = backend("t20");
   for (const agent of state.agents) if (agent.status === "needs_reply") Object.assign(agent, { status: "idle", mark: undefined });
@@ -319,93 +319,100 @@ async function press(page, locator) {
   await page.mouse.click(r.x, r.y);
 }
 
-scene("a click in the sidebar never scrolls it: Waiting for you's rows and buttons, a task row at the edge (#491)", async (open) => {
-  const page = await open({ current: "t20", state: waitingBackend() });
-  await waitRow(page, "Colour question").waitFor();
-  // Where the person works: Waiting for you, at the top of the list, after their own scrolling has settled.
-  const side = await page.locator(".sidebar .side-scroll").boundingBox();
+/** The person's own scrolling of the projects to their top, and the quiet after it. */
+async function toTop(page) {
+  const side = await page.locator(".sidebar .projects").boundingBox();
   await page.mouse.move(side.x + 60, side.y + 200);
   await page.mouse.wheel(0, -3000);
   await expect.poll(() => scrollTop(page)).toBe(0);
   await page.waitForTimeout(2200);
-  expect(await inView(page, "t3")).toBe(false);
+}
+
+scene("a click in the sidebar never scrolls it: Waiting for you's rows and buttons, a task row at the edge (#491)", async (open) => {
+  const page = await open({ current: "t20", state: waitingBackend() });
+  await openBell(page);
+  await waitRow(page, "Colour question").waitFor();
+  // Where the person works: Waiting for you, in a window too short for it, moved down a little.
+  await page.setViewportSize({ width: 1200, height: 380 });
+  await page.locator(".sidebar .waiting").evaluate((el) => { el.scrollTop = 12; });
+  await page.waitForTimeout(700);
+  expect(await scrollTop(page, "waiting")).toBe(12);
   const scrolls = await page.evaluate("window.__scrolls.length");
   await shot(page, "waiting-before");
 
-  // A waiting row of a task far down the list: the task becomes current, and the list stays where it is.
+  // A waiting row of a task far down the projects: the task becomes current, and the list stays where it is.
   await press(page, waitRow(page, "Colour question").locator(".wait-task"));
   await expect.poll(() => currentTask(page)).toBe("t3");
   await page.waitForTimeout(1200);
-  expect(await scrollTop(page)).toBe(0);
-  expect(await inView(page, "t3")).toBe(false);
+  expect(await scrollTop(page, "waiting")).toBe(12);
 
   // An answer button on another task's row: the answer goes, and the list stays.
   await page.waitForTimeout(700);
   await press(page, waitRow(page, "Beta question").getByRole("button", { name: "Continue", exact: true }));
   await expect.poll(() => page.evaluate("window.__state.replies?.length ?? 0")).toBe(1);
   await page.waitForTimeout(1200);
-  expect(await scrollTop(page)).toBe(0);
+  expect(await scrollTop(page, "waiting")).toBe(12);
   // An answer does not open its conversation: the task picked before stays current.
   expect(await currentTask(page)).toBe("t3");
 
   // A sign-off row's Open: its task becomes current, and the list stays.
+  await page.setViewportSize({ width: 1200, height: 700 });
   await press(page, page.locator(".sidebar .signoff-row .signoff-open"));
   await expect.poll(() => currentTask(page)).toBe("t2");
   await page.waitForTimeout(1200);
-  expect(await scrollTop(page)).toBe(0);
+  expect(await page.evaluate("window.__scrolls.length")).toBe(scrolls);
 
-  // A task row cut by the list's bottom edge (the window made just short enough to cut 15 px off t18's line):
+  // Back at the projects, the current task's row is brought into view; from there the person goes to the top.
+  await openProjects(page);
+  await expect.poll(() => inView(page, "t2"), { timeout: 5000 }).toBe(true);
+  await toTop(page);
+  expect(await inView(page, "t2")).toBe(false);
+  const shown = await page.evaluate("window.__scrolls.length");
+
+  // A task row cut by the list's bottom edge (the window made just short enough to cut 15 px off t10's line):
   // current, and not pulled up into full view.
   const cut = await page.evaluate(() => {
-    const box = document.querySelector(".sidebar .side-scroll").getBoundingClientRect();
-    const line = document.querySelector('.task[data-task-id="t18"] .row-task').getBoundingClientRect();
+    const box = document.querySelector(".sidebar .projects").getBoundingClientRect();
+    const line = document.querySelector('.task[data-task-id="t10"] .row-task').getBoundingClientRect();
     return { below: line.bottom - 15 - box.bottom, height: line.height };
   });
   expect(cut.height).toBeGreaterThan(30);
   await page.setViewportSize({ width: 1200, height: Math.round(700 + cut.below) });
-  await expect.poll(() => page.evaluate(() => document.querySelector('.task[data-task-id="t18"] .row-task').getBoundingClientRect().bottom
-    - document.querySelector(".sidebar .side-scroll").getBoundingClientRect().bottom)).toBeGreaterThan(10);
+  await expect.poll(() => page.evaluate(() => document.querySelector('.task[data-task-id="t10"] .row-task').getBoundingClientRect().bottom
+    - document.querySelector(".sidebar .projects").getBoundingClientRect().bottom)).toBeGreaterThan(10);
   await page.waitForTimeout(300);
-  await press(page, page.locator('.task[data-task-id="t18"] .row-task'));
-  await expect.poll(() => currentTask(page)).toBe("t18");
+  await press(page, page.locator('.task[data-task-id="t10"] .row-task'));
+  await expect.poll(() => currentTask(page)).toBe("t10");
   await page.waitForTimeout(1200);
   expect(await scrollTop(page)).toBe(0);
-  expect(await page.evaluate("window.__scrolls.length")).toBe(scrolls);
+  expect(await page.evaluate("window.__scrolls.length")).toBe(shown);
   await shot(page, "waiting-after");
 });
 
 scene("after clicks in the sidebar, ⌘J, a notification and a search still bring the row into view (#491)", async (open) => {
   const page = await open({ current: "t20", state: waitingBackend() });
-  await waitRow(page, "Colour question").waitFor();
-  const side = await page.locator(".sidebar .side-scroll").boundingBox();
-  const toTop = async () => {
-    await page.mouse.move(side.x + 60, side.y + 200);
-    await page.mouse.wheel(0, -3000);
-    await expect.poll(() => scrollTop(page)).toBe(0);
-    await page.waitForTimeout(2200);
-  };
-  await toTop();
-  await press(page, waitRow(page, "Colour question").locator(".wait-task"));
-  await expect.poll(() => currentTask(page)).toBe("t3");
+  await toTop(page);
+  await press(page, page.locator('.task[data-task-id="t19"] .row-task'));
+  await expect.poll(() => currentTask(page)).toBe("t19");
   await page.waitForTimeout(300);
 
   // ⌘J: the next conversation waiting, in a task down the list, comes into view.
   await emit(page, "menu", "jump");
-  await expect.poll(() => currentTask(page)).not.toBe("t3");
+  await expect.poll(() => currentTask(page)).not.toBe("t19");
   const jumped = await currentTask(page);
   await expect.poll(() => inView(page, jumped), { timeout: 5000 }).toBe(true);
   expect(await scrollTop(page)).toBeGreaterThan(0);
 
   // A notification right after the person went back up and clicked a row there: the click's change does not
   // carry over to it.
-  await toTop();
-  await press(page, page.locator(".sidebar .signoff-row .signoff-open"));
+  await toTop(page);
+  await press(page, page.locator('.task[data-task-id="t18"] .row-task'));
   await emit(page, "notify-jump", { agent: "a1" });
   await expect.poll(() => currentTask(page)).toBe("t1");
   await expect.poll(() => inView(page, "t1"), { timeout: 5000 }).toBe(true);
 
   // A conversation opened from search: its row comes into view when the search is closed.
-  await toTop();
+  await toTop(page);
   const search = page.locator(".sidebar .side-search-input");
   await search.fill("Colour question");
   await press(page, page.locator(".sidebar .search-row").first());
@@ -415,7 +422,7 @@ scene("after clicks in the sidebar, ⌘J, a notification and a search still brin
   await expect.poll(() => inView(page, "t3"), { timeout: 5000 }).toBe(true);
 });
 
-scene("a click on a pinned role's row cut by the top edge, whose task opens after a lookup, does not scroll either (#491)", async (open) => {
+scene("a click on a pinned role in the icon strip, whose task opens after a lookup, does not scroll the projects (#491)", async (open) => {
   // Its conversation running, then ended (started again in the same task).
   for (const ended of [false, true]) {
     const state = backend("t20");
@@ -426,43 +433,36 @@ scene("a click on a pinned role's row cut by the top edge, whose task opens afte
     if (!ended) state.agents.push(state.pmAgent);
     state.file.tasks.push({ id: "pm", project: "/h/pm", name: "Project Manager", auto_name: false, created_at: 100, agents: ended ? [] : ["pm-a"] });
     const page = await open({ current: "t20", state });
-    const row = page.locator(".sidebar .pm-row:not(.resident-row)").first();
-    await row.waitFor();
-    // The list moved down so that the row's top 10 px are above its top edge.
-    await row.evaluate((el) => {
-      const list = el.closest(".side-scroll");
-      list.scrollTop += el.getBoundingClientRect().top - list.getBoundingClientRect().top + 10;
-    });
+    const icon = page.locator(".tool-rail .pm-row:not(.resident-row)").first();
+    await icon.waitFor();
+    // The list moved so that the current task's row is above its top edge.
+    await page.locator(".sidebar .projects").evaluate((el) => { el.scrollTop = 120; });
     await page.waitForTimeout(1200);
-    const before = await scrollTop(page);
-    expect(before).toBeGreaterThan(0);
-    await press(page, row);
-    await expect.poll(() => row.getAttribute("class")).toContain("active");
+    expect([await scrollTop(page), await inView(page, "t20")]).toEqual([120, false]);
+    await icon.click();
+    await expect.poll(() => icon.getAttribute("class")).toContain("active");
     if (ended) expect(await page.evaluate("window.__state.agents.some((a) => a.name === 'pm-a')")).toBe(true);
     await page.waitForTimeout(1200);
-    expect(await scrollTop(page)).toBe(before);
+    expect(await scrollTop(page)).toBe(120);
   }
 });
 
 scene("a click on the task a glide of ours is heading for stops the glide where it is (#491)", async (open) => {
   const page = await open({ current: "t20", state: waitingBackend() });
-  await waitRow(page, "Beta question").waitFor();
-  const side = await page.locator(".sidebar .side-scroll").boundingBox();
-  await page.mouse.move(side.x + 60, side.y + 200);
-  await page.mouse.wheel(0, -3000);
-  await expect.poll(() => scrollTop(page)).toBe(0);
-  await page.waitForTimeout(2200);
+  await toTop(page);
   // A notification for the bottom task: the list starts gliding down to it.
   await emit(page, "notify-jump", { agent: "a0" });
   await expect.poll(() => scrollTop(page), { intervals: [5] }).toBeGreaterThan(0);
-  // A click on that task's row in Waiting for you, still in view, as soon as the glide has started (dispatched on
-  // the row, as the list moves under a pointer).
-  await waitRow(page, "Beta question").locator(".wait-task")
+  // A click on that task's row as soon as the glide has started (dispatched on the row, as the list moves under a
+  // pointer).
+  await page.locator('.task[data-task-id="t0"] .row-task')
     .evaluate((el) => el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 })));
+  // Two frames on: Chromium scrolls on a thread of its own, which can be a frame ahead of what the page reads.
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   const stopped = await scrollTop(page);
   await page.waitForTimeout(1200);
   expect(await inView(page, "t0")).toBe(false);
-  expect(Math.abs(await scrollTop(page) - stopped)).toBeLessThan(40);
+  expect(await scrollTop(page)).toBe(stopped);
 });
 
 /** Waiting for you's rows of each kind (#495): an approval (Not now alone), the one-tap answers with Reply…, a
@@ -502,7 +502,7 @@ const ACTING = ["Deploy the site to prod", "Sidebar search ranking", "Onboarding
 
 scene("a Waiting row's title has the first line to itself, its mark and age go before Not now, no row grows (#495)", async (open) => {
   for (const chinese of [false, true]) {
-    const page = await open({ current: "t20", state: titleBackend(), chinese, height: 1000 });
+    const page = await openBell(await open({ current: "t20", state: titleBackend(), chinese, height: 1000 }));
     await waitRow(page, "Login bug").waitFor();
     await shot(page, `wait-title-${chinese ? "zh" : "en"}`);
     for (const title of ACTING) {
@@ -536,7 +536,7 @@ scene("a Waiting row's title has the first line to itself, its mark and age go b
   // row is no taller for it; Not now at the end of its line, inside it.
   const sizes = [180, 214, 248, 268, 300, 420].map((width) => [width, 100]).concat([[180, 150], [248, 150]]);
   for (const [width, text] of sizes) for (const chinese of [false, true]) {
-    const page = await open({ current: "t20", state: titleBackend(), chinese, width, height: 1000 });
+    const page = await openBell(await open({ current: "t20", state: titleBackend(), chinese, width, height: 1000 }));
     await waitRow(page, "Login bug").waitFor();
     if (text !== 100) {
       await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes({ sidebarWidth: ${width}, sidebar: ${text} }))`);
@@ -559,7 +559,7 @@ scene("a Waiting row's title has the first line to itself, its mark and age go b
   // there, also where they share the line with the mark and the age ("just now" to "1m" once moved Send under it, and
   // a press sent a draft).
   for (const [width, chinese] of [[380, false], [440, false], [380, true], [520, true]]) {
-    const page = await open({ current: "t20", state: titleBackend(), chinese, width, height: 1000 });
+    const page = await openBell(await open({ current: "t20", state: titleBackend(), chinese, width, height: 1000 }));
     const row = waitRow(page, "Onboarding guide draft");
     await row.waitFor();
     const ago = async (secs, seq) => emit(page, "agents", { seq, agents: (await page.evaluate("window.__state.agents"))

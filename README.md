@@ -23,7 +23,7 @@
 
 ## Why Shifu
 
-- **What needs you comes first.** When an agent stops for an approval or a reply, it moves to “Waiting for you” at the top of the sidebar. An approval or a question stays there until you answer it; to hide the questions you have opened, turn on “Hide conversations I've read from Waiting for you” in Appearance. ⌘J jumps to the next one after the conversation in front: first the ones you have not opened (approvals, then questions, then finished replies), then the ones you have, starting over at the end.
+- **What needs you comes first.** When an agent stops for an approval or a reply, it moves to “Waiting for you”: the bell at the left edge counts it, amber when an approval is among them, and a click on the bell shows the list in place of the projects. An approval or a question stays there until you answer it; to hide the questions you have opened, turn on “Hide conversations I've read from Waiting for you” in Appearance. ⌘J jumps to the next one after the conversation in front: first the ones you have not opened (approvals, then questions, then finished replies), then the ones you have, starting over at the end.
 - **Real terminals, untouched.** Each agent runs its own CLI with its own controls. Shifu adds status hooks, not a layer on top.
 - **Closing the window stops nothing.** A dedicated tmux server owns the sessions. Reopen Shifu and your tasks and split layouts come back.
 - **Stays on your Mac.** No account, no telemetry. See [Privacy](#privacy).
@@ -102,7 +102,7 @@ From 0.4.4 on, Shifu updates itself: Shifu → Check for Updates…, plus a quie
 | You… | Shifu… |
 |---|---|
 | Create a task and pick an agent, folder and model | Starts a session in its own tmux server and listens for that agent's state |
-| Let an agent work until it stops for approval or a reply | Marks it in the sidebar and lists it under “Waiting for you” |
+| Let an agent work until it stops for approval or a reply | Marks it in the sidebar, counts it on the bell at the left edge and lists it under “Waiting for you” |
 | Press ⌘J, or click a waiting conversation | Opens its task and activates the original terminal |
 | Drag a tab to the side or bottom of another panel | Puts terminals side by side or above each other, each keeping its own controls |
 | Click a file path in a terminal | Opens it in Shifu, the default app or Finder; URI-encoded names, Markdown and terminal file labels, quoted names with spaces or brackets and wrapped paths all work |
@@ -143,7 +143,7 @@ The CLI works on its own too: `shifu` opens the workbench, `shifu new claude ~/p
 | Try | You'll see |
 |---|---|
 | Open two agents in one task, then drag one tab to the right edge | The two agents' terminals side by side |
-| Click another conversation under “Waiting for you” | Its task opens and its terminal becomes active |
+| Click the bell, then another conversation under “Waiting for you” | Its task opens and its terminal becomes active. The list stays until you click the bell again, or the button above it, to go back to the projects |
 | Tap **Yes, go ahead** or **Continue** on a finished Claude or Codex turn in “Waiting for you” | The answer goes at once, to that turn only: if a new turn has started, or the list moved under the pointer as you pressed (a row left and the next slid into its place), nothing is sent and the row says so. **No…** and **Stop…** open the reply box with the start filled in, so you add a reason before sending. Antigravity, permissions, multiple-choice questions and interrupted turns get no one-tap answers. |
 | Answer a question an agent asked you with `shifu ask --you`, from its row in “Waiting for you” or above the Answer drawer | Its question shows with one button per option (up to four; a long one is cut, whole on hover), an **Other…** field and **Open**. It stays until you answer it, write something in that conversation yourself, or the agent takes it back or asks a newer one; while the agent works on something else, its row says so. When the agent finishes another turn after you read the question, what it said shows below the question and its buttons. While an approval or the agent's own menu is up, only that shows; the question, and an answer you had started, are back once you have dealt with it. A tap answers that question only, as `shifu reply` would: if it was already answered or is no longer open, or the list moved under the pointer as you pressed, nothing is sent, the row says so, and it stays on the list. A question from an agent other than Claude or Codex, or one that is asleep, shows **Open** only. When the question is settled another way, the agent that asked can take it back (`shifu ask --you --withdraw <id> [reason]`): it leaves the row, and a later answer is refused as withdrawn. |
 | Hide the questions you have opened but not answered from “Waiting for you” | Turn on **Appearance → Hide conversations I've read from Waiting for you** (off by default; it applies at once). A question then leaves once you open its conversation (its row, its tab, ⌘J or its notification). One that comes while you are already in that conversation stays until you click its row or its tab, or answer. The Dock badge, ⌘J and the daily notification leave an opened question out at once; its row stays where it is while the pointer is over the sidebar's list or the keyboard is in “Waiting for you”. It comes back when the conversation has something new: another question, or a later turn that ended; approvals always stay. The conversation's own row in the sidebar still shows that it asks: open it to answer. While its tab is in front, a question asked with `shifu ask --you` has one line under the terminal, with **Show in Waiting for you** to list it again; for any read reply, right-click and choose **Mark as Unread**. |
@@ -174,14 +174,14 @@ Conversation search, quotas and process usage live in the same window. The rest 
 | Attach existing Chrome task tabs after one-time enablement | [Chrome bridge](docs/CHROME-BRIDGE.md), up to three exact bindings, no per-page click, with global pause |
 | Let several agents research the web at once | [`shifu web`](docs/WEB-POOL.md): headless pages sized to free memory, queued when full, released by the agent when done |
 | Keep long tasks running | [The cup menu](docs/STEAMCUP.md), with display modes, timers and closed-lid operation |
-| See the overall state or relay a message | The project manager in the sidebar; relaying still requires your explicit instruction |
-| View daily analysis | Daily Analysis in the sidebar, with your own data sources; [scheduling and missed-report catch-up](docs/DAILY-ANALYSIS.md#english) |
+| See the overall state or relay a message | The project manager, an icon at the left edge; relaying still requires your explicit instruction |
+| View daily analysis | Daily Analysis, an icon at the left edge, with your own data sources; [scheduling and missed-report catch-up](docs/DAILY-ANALYSIS.md#english) |
 | Follow up on existing Codex sessions while away | [Bounded background follow-up](docs/AUTOPILOT.md#english), a script requiring reviewed goals, authorization and a deadline; also included in the preview package |
 | Add input to a working conversation and track actual batch outcomes | A durable input queue and receipt-based task progress, with stalled outcomes reported to the original controller. [Setup and limits](docs/AUTOPILOT.md#queued-input-and-outcome-progress-037-preview); needs the matching app and CLI |
 | Record Git worktree handoffs or restore an exited session | [`workspace` / `resume`](docs/WORKSPACES.md) |
 | Use Bailian Token Plan with Qwen Code | [Qwen setup](docs/QWEN.md#english), requiring your own Qwen CLI and key |
 | Use a Step Plan subscription with StepFun | [StepFun setup](docs/STEPFUN.md#english), with Node/Pi and your own key |
-| Add an animal companion | Click “＋” next to My Bots in the sidebar. Choose a companion, or use Random Animal before deciding whether to add it |
+| Add an animal companion | Click the cat at the top of the sidebar, then **Add Bots**. Choose a companion, or use Random Animal before deciding whether to add it. Its icon is then at the left edge; right-click it to rename or remove it |
 
 </details>
 

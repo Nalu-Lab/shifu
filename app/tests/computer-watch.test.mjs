@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
 import { createServer } from "vite";
+import { openBell } from "./open-bell.mjs";
 
 const connector = process.env.SHIFU_TEST_CONNECTOR;
 const fixture = readFileSync(new URL("./fixtures/computer-actions.jsonl", import.meta.url), "utf8");
@@ -371,7 +372,7 @@ scene("the button is an icon again after a few quiet seconds, and only the task 
   await other.waitForTimeout(600);
   expect(await state(other)).toBe("idle");
   // Over the Progress page no task is on screen: whoever acts lights it.
-  await other.locator(".sidebar .nav-row", { hasText: "Progress" }).click();
+  await progress(other).click();
   expect(await state(other)).toBe("acting");
   expect(await chip(other).locator(".watch-chip-name").textContent()).toBe("Downloads");
   await other.locator('.row[data-agent="claude-r"]').click();
@@ -463,7 +464,7 @@ scene("a Stop that could not write the switch says so, from the button and from 
     emit("computer-stop-failed", "⌃⌥⌘. was pressed but computer use was not stopped: control.json: Read-only file system"))`);
   await expect.poll(() => chip(quiet).getAttribute("data-state")).toBe("failed");
   // A click on that notification opens the panel on the failure, out of Progress if that was on screen.
-  await quiet.locator(".sidebar .nav-row", { hasText: "Progress" }).click();
+  await progress(quiet).click();
   await expect.poll(() => quiet.locator(".progress-page").isVisible()).toBe(true);
   await quiet.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("notify-jump", { agent: "@computer" }))`);
   await expect.poll(() => panel(quiet).isVisible()).toBe(true);
@@ -738,6 +739,7 @@ scene("Stop always stops, and only a press that began on Resume resumes (#552)",
   await says("Stop computer use");
   await sent();
   // Presses let go elsewhere, on this button and on a one-tap reply, leave the next click of an assistive tool alone.
+  await openBell(page);
   for (const pressed of [button, page.locator(".waiting .wait-reply-quick button").first()]) {
     await pressed.focus();
     await page.keyboard.down("Space");
@@ -835,7 +837,7 @@ const act = (page, app) => page.evaluate((name) => {
     kind: "click", summary: 'click "Run"', ok: true, verification: "verified", before: null, after: null, error: null });
   return window.__push();
 }, app);
-const progress = (page) => page.locator(".sidebar .nav-row", { hasText: "Progress" });
+const progress = (page) => page.locator(".tool-rail").getByRole("button", { name: "Progress" });
 /** Requests reach the page as the backend's watcher sends them. */
 const ask = (page, ...requests) => page.evaluate((all) => { window.__state.computer.requests = all; return window.__push(); }, requests);
 const engine = (page) => page.context().browser().browserType().name();
@@ -1206,7 +1208,7 @@ scene("what the person answered is in the panel with its time, and nobody acts b
   // The answer counts although its line could not be written, and the person is told, with the sidebar and its
   // notices hidden too.
   const page = await open({ computer: quiet({ requests: [requests[0]] }) });
-  await page.getByRole("button", { name: "Hide Sidebar" }).click();
+  await page.locator(".side-toggle").click();
   await expect.poll(() => page.locator(".sidebar").isVisible()).toBe(false);
   const note = page.locator(".watch-answer-note");
   const failure = "Your answer counts, but it could not be written to the record: No space left on device";
@@ -1399,7 +1401,7 @@ scene("a Resume that did not work says so beside the button, with the sidebar hi
   const usual = "Stopping also withdrew every permission given. After you resume, each task has to ask again.";
   const failure = "Resume did not take effect: control.json: Permission denied (os error 13). Computer use is still stopped. Press the button above again; if that fails too, run shifu computer resume in Terminal";
   const page = await open({ computer: quiet({ control: { v: 1, stopped: true, stoppedAt: new Date().toISOString(), stopGeneration: 2 } }) });
-  await page.getByRole("button", { name: "Hide Sidebar" }).click();
+  await page.locator(".side-toggle").click();
   await expect.poll(() => page.locator(".sidebar").isVisible()).toBe(false);
   await page.evaluate(() => { window.__state.failResume = true; });
   const note = page.locator(".watch-stop-note");

@@ -538,16 +538,17 @@ scene("a Restart that fails says why and can be asked again", async (open) => {
 const kumquat = { id: "tabby", name: "Kumquat", purpose: "Sorts your to-dos", dir: "/h/bots/tabby", joined: true,
   appearance: { coat: "orange", ears: "pointed", tail: "long", eyes: "green" } };
 const botRow = (page) => page.locator(".resident-bots .resident-row");
+const botName = (page) => botRow(page).getAttribute("aria-label");
 const botSaves = (page) => page.evaluate("[...(window.__calls.bot_save ?? []), ...(window.__calls.bot_rename ?? [])]");
 
-scene("a bot is renamed in its row: Esc cancels, Enter saves the name alone, a failed save shows the old name and why", async (open) => {
+scene("a bot is renamed beside its icon: Esc cancels, Enter saves the name alone, a failed save shows the old name and why", async (open) => {
   const page = await open({ ...pair(), bots: [kumquat] });
-  await expect.poll(() => botRow(page).textContent(), { timeout: 5000 }).toBe("Kumquat");
+  await expect.poll(() => botName(page), { timeout: 5000 }).toBe("Kumquat");
   const rename = async (text, key) => {
     await botRow(page).click({ button: "right" });
     expect((await menuLabels(page))[0]).toBe("Rename");
     await menuItem(page, "Rename").click();
-    const input = page.locator(".resident-section input.task-edit");
+    const input = page.locator(".bot-rename input.task-edit");
     expect(await input.inputValue()).toBe(await page.evaluate(() => window.__state.bots[0].name));
     await input.fill(text);
     await input.press(key);
@@ -556,20 +557,20 @@ scene("a bot is renamed in its row: Esc cancels, Enter saves the name alone, a f
   await rename("Snowball", "Escape");
   await settle(page, 100);
   expect(await botSaves(page)).toEqual([]);
-  expect(await botRow(page).textContent()).toBe("Kumquat");
+  expect(await botName(page)).toBe("Kumquat");
   await rename("  Snowball ", "Enter");
   // The name alone: its role and look are the backend's to keep as saved.
   await expect.poll(() => botSaves(page), { timeout: 5000 }).toEqual([{ id: "tabby", name: "Snowball" }]);
-  await expect.poll(() => botRow(page).textContent(), { timeout: 5000 }).toBe("Snowball");
+  await expect.poll(() => botName(page), { timeout: 5000 }).toBe("Snowball");
   // Over 24 characters: refused before saving, as the editor does.
   await rename("A".repeat(25), "Enter");
   await expect.poll(() => errorShown(page, "Name must be 1–24 characters"), { timeout: 5000 }).toBe(true);
   expect((await botSaves(page)).length).toBe(1);
-  expect(await botRow(page).textContent()).toBe("Snowball");
+  expect(await botName(page)).toBe("Snowball");
   await page.evaluate(() => { window.__state.botSaveFails = "disk full"; });
   await rename("Pumpkin", "Enter");
   await expect.poll(() => errorShown(page, "disk full"), { timeout: 5000 }).toBe(true);
-  await expect.poll(() => botRow(page).textContent(), { timeout: 5000 }).toBe("Snowball");
+  await expect.poll(() => botName(page), { timeout: 5000 }).toBe("Snowball");
 });
 
 scene("a Restart clicked once on a conversation that started working while its menu was open asks first", async (open) => {

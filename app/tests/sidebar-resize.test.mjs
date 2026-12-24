@@ -276,7 +276,7 @@ it.skipIf(!connector)("in the app, the edge is grabbed beside the rows and the t
     await expect.poll(resizes, { timeout: 5000 }).toBeGreaterThan(settled);
 
     // With the sidebar hidden there is no edge to grab or to tab to.
-    await page.getByRole("button", { name: "Hide Sidebar" }).click();
+    await page.locator(".side-toggle").click();
     expect(await page.locator(".sidebar-resizer").isVisible()).toBe(false);
     expect(await hit(4, y)).not.toBe("edge");
     await page.close();
