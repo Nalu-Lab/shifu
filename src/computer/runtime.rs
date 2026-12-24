@@ -71,9 +71,7 @@ pub fn install() -> Result<Value, String> {
     let source = bundled_helper().ok_or(missing())?;
     let parent = app.parent().ok_or(crate::lang::tr("没有安装目录", "No install folder"))?;
     fs::create_dir_all(parent).map_err(|e| crate::trf!("创建 {} 失败：{e}", "Could not create {}: {e}", parent.display()))?;
-    let stage = parent.join(format!(".shifu-computer-install.{}", std::process::id()));
-    let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    let stage = crate::stage::make(parent, ".shifu-computer-install").map_err(|e| e.to_string())?;
     let staged = stage.join(HELPER_APP);
     let result = (|| -> Result<(), String> {
         let copied = Command::new("/usr/bin/ditto").arg(&source).arg(&staged).stdin(Stdio::null()).status().map_err(|e| e.to_string())?;
@@ -412,6 +410,12 @@ fn read_request(reader: impl Read) -> Result<Value, String> {
     Ok(request)
 }
 
+/// Removes a run's folder: the two files made for it, by name, and the folder if nothing else is in it.
+fn clear_run(directory: &Path) {
+    for name in ["provider.sock", "token"] { let _ = fs::remove_file(directory.join(name)); }
+    let _ = fs::remove_dir(directory);
+}
+
 impl Native {
     fn start(home: &Path) -> Result<Self, String> {
         let directory = home.join(format!("run-{}", std::process::id()));
@@ -445,7 +449,7 @@ impl Native {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = fs::remove_dir_all(&directory);
+                clear_run(&directory);
                 Err(e)
             }
         }
@@ -462,7 +466,7 @@ impl Drop for Native {
         }
         if matches!(self.child.try_wait(), Ok(None)) { let _ = self.child.kill(); }
         let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.directory);
+        clear_run(&self.directory);
     }
 }
 
@@ -811,6 +815,21 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(result.unwrap()["result"]["action"]["verification"]["state"], "unverified");
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_runs_folder_goes_without_other_files() {
+        let home = std::env::temp_dir().join(format!("shifu-run-folder-test-{}", std::process::id()));
+        for (run, extra) in [("run-1", None), ("run-2", Some("shot.png"))] {
+            let folder = home.join(run);
+            fs::create_dir_all(&folder).unwrap();
+            for name in ["provider.sock", "token"].into_iter().chain(extra) { fs::write(folder.join(name), "x").unwrap(); }
+            clear_run(&folder);
+            let left: Vec<_> = fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+            assert_eq!(left, Vec::from_iter(extra), "{run}");
+            assert_eq!(folder.exists(), extra.is_some(), "{run}");
+        }
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

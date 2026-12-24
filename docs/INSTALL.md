@@ -92,7 +92,7 @@ npm run build:desktop -- --debug
 
 ## Upgrading
 
-From 0.4.4 on, Shifu updates itself from inside the app. 0.4.3 and earlier do not have this yet and need one last manual download: quit Shifu, back up the old `Shifu.app` and any separately installed CLI, replace `Shifu.app` as in Option B above (reinstall a separate CLI as in "Use shifu in a terminal"), then update in the app from then on.
+From 0.4.4 on, Shifu updates itself from inside the app. 0.4.3 and earlier do not have this yet and need one last manual download: copy the computer-use screenshots you want to keep from `~/.shifu/computer/screenshots/` to a folder of your own, outside `~/.shifu` (since 0.4.35 Shifu deletes those older than 7 days for good), quit Shifu, back up the old `Shifu.app` and any separately installed CLI, replace `Shifu.app` as in Option B above (reinstall a separate CLI as in "Use shifu in a terminal"), then update in the app from then on.
 
 0.4.4 and earlier need tmux installed separately; from 0.4.5 on the app carries its own. A tmux you already installed can stay: Shifu uses yours first and its own only when there is none.
 

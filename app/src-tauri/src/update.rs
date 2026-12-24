@@ -290,9 +290,7 @@ fn sync_helper(bundled: &Path, installed: &Path, computer_home: &Path, cli: &str
         _ => return Ok(None),
     };
     let parent = installed.parent().ok_or("no folder")?;
-    let stage = parent.join(format!(".shifu-computer-update.{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    let stage = shifu::stage::make(parent, ".shifu-computer-update").map_err(|e| e.to_string())?;
     let result = (|| {
         let staged = stage.join(HELPER);
         run(Command::new("/usr/bin/ditto").arg(bundled).arg(&staged))?;

@@ -92,7 +92,7 @@ npm run build:desktop -- --debug
 
 ## 升级
 
-从 0.4.4 起 Shifu 能在 App 里更新自己。0.4.3 及更早的版本还没有这个功能，要最后手动下载一次：先退出 Shifu，备份旧的 `Shifu.app` 和另装的 CLI，再按上面的方式 B 替换 `Shifu.app`（另装的 CLI 按「在终端里用 shifu」重装），之后就在 App 里更新。
+从 0.4.4 起 Shifu 能在 App 里更新自己。0.4.3 及更早的版本还没有这个功能，要最后手动下载一次：先把想留的电脑操作截图从 `~/.shifu/computer/screenshots/` 复制到 `~/.shifu` 以外、你自己的文件夹（从 0.4.35 起，超过 7 天的会永久删除），再退出 Shifu，备份旧的 `Shifu.app` 和另装的 CLI，再按上面的方式 B 替换 `Shifu.app`（另装的 CLI 按「在终端里用 shifu」重装），之后就在 App 里更新。
 
 0.4.4 及更早的版本要自己装 tmux；0.4.5 起 App 自带 tmux。原来装的 tmux 可以留着：Shifu 先用你自己装的，没有时才用自带的。
 

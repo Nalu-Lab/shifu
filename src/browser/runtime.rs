@@ -103,8 +103,7 @@ fn install_locked() -> Result<Value, String> {
     let target = runtime(&home);
     private_dir(&home)?;
     private_dir(&home.join("backups"))?;
-    let stage = home.join(format!("runtime.install.{}", std::process::id()));
-    let _ = fs::remove_dir_all(&stage);
+    let stage = crate::stage::make(&home, "runtime.install").map_err(|e| e.to_string())?;
     let staged = (|| -> Result<(), String> {
         fs::create_dir_all(stage.join("bin")).map_err(|e| e.to_string())?;
         fs::create_dir_all(stage.join("licenses")).map_err(|e| e.to_string())?;
