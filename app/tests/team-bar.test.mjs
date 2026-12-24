@@ -1004,9 +1004,10 @@ const twoAsk = async (open, { hideRead = true, ...codex } = {}) => {
   const page = await open({ ...sample, hideRead, behind: true });
   await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false], ["Login bug", false]]);
   await settle(page);
-  return { page, rows: [waitRow(page, "Review release PR"), waitRow(page, "Login bug")],
+  const forward = () => page.evaluate("delete document.hasFocus; window.dispatchEvent(new Event('focus'))");
+  return { page, rows: [waitRow(page, "Review release PR"), waitRow(page, "Login bug")], forward,
     openFirst: async () => {
-      await page.evaluate("delete document.hasFocus; window.dispatchEvent(new Event('focus'))");
+      await forward();
       await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("notify-jump", { agent: "codex-r" }))`);
       await expect.poll(() => badge(page), { timeout: 5000 }).toBe(1);
     },
@@ -1019,7 +1020,9 @@ const drawn = (page) => page.evaluate(`[...document.querySelectorAll(".wait-row,
 })`);
 
 scene("an opened question keeps its look and its place in Waiting for you, with a draft in the next row too", async (open) => {
-  const { page, rows } = await twoAsk(open, { hideRead: false });
+  const { page, rows, forward } = await twoAsk(open, { hideRead: false });
+  // On the Mac the page gets no click until its window is in front.
+  await forward();
   await rows[1].locator(".wait-reply-open").click();
   await rows[1].getByRole("textbox", { name: "Reply text" }).fill("half a thought");
   await page.locator(".sidebar .new-task").focus();
@@ -1029,7 +1032,7 @@ scene("an opened question keeps its look and its place in Waiting for you, with 
   const before = await drawn(page);
   await rows[0].locator(".wait-task").click();
   await inDrawer(page, "Review release PR");
-  expect(await openedKeys(page, "codex-r")).toContain("asked:needs_reply:wait:wait-A");
+  expect(await openedKeys(page, "codex-r")).toContain("read:needs_reply:wait:wait-A");
   await away(page);
   await expect.poll(() => drawn(page), { timeout: 5000 }).toEqual(before);
 });

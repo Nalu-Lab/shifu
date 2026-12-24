@@ -133,7 +133,7 @@ describe("previously opened states", () => {
     const opened = recordWaitingOpened({}, before);
     const partial = { ...before, pending_questions: ["第二问"], pending_question_ids: ["q:1"] };
     const refreshed = recordWaitingOpened(opened, partial);
-    expect(refreshed.a.keys).toEqual(["asked:question:q:1"]);
+    expect(refreshed.a.keys).toEqual(["read:question:q:1"]);
     expect(unseenWaitingAgent(partial, refreshed)).toBeNull();
   });
 
@@ -142,9 +142,9 @@ describe("previously opened states", () => {
     const before = agent("a", { ask });
     const now = { ...before, status: "needs_reply" as const, wait_id: "f", wait_kind: "turn_done" as const };
     const seen = recordWaitingOpened({}, now, true);
-    expect(recordWaitingOpened(seen, before, false, now).a.keys).toEqual(["ask:K", "needs_reply:wait:f"]);
-    expect(recordWaitingOpened(seen, before, false, { ...now, wait_id: "g" }).a.keys).toEqual(["ask:K"]);
-    expect(recordWaitingOpened(seen, { ...before, session_id: "s0" }, false, now).a).toEqual({ session: "s0", keys: ["ask:K"] });
+    expect(recordWaitingOpened(seen, before, false, now).a.keys).toEqual(["read:ask:K", "needs_reply:wait:f"]);
+    expect(recordWaitingOpened(seen, before, false, { ...now, wait_id: "g" }).a.keys).toEqual(["read:ask:K"]);
+    expect(recordWaitingOpened(seen, { ...before, session_id: "s0" }, false, now).a).toEqual({ session: "s0", keys: ["read:ask:K"] });
   });
 });
 
@@ -159,8 +159,11 @@ describe("with the conversations that were read hidden (Appearance)", () => {
     for (const wait_id of ["A", undefined]) expect(rows({ ...question, wait_id, mark: "parked" }, {})).toEqual([false]);
   });
 
-  it("no mark of 0.4.34 or before, which took being in front or behind a drawer for an opening, makes a question an opened one; a finished turn stays read", () => {
-    const old = loadWaitingSeen({ getItem: () => JSON.stringify({ a: { session: "s1", keys: ["needs_reply:wait:A", "question:call-a:0"] } }) });
+  it.each([
+    ["0.4.34 or before, which took being in front or behind a drawer for an opening", ["needs_reply:wait:A", "question:call-a:0"]],
+    ["0.4.35, which took an opening nobody could see for one", ["needs_reply:wait:A", "asked:needs_reply:wait:A", "ask:ask-1", "asked:question:call-a:0"]],
+  ])("no mark of %s, makes a question an opened one; a finished turn stays read", (_, keys) => {
+    const old = loadWaitingSeen({ getItem: () => JSON.stringify({ a: { session: "s1", keys } }) });
     const done = { ...question, last_message: "Done." };
     const inTranscript: Partial<AgentView> = { kind: "codex", pending_questions: ["Which?"], pending_question_ids: ["call-a:0"] };
     // Every way a conversation asks: in its last line, with `shifu ask --you`, and from a Codex transcript, at work or not.

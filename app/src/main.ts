@@ -311,10 +311,10 @@ async function main() {
     dismissWaitingFor(name);
     resumeExited(name);
   };
-  /** The person added this conversation or brought back its tab. Nothing is started for it: one whose command ended at
-   *  once is not run again. */
-  const wentOnTo = (name?: string) => {
-    if (name && getActiveAgent() === name) dismissWaitingFor(name);
+  /** The person added this conversation, dropped it here or brought back its tab. Nothing is started for it: one whose
+   *  command ended at once is not run again. */
+  const wentOnTo = (name: string) => {
+    if (getActiveAgent() === name) dismissWaitingFor(name);
   };
   /** Conversations whose resume, retry or restart was asked for and is not answered yet. */
   const relaunching = new Set<string>();
@@ -1002,7 +1002,7 @@ async function main() {
   const reopenClosed = () => {
     hideUndo();
     hideProgress();
-    reopening = reopening.then(() => workspace.reopenClosed()).then(wentOnTo).catch(reportError);
+    reopening = reopening.then(() => workspace.reopenClosed()).catch(reportError);
   };
   undoButton.addEventListener("click", reopenClosed);
 
@@ -1036,6 +1036,7 @@ async function main() {
       if (workspace.activeAgent() === name) openedByUser(name);
       focusSoon(name);
     },
+    wentOnTo,
     // ⇧⌘T for a tab of another task is a request for the view.
     selectTask: (id) => {
       if (getCurrentId() !== id) beginNav();
@@ -1362,6 +1363,8 @@ async function main() {
 
   // The backend brings the window forward when a notification is clicked, then names the agent to jump to.
   await listen<{ agent: string }>("notify-jump", ({ payload }) => {
+    // Its own `focus` may come after this: what is opened here is seen all the same.
+    setWindowFocused(true);
     if (!leaveRemoteController()) return;
     closeMenu();
     closeNewPopover();

@@ -18,22 +18,23 @@ function textKey(text: string): string {
 }
 
 /** What `agent` shows, by identity: its wait, as every version has recorded it, and what it asks the person. The marks
- *  of a question (`ask:`, `asked:`) are ones no version up to 0.4.34 wrote. Those recorded a wait for being in front too,
- *  and a question behind a drawer, which is no opening of it. */
+ *  of a question begin with `read:`, which no version up to 0.4.35 wrote. That one recorded (as `ask:`, `asked:`) also a
+ *  question opened where nobody could see it, under another page or in a window that was away; those before it a wait for
+ *  being in front, and a question behind a drawer. */
 export function waitingKeys(agent: AgentView): { state: string | null; asks: string[]; questions: string[] } {
   const state = agent.status === "needs_reply" || agent.status === "needs_approval"
     ? agent.wait_id ? `${agent.status}:wait:${agent.wait_id}` : `${agent.status}:${agent.status_since}:${textKey(`${agent.waiting_for ?? ""}\n${agent.last_message ?? ""}`)}`
     : null;
   const questions = agent.kind === "codex" && !agent.exited && agent.status !== "exited"
-    ? (agent.pending_questions ?? []).map((text, index) => `asked:question:${agent.pending_question_ids?.[index] ?? textKey(text)}`)
+    ? (agent.pending_questions ?? []).map((text, index) => `read:question:${agent.pending_question_ids?.[index] ?? textKey(text)}`)
     : [];
   const asks: string[] = [];
   // A `shifu ask --you` question goes by its id: it outlives the waits, and has none while its conversation works or
   // sleeps.
   const ask = shownAsk(agent);
-  if (ask) asks.push(`ask:${ask.id}`);
+  if (ask) asks.push(`read:ask:${ask.id}`);
   // One in its last line goes by the wait, also beside the other: it is what is left when that one is taken back.
-  if (agent.status === "needs_reply" && displayKey(agent) === "asked") asks.push(`asked:${state}`);
+  if (agent.status === "needs_reply" && displayKey(agent) === "asked") asks.push(`read:${state}`);
   return { state, asks, questions };
 }
 
@@ -46,7 +47,7 @@ export function recordWaitingOpened(seen: WaitingSeen, agent: AgentView, inFront
   const session = agent.session_id ?? null;
   const known = previous?.session === session ? previous.keys : [];
   const keys = [...new Set([...(state ? [state] : []), ...(inFront ? [] : asks),
-    ...known.filter((key) => key === `ask:${agent.ask?.id}` || key === waitingKeys(now).state), ...questions])];
+    ...known.filter((key) => key === `read:ask:${agent.ask?.id}` || key === waitingKeys(now).state), ...questions])];
   if (keys.length === 0) return seen;
   if (keys.length === known.length && keys.every((key) => known.includes(key))) return seen;
   return { ...seen, [agent.name]: { session, keys } };
@@ -71,7 +72,7 @@ export function unseenWaitingAgent(agent: AgentView, seen: WaitingSeen): Waiting
   const stateUnseen = [keys.state, ...keys.asks].some((key) => key !== null && !entry.keys.includes(key));
   if (!stateUnseen && remaining.length === 0) return null;
   const ask = shownAsk(agent);
-  if (ask && entry.keys.includes(`ask:${ask.id}`)) return { ...agent, ask_seen: true };
+  if (ask && entry.keys.includes(`read:ask:${ask.id}`)) return { ...agent, ask_seen: true };
   if (remaining.length === keys.questions.length && stateUnseen) return agent;
   return {
     ...agent,

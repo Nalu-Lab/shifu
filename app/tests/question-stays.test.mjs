@@ -364,7 +364,15 @@ scene("questions that ⌘J opens under the Setup Checklist stay listed; without 
   await expect.poll(() => listed(page)).toEqual(["Login bug"]);
 });
 
-scene("a question the person has read leaves as they add a conversation with ⌘T, or reopen a tab with ⇧⌘T; a command that has ended is not run again", quiet, async (page) => {
+scene("a question opened from its notification leaves, though the window has yet to say that it is in front", quiet, async (page) => {
+  await page.evaluate("document.hasFocus = () => false; window.dispatchEvent(new Event('blur'))");
+  expect(await listed(page)).toEqual(["Login bug", "Changelog"]);
+  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("notify-jump", { agent: "claude-old" }))`);
+  await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-old");
+  await expect.poll(() => listed(page)).toEqual(["Changelog"]);
+});
+
+scene("a question the person has read leaves as they add a conversation with ⌘T, reopen a tab with ⇧⌘T or drag one in; a command that has ended is not run again", quiet, async (page) => {
   const said = "Which branch?";
   const both = ["Login bug", "Changelog"];
   const leadAsks = async (wait_id) => {
@@ -382,6 +390,14 @@ scene("a question the person has read leaves as they add a conversation with ⌘
   await leadAsks("R");
   await menu(page, "reopen-closed");
   await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-added");
+  await expect.poll(() => listed(page)).toEqual(both);
+  // The task's row unfolds its conversations.
+  await page.locator(".task-row", { hasText: "Ship the release" }).click();
+  await page.locator(".dv-tab", { hasText: "Release plan" }).click();
+  await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-lead");
+  await leadAsks("S");
+  await page.locator('.sidebar .row[data-agent="codex-r"]').dragTo(page.locator(".term-panel:visible"));
+  await expect.poll(() => front(page), { timeout: 5000 }).toBe("codex-r");
   await expect.poll(() => listed(page)).toEqual(both);
   expect(await page.evaluate("window.__resumed ?? []")).toEqual([]);
 });
