@@ -40,8 +40,8 @@ export const parts = [
     "tests/task-lead.test.mjs": 20,
     "tests/sleep-idle.test.mjs": 15,
     "tests/idle-animations.test.mjs": 11,
-    // New with the switch for Team mode and the daily analysis; an estimate from a Mac.
-    "tests/team-daily-switch.test.mjs": 14,
+    // The switch for Team mode and the daily analysis, from its pull request's run.
+    "tests/team-daily-switch.test.mjs": 15,
     "tests/since-looked.test.mjs": 9,
     "tests/image-beside.test.mjs": 5,
     "tests/guide-recorded.test.mjs": 5,

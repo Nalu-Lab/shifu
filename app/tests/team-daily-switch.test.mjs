@@ -199,7 +199,7 @@ function installUi(SWITCH) {
     }
     return { did, states };
   };
-  window.__ui = { look, due, settled, press, walk };
+  window.__ui = { look, settled, walk };
 }
 
 describe.skipIf(!connector)("the switch for Team mode and the daily analysis", () => {
@@ -222,9 +222,12 @@ describe.skipIf(!connector)("the switch for Team mode and the daily analysis", (
     await server?.close();
   });
 
+  /** What went wrong on the pages with nobody to catch it. */
+  const uncaught = [];
   /** Starts the app on a new page, with `stored` as what the backend keeps. */
   async function open(stored) {
     const page = await browser.newPage();
+    page.on("pageerror", (error) => uncaught.push(error.message));
     await page.setViewportSize({ width: 1200, height: 800 });
     await page.route("**/team-daily-fixture", (route) => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
     await page.goto(server.resolvedUrls.local[0] + "team-daily-fixture");
@@ -273,6 +276,7 @@ describe.skipIf(!connector)("the switch for Team mode and the daily analysis", (
           case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
           case "goals_get": return { files: [], agents: {} };
           case "task_goals_get": case "task_record_new": return {};
+          case "task_record_unread": return { total: 0, events: [] };
           case "recent_dirs": case "search_conversations": case "bot_list": case "models_list": case "remote_macs_load": case "signoffs_awaiting": return [];
           case "resources_get": return { agents: [], shifu: { app: 0, web: 0, tmux: 0, cpu: 0 }, strays: [], host_total: 16e9, host_used_percent: 40, pressure: 1, swap_used: 0, swap_total: 0, warn: false };
           default: return null;
@@ -287,6 +291,7 @@ describe.skipIf(!connector)("the switch for Team mode and the daily analysis", (
   const scene = (name, stored, body, timeout = 30000) => it(name, async () => {
     const page = await open(stored);
     try { await body(page); } finally { await page.close(); }
+    expect(uncaught.splice(0)).toEqual([]);
   }, timeout);
   const stored = (page) => page.evaluate("window.__state");
   const settled = (page) => page.evaluate("window.__ui.settled()");
