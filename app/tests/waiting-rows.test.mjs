@@ -196,19 +196,38 @@ const random = (seed) => () => {
 /** Notes, frame by frame, while the pointer is over the list of the window in front: every row that got smaller, every
  *  heading and row in sight that changed its place by anything else than what rows above it grew, and a scroll of the list that
  *  is not the person's own, by the wheel or a key (Tab goes to a button, typing to its field): `window.__moved`. With none of
- *  its rows left it is another list. Also when a row last grew, and what that was when the pointer last came up, with when it
- *  had gone down: `window.__grew`, `window.__press`. */
+ *  its rows left it is another list. Also when a row last grew: `window.__grew`. And of the last press, how long before it a
+ *  row had grown, and a reply field or a message had lain at its very point, and whether its button is in the place that a row
+ *  above it, or its own, had with one until a moment ago: `window.__press`. */
 const watchPlaces = (page) => page.evaluate(`(() => {
   window.__moved = [];
   window.__scrolls = [];
   window.__grew = -1e9;
-  let base = null, own = 0, front = true, down = 0;
-  document.addEventListener("pointerdown", () => { down = performance.now(); }, true);
-  document.addEventListener("pointerup", () => { window.__press = { down, grew: window.__grew }; }, true);
+  let base = null, own = 0, front = true, down = 0, point = [0, 0], lain = -1e9, left = [];
+  const reaches = new Map();
+  const covers = () => {
+    const now = performance.now(), hit = document.elementFromPoint(...point);
+    if (hit?.closest(".wait-said")) lain = now;
+    left = left.filter(({ at }) => now - at < 640);
+    for (const body of document.querySelectorAll(".waiting .wait-body")) {
+      const { top } = body.getBoundingClientRect(), reach = [...body.children].reduce((sum, e) => sum + e.getBoundingClientRect().height, 0), was = reaches.get(body);
+      if (reach < was) left.push({ at: now, top, bottom: top + was });
+      reaches.set(body, reach);
+    }
+    return hit;
+  };
+  document.addEventListener("pointermove", (e) => { if (e.clientX !== point[0] || e.clientY !== point[1]) lain = -1e9; point = [e.clientX, e.clientY]; }, true);
+  document.addEventListener("pointerdown", () => {
+    const hit = covers(), button = hit?.closest("button")?.getBoundingClientRect();
+    down = performance.now();
+    window.__press = { grew: down - window.__grew, lain: hit?.closest(".wait-said") ? 1e9 : down - lain, near: !!button && left.some(({ top, bottom }) => button.bottom > top && button.top < bottom) };
+  }, true);
+  document.addEventListener("pointerup", () => { window.__press.grew = down - window.__grew; }, true);
   for (const kind of ["wheel", "keydown", "input"]) document.addEventListener(kind, () => { own = performance.now() + 400; }, { capture: true, passive: true });
   window.addEventListener("blur", () => { front = false; base = null; });
   window.addEventListener("focus", () => { front = true; });
   const frame = () => {
+    covers();
     const list = document.querySelector(".waiting");
     // scrollTop is in the list's own pixels, drawn larger by the text size.
     const now = { scrolled: list.scrollTop * getComputedStyle(document.documentElement).getPropertyValue("--sidebar-zoom"),
@@ -287,9 +306,9 @@ const inSight = (row) => row.evaluate((e) => [...e.querySelectorAll("button")].f
 const offered = (page, title) => inSight(row(page, title));
 
 /** What is wrong with how the rows lie, as words, none when it is right: a title is one line with its age at the end of
- *  it, its words are at most two lines below it, and a button that is in sight lies inside the row, over no title, no other
- *  button and no command that waits for approval, over an age only there and while a reply is typed, and over other words
- *  only at the end of their last line. Those of a finished row take the line above too only where one is too short. */
+ *  it, its words are below it, at most two lines of them or all of a question, and a button that is in sight lies inside
+ *  the row, over no title, no other button, no question and no command. Those of a finished row lie at the end of its words,
+ *  not over its age, and take the line above too only where one is too short. */
 const faults = (page) => page.evaluate(`(() => {
   const out = [], list = document.querySelector(".waiting"), edge = list.getBoundingClientRect();
   const over = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
@@ -300,16 +319,16 @@ const faults = (page) => page.evaluate(`(() => {
     const say = (...words) => out.push([row.querySelector(".wait-task").textContent.slice(0, 24) + ":", ...words].join(" "));
     if (title.height > age.height * 1.4) say("its title wraps");
     if (Math.abs(title.top - age.top) > 2 || age.left < title.right - 0.5 || age.right > edge.right) say("its age is not at the end of its title");
-    if (what.top < title.bottom - 2 || what.height > title.height * 2 || what.height < title.height * 0.7) say("its words are not one or two lines below its title");
+    if (what.top < title.bottom - 2 || what.height < title.height * 0.7) say("its words are not below its title");
+    const { scrollHeight, clientHeight } = row.querySelector(".wait-what");
+    if (row.querySelector(".s-asked") ? scrollHeight > clientHeight + 1 : what.height > title.height * 2) say("its words are cut off, or more than two lines");
     const buttons = [...row.querySelectorAll("button")].map((b) => [b, b.getBoundingClientRect()])
       .filter(([b, r]) => r.width && b.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2)));
-    const [command, typing] = [".s-needs_approval", ".wait-reply-form"].map((s) => !!row.querySelector(s));
-    const finished = !typing && !!row.querySelector(".s-new");
+    const finished = !!row.querySelector(".s-new") && !row.querySelector(".wait-reply-form");
     buttons.forEach(([b, r], i) => {
       if (r.left < edge.left || r.right > edge.right) say(b.textContent, "is cut off");
       if (over(r, title)) say(b.textContent, "lies over its title");
-      if (over(r, age) && !command && !typing) say(b.textContent, "lies over its age");
-      if (over(r, what) && (command || (!finished && r.top < what.bottom - title.height * 1.1))) say(b.textContent, "lies over its words");
+      if (over(r, finished ? age : what)) say(b.textContent, "lies over its", finished ? "age" : "words");
       if (finished && (r.top < words.top - 1 || r.bottom > words.bottom + 1)) say(b.textContent, "is not beside its words");
       if (r.bottom > row.getBoundingClientRect().bottom + 0.5) say(b.textContent, "reaches out of its row");
       for (const [other, o] of buttons.slice(0, i)) if (over(r, o)) say(b.textContent, "lies over", other.textContent);
@@ -322,7 +341,7 @@ const faults = (page) => page.evaluate(`(() => {
   return out;
 })()`);
 
-scene("a row is a title with its age, and up to two lines of its words; a question's answers stay in view, and a finished row's buttons come over the end of its words", async (open) => {
+scene("a row is a title with its age, and up to two lines of its words or all of a question, whose answers stay in view; a finished row's buttons come over the end of its words", async (open) => {
   for (const theme of ["dark", "light"]) {
     const page = await open(sample(), { theme, text: 120, scale: 2 });
     await watchPlaces(page);
@@ -350,27 +369,29 @@ scene("long titles and words, Chinese, options and a half-sent turn keep their l
   const long = "Competitor notes with a title that is far too long for any sidebar, whatever its width and text size";
   const file = "See/averyveryveryverylongfilenamewithoutanyspacesinit/and/another/one/that/is/just/as/long/index.test.ts";
   const ask = { id: "ask-1", question: "Which channel should the build go to, now that both of them are open again?", options: ["Stable", "Beta", "Both, but not before Monday morning when somebody is there"] };
+  const question = "The old import script still reads last year's export, and two of its columns have other names now. Should I map them by hand, or drop them?";
   const agents = [
     approval("command", long, 3 * HOUR, "git push origin chore/upgrade-deps --force-with-lease && gh pr create --draft --title 'Upgrade every dependency'"),
     done("ask", "Release 0.5", 2 * HOUR, "Built both.", { ask }),
-    asks("chinese", "发布流程的自动检查与回滚方案，以及每一步失败以后怎么恢复", 50 * MIN, "已经改好，测试全部通过；要不要顺便把旧的迁移脚本也一起删掉，再把文档里提到它的地方改掉？"),
+    asks("chinese", "发布流程的自动检查与回滚方案，以及每一步失败以后怎么恢复", 50 * MIN, `${"已经改好，测试全部通过。".repeat(12)}要不要顺便把旧的迁移脚本也一起删掉，再把文档里提到它的地方改掉？`),
+    asks("whole", "Import script", 40 * MIN, question, { turn_done: false }),
     asks("short", "Tiny", MIN, "Now?"),
     done("words", long, 26 * HOUR, `${long}. ${long}.`),
     done("file", "FileNameWithoutAnySpacesThatIsAlsoFarTooLongForASidebar", 40 * MIN, file),
     done("stopped", "Load test", 30 * MIN, "", { turn_done: false, last_message: null, waiting_for: null }),
     done("one", "Notes", 9 * MIN, "Done."),
   ];
-  const answers = { command: [], ask: [...ask.options, "Send", "Open"], chinese: ["Yes, go ahead", "No…"], short: ["Yes, go ahead", "No…"], stopped: ["Reply…"] };
+  const answers = { command: [], ask: [...ask.options, "Send", "Open"], chinese: ["Yes, go ahead", "No…"], whole: ["Reply…"], short: ["Yes, go ahead", "No…"], stopped: ["Reply…"] };
   const words = { Send: "发送", Open: "打开", "Yes, go ahead": "好，就这么做", "No…": "不…", Continue: "继续", "Reply…": "回复…", "Not now": "稍后" };
   for (const [theme, chinese, sizes] of [["dark", false, [[180, 100], [180, 120], [180, 150], [248, 120], [248, 150], [520, 100]]], ["light", true, [[180, 120], [180, 150], [248, 100], [520, 150]]]]) {
-    const page = await open(agents, { theme, chinese, height: 1500, scale: 2 });
+    const page = await open(agents, { theme, chinese, height: 2400, scale: 2 });
     await watchPlaces(page);
     for (const [sidebarWidth, sidebar] of sizes) {
       await away(page);
       await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes(${JSON.stringify({ sidebarWidth, sidebar })}))`);
       const at_ = `${sidebarWidth} px, ${sidebar}%, ${theme}`;
       expect([at_, await faults(page)]).toEqual([at_, []]);
-      await shot(page, `long-${sidebarWidth}-${sidebar}-${theme}`, { clip: { x: 0, y: 0, width: 580, height: 1500 } });
+      await shot(page, `long-${sidebarWidth}-${sidebar}-${theme}`, { clip: { x: 0, y: 0, width: 580, height: 2400 } });
       for (const { name, title } of agents) {
         const it_ = page.locator(".waiting .wait-row").nth(agents.findIndex((a) => a.name === name));
         await it_.hover({ position: { x: 60, y: 8 } });
@@ -378,11 +399,9 @@ scene("long titles and words, Chinese, options and a half-sent turn keep their l
         await expect.poll(async () => [at_, title, await inSight(it_)]).toEqual([at_, title, all]);
         expect([at_, title, await faults(page)]).toEqual([at_, title, []]);
         const [last, not] = [await box(it_.getByRole("button", { name: all.at(-2), exact: true }).last()), await box(it_.locator(".wait-snooze-open"))];
-        // With room for it, a question's Not now is beside its answers.
-        if (name === "short" && sidebarWidth === 520) expect(not.top).toBeGreaterThan((await box(it_.locator(".wait-what"))).bottom);
         // The three of a finished row take two lines in the narrowest sidebar with the largest text, and one at the usual size.
         if (name === "one" && (sidebar === 100 || !chinese && sidebarWidth / sidebar === 1.2)) expect([at_, not.top < last.top - 3]).toEqual([at_, sidebar === 150]);
-        if (["one", "words"].includes(name)) await shot(page, `three-${sidebarWidth}-${sidebar}-${theme}-${name}`, { clip: { x: 0, y: 0, width: 580, height: 1500 } });
+        if (["one", "words"].includes(name)) await shot(page, `three-${sidebarWidth}-${sidebar}-${theme}-${name}`, { clip: { x: 0, y: 0, width: 580, height: 2400 } });
       }
     }
     expect(await page.evaluate("window.__moved")).toEqual([]);
@@ -496,7 +515,7 @@ const outcome = async (page) => {
 };
 
 scene("a row that now asks something longer pushes the rows below it down and lies over none; taken back or gone, it keeps its place", async (open) => {
-  const ask = { id: "ask-1", question: "Which channel should the build go to?", options: ["Friday", "Monday", "Both, but not before the review"] };
+  const ask = { id: "ask-1", question: "The build for the review is ready, and both channels take it. Which one should it go to first, or should it wait?", options: ["Friday", "Monday", "Both, but not before the review"] };
   const page = await open([asks("first", "Pricing page", 9 * MIN, "Ship it?"), asks("second", "Release build", 5 * MIN, "Push to production?"), done("third", "Docs", 3 * MIN, "The guide is ready.")]);
   await watchPlaces(page);
   const start = await places(page);
@@ -857,7 +876,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       const kind = e.matches(".wait-row") ? "row" : e.matches("input") ? "field" : e.closest(".wait-snooze-menu") ? "time" : e.title || e.textContent;
       return [{ x: Math.floor(x), y: Math.floor(y), kind }];
     })`);
-    let pressed = 0, refused = 0, cut = 0;
+    let pressed = 0, refused = 0, cut = 0, uncovered = 0;
     /** One press, on something in the list. `between`: something happens while the pointer is down, or just `before` it goes
      *  down, too late for the hand to stop. */
     const press = async (between, before_ = false) => {
@@ -898,14 +917,16 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
         if (askId !== undefined) expect(askId, why()).toBe(under.ask);
       }
       // Nor does it answer anything, or put anything off, within 600 ms of rows going down as one above them grew, or when they
-      // do before it ends. Send gives what the person typed to the conversation it was typed for, wherever that is by then.
-      const { down: at_, grew } = await page.evaluate("window.__press");
-      if (grew > at_ - 590 && under.button !== "Send") expect(made.filter(({ cmd }) => cmd !== "task_set_current"), why()).toEqual([]);
+      // do before it ends: but for Send, which gives what the person typed to the conversation it was typed for, wherever that
+      // is by then. Nor where a reply field or a message lay as short a time ago.
+      const { grew, lain, near } = await page.evaluate("window.__press");
+      if ((grew < 590 && under.button !== "Send") || lain < 590) expect(made.filter(({ cmd }) => cmd !== "task_set_current"), why()).toEqual([]);
+      if (lain < 590) uncovered++;
       pressed++;
       if (between || before_) cut++;
       if (!made.length) refused++;
       // And with nothing in its way it did act. (With times open, a press anywhere else closes them.)
-      if (!between && !before_ && sure && front && !under.disabled && !under.times) {
+      if (!between && !before_ && sure && front && !near && !under.disabled && !under.times) {
         const did = made.map((m) => m.cmd);
         const { button: b } = under;
         if (["Yes, go ahead", "Continue"].includes(b)) expect(did, why()).toEqual(["reply_to_wait"]);
@@ -920,7 +941,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       if (down.button === "Mark all read") {
         const now = await page.evaluate(`import("/src/store.ts").then((m) => m.getWaitingList().map((w) => w.agent.wait_id))`);
         const meant = under.button === down.button ? under.finished : [];
-        if (!between && !before_ && sure && front && !under.times) expect(now.filter((id) => meant.includes(id)), why()).toEqual([]);
+        if (!between && !before_ && sure && front && !near && !under.times) expect(now.filter((id) => meant.includes(id)), why()).toEqual([]);
         // The conversation in front of the person is read there.
         expect(there.filter((w) => !w.front && !meant.includes(w.wait) && !now.includes(w.wait)), why()).toEqual([]);
       }
@@ -985,7 +1006,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       if (process.env.WAITING_TRACE) console.log(walked.length, walked.at(-1), JSON.stringify(await page.evaluate("window.__scrolls.splice(0)")));
       await check();
     }
-    console.log(`seed ${seed}: ${pressed} presses (${cut} with a change while the pointer was down or on its way, ${refused} that did nothing or only opened something in the row), ${reached.size} states: ${[...reached].join(" | ")}`);
+    console.log(`seed ${seed}: ${pressed} presses (${cut} with a change while the pointer was down or on its way, ${uncovered} where a field or a message had just lain, ${refused} that did nothing or only opened something in the row), ${reached.size} states: ${[...reached].join(" | ")}`);
     if (!process.env.WAITING_SEED) expect(reached.size).toBeGreaterThanOrEqual(10);
   }, 150);
 }

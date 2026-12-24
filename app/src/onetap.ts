@@ -7,7 +7,8 @@
  *  - the rows moved after the press began (a row came, went, was reordered or changed height, or the list scrolled;
  *    the one exception: a scroll that left Not now under the pointer, still for the same wait, does not count for Not
  *    now and its times, see `scrolled`);
- *  - the press began within `SETTLE_MS` of such a move: the person aimed at what was there a moment before.
+ *  - the press began within `SETTLE_MS` of such a move, or of something going that lay over this button (`watchOver`):
+ *    the person aimed at what was there a moment before.
  *  A click from the keyboard is bound to the focused button's own Space or Enter; a click with no press at all
  *  (assistive technology) is left to the owner's own check of its wait. */
 import { tr } from "./i18n";

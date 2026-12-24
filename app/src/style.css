@@ -830,8 +830,8 @@ body.fullscreen.side-hidden .team-bar {
   grid-area: 1 / 1;
 }
 
-/* What it waits for: two lines at most, the rest is in the tooltip. Below a question that was read and its buttons, what
-   its conversation's turn ended with since. */
+/* What it waits for: two lines at most, the rest is in the tooltip, but all of a question. Below a question that was read
+   and its buttons, what its conversation's turn ended with since. */
 .wait-what,
 .wait-turn {
   display: -webkit-box;
@@ -840,11 +840,16 @@ body.fullscreen.side-hidden .team-bar {
   overflow: hidden;
 }
 
+.wait-row:has(.s-asked, .ask-reply:not([hidden])) .wait-what {
+  -webkit-line-clamp: none;
+}
+
 .wait-turn {
   padding-top: 6px;
 }
 
-/* What a press said, and the reply field it opened: in sight also at the foot of the list, over the row's own words. */
+/* What a press said, and the reply field it opened: in sight also at the foot of the list, over the row's own words. It takes
+   no room while the rows keep theirs. */
 .wait-said {
   position: sticky;
   bottom: 0;
@@ -5248,22 +5253,21 @@ body.fullscreen.side-hidden .team-bar {
   vertical-align: 1px;
 }
 
-/* What can be pressed on a Waiting row. Not now, and a finished turn's Continue and Reply…, lie over the end of its last
-   line of words, Not now over the line above that in a sidebar too narrow for the three; Not now over the age of an
-   approval, never over its command, and of a row that is being answered: a title so long that it leaves no room ends
-   earlier then. They show once the pointer has rested on the row a moment, so that a click on its way there opens the
-   conversation and sends nothing, and at once for the keyboard. They are there for Tab and a screen reader all along. */
+/* What can be pressed on a Waiting row. A finished turn's Continue, Reply… and Not now lie over the end of its last line of
+   words, Not now over the line above that in a sidebar too narrow for the three. On every other row Not now lies over the
+   age, never over a question or a command: a title so long that it leaves no room ends earlier then. They show once the
+   pointer has rested on the row a moment, so that a click on its way there opens the conversation and sends nothing, and
+   at once for the keyboard. They are there for Tab and a screen reader all along. */
 .wait-actions { align-self: end; margin-left: -26px; display: flex; flex-wrap: wrap-reverse; justify-content: flex-end; font-size: 11px; }
-.wait-row:has(.s-needs_approval, .wait-reply-form) .wait-actions { align-self: start; margin-top: -17px; line-height: 17px; }
-.wait-row:has(.s-needs_approval, .wait-reply-form) { --not-now-room: 44px; }
+.wait-row:has(.s-needs_approval, .s-asked, .wait-reply-form, .ask-reply:not([hidden])) { --not-now-room: 44px; }
+.wait-row:has(.s-needs_approval, .s-asked, .wait-reply-form, .ask-reply:not([hidden])) .wait-snooze { position: absolute; top: 3px; right: 10px; line-height: 17px; }
 .wait-row .wait-age { min-width: 0; text-align: right; }
 .wait-row:is(:hover, :has(:focus-visible, [aria-expanded="true"])) .wait-age { min-width: var(--not-now-room, 0); transition: min-width 0s 0.15s; }
-.wait-actions, .wait-snooze { clip-path: inset(50%); }
-.wait-row:hover :is(.wait-actions, .wait-snooze) { clip-path: inset(0); transition: clip-path 0s 0.15s; }
-.wait-row:has(:focus-visible, [aria-expanded="true"]) :is(.wait-actions, .wait-snooze, .wait-age) { clip-path: none; transition: none; }
-/* A question's answers are under it, always in view, with Not now at the end of their line, or of the line of words above
-   it where they leave it no room: it takes no height of its own. */
-.wait-actions:has(.ask-reply:not([hidden])), .wait-row:not(:has(.wait-reply-form)) .wait-actions:has(.asked) { --not-now: -18px 0 3px auto; --fade: 4px; grid-row: 2; margin: 0; justify-content: flex-start; align-items: flex-start; padding: 4px 0 2px; clip-path: none; }
+.wait-reply:not(.asked), .wait-snooze { clip-path: inset(50%); }
+.wait-row:hover :is(.wait-reply:not(.asked), .wait-snooze) { clip-path: inset(0); transition: clip-path 0s 0.15s; }
+.wait-row:has(:focus-visible, [aria-expanded="true"]) :is(.wait-reply:not(.asked), .wait-snooze, .wait-age) { clip-path: none; transition: none; }
+/* A question's answers are under it, always in view. */
+.wait-actions:has(.ask-reply:not([hidden])), .wait-row:not(:has(.wait-reply-form)) .wait-actions:has(.asked) { grid-row: 2; margin: 0; justify-content: flex-start; padding: 4px 0 2px; }
 .wait-reply:not([hidden]), .wait-reply-form { display: flex; flex-wrap: wrap; gap: 4px; }
 .wait-reply.covered, .wait-row:has(.wait-reply-form) .wait-reply { display: none; }
 .wait-row :is(.asked, .wait-reply-form) button { border: 1px solid var(--line-strong); color: var(--text); background: transparent; padding: 1px 5px; border-radius: 8px; line-height: 16px; }
@@ -5306,8 +5310,8 @@ body.fullscreen.side-hidden .team-bar {
 /* "Not now" (decision queue step 5): its times open over the rows below (above, at the foot of the list), so the row keeps
    its height and nothing moves under the pointer (onetap.ts). In a narrow sidebar with large text they are made no wider
    than the row allows, and in a very low one they scroll (notnow.ts). */
-.wait-snooze { position: relative; flex: none; margin: var(--not-now, 0); }
-.wait-snooze, .wait-reply:not(.asked) { padding-left: var(--fade, 8px); background: linear-gradient(90deg, transparent, var(--row) calc(var(--fade, 8px) / 2)); }
+.wait-snooze { position: relative; flex: none; }
+.wait-snooze, .wait-reply:not(.asked) { padding-left: 8px; background: linear-gradient(90deg, transparent, var(--row) 4px); }
 .wait-snooze-open { border: none; background: transparent; color: var(--text-2); padding: 0; font: inherit; }
 .wait-snooze-open:is(:hover, [aria-expanded="true"]) { color: var(--blue); }
 .wait-snooze-menu { position: absolute; right: 0; top: calc(100% + 2px); z-index: 20; display: flex; flex-direction: column; gap: 2px;

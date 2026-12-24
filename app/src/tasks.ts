@@ -305,12 +305,12 @@ export function waitingGroup(agent: WaitingAgent): WaitingGroup {
   return status === "needs_approval" ? "needs_approval" : status === "asked" ? "asked" : "new";
 }
 
-/** Characters in a row's one line; the whole text is in its tooltip. */
-const SUMMARY_CHARS = 72;
+/** Characters in a row's one line, and in a question's words, which can be read there; the whole text is in its tooltip. */
+const SUMMARY_CHARS = 72, QUESTION_CHARS = 160;
 
 /** What a waiting row says under its name, from the record the hooks wrote (`waiting_for`, the same field
  *  `shifu status` prints as 在等): the approval in words ("要运行：git push"), the question asked, or the closing
- *  line of the reply. `line` is clipped to one short line per item; `full` is for the tooltip. Never fetched. */
+ *  line of the reply. In `line` each is clipped; `full` is for the tooltip. Never fetched. */
 export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status: ViewKey; line: string; full: string } {
   const { status, text } = waitingPresentation(agent, nowSecs);
   const approval = agent.status === "needs_approval" && !agent.waiting_state_seen;
@@ -321,7 +321,10 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
   // What asks keeps its end, and so does a line whose beginning is not there. An approval's command, and the line under a
   // question, which starts with the word for the turn it is about, keep their beginning.
   const ends = (item: string) => status === "asked" || approval || cutInFront(agent, item) || /[?？]/.test([...item].slice(-SUMMARY_CHARS).join(""));
-  const line = items.map((item, i) => clip(item, SUMMARY_CHARS, (approval && i === 0) || (agent.ask_seen && i === 1) || !ends(item) ? "start" : "end")).join("\n");
+  const line = items.map((item, i) => {
+    const under = agent.ask_seen && i === 1;
+    return clip(item, status === "asked" && !under ? QUESTION_CHARS : SUMMARY_CHARS, (approval && i === 0) || under || !ends(item) ? "start" : "end");
+  }).join("\n");
   return { status, line, full: items.join("\n") };
 }
 

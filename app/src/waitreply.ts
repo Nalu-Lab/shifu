@@ -164,9 +164,9 @@ export class WaitReply {
     this.agent = agent;
     const identity = replyIdentity(agent);
     // An Esc keeps the wait id but ends the finished turn: only Reply… is left then, at once.
-    const quick = quickReplies(agent), asked = quick && displayKey(agent) === "asked";
+    const quick = quickReplies(agent), asked = !!identity && displayKey(agent) === "asked";
     this.element.classList.toggle("asked", asked);
-    for (const [b, answer] of this.quickButtons) b.hidden = answer.asked !== asked || (!quick && !!answer.send);
+    for (const [b, answer] of this.quickButtons) b.hidden = quick ? answer.asked !== asked : answer.prefill !== "";
     if (identity === this.identity) {
       this.typed?.redraw();
       return;

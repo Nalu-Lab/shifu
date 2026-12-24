@@ -105,15 +105,18 @@ describe("one line on what happened", () => {
     expect(waitingSummary(agent("c", { mark: "new", last_message: null, waiting_for: null })).line).toBe("");
   });
 
-  it("shows a long result from its beginning and a long question with its end; the whole line is in `full`", () => {
+  it("shows a long result from its beginning, and more of a long question, with its end; the whole line is in `full`", () => {
     const long = "改好了三处，测试都过了。".repeat(20);
     const row = (waiting_for: string, over = {}) => waitingSummary(agent("a", { mark: "new", last_message: "改好了。", waiting_for, ...over }));
     expect(row(long)).toEqual({ status: "new", line: `${long.slice(0, 71)}…`, full: long });
     const asks = `${long}要我现在合并吗？`;
-    const end = `…${asks.slice(-71)}`;
+    const end = `…${asks.slice(-159)}`;
     expect(row(asks)).toEqual({ status: "asked", line: end, full: asks });
     // A question tool's words are kept from their beginning.
-    expect(row(long.slice(0, 200), { wait_kind: "question_tool" }).line).toBe(`…${long.slice(129, 200)}`);
+    expect(row(long.slice(0, 200), { wait_kind: "question_tool" }).line).toBe(`…${long.slice(41, 200)}`);
+    // The line under one that was read is as short as another.
+    const read = { ask: { id: "ask-1", question: asks, options: [], at: 1 }, ask_seen: true };
+    expect(row(long, read).line).toBe(`${end}\n${`做完了：${long}`.slice(0, 71)}…`);
   });
 
   it("keeps the end of a result that asks there, with its choices behind it", () => {
