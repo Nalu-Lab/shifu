@@ -305,9 +305,8 @@ fn sync_helper(bundled: &Path, installed: &Path, computer_home: &Path, cli: &str
         run(Command::new(cli).args(["computer", "stop"]))?;
         let backups = computer_home.join("backups");
         std::fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
-        // One previous copy is kept. Earlier ones were signed as the bundled helper is, or with the old certificate.
-        let shipped: Vec<String> = designated(bundled).into_iter().chain([old_release_requirement()]).collect();
-        remove_old_copies(&backups, &shipped).map_err(|e| e.to_string())?;
+        // One previous copy is kept.
+        remove_old_copies(&backups, &shipped_requirements(bundled)).map_err(|e| e.to_string())?;
         let backup = backups.join(format!("app-update-{}", now_secs()));
         // A folder of its own: one that is there already is not this update's.
         std::fs::create_dir(&backup).map_err(|e| e.to_string())?;
@@ -323,19 +322,38 @@ fn sync_helper(bundled: &Path, installed: &Path, computer_home: &Path, cli: &str
     result.map(|backup| Some(Replaced { backup, new_signature }))
 }
 
-/// Removes the earlier helper copies `sync_helper` left in `backups`, and nothing of the person's: with its contents goes
-/// only a helper that is whole and meets one of the signing requirements `shipped`, so exactly what Shifu gave out. One
-/// with a file added or changed, or built and signed by somebody else, stays. The folder around it,
-/// `app-update-<Unix seconds>`, goes when nothing is left in it.
+/// Everything a helper that Shifu shipped consists of: its files, and its folders, innermost first. Notarized ones also
+/// have Apple's ticket, `Contents/CodeResources`.
+const HELPER_FILES: [&str; 5] = [
+    "Contents/_CodeSignature/CodeResources", "Contents/MacOS/shifu-computer-use-macos", "Contents/Resources/icon.icns",
+    "Contents/Resources/Orca-LICENSE", "Contents/Info.plist",
+];
+const HELPER_FOLDERS: [&str; 4] = ["Contents/_CodeSignature", "Contents/MacOS", "Contents/Resources", "Contents"];
+
+/// How the helpers were signed that `sync_helper` can have put aside: as the bundled one is, or with the old certificate.
+fn shipped_requirements(bundled: &Path) -> Vec<String> {
+    designated(bundled).into_iter().chain([old_release_requirement()]).collect()
+}
+
+/// Removes the earlier helper copies `sync_helper` left in `backups`, and nothing of the person's. Only a copy that is as
+/// Shifu shipped it, by its signature, is touched, and then only the files listed above, one by one. No folder is ever
+/// removed with something in it, so whatever else is in the copy or beside it stays.
 fn remove_old_copies(backups: &Path, shipped: &[String]) -> std::io::Result<()> {
     for old in std::fs::read_dir(backups)?.flatten() {
         let named = old.file_name().to_str().and_then(|n| n.strip_prefix("app-update-"))
             .is_some_and(|at| !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit()));
-        // Of the entry itself: a link is not a folder here.
+        // Of the entry itself: a link is not a folder here, nor in the copy, where it would lead to files elsewhere.
         if !named || !old.file_type().is_ok_and(|t| t.is_dir()) { continue; }
         let helper = old.path().join(HELPER);
-        if !helper.is_symlink() && shipped.iter().any(|requirement| satisfies(&helper, requirement)) {
-            let _ = std::fs::remove_dir_all(&helper);
+        let folders = HELPER_FOLDERS.map(|folder| helper.join(folder));
+        let linked = helper.is_symlink() || folders.iter().any(|folder| folder.is_symlink());
+        if !linked && shipped.iter().any(|requirement| satisfies(&helper, requirement)) {
+            for file in HELPER_FILES { let _ = std::fs::remove_file(helper.join(file)); }
+            // The signature does not cover the ticket: it is known by how every ticket begins.
+            let ticket = helper.join("Contents/CodeResources");
+            if std::fs::read(&ticket).is_ok_and(|t| t.starts_with(b"s8ch")) { let _ = std::fs::remove_file(&ticket); }
+            for folder in &folders { let _ = std::fs::remove_dir(folder); }
+            let _ = std::fs::remove_dir(&helper);
         }
         let _ = std::fs::remove_dir(old.path());
     }
@@ -482,70 +500,94 @@ mod tests {
         assert_eq!(r, Ok(None));
     }
 
-    /// A small bundle with the helper's name and identifier, signed ad hoc; with `own`, one with a resource of the person's.
-    fn signed_helper(folder: &Path, own: bool) -> PathBuf {
+    /// A small bundle with a helper's files, name and identifier, signed ad hoc; `icon` makes one build differ from another.
+    fn signed_helper(folder: &Path, icon: &str) -> PathBuf {
         let app = folder.join(HELPER);
-        if own {
-            std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
-            std::fs::write(app.join("Contents/Resources/shot.png"), "mine").unwrap();
-        }
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
         std::fs::copy("/usr/bin/true", app.join("Contents/MacOS/shifu-computer-use-macos")).unwrap();
+        std::fs::write(app.join("Contents/Resources/icon.icns"), icon).unwrap();
+        std::fs::write(app.join("Contents/Resources/Orca-LICENSE"), "MIT").unwrap();
         std::fs::write(app.join("Contents/Info.plist"), format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key>\
 <string>shifu-computer-use-macos</string><key>CFBundleIdentifier</key><string>{HELPER_ID}</string></dict></plist>")).unwrap();
         run(Command::new("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(&app)).unwrap();
         app
     }
 
+    /// The requirement that only this build meets: the test's stand-in for a release certificate.
+    fn requirement_of(app: &Path) -> String {
+        let out = Command::new("/usr/bin/codesign").args(["-d", "-r-"]).arg(app).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        text.lines().find_map(|l| l.trim_start_matches("# ").strip_prefix("designated => ")).unwrap().to_string()
+    }
+
     #[test]
     fn an_update_removes_only_the_helper_copies_updates_made() {
         let backups = crate::test_dir::root().join(format!("shifu-helper-backups-test-{}", std::process::id()));
         let at = |name: &str| backups.join(name);
-        let put = |file: PathBuf| {
+        let shipped = |name: &str| signed_helper(&at(name), "shipped");
+        let put = |file: PathBuf, text: &str| {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, "mine").unwrap();
+            std::fs::write(&file, text).unwrap();
             file
         };
-        // What updates leave: a copy, and a folder when one was interrupted.
-        let copy = signed_helper(&at("app-update-1"), false);
-        // The test's stand-in for the release certificate: the requirement that only this build meets.
-        let out = Command::new("/usr/bin/codesign").args(["-d", "-r-"]).arg(&copy).output().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-        let shipped = [text.lines().find_map(|l| l.trim_start_matches("# ").strip_prefix("designated => ")).unwrap().to_string()];
-        std::fs::create_dir_all(at("app-update-2")).unwrap();
-        // A picture beside a copy: the copy goes, the picture stays.
-        let beside = put(at("app-update-3/shot.png"));
-        let copy_beside = signed_helper(&at("app-update-3"), false);
-        // Everything else stays whole.
-        let link_to_folder = at("app-update-4");
-        let link_to_helper = at("app-update-5").join(HELPER);
-        let stays = [
-            put(at("app-update-keep/shot.png")),
-            put(at("app-update-/shot.png")),
-            signed_helper(&at("app-update-mine"), false),
+        let link = |to: PathBuf, from: PathBuf| {
+            std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(to, &from).unwrap();
+            from
+        };
+
+        // What updates leave goes: a copy, one with Apple's ticket, one of the old certificate, an interrupted one.
+        let goes = ["app-update-1", "app-update-2", "app-update-3", "app-update-4"].map(at);
+        let copy = signed_helper(&goes[0], "shipped");
+        put(signed_helper(&goes[1], "shipped").join("Contents/CodeResources"), "s8ch and more");
+        let older = signed_helper(&goes[2], "shipped with the old certificate");
+        std::fs::create_dir_all(&goes[3]).unwrap();
+
+        let manual = shipped("manual-0.4.12");
+        let mut stays = vec![
+            // The person's files in a copy that is otherwise as shipped. The signature covers none of these places.
+            put(shipped("app-update-10").join("Contents/_MASReceipt/shot.png"), "mine"),
+            put(shipped("app-update-11").join("Contents/PkgInfo"), "mine"),
+            put(shipped("app-update-12").join("Contents/CodeResources"), "mine"),
+            // In places it covers, and beside a copy.
+            put(shipped("app-update-13").join("Contents/Resources/shot.png"), "mine"),
+            put(shipped("app-update-14").join("Contents/Resources/icon.icns"), "mine"),
+            put(shipped("app-update-15").join("shot.png"), "mine"),
+            put(at("app-update-16/shot.png"), "mine"),
             // Built and signed by the person, under the helper's name and identifier.
-            signed_helper(&at("app-update-12"), true).join("Contents/Resources/shot.png"),
-            put(signed_helper(&at("app-update-6"), false).join("Contents/Resources/shot.png")),
-            put(signed_helper(&at("app-update-7"), false).join("shot.png")),
-            put(at("app-update-8").join(HELPER)),
-            put(at("app-update-9").join(HELPER).join("shot.png")),
-            put(at("app-update-10/.DS_Store/shot.png")),
-            put(at("app-update-11")),
-            signed_helper(&at("manual-0.4.12"), false).join("Contents/Info.plist"),
-            link_to_folder.clone(),
-            link_to_helper.clone(),
+            signed_helper(&at("app-update-17"), "mine").join("Contents/Resources/icon.icns"),
+            // Other things with the names of a copy.
+            put(at("app-update-18").join(HELPER), "mine"),
+            put(at("app-update-19").join(HELPER).join("shot.png"), "mine"),
+            put(at("app-update-20/.DS_Store/shot.png"), "mine"),
+            put(at("app-update-21"), "mine"),
+            // Other names.
+            put(at("app-update-keep/shot.png"), "mine"),
+            put(at("app-update-/shot.png"), "mine"),
+            shipped("app-update-mine").join("Contents/Info.plist"),
+            // Links, and what they lead to.
+            link(at("manual-0.4.12"), at("app-update-22")),
+            link(manual.clone(), at("app-update-23").join(HELPER)),
         ];
-        std::os::unix::fs::symlink(at("manual-0.4.12"), &link_to_folder).unwrap();
-        std::fs::create_dir_all(at("app-update-5")).unwrap();
-        std::os::unix::fs::symlink(at("manual-0.4.12").join(HELPER), &link_to_helper).unwrap();
+        shipped("app-update-16");
+        // The one link inside a copy that its signature allows.
+        let seal = shipped("app-update-24").join("Contents/_CodeSignature");
+        std::fs::remove_dir_all(&seal).unwrap();
+        stays.push(link(manual.join("Contents/_CodeSignature"), seal));
+        stays.extend(HELPER_FILES.map(|file| manual.join(file)));
 
-        remove_old_copies(&backups, &shipped).unwrap();
+        remove_old_copies(&backups, &[requirement_of(&copy), requirement_of(&older)]).unwrap();
 
-        assert!(!at("app-update-1").exists() && !at("app-update-2").exists());
-        assert!(!copy_beside.exists() && beside.is_file());
-        for path in &stays {
-            assert!(path.exists(), "{}", path.display());
-        }
+        for path in &goes { assert!(!path.exists(), "{} is still there", path.display()); }
+        assert!(!at("app-update-16").join(HELPER).exists());
+        for path in &stays { assert!(path.exists(), "{} is gone", path.display()); }
         std::fs::remove_dir_all(&backups).unwrap();
+    }
+
+    #[test]
+    fn copies_with_this_or_the_old_certificate_count_as_shipped() {
+        // Any program with a certificate will do in place of the bundled helper.
+        assert_eq!(shipped_requirements(Path::new("/bin/ls")), ["identifier \"com.apple.ls\" and anchor apple".to_string(), old_release_requirement()]);
     }
 }
