@@ -49,6 +49,8 @@ export interface WorkspaceHooks {
    *  it. Never called for a tab that came to the front another way (a restored layout, a task switch, a launch, a
    *  neighbour closing). */
   tabChosen(name: string): void;
+  /** They brought it in front another way: dropped it here from the sidebar, or reopened its tab. */
+  wentOnTo(name: string): void;
   selectTask(id: string): Promise<void>;
   endAgent(name: string): void;
   /** A tab's "Make Lead" (#355). */
@@ -234,6 +236,7 @@ export class Workspace {
       const name = ev instanceof DragEvent ? ev.dataTransfer?.getData(AGENT_MIME) : "";
       if (!name) return;
       this.open(name, { group: e.group, direction: POSITION_TO_DIRECTION[e.position], index: e.index });
+      hooks.wentOnTo(name);
     });
     this.api.onDidActivePanelChange((e) => hooks.activeChanged(e.panel && !isFilePanel(e.panel.id) ? e.panel.id : null));
     // The sizes before a change, for a preview group's room to go back where it came from (`openFile`).
@@ -497,13 +500,16 @@ export class Workspace {
     return true;
   }
 
-  /** Restore one tab without replacing any layout changes made after it was closed. */
+  /** Restore one tab, or those closed together, without replacing any layout changes made after. */
   async reopenClosed(): Promise<void> {
     const first = await this.reopenOne();
-    if (first?.batch === undefined) return;
-    while (this.closed.at(-1)?.batch === first.batch) {
-      if (!(await this.reopenOne())) return;
+    let last = first;
+    while (first?.batch !== undefined && this.closed.at(-1)?.batch === first.batch) {
+      const next = await this.reopenOne();
+      if (!next) break;
+      last = next;
     }
+    if (last) this.hooks.wentOnTo(last.options.id);
   }
 
   /** Reopens the latest closed tab that can be, and says which; null when none could. */

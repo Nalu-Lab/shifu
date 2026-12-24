@@ -136,6 +136,7 @@ import {
   receiveAgents,
   setActiveAgent,
   setAwaitingSignoffs,
+  setCovered,
   setCurrent,
   setTaskFile,
   setWindowFocused,
@@ -309,6 +310,11 @@ async function main() {
   const openedByUser = (name: string) => {
     dismissWaitingFor(name);
     resumeExited(name);
+  };
+  /** The person added this conversation, dropped it here or brought back its tab. Nothing is started for it: one whose
+   *  command ended at once is not run again. */
+  const wentOnTo = (name: string) => {
+    if (getActiveAgent() === name) dismissWaitingFor(name);
   };
   /** Conversations whose resume, retry or restart was asked for and is not answered yet. */
   const relaunching = new Set<string>();
@@ -530,6 +536,7 @@ async function main() {
     // Every conversation that started gets its tab in its task, also the earlier of two started in a row and one
     // whose task the user left meanwhile; only the latest request's tab comes to the front (#317).
     await placeTab(id, agent, () => isLatestNav(nav), { group, direction });
+    wentOnTo(agent);
   };
 
   /** Which agent each pinned role is (its model is remembered per agent, like everywhere else). Asked the first
@@ -888,6 +895,12 @@ async function main() {
     window.clearInterval(progressTimer);
   }
 
+  // Progress, a remote Mac and a guide lie over the conversation in front.
+  const covers = new MutationObserver(() => setCovered(!progress.element.hidden || body.inert || !!document.querySelector("body > .guide:not([hidden])")));
+  covers.observe(progress.element, { attributeFilter: ["hidden"] });
+  covers.observe(body, { attributeFilter: ["inert"] });
+  covers.observe(document.body, { childList: true });
+
   const undoNotice = document.createElement("div");
   undoNotice.className = "undo-close";
   undoNotice.hidden = true;
@@ -1023,6 +1036,7 @@ async function main() {
       if (workspace.activeAgent() === name) openedByUser(name);
       focusSoon(name);
     },
+    wentOnTo,
     // ⇧⌘T for a tab of another task is a request for the view.
     selectTask: (id) => {
       if (getCurrentId() !== id) beginNav();
@@ -1349,6 +1363,8 @@ async function main() {
 
   // The backend brings the window forward when a notification is clicked, then names the agent to jump to.
   await listen<{ agent: string }>("notify-jump", ({ payload }) => {
+    // Its own `focus` may come after this: what is opened here is seen all the same.
+    setWindowFocused(true);
     if (!leaveRemoteController()) return;
     closeMenu();
     closeNewPopover();
