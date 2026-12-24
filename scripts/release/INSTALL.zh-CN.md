@@ -6,13 +6,16 @@
 
 1. 在下载目录运行 `shasum -a 256 -c SHA256SUMS`，解压后在本目录再次运行同一命令。
 2. 通过 Finder 将 `Shifu.app` 放到 `~/Applications`，首次安装需创建该目录。
-3. 可选：要在终端里直接用 `shifu` 命令时，在本目录安装匹配 CLI。App 自带同版命令行（`Shifu.app/Contents/Resources/bin/shifu`），对话状态、提醒和项目经理不需要这一步。已有的 `web` 先改名备份，不删除：
+3. 可选：要在终端里直接用 `shifu` 命令时，在本目录安装匹配 CLI。App 自带同版命令行（`Shifu.app/Contents/Resources/bin/shifu`），对话状态、提醒和项目经理不需要这一步。这一段会先重新校验（目录要完整：`Shifu.app` 是拷走的，不是移走的），校验不过就什么都不改；已有的 `web` 先改名备份，不删除：
 
    ```sh
-   mkdir -p "$HOME/.cargo/bin"
-   install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
-   if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
-   ditto bin/web "$HOME/.cargo/bin/web"
+   shasum -a 256 -c SHA256SUMS && (
+     set -e
+     mkdir -p "$HOME/.cargo/bin"
+     install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
+     if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
+     ditto bin/web "$HOME/.cargo/bin/web"
+   )
    ```
 
 4. 不用先装别的：Shifu 自带 tmux（`Contents/Resources/bin/tmux`，只在没装 tmux 时用），预构建 App 也不需要 Rust。打开 App 后，第一屏会找出这台 Mac 上的 Agent 和项目；缺 Agent 时点「安装」，它的官方安装命令会在 Shifu 的终端标签里运行，看得到进度（用 npm 装的 Agent 要先有 Node.js）；再勾选项目、点「开始」。以后在 Shifu 菜单的「准备情况…」里还能处理登录、浏览器、电脑操作和通知，每项一个按钮。权限默认「按 Agent 自己的设置」，引导里的「免确认」开关默认关着。连接另一台 Mac 时才需要 [远程安装与配对](docs/REMOTE-RELAY.zh-CN.md)。此包用 Apple 开发者证书（Developer ID）签名并经 Apple 公证，首次打开时 macOS 只问一次是否打开。0.4.6 及更早的版本用的是 Shifu 自己的证书：从那里升级上来，要给电脑操作组件重新打开一次辅助功能和屏幕录制，之后各版签名相同，授权保留。

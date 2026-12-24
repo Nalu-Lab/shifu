@@ -106,15 +106,16 @@ def check_install_texts():
 
 
 def check_package_guides():
-    """The guides inside the package must install the CLI with the install guide's own commands: they once deleted a
-    ~/.cargo/bin/web that the guide renames."""
-    def commands(rel):
-        found = re.findall(r"^\s*((?:mkdir|install|if|rm|mv|cp|ln|ditto)\b[^\n#]*\$HOME/\.cargo/bin[^\n#]*)", read(rel), re.M)
-        return [c.strip() for c in found]
-    want = commands("docs/INSTALL.md")
-    for rel in ["docs/INSTALL.zh-CN.md", "scripts/release/INSTALL.en.md", "scripts/release/INSTALL.zh-CN.md"]:
-        if not want or commands(rel) != want:
-            fail(f"{rel}: the commands that install the CLI in ~/.cargo/bin differ from docs/INSTALL.md; copy them from there")
+    """The guides inside the package install the CLI with the install guide's own block and nothing beside it: a failed
+    checksum changes nothing, a failed step ends it, and an existing ~/.cargo/bin/web is renamed. They once deleted it."""
+    def block(rel):
+        found = re.findall(r"^( *)shasum -a 256 -c SHA256SUMS && \(\n(.*?)^\1\)$", read(rel), re.M | re.S)
+        return [re.sub(r"\s+#.*", "", line).strip() for line in found[0][1].splitlines()] if len(found) == 1 else None
+    web = '"$HOME/.cargo/bin/web"'
+    want = block("docs/INSTALL.md")
+    for rel in ["docs/INSTALL.md", "docs/INSTALL.zh-CN.md", "scripts/release/INSTALL.en.md", "scripts/release/INSTALL.zh-CN.md"]:
+        if not want or want[0] != "set -e" or block(rel) != want or read(rel).count(web) != "\n".join(want).count(web):
+            fail(f"{rel}: the block that installs the CLI in ~/.cargo/bin is not docs/INSTALL.md's; copy it from there, whole")
 
 
 def app_bundles_cli(tag, use_tree):
