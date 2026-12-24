@@ -271,7 +271,7 @@ describe.skipIf(!connector)("the switch for Team mode and the daily analysis", (
           case "permissions_chosen": return true;
           case "clis_detect": return { agents: [{ kind: "claude", name: "Claude", path: "/bin/claude", install_url: "https://example.com", signed_in: true }], tmux: "/bin/tmux", shell_read: true };
           case "language_get": return "en";
-          case "ui_chinese": return !!state.chinese;
+          case "ui_chinese": return false;
           case "fullscreen_inset": return { fullscreen: false, top: 0 };
           case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
           case "goals_get": return { files: [], agents: {} };
