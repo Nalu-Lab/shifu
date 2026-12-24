@@ -163,7 +163,7 @@ scene("a folded task of several names the conversation that needs the person, el
   const fold = taskEl(page, "t-release").locator(".task-fold");
   const needs = "Review release PR: Needs your approval for an action";
   await expect.poll(() => fold.innerText()).toBe(needs);
-  expect(await fold.getAttribute("aria-label")).toBe(`${needs}. Click to open the lead, whose team bar shows what it waits for.`);
+  expect(await fold.getAttribute("aria-label")).toBe(`${needs}. Click to open the lead.`);
   // Approved: it goes back to work.
   await page.evaluate(`(() => {
     window.__state.agents.find((a) => a.name === "codex-r").status = "running";

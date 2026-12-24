@@ -66,6 +66,10 @@ pub struct AgentView {
     pub pane_id: Option<String>,
     /// Its last report was a finished turn (`Agent::turn_done`); only such a conversation is offered for closing.
     pub turn_done: bool,
+    /// `last_message` is from an earlier turn than the last (`Agent::silent`): a row or a notification does not show it as
+    /// that turn's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
     /// Its own last Stop said background tasks or scheduled wakeups are still coming (`Agent::pending_work`, #529):
     /// not offered for sleep or closing, which would end them.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -167,6 +171,7 @@ pub fn build_view(
         rested: false,
         session_id: agent.session_id.clone(),
         turn_done: agent.turn_done,
+        silent: agent.silent,
         pending_work: agent.pending_work,
         rev: agent.rev,
         exited: status == Status::Exited,
@@ -1268,7 +1273,7 @@ mod tests {
             model: None,
             effort: None,
             label: None,
-            turn_done: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+            turn_done: false, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
         }
     }
 

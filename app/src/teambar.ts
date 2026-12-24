@@ -76,6 +76,8 @@ export interface TeamHooks {
   answer(name: string): void;
   /** The conversation in the drawer, if any: what it waits for is in front of the person already. */
   drawerShowing(): string | null;
+  /** Conversations in Waiting for you, in its order: the Answer line starts with the one the task's row names. */
+  waiting(): string[];
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ""): HTMLElementTagNameMap[K] {
@@ -201,7 +203,9 @@ export class TeamBar {
     this.onlyLeadButton.disabled = others.length === 0;
     // Another conversation waits on the person, and its screen is not in front of them: say so here.
     const drawer = this.hooks.drawerShowing();
-    const waiting = this.shown.filter((chip) => chip.needsYou && !chip.lead && !chip.onScreen && chip.name !== drawer);
+    const order = this.hooks.waiting();
+    const place = (chip: TeamChip) => (order.includes(chip.name) ? order.indexOf(chip.name) : order.length);
+    const waiting = this.shown.filter((chip) => chip.needsYou && !chip.lead && !chip.onScreen && chip.name !== drawer).sort((a, b) => place(a) - place(b));
     const first = waiting[0];
     this.asks.hidden = !first;
     this.asking = first?.name ?? null;

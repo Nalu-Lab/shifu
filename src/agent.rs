@@ -86,6 +86,10 @@ pub struct Agent {
     /// it. Only such a conversation is offered for closing to free memory (#285).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turn_done: bool,
+    /// `last_message` is from an earlier turn: the one that began since, or that it waits after, has said nothing. Set by
+    /// the hooks as a turn begins and ends; a record from before this field never has it, and its words count as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
     /// Whether it was ever given a turn: `Some(false)` from its creation, `Some(true)` from the first hook that only
     /// a turn sends (a prompt, a tool call, an approval, a finished or stopped turn; `hook::TURN_EVENTS`), kept from
     /// then on through every status change, resume and lost tmux server. `None` in records written before it
@@ -955,7 +959,7 @@ mod tests {
             last_message: None, waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+            label: None, turn_done: false, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
         }
     }
 

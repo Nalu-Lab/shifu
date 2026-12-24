@@ -53,6 +53,8 @@ export interface AgentView {
   session_id?: string | null;
   /** Its last report was a finished turn (`Agent::turn_done`); absent in records from before the marker. */
   turn_done?: boolean;
+  /** `last_message` is from an earlier turn (`Agent::silent`): the last one said nothing, or has not yet. */
+  silent?: boolean;
   /** Its own last Stop said background tasks or scheduled wakeups are still coming (`Agent::pending_work`, #529);
    *  absent when nothing is. Such a conversation is not offered for sleep or closing. */
   pending_work?: boolean;
@@ -151,12 +153,11 @@ function endsOnQuestion(text: string | null): boolean {
   return /[?？]$/.test(plain);
 }
 
-type Said = Pick<AgentView, "last_message" | "waiting_for" | "wait_kind" | "turn_done">;
+type Said = Pick<AgentView, "last_message" | "waiting_for" | "wait_kind" | "silent">;
 type Waits = Pick<AgentView, "status" | "mark"> & Said & { asleep?: boolean };
 
-/** The reply its last turn ended with. A turn that was cut short has none: `last_message` is still the turn before's. */
-export const lastReply = (agent: Said): string =>
-  agent.turn_done === false && !agent.waiting_for ? "" : agent.last_message ?? "";
+/** The reply its last turn ended with; empty when that turn ended without one. */
+export const lastReply = (agent: Said): string => agent.silent ? "" : agent.last_message ?? "";
 
 /** A wait recorded as a question is one however it is worded ("Pick a branch:"). Else a reply asks when it ends on a
  *  question mark. `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */

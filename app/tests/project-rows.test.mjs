@@ -219,8 +219,8 @@ scene("a row says what its conversation waits for or said last; the folder, the 
     agent("asleep", "Old notes", 2 * HOUR, { status: "exited", exited: true, asleep: true, last_message: REPLY }),
     done("old", "Refund analysis", 13 * HOUR, "Refunds are down 4%."), agent("late", "Crash on launch", 11.9 * HOUR, { last_message: REPLY, held: { count: 2, since: ago(5 * MIN), reason: "it is working" } }),
     // A question that is not worded as one, and a turn that was cut short: neither shows the reply of the turn before.
-    turn("menu", "Pick a region", 3 * MIN, "question_tool", "Pick a region:", { last_message: "The turn before this one.", turn_done: false }),
-    turn("cut", "Cut short", 4 * MIN, "turn_done", null, { last_message: "The turn before this one.", turn_done: false }),
+    turn("menu", "Pick a region", 3 * MIN, "question_tool", "Pick a region:", { last_message: "The turn before this one.", turn_done: false, silent: true }),
+    turn("cut", "Cut short", 4 * MIN, "turn_done", null, { last_message: "The turn before this one.", turn_done: false, silent: true }),
     agent("front", "In front", MIN),
   ];
   const page = await open_({ agents, file: file("t-front", { shop: alone(agents) }), storage: storage() });
@@ -407,7 +407,7 @@ scene("a folded Simple task opens the conversation its second line names, once f
     await expect.poll(() => inFront(page)).toBe("w1");
     // Team: the approval is named, the lead opens, and the row says so.
     expect(await rowOf(page, "t-team")).toMatchObject({ words: "Load test: Run: npm run load", bold: true });
-    expect(await taskRow(page, "t-team").locator(".task-fold").getAttribute("title")).toBe("Load test: Run: npm run load. Click to open the lead, whose team bar shows what it waits for.");
+    expect(await taskRow(page, "t-team").locator(".task-fold").getAttribute("title")).toBe("Load test: Run: npm run load. Click to open the lead.");
     await taskRow(page, "t-team").locator(part).click();
     await expect.poll(() => inFront(page)).toBe("lead");
     // No drawer comes over it a moment later.
@@ -415,7 +415,33 @@ scene("a folded Simple task opens the conversation its second line names, once f
     expect([await inFront(page), await page.locator(".agent-drawer:visible").count(), await waiting(page)]).toEqual(["lead", 0, ["ok", "late"]]);
     await page.close();
   }
+  // Folded by hand it stays so as it opens, and by the second click its line names the next one.
+  const page = await open_(dragged());
+  await page.locator(".bell-count:visible").waitFor();
+  for (let i = 0; i < 2; i++) await taskRow(page, "t-essay").locator(".task-disclosure").click();
+  const line = taskRow(page, "t-essay").locator(".task-fold");
+  const { x, y, width, height } = await line.boundingBox();
+  await page.mouse.move(x + width / 2, y + height / 2);
+  await page.mouse.down(); await page.mouse.up();
+  await expect.poll(() => line.textContent()).toContain("Reader: Which chapter?");
+  await page.mouse.down({ clickCount: 2 }); await page.mouse.up({ clickCount: 2 });
+  await page.waitForTimeout(200);
+  await read(page);
+  expect([await inFront(page), await waiting(page)]).toEqual(["early", ["ok", "late"]]);
 }, 60);
+
+scene("the line of a folded Team task and the team bar of its lead start with the same conversation", async (open_) => {
+  const page = await open_({ storage: storage(), agents: [running("lead", "Limiter", 5 * MIN), done("fin", "Docs", 30 * MIN, "The guide is ready."),
+    asks("ask", "Reader", 20 * MIN, "British spelling?"), approval("ok", "Load test", MIN, "npm run load"), agent("solo", "Alone", MIN),
+  ], file: file("t-solo", { shop: [["t-team", "Rate limiting", ["lead", "fin", "ask", "ok"], { mode: "team" }]], desk: [["t-solo", "Alone", ["solo"]]] }) });
+  await page.locator(".bell-count:visible").waitFor();
+  const both = async () => [(await rowOf(page, "t-team")).words, (await page.locator(".team-ask-text").textContent()).split(":")[0]];
+  await taskRow(page, "t-team").locator(".task-fold").click();
+  await expect.poll(() => inFront(page)).toBe("lead");
+  await expect.poll(both).toEqual(["Load test: Run: npm run load", "Load test"]);
+  await becomes(page, "ok", { status: "running", wait_id: null, wait_kind: null, waiting_for: null });
+  await expect.poll(both).toEqual(["Reader: British spelling?", "Reader"]);
+});
 
 scene("a question marked unread where the person is stays so through a restart, and leaves once they open it again", async (open_, restart_) => {
   let page = await open_({ storage: storage(), agents: [running("side", "Load test", 2 * MIN), asks("ask", "Login bug", 3 * MIN, "Lax or Strict?"), agent("solo", "Alone", MIN)],

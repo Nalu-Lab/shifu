@@ -1097,6 +1097,7 @@ async function main() {
       } else drawer.show(name, true);
     },
     drawerShowing: () => drawer.showing,
+    waiting: () => getWaitingList().map((w) => w.agent.name),
   });
   dock.prepend(teamBar.element);
   // A conversation with a tab has no chip (#386): hovering its tab, when another is in front, shows its last lines.

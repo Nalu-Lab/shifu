@@ -290,7 +290,7 @@ describe("rowSaid", () => {
     // A question that is not worded as one, and a turn that was cut short: never the reply of the turn before.
     for (const waiting_for of ["Pick one:", "请选择分支："])
       expect(said({ last_message: reply, wait_kind: "question_tool", waiting_for })).toBe(waiting_for);
-    expect(said({ last_message: reply, turn_done: false })).toBe("");
+    expect(said({ last_message: reply, silent: true })).toBe("");
     setChinese(true);
     expect(said({ status: "needs_approval", waiting_for: "Bash：git push" })).toBe("要运行：git push");
   });
@@ -299,7 +299,7 @@ describe("rowSaid", () => {
     expect(said({ ...read, last_message: reply }, false)).toBe("Done. See notes.md");
     expect(said({ ...read, last_message: "\n---\n> 已经完成。\n下一步？\n好" }, false)).toBe("已经完成。");
     for (const last_message of [null, "", " \n"]) expect(said({ ...read, waiting_for: null, last_message }, false)).toBe("");
-    expect(said({ ...read, waiting_for: null, last_message: reply, turn_done: false }, false)).toBe("");
+    expect(said({ ...read, waiting_for: null, last_message: reply, silent: true }, false)).toBe("");
   });
   it("keeps the sign, the flag or the issue number a reply begins with: only a mark with a space after it is Markdown", () => {
     const read = (last_message: string) => said({ mark: "parked", waiting_for: "More.", last_message: `${last_message}\nMore.` }, false);

@@ -312,6 +312,17 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     {
         next.last_message = Some(msg.chars().take(LAST_MESSAGE_CHARS).collect());
     }
+    // Whose words `last_message` has now. A turn begins without any. One told to have ended a second time (stopped after its
+    // reply) keeps those it had; one woken by a background job began without an event of its own.
+    if !input.from_sub_agent {
+        let over = agent.status == Status::NeedsReply && agent.wait.current.as_ref().is_none_or(|wait| is_turn(wait.kind));
+        match event {
+            "UserPromptSubmit" | "PreInvocation" => next.silent = true,
+            "Stop" | "StopFailure" if input.last_message.is_some() => next.silent = false,
+            "Stop" | "StopFailure" | "Interrupt" if !over => next.silent = true,
+            _ => {}
+        }
+    }
     next.waiting_for = if !status.is_waiting() {
         None
     } else if asks_user(tool) && matches!(event, "PreToolUse" | "PermissionRequest") {
@@ -884,7 +895,7 @@ mod tests {
             waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+            label: None, turn_done: false, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
         }
     }
 
@@ -1045,10 +1056,12 @@ mod tests {
         let earlier = step(&agent(Status::Running), "Stop", r#"{"session_id":"s","last_assistant_message":"Merged."}"#);
         let working = step(&step(&earlier, "UserPromptSubmit", r#"{"session_id":"s"}"#), "PostToolUse", r#"{"session_id":"s","tool_name":"Bash"}"#);
         assert_eq!((working.status, working.last_message.as_deref()), (Status::Running, Some("Merged.")));
+        assert_eq!((earlier.silent, working.silent), (false, true), "a new turn has said nothing yet");
         let failed = step(&working, "StopFailure", STOP_FAILURE);
         let why = "API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later.";
         assert_eq!((failed.status, failed.waiting_for.as_deref(), failed.last_message.as_deref()), (Status::NeedsReply, Some(why), Some(why)));
         assert!(!failed.turn_done, "the idle sleep would end its background shell");
+        assert!(!failed.silent, "what went wrong is its word");
         // It goes on when it is told to, or when it does by itself.
         assert_eq!(step(&failed, "UserPromptSubmit", r#"{"session_id":"s"}"#).status, Status::Running);
         assert_eq!(step(&failed, "PreToolUse", r#"{"session_id":"s","tool_name":"Bash"}"#).status, Status::Running);
@@ -1061,10 +1074,20 @@ mod tests {
         assert_eq!(id(&step(&woken, "StopFailure", STOP_FAILURE)), id(&woken));
         // A sub-agent's failure is not the conversation's.
         let sub = step(&working, "StopFailure", &STOP_FAILURE.replacen('{', r#"{"agent_id":"sub-1","#, 1));
-        assert_eq!((sub.status, sub.last_message.as_deref()), (Status::Running, Some("Merged.")));
+        assert_eq!((sub.status, sub.last_message.as_deref(), sub.silent), (Status::Running, Some("Merged."), true));
         // One without the text (Kimi's) keeps what was there.
-        let silent = step(&Agent { kind: Kind::Kimi, ..working }, "StopFailure", r#"{"session_id":"s","error_type":"rate_limit"}"#);
-        assert_eq!((silent.status, silent.waiting_for, silent.last_message.as_deref()), (Status::NeedsReply, None, Some("Merged.")));
+        let kimis = r#"{"session_id":"s","error_type":"rate_limit"}"#;
+        let silent = step(&Agent { kind: Kind::Kimi, ..working.clone() }, "StopFailure", kimis);
+        assert_eq!((silent.status, silent.waiting_for.as_deref(), silent.last_message.as_deref()), (Status::NeedsReply, None, Some("Merged.")));
+        // And says that these are not the words of the turn that failed, also when no prompt began it.
+        let at_work = step(&Agent { kind: Kind::Kimi, ..earlier.clone() }, "PreToolUse", r#"{"session_id":"s","tool_name":"Bash"}"#);
+        assert_eq!([silent.silent, at_work.silent, step(&at_work, "StopFailure", kimis).silent, step(&at_work, "Interrupt", kimis).silent], [true, false, true, true]);
+        // A stop told after the reply takes nothing back, also in a record from before waits had ids.
+        let legacy = Agent { wait: Default::default(), ..earlier.clone() };
+        assert_eq!([step(&earlier, "Interrupt", kimis).silent, step(&legacy, "Interrupt", kimis).silent], [false, false]);
+        // One that ends a question tool's turn: that turn said nothing.
+        let menu = step(&working, "PreToolUse", r#"{"session_id":"s","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which?"}]}}"#);
+        assert_eq!((menu.status, step(&Agent { silent: false, ..menu.clone() }, "Interrupt", kimis).silent), (Status::NeedsReply, true));
     }
 
     /// Claude's Stop with work still coming, as Claude's hooks docs give it (Stop input, 2026-12-22): one shell task in
@@ -1311,11 +1334,11 @@ mod tests {
         let silent = r#"{"session_id":"s","turn_id":"t1","last_assistant_message":null}"#;
         let asked = HookInput { asked_you: Some("Smoke test:\nwhich color?".into()), ..parse_input(silent) };
         let stopped = apply_event(&before, "Stop", &asked, 5);
-        assert_eq!((stopped.waiting_for.as_deref(), stopped.last_message.as_deref()), (Some("which color?"), Some("The previous turn's reply.")));
+        assert_eq!((stopped.waiting_for.as_deref(), stopped.last_message.as_deref(), stopped.silent), (Some("which color?"), Some("The previous turn's reply."), true));
         assert_eq!(wait_of(&stopped).0, WaitKind::TurnQuestion);
         // Without a question asked this turn, a silent Stop still waits on nothing it can name.
         let plain = apply_event(&before, "Stop", &parse_input(silent), 5);
-        assert_eq!((plain.waiting_for, plain.last_message.as_deref()), (None, Some("The previous turn's reply.")));
+        assert_eq!((plain.waiting_for, plain.last_message.as_deref(), plain.silent), (None, Some("The previous turn's reply."), true));
         // A closing message of its own is still what the turn waits on.
         let said = HookInput { last_message: Some("Asked you which color.".into()), asked_you: Some("which color?".into()), ..parse_input(silent) };
         assert_eq!(apply_event(&before, "Stop", &said, 5).waiting_for.as_deref(), Some("Asked you which color."));
@@ -1741,7 +1764,7 @@ mod tests {
         let compact = parse_input(r#"{"session_id":"s","source":"compact"}"#);
         let done = apply_event(&agent(Status::Running), "Stop", &parse_input(r#"{"session_id":"s","last_assistant_message":"Merge?"}"#), 300);
         let after = apply_event(&done, "SessionStart", &compact, 4000);
-        assert!(done.turn_done && after.turn_done);
+        assert!(done.turn_done && after.turn_done && !after.silent);
         assert_eq!((after.status, after.status_since, wait_of(&after)), (Status::NeedsReply, 300, wait_of(&done)));
         // In the middle of a turn, or after one that was interrupted, there is no finished turn to keep.
         assert!(!apply_event(&agent(Status::Running), "SessionStart", &compact, 301).turn_done);

@@ -65,8 +65,10 @@ describe("bodyOf", () => {
   it("says a question tool's question, and never the reply of the turn before", () => {
     const base = { status: "needs_reply" as const, last_message: "Deployed." };
     expect(bodyOf({ ...base, wait_kind: "question_tool", waiting_for: "Pick one:" })).toBe("Pick one:");
-    expect(bodyOf({ ...base, waiting_for: null, turn_done: false })).toBe("答完了");
-    expect(bodyOf({ ...base, waiting_for: "Deployed.", turn_done: true })).toBe("Deployed.");
+    expect(bodyOf({ ...base, waiting_for: null, silent: true })).toBe("答完了");
+    // It ended on its question to the person, without another word.
+    expect(bodyOf({ ...base, wait_kind: "turn_question", waiting_for: "Which color?", silent: true })).toBe("Which color?");
+    expect(bodyOf({ ...base, waiting_for: "Deployed." })).toBe("Deployed.");
   });
 });
 

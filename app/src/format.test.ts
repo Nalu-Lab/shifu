@@ -264,14 +264,18 @@ describe("waitingFor", () => {
   });
 
   it("a turn that was cut short says nothing: the reply on record is from the turn before", () => {
-    const cut = { ...agent("a", "needs_reply", 1, "new", null, "Deployed. Merge it?"), waiting_for: null, turn_done: false };
+    const cut = { ...agent("a", "needs_reply", 1, "new", null, "Deployed. Merge it?"), waiting_for: null, silent: true };
     expect([viewKey(cut), waitingFor(cut), lastReply(cut)]).toEqual(["new", "", ""]);
-    // Unfinished, but with a closing line of its own (Claude still has background tasks): that turn did speak.
-    expect(lastReply({ ...cut, waiting_for: "Merge it?" })).toBe("Deployed. Merge it?");
-    // Finished, or a record from before the marker.
-    for (const turn_done of [true, undefined]) expect(viewKey({ ...cut, turn_done })).toBe("asked");
-    // Recorded as a question: it goes by that, not by the marker.
+    // Recorded as a question: it goes by that.
     expect(viewKey({ ...cut, wait_kind: "turn_question" })).toBe("asked");
+  });
+
+  it("a record from before the hooks said whose words those are keeps its question, whether its turn is called finished or not", () => {
+    // `Agent::turn_done` is false in a record that lacks it too, so it says nothing about the words.
+    for (const turn_done of [true, false]) {
+      const older: AgentView = { ...agent("a", "needs_reply", 1, "new", null, "Deployed. Merge it?"), waiting_for: null, turn_done };
+      expect([viewKey(older), waitingFor(older), lastReply(older)]).toEqual(["asked", "Deployed. Merge it?", "Deployed. Merge it?"]);
+    }
   });
 });
 

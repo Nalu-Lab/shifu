@@ -724,7 +724,8 @@ class TaskView {
       }
       this.open();
     });
-    this.foldBox.addEventListener("click", (e) => { e.stopPropagation(); this.open(); });
+    // Once for a double click, as a row: the first click may have changed which conversation the line names.
+    this.foldBox.addEventListener("click", (e) => { e.stopPropagation(); if (e.detail < 2) this.open(); });
     this.head.addEventListener("dblclick", () => this.startEdit(this.nameBox));
     this.head.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -945,7 +946,7 @@ class TaskView {
     if (line && first) {
       said = tip = `${agentLabel(first.agent)}${tr("：", ": ")}${rowSaid(first.agent, first, ctx.now) || statusLabel(rowKey(first.agent, ctx.now))}`;
       setText(this.foldText, said);
-      if (team) tip = tr(`${said}。点开到组长，团队栏里有它在等什么。`, `${said}. Click to open the lead, whose team bar shows what it waits for.`);
+      if (team) tip = tr(`${said}。点开到组长。`, `${said}. Click to open the lead.`);
     } else if (line) {
       paintMark(this.foldMark, line.lead);
       setText(this.foldText, statusLabel(line.leadKey));
