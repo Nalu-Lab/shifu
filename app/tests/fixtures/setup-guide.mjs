@@ -320,7 +320,15 @@ scene("removing Shifu's Node.js says in the checklist what was left, and shows i
   await openChecklist(page);
   expect(await checklist(page).getByText("Still there").count()).toBe(0);
   await nodeRow(page).getByRole("button", { name: "Remove…" }).click();
+  await hold(page, "clis_detect");
   await nodeRow(page).getByRole("button", { name: "Confirm Remove" }).click();
+  await parked(page, "clis_detect");
+  // Painted once more from the old report before the new one is there: the permissions were looked at again.
+  const looks = await calls(page, "setup_extras");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect.poll(() => calls(page, "setup_extras")).toBeGreaterThan(looks);
+  await settle(page);
+  await unhold(page, "clis_detect");
   await checklist(page).getByText("Still there").waitFor({ timeout: 5000 });
   const paths = checklist(page).locator(".setup-kept");
   expect(await paths.allTextContents()).toEqual(["/Users/me/.shifu/runtime/node-v24.11.0", "/Users/me/.shifu/runtime/npm-global"]);

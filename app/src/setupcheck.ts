@@ -295,8 +295,9 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
     opening = true;
     delete overlay.dataset.removeArmed;
     try {
-      leftBehind.set(overlay, (await setupNodeRemove())?.kept ?? []);
-      await refreshClis();
+      const kept = (await setupNodeRemove())?.kept ?? [];
+      // Only with the new report: the one before still has that Node.js, and painted meanwhile it would clear the list.
+      await refreshClis().finally(() => leftBehind.set(overlay, kept));
     } finally {
       opening = false;
     }

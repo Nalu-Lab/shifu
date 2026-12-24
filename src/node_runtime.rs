@@ -777,6 +777,16 @@ fn commands(prefix: &Path) -> Vec<(PathBuf, PathBuf)> {
     npm_links(prefix, &prefix.join("bin"), "../lib/node_modules")
 }
 
+/// Whether `dir` has the package `name` in it, as its package.json says, or is not there. A command can be left of a package
+/// that is gone, and other files be put in a folder of that name since.
+fn has_package(dir: &Path, name: &Path) -> bool {
+    match dir.symlink_metadata() {
+        Ok(_) => fs::read(dir.join("package.json")).ok().and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok())
+            .is_some_and(|package| package["name"].as_str().map(Path::new) == Some(name)),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Deletes the agents from `prefix`: the packages with one of the `commands`, those commands and the packages' manual
 /// pages, and the folders this leaves empty. npm keeps no list of what it put there, so everything else may be somebody's,
 /// and stays.
@@ -786,7 +796,8 @@ fn remove_agents(prefix: &Path) -> std::io::Result<()> {
     let manuals = within(prefix, &prefix.join("share/man"));
     let commands = commands(prefix);
     let pages: Vec<_> = manuals.iter().flat_map(|dir| npm_links(prefix, dir, "../../../lib/node_modules")).collect();
-    let packages: std::collections::BTreeSet<&PathBuf> = commands.iter().map(|(package, _)| package).collect();
+    let packages: std::collections::BTreeSet<&PathBuf> = commands.iter().map(|(package, _)| package)
+        .filter(|package| has_package(&modules.join(package), package)).collect();
     for package in &packages { gone(fs::remove_dir_all(modules.join(package)))?; }
     // After the packages: a link still there says which of them is left when that fails.
     for (_, link) in commands.iter().chain(&pages).filter(|(package, _)| packages.contains(package)) { gone(fs::remove_file(link))?; }
@@ -806,6 +817,13 @@ pub struct Removed {
     pub kept: Vec<PathBuf>,
 }
 
+/// What is in the runtime folder.
+fn left(layout: &Layout) -> Vec<PathBuf> {
+    let mut left: Vec<PathBuf> = fs::read_dir(&layout.root).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    left.sort();
+    left
+}
+
 /// Removes Shifu's Node and the agents installed with it: the `node` link, the folder of the version it names when that is
 /// `as_unpacked`, and what `remove_agents` takes. That link is what says a Node of Shifu's is installed: without it nothing
 /// is removed. Anything else in `~/.shifu/runtime` stays; that folder goes once it is empty. The lock file stays.
@@ -822,9 +840,7 @@ pub fn remove(layout: &Layout) -> Result<Option<Removed>, String> {
     fs::remove_file(layout.node_link()).map_err(|e| failed(&layout.node_link(), e))?;
     if let Some(dir) = node.as_ref().filter(|dir| as_unpacked(dir)) { fs::remove_dir_all(dir).map_err(|e| failed(dir, e))?; }
     let _ = fs::remove_dir(&layout.root);
-    let mut kept: Vec<PathBuf> = fs::read_dir(&layout.root).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
-    kept.sort();
-    Ok(Some(Removed { version, kept }))
+    Ok(Some(Removed { version, kept: left(layout) }))
 }
 
 /// The line that installs an agent whose installer is an `npm …` command, given the PATH it runs with:
@@ -947,15 +963,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         ["remove"] => {
             let removed = remove(&layout)?;
+            // Also when there was no Node of Shifu's to remove: an earlier Remove may have left something.
+            let left = left(&layout);
             if json {
-                let (version, kept) = removed.map_or((None, Vec::new()), |done| (Some(done.version), done.kept));
-                print(json!({"ok":true,"result":{"removed":version,"kept":kept}}));
+                print(json!({"ok":true,"result":{"removed":removed.map(|done| done.version),"kept":left}}));
             } else {
                 match removed {
                     Some(done) => println!("{}", crate::trf!("已删除 Shifu 的 Node.js {} 和用它装的 Agent。", "Removed Shifu's Node.js {} and the agents installed with it.", done.version)),
                     None => println!("{}", crate::lang::tr("Shifu 的 Node.js 没装，没有要删的。", "Shifu's Node.js is not installed; nothing to remove.")),
                 }
-                let left: Vec<String> = fs::read_dir(&layout.root).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                let left: Vec<_> = left.iter().filter_map(|path| path.file_name()).map(|name| name.to_string_lossy()).collect();
                 if !left.is_empty() {
                     println!("{}", crate::trf!("{} 里这些没有动，里面可能有你自己的文件：{}。不需要就删掉。", "Left alone in {}, because there may be files of your own in it: {}. Delete what you do not need.", layout.root.display(), left.join(", ")));
                 }
@@ -1093,6 +1110,7 @@ mod tests {
         let (folder, pages) = (prefix.join("lib/node_modules").join(package), prefix.join("share/man/man1"));
         for dir in [&folder, &pages, &layout.npm_bin()] { fs::create_dir_all(dir).unwrap(); }
         for file in ["cli.js", &page] { fs::write(folder.join(file), "").unwrap(); }
+        fs::write(folder.join("package.json"), json!({"name":package,"version":"1.0.0"}).to_string()).unwrap();
         std::os::unix::fs::symlink(format!("../lib/node_modules/{package}/cli.js"), layout.npm_bin().join(command)).unwrap();
         std::os::unix::fs::symlink(format!("../../../lib/node_modules/{package}/{page}"), pages.join(&page)).unwrap();
     }
@@ -1653,7 +1671,7 @@ mod tests {
         std::os::unix::fs::symlink(work.join("linked"), modules.join("linked")).unwrap();
         assert_eq!(removed(&layout).as_deref(), Some(VERSION));
         assert!(!layout.root.exists());
-        assert_eq!(entries(&work.join("linked")), ["cli.js", "linked.1"]);
+        assert_eq!(entries(&work.join("linked")), ["cli.js", "linked.1", "package.json"]);
         // A link in place of a folder is somebody's.
         install(&layout, &fixture.options()).unwrap();
         let elsewhere = work.join("elsewhere");
@@ -1711,6 +1729,29 @@ mod tests {
         for (link, target) in links { assert_eq!(fs::read_link(layout.npm_bin().join(link)).unwrap(), Path::new(target)); }
         assert_eq!((entries(&layout.root), entries(&layout.npm_bin())), (vec!["npm-global".to_string()], ["folder", "out", "run.sh", "scope", "tool"].map(String::from).to_vec()));
         assert_eq!((entries(&prefix.join("lib/node_modules/@openai")), entries(&prefix.join("share/man/man1"))), (vec!["notes.txt".to_string()], vec!["mine.1".to_string()]));
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn remove_goes_by_what_a_package_folder_says_it_is_not_by_a_command_left_over() {
+        let work = temp("left-over");
+        let fixture = Fixture::start();
+        fixture.release(&work, VERSION, None);
+        let layout = Layout::for_home(work.join("home"));
+        install(&layout, &fixture.options()).unwrap();
+        let modules = layout.npm_prefix().join("lib/node_modules");
+        // Three packages were deleted by hand but for their commands, and something else is in folders of those names since.
+        for (package, command) in [("@openai/codex", "codex"), ("empty", "empty"), ("notes", "notes"), ("other", "other")] { npm_install(&layout, package, command); }
+        for (package, file, text) in [("empty", "todo.txt", "mine"), ("notes", "package.json", "mine"), ("other", "package.json", r#"{"name":"my-own-tool"}"#)] {
+            fs::remove_dir_all(modules.join(package)).unwrap();
+            fs::create_dir(modules.join(package)).unwrap();
+            fs::write(modules.join(package).join(file), text).unwrap();
+        }
+        assert_eq!(remove(&layout).unwrap(), Some(Removed { version: VERSION.into(), kept: vec![layout.npm_prefix()] }));
+        assert_eq!((entries(&modules), entries(&layout.npm_bin())), (["empty", "notes", "other"].map(String::from).to_vec(), ["empty", "notes", "other"].map(String::from).to_vec()));
+        assert_eq!(["empty/todo.txt", "notes/package.json"].map(|file| fs::read_to_string(modules.join(file)).unwrap()), ["mine"; 2]);
+        // Asked again, with no Node of Shifu's any more: it still says what is there.
+        assert_eq!((remove(&layout).unwrap(), left(&layout)), (None, vec![layout.npm_prefix()]));
         fs::remove_dir_all(&work).unwrap();
     }
 

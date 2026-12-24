@@ -45,3 +45,19 @@ fn a_relative_or_missing_home_never_makes_a_runtime_in_the_current_folder() {
     }
     std::fs::remove_dir_all(&cwd).unwrap();
 }
+
+/// With no Node of Shifu's to remove, what an earlier `remove` left is named all the same, in both forms of the answer.
+#[test]
+fn removing_again_says_what_is_still_there() {
+    let cwd = temp("again");
+    let kept = cwd.join(".shifu/runtime/node-v22.0.0");
+    std::fs::create_dir_all(&kept).unwrap();
+    let (ok, stdout, stderr) = node(&cwd, cwd.to_str(), &["remove", "--json"]);
+    assert!(ok, "{stdout}{stderr}");
+    let said: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(said["result"], serde_json::json!({"removed":null,"kept":[kept]}));
+    let (ok, stdout, stderr) = node(&cwd, cwd.to_str(), &["remove"]);
+    assert!(ok && stdout.contains("node-v22.0.0"), "{stdout}{stderr}");
+    assert!(kept.is_dir());
+    std::fs::remove_dir_all(&cwd).unwrap();
+}

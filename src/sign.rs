@@ -334,7 +334,7 @@ fn process_started(_: i32) -> Option<u64> {
 
 /// The conversation of `home` whose record names `pane`, by its record's file name; `None` when no record does. Two
 /// that do are refused: a record left from before a tmux restart can hold an id the new server gave another pane.
-/// Files that are not records are left out, as `agent::list` leaves them out.
+/// Files that are not records, and copies of one under another name, are left out, as `agent::list` leaves them out.
 fn record_naming(home: &Path, pane: &str) -> Res<Option<String>> {
     let entries = match fs::read_dir(home.join("agents")) {
         Ok(entries) => entries,
@@ -354,7 +354,7 @@ fn record_naming(home: &Path, pane: &str) -> Res<Option<String>> {
         let Ok(record) = serde_json::from_slice::<agent::Agent>(&bytes) else {
             continue;
         };
-        if record.pane_id.as_deref() == Some(pane) && found.replace(name.to_owned()).is_some() {
+        if record.name == name && record.pane_id.as_deref() == Some(pane) && found.replace(name.to_owned()).is_some() {
             return Err("Ambiguous conversation identity".into());
         }
     }
@@ -1307,6 +1307,7 @@ mod tests {
         conversation(".terminal-c.json", "%1");
         conversation("terminal-d.json.tmp", "%1");
         fs::write(agents.join("broken.json"), "{ not json").unwrap();
+        fs::copy(agents.join("terminal-a.json"), agents.join("terminal-a-backup.json")).unwrap();
         assert_eq!(record_naming(home.path(), "%1"), Ok(Some("terminal-a".into())));
         assert_eq!(record_naming(home.path(), "%2"), Ok(Some("terminal-b".into())));
         assert_eq!(record_naming(home.path(), "%3"), Ok(None));
