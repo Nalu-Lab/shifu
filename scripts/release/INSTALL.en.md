@@ -6,12 +6,13 @@ Later upgrades: from this version on Shifu updates itself (Shifu → Check for U
 
 1. Run `shasum -a 256 -c SHA256SUMS` next to the downloaded archive; unzip and run it again inside this directory.
 2. Use Finder to copy `Shifu.app` into `~/Applications`; create that folder for a first installation.
-3. Optional: to use the `shifu` command in your own terminal, install the matching CLI from this directory. The app carries the same CLI inside (`Shifu.app/Contents/Resources/bin/shifu`), so conversation status, notifications and the project manager (项目经理) work without this step:
+3. Optional: to use the `shifu` command in your own terminal, install the matching CLI from this directory. The app carries the same CLI inside (`Shifu.app/Contents/Resources/bin/shifu`), so conversation status, notifications and the project manager (项目经理) work without this step. A `web` that is there already is renamed as a backup, not deleted:
 
    ```sh
    mkdir -p "$HOME/.cargo/bin"
    install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
-   rm -rf "$HOME/.cargo/bin/web" && ditto bin/web "$HOME/.cargo/bin/web"
+   if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
+   ditto bin/web "$HOME/.cargo/bin/web"
    ```
 
 4. Nothing else to install first: Shifu carries tmux (`Contents/Resources/bin/tmux`, used only when no tmux is installed) and needs no Rust toolchain. When the app opens, its first screen finds the agents and projects on this Mac; a missing agent installs with one click (Install runs its official installer in a Shifu terminal tab, where you see it work; npm-based agents need Node.js first), then tick the projects and press Start. Shifu → Setup Checklist… shows the rest later: Sign In, browser use, Computer Use and notifications, one button each. Permissions default to Agent's own settings; the No confirmation switch on that screen is off. [Remote setup and pairing](docs/REMOTE-RELAY.md) is only for connecting another Mac. The package is signed with Apple's Developer ID and notarized by Apple, so macOS asks only once whether to open it. 0.4.6 and earlier were signed with Shifu's own certificate: coming from one of those, grant the Computer Use helper Accessibility and Screen Recording once more; from then on every release has the same signature and keeps them.

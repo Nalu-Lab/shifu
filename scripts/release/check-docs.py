@@ -105,6 +105,18 @@ def check_install_texts():
             fail(f"{readme}: install section differs from {guide}; copy it from the guide")
 
 
+def check_package_guides():
+    """The guides inside the package must install the CLI with the install guide's own commands: they once deleted a
+    ~/.cargo/bin/web that the guide renames."""
+    def commands(rel):
+        found = re.findall(r"^\s*((?:mkdir|install|if|rm|mv|cp|ln|ditto)\b[^\n#]*\$HOME/\.cargo/bin[^\n#]*)", read(rel), re.M)
+        return [c.strip() for c in found]
+    want = commands("docs/INSTALL.md")
+    for rel in ["docs/INSTALL.zh-CN.md", "scripts/release/INSTALL.en.md", "scripts/release/INSTALL.zh-CN.md"]:
+        if not want or commands(rel) != want:
+            fail(f"{rel}: the commands that install the CLI in ~/.cargo/bin differ from docs/INSTALL.md; copy them from there")
+
+
 def app_bundles_cli(tag, use_tree):
     """Whether the release's Shifu.app carries its own CLI (tauri bundles cli-bundle/ as Resources/bin)."""
     conf = None
@@ -235,6 +247,7 @@ def main():
     check_versions(version)
     check_links(tag)
     check_install_texts()
+    check_package_guides()
     bundles = app_bundles_cli(tag, use_tree=bool(args.tag))
     check_cli_step(bundles, version)
     check_permission(build, version)

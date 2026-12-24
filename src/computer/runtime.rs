@@ -406,7 +406,8 @@ impl RunFolder {
     const FILES: [&str; 3] = ["provider.sock", "token", "permission-status.json"];
 
     fn new(home: &Path) -> Result<Self, String> {
-        crate::stage::make(home, "run").map(Self).map_err(|e| e.to_string())
+        // A short name: the path of the socket in it must stay under macOS's 104 bytes.
+        crate::stage::make(home, "r").map(Self).map_err(|e| e.to_string())
     }
 }
 
@@ -830,13 +831,15 @@ mod tests {
     fn a_runs_folder_is_new_and_takes_only_its_own_files_along() {
         let home = crate::test_common::test_dir::TestDir::new("computer-run-folder");
         // Left by an earlier process with this id, or somebody else's.
-        let there = home.path().join(format!("run.{}.0", std::process::id()));
+        let there = home.path().join(format!("r.{}.0", std::process::id()));
         fs::create_dir(&there).unwrap();
         fs::write(there.join("provider.sock"), "mine").unwrap();
         for extra in [None, Some("shot.png")] {
             let folder = RunFolder::new(home.path()).unwrap();
             let path = folder.0.clone();
             assert_ne!(path, there);
+            // No longer than the `run-<process>` of versions up to 0.4.35, which a long home may just have had room for.
+            assert_eq!(path.file_name().unwrap().len(), format!("run-{}", std::process::id()).len());
             for name in RunFolder::FILES.into_iter().chain(extra) { fs::write(path.join(name), "x").unwrap(); }
             drop(folder);
             let left: Vec<_> = fs::read_dir(&path).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
