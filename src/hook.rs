@@ -333,21 +333,15 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     if input.session_id.is_some() && !input.from_sub_agent {
         next.session_id = input.session_id.clone();
     }
-    if (event == "Stop" || ends_in_words(event, input))
-        && let Some(msg) = &input.last_message
-    {
+    // Whose words `last_message` has now, never a sub-agent's. A turn begins without any. One told to have ended a second
+    // time (stopped after its reply) keeps those it had; one woken by a background job began without an event of its own.
+    let over = agent.status == Status::NeedsReply && agent.wait.current.as_ref().is_none_or(|wait| is_turn(wait.kind));
+    let wordless = !input.from_sub_agent && !over && input.last_message.is_none() && matches!(event, "Stop" | "StopFailure" | "Interrupt");
+    if ends_in_words(event, input) && let Some(msg) = &input.last_message {
         next.last_message = Some(msg.chars().take(LAST_MESSAGE_CHARS).collect());
-    }
-    // Whose words `last_message` has now. A turn begins without any. One told to have ended a second time (stopped after its
-    // reply) keeps those it had; one woken by a background job began without an event of its own.
-    if !input.from_sub_agent {
-        let over = agent.status == Status::NeedsReply && agent.wait.current.as_ref().is_none_or(|wait| is_turn(wait.kind));
-        match event {
-            "UserPromptSubmit" | "PreInvocation" => next.silent = true,
-            "Stop" | "StopFailure" if input.last_message.is_some() => next.silent = false,
-            "Stop" | "StopFailure" | "Interrupt" if !over => next.silent = true,
-            _ => {}
-        }
+        next.silent = false;
+    } else if wordless || (!input.from_sub_agent && matches!(event, "UserPromptSubmit" | "PreInvocation")) {
+        next.silent = true;
     }
     next.waiting_for = if !status.is_waiting() {
         None
@@ -370,7 +364,7 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
         }
     } else if ends_in_words(event, input) {
         input.last_message.as_deref().and_then(closing_line).or_else(|| input.asked_you.as_deref().and_then(asked_line))
-    } else if status != agent.status {
+    } else if status != agent.status || wordless {
         None
     } else {
         agent.waiting_for.clone()
@@ -1823,8 +1817,19 @@ mod tests {
     fn a_cancelled_question_menu_is_a_turn_that_asks_nothing() {
         let asked = apply_event(&agent(Status::Running), "PreToolUse", &parse_input(r#"{"session_id":"s","tool_name":"AskUserQuestion","tool_input":{"question":"Which one?"}}"#), 300);
         let cancelled = apply_event(&asked, "Interrupt", &parse_input(r#"{"session_id":"s"}"#), 301);
-        assert_eq!(wait_of(&cancelled).0, WaitKind::TurnDone);
+        assert_eq!((wait_of(&cancelled).0, cancelled.waiting_for.as_deref(), cancelled.silent), (WaitKind::TurnDone, None, true));
         assert_ne!(wait_of(&cancelled).1, wait_of(&asked).1);
+    }
+
+    #[test]
+    fn a_sub_agent_s_words_are_not_the_conversation_s() {
+        let done = apply_event(&agent(Status::Running), "Stop", &parse_input(r#"{"session_id":"s","last_assistant_message":"Done."}"#), 300);
+        let child = apply_event(&done, "Stop", &parse_input(r#"{"session_id":"s","last_assistant_message":"Read 4 files.","agent_id":"sub"}"#), 301);
+        assert_eq!((child.last_message.as_deref(), child.waiting_for.as_deref(), child.silent, wait_of(&child)), (Some("Done."), Some("Done."), false, wait_of(&done)));
+        // Nor does its end take away what the conversation asks.
+        let asked = apply_event(&agent(Status::Running), "PreToolUse", &parse_input(r#"{"session_id":"s","tool_name":"AskUserQuestion","tool_input":{"question":"Which one?"}}"#), 300);
+        let child = apply_event(&asked, "Stop", &parse_input(r#"{"session_id":"s","agent_id":"sub"}"#), 301);
+        assert_eq!((child.waiting_for.as_deref(), wait_of(&child)), (Some("Which one?"), wait_of(&asked)));
     }
 
     #[test]

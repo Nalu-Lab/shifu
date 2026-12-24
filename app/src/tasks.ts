@@ -199,20 +199,26 @@ export function taskDoor(task: Task, agents: readonly AgentView[], order?: reado
   return taskAgents(task, agents).find(needsYou) ?? taskLead(task, agents, order);
 }
 
-/** A folded task with several conversations, in one line (#355): its lead and the lead's state, then how many of
+/** A folded task with several conversations, in one line (#355): one of them and its state, then how many of
  *  the others are in each state, most urgent first. `text` says it in words (the line's tooltip and what a screen
  *  reader reads), e.g. "Running  +3: 1 needs your approval, 2 done". Null for a task of one conversation. */
 export interface Folded {
+  /** Whom it speaks of, and a click on it opens: a Team task's lead; in a Simple one who asks the person something, else
+   *  who works. When nobody does, its first, and not `opens`: the task opens as it was left. */
   lead: AgentView;
+  opens: boolean;
   leadKey: ViewKey;
   counts: [ViewKey, number][];
   text: string;
 }
 
 export function folded(task: Task, agents: readonly AgentView[], order: readonly string[] | undefined, nowSecs: number): Folded | null {
-  const lead = taskLead(task, agents, order);
-  const others = leadFirst(task, agents, order).slice(1);
-  if (!lead || !others.length) return null;
+  const all = leadFirst(task, agents, order);
+  const asks = (agent: AgentView) => agent.status === "needs_approval" || rowKey(agent, nowSecs) === "asked";
+  const door = isTeam(task) ? all[0] : all.find(asks) ?? all.find((agent) => agent.status === "running");
+  const lead = door ?? all[0];
+  const others = all.filter((agent) => agent !== lead);
+  if (!others.length) return null;
   const byKey = new Map<ViewKey, number>();
   for (const agent of others) {
     const key = rowKey(agent, nowSecs);
@@ -221,7 +227,7 @@ export function folded(task: Task, agents: readonly AgentView[], order: readonly
   const counts = [...byKey].sort(([a], [b]) => FOLD_RANK.indexOf(a) - FOLD_RANK.indexOf(b));
   const leadKey = rowKey(lead, nowSecs);
   const parts = counts.map(([key, n]) => `${n} ${statusLabel(key).toLowerCase()}`);
-  return { lead, leadKey, counts, text: `${statusLabel(leadKey)}  +${others.length}${tr("：", ": ")}${parts.join(tr("，", ", "))}` };
+  return { lead, opens: !!door, leadKey, counts, text: `${statusLabel(leadKey)}  +${others.length}${tr("：", ": ")}${parts.join(tr("，", ", "))}` };
 }
 
 /** Most urgent first in a folded line. */

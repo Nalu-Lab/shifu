@@ -236,9 +236,9 @@ const tabTitles = (page) => page.evaluate("[...document.querySelectorAll('.dv-ta
 
 scene("a task with no mode recorded is Simple: no lead, team bar or drawer, every conversation a tab", async (open) => {
   const page = await open(simple());
-  // Folded until it is opened, its second line names no lead; clicking it opens it unfolded, its rows in their dragged
-  // order with no Lead tag.
-  expect(await taskEl(page, "t-docs").locator(".task-fold").getAttribute("aria-label")).toBe("Docs outline: Idle  +1: 1 running");
+  // Folded until it is opened, its second line names who works, no lead; clicking it opens it unfolded, its rows in
+  // their dragged order with no Lead tag.
+  expect(await taskEl(page, "t-docs").locator(".task-fold").getAttribute("aria-label")).toBe("Docs examples: Running  +1: 1 idle");
   await taskEl(page, "t-release").locator(".task-row").click();
   const rows = taskEl(page, "t-release").locator(".task-agents .row");
   await expect.poll(() => rows.count()).toBe(4);

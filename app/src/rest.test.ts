@@ -42,7 +42,7 @@ describe("Done, let it rest", () => {
     expect(getWaitingList().map((w) => w.agent.name)).toEqual(["b"]);
     expect(attentionCount()).toBe(1);
     expect(oldWaits(getWaitingList(), 10 * 86400).map((w) => w.agent.name)).toEqual(["b"]);
-    expect([...currentlyNeeding(getAgents())]).toEqual(["b|200"]);
+    expect([...currentlyNeeding(getAgents())]).toEqual(["b|w-b-1"]);
     expect(staleNotices(new Set(["a", "b"]), getAgents(), null, false)).toEqual(["a"]);
     // Read, and not to be marked unread: there is no wait to bring back.
     expect(findAgent("a")?.mark).toBe("parked");

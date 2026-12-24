@@ -150,9 +150,12 @@ export class AgentDrawer {
     this.render();
     this.hooks.opened(name);
     this.hooks.changed();
+    const from = document.activeElement;
     requestAnimationFrame(() => {
       if (this.panel !== panel) return;
-      panel.focus();
+      // Not out of a field that the person went to meanwhile.
+      const at = document.activeElement;
+      if (at === from || !(at instanceof HTMLInputElement)) panel.focus();
       this.hadKeyboard = true;
     });
   }

@@ -47,6 +47,14 @@ describe("nextNotices", () => {
     expect(jev).toEqual({ reply: { session: "s-reply", since: 7 }, approve: undefined, nosession: undefined, codex: undefined });
   });
 
+  it("announces a question that took the place of a finished reply, once", () => {
+    const done = agent("a", "needs_reply", 3, { mark: "new", wait_id: "w-1", last_message: "Deployed." });
+    const asked = { ...done, wait_id: "w-2", wait_kind: "question_tool" as const, waiting_for: "Which region?" };
+    const first = nextNotices(currentlyNeeding([]), [done], false);
+    const second = nextNotices(first.notified, [asked], false);
+    expect([first, second, nextNotices(second.notified, [asked], false)].map((next) => next.notices.map((n) => n.body))).toEqual([["Deployed."], ["Which region?"], []]);
+  });
+
   it("parked, running and exited agents are not announced", () => {
     const list = [withMark(agent("p", "needs_reply", 3), "parked"), agent("r", "running", 4), agent("x", "exited", 5)];
     expect(nextNotices(new Set(), list, false).notices).toEqual([]);

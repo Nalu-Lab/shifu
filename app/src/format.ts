@@ -156,8 +156,8 @@ function endsOnQuestion(text: string | null): boolean {
 type Said = Pick<AgentView, "last_message" | "waiting_for" | "wait_kind" | "silent">;
 type Waits = Pick<AgentView, "status" | "mark"> & Said & { asleep?: boolean };
 
-/** The reply its last turn ended with; empty when that turn ended without one. */
-export const lastReply = (agent: Said): string => agent.silent ? "" : agent.last_message ?? "";
+/** The reply its last turn ended with; empty when that turn ended without one, or waits in a question tool: it has not ended. */
+export const lastReply = (agent: Said): string => agent.silent || agent.wait_kind === "question_tool" ? "" : agent.last_message ?? "";
 
 /** A wait recorded as a question is one however it is worded ("Pick a branch:"). Else a reply asks when it ends on a
  *  question mark. `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */

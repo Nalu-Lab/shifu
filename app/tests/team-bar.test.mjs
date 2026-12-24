@@ -1219,6 +1219,26 @@ const staysListed = async (page, title) => {
   await page.waitForTimeout(2000);
   expect([await listed(page), await badge(page)]).toEqual([[title], 1]);
 };
+scene("a drawer that opens leaves the keyboard in a field that the person went to meanwhile, and else takes it", async (open) => {
+  const page = await open(quietTeam());
+  const keyboard = () => page.evaluate(`document.activeElement?.closest(".agent-drawer") ? "drawer" : document.activeElement?.tagName`);
+  await chip(page, "Review release PR").waitFor();
+  const search = page.getByPlaceholder("Search conversations");
+  // In the frame between the drawer and its terminal's turn.
+  await search.evaluate(async (field) => {
+    document.querySelector(".team-chip").click();
+    for (let i = 0; i < 1000 && document.querySelector(".agent-drawer").hidden; i++) await null;
+    field.focus();
+  });
+  await expect.poll(() => drawerShows(page)).not.toBe(null);
+  await page.waitForTimeout(300);
+  expect(await keyboard()).toBe("INPUT");
+  await page.locator(".agent-drawer-close").click();
+  await search.focus();
+  await chip(page, "Review release PR").click();
+  await expect.poll(keyboard).toBe("drawer");
+});
+
 const asks = async (page, name, title) => {
   await emitAgents(page, `(a) => a.name === "${name}" ? { ...a, status: "needs_reply", status_since: 2, wait_kind: "turn_question", wait_id: "wait-Q", session_id: "session-Q", last_message: "Which branch?" } : a`);
   await staysListed(page, title);

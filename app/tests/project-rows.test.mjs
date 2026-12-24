@@ -430,6 +430,37 @@ scene("a folded Simple task opens the conversation its second line names, once f
   expect([await inFront(page), await waiting(page)]).toEqual(["early", ["ok", "late"]]);
 }, 60);
 
+scene("when nobody of a folded Simple task waits, its line names who asked, else who works, and opens that one; else nobody, and it opens as it was left", async (open_) => {
+  const page = await open_({ storage: storage(), agents: [asks("read", "Reader", 9 * MIN, "British spelling?"), running("busy", "Writer", 2 * MIN), agent("solo", "Alone", MIN)],
+    file: file("t-pair", { shop: [["t-pair", "Essay", ["read", "busy"]], ["t-solo", "Alone", ["solo"]]] }) });
+  await expect.poll(() => inFront(page)).toBe("busy");
+  const line = taskRow(page, "t-pair").locator(".task-fold"), fold = taskRow(page, "t-pair").locator(".task-disclosure");
+  /** With `last` left in front and the task folded: what the line says on hover, and what a click on it opens. */
+  const opens = async (last) => {
+    await open(page, last);
+    await expect.poll(() => inFront(page)).toBe(last);
+    await read(page);
+    await fold.click();
+    await open(page, "solo");
+    await expect.poll(() => inFront(page)).toBe("solo");
+    const title = await line.getAttribute("title");
+    await line.click();
+    await expect.poll(() => inFront(page)).not.toBe("solo");
+    await page.waitForTimeout(200);
+    const got = [title, await inFront(page)];
+    await fold.click();
+    return got;
+  };
+  await open(page, "read");
+  await read(page);
+  expect(await opens("busy")).toEqual(["Reader: Needs reply  +1: 1 running", "read"]);
+  await becomes(page, "read", { status: "idle", wait_id: null, wait_kind: null, waiting_for: null });
+  expect(await opens("read")).toEqual(["Writer: Running  +1: 1 idle", "busy"]);
+  await becomes(page, "busy", { status: "idle" });
+  expect(await opens("busy")).toEqual(["Idle  +1: 1 idle", "busy"]);
+  expect(await opens("read")).toEqual(["Idle  +1: 1 idle", "read"]);
+});
+
 scene("the line of a folded Team task and the team bar of its lead start with the same conversation", async (open_) => {
   const page = await open_({ storage: storage(), agents: [running("lead", "Limiter", 5 * MIN), done("fin", "Docs", 30 * MIN, "The guide is ready."),
     asks("ask", "Reader", 20 * MIN, "British spelling?"), approval("ok", "Load test", MIN, "npm run load"), agent("solo", "Alone", MIN),

@@ -110,12 +110,26 @@ describe("taskDoor", () => {
 });
 
 describe("folded", () => {
-  const trip = task("trip", "/w", 1, ["codex-trip", "claude-trip", "kimi-trip", "qwen-trip"]);
+  const simple = task("trip", "/w", 1, ["codex-trip", "claude-trip", "kimi-trip", "qwen-trip"]);
+  const trip: Task = { ...simple, mode: "team" };
 
-  it("says the lead's state and counts the others, most urgent first", () => {
+  it("speaks of who asks in a Simple task, else of who works; when nobody does, of the first, whom a click does not open", () => {
+    const of = (over: Record<string, AgentView>, order?: string[]) => {
+      const got = folded(simple, simple.agents.map((name) => over[name] ?? agent(name, "idle")), order, 10)!;
+      return [got.lead.name, got.opens, got.text];
+    };
+    // Read, and not answered yet.
+    const asks = (name: string) => ({ ...agent(name, "needs_reply", 1, "parked"), last_message: "继续吗？", wait_kind: "turn_question" as const });
+    expect(of({ "claude-trip": agent("claude-trip", "running"), "kimi-trip": asks("kimi-trip") })).toEqual(["kimi-trip", true, "待回复  +3：1 运行中，2 空闲"]);
+    expect(of({ "claude-trip": asks("claude-trip"), "kimi-trip": agent("kimi-trip", "needs_approval") }, ["kimi-trip"])[0]).toBe("kimi-trip");
+    expect(of({ "claude-trip": agent("claude-trip", "running"), "qwen-trip": agent("qwen-trip", "running") })).toEqual(["claude-trip", true, "运行中  +3：1 运行中，2 空闲"]);
+    expect(of({ "claude-trip": agent("claude-trip", "needs_reply", 1, "new") })).toEqual(["codex-trip", false, "空闲  +3：1 做完了，2 空闲"]);
+  });
+
+  it("says a Team task's lead's state and counts the others, most urgent first", () => {
     const members = [agent("codex-trip", "running"), agent("claude-trip", "needs_reply", 1, "new"), agent("kimi-trip", "needs_approval"), agent("qwen-trip", "needs_reply", 1, "new")];
     const got = folded(trip, members, undefined, 10);
-    expect([got?.lead.name, got?.leadKey, got?.counts]).toEqual(["codex-trip", "running", [["needs_approval", 1], ["new", 2]]]);
+    expect([got?.lead.name, got?.opens, got?.leadKey, got?.counts]).toEqual(["codex-trip", true, "running", [["needs_approval", 1], ["new", 2]]]);
     expect(folded(trip, members, undefined, 10)?.text).toBe("运行中  +3：1 等你批准，2 做完了");
     setChinese(false);
     try {
@@ -290,6 +304,8 @@ describe("rowSaid", () => {
     // A question that is not worded as one, and a turn that was cut short: never the reply of the turn before.
     for (const waiting_for of ["Pick one:", "请选择分支："])
       expect(said({ last_message: reply, wait_kind: "question_tool", waiting_for })).toBe(waiting_for);
+    // Nor when the tool did not say its question, in a record from before `silent` too.
+    for (const over of [{}, { silent: true }]) expect(said({ last_message: "Deployed.", wait_kind: "question_tool", waiting_for: null, ...over })).toBe("");
     expect(said({ last_message: reply, silent: true })).toBe("");
     setChinese(true);
     expect(said({ status: "needs_approval", waiting_for: "Bash：git push" })).toBe("要运行：git push");

@@ -941,7 +941,7 @@ class TaskView {
     const line = expandable && !expanded ? folded(task, agents, order, ctx.now) : null;
     const first = [...ctx.waits.values()].find((w) => w.task.id === task.id);
     this.foldMark.hidden = this.foldCounts.hidden = !!first;
-    this.named = line && !team ? first?.agent.name : undefined;
+    this.named = !line || team ? undefined : first ? first.agent.name : line.opens ? line.lead.name : undefined;
     let said = "", tip = "";
     if (line && first) {
       said = tip = `${agentLabel(first.agent)}${tr("：", ": ")}${rowSaid(first.agent, first, ctx.now) || statusLabel(rowKey(first.agent, ctx.now))}`;
@@ -956,7 +956,7 @@ class TaskView {
         const counts = line.counts.flatMap(([key, n]) => [el("span", `dot s-${key}`), el("span", "task-fold-count", String(n))]);
         this.foldCounts.replaceChildren(el("span", "task-fold-plus", `+${line.counts.reduce((sum, [, n]) => sum + n, 0)}`), ...counts);
       }
-      said = tip = `${agentLabel(line.lead)}${tr("：", ": ")}${line.text}`;
+      said = tip = line.opens ? `${agentLabel(line.lead)}${tr("：", ": ")}${line.text}` : line.text;
       if (team) tip = tr(`组长 ${said}。点开到组长。`, `Lead ${said}. Click to open the lead.`);
     }
     this.foldBox.title = tip;
