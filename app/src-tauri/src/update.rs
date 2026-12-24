@@ -308,7 +308,8 @@ fn sync_helper(bundled: &Path, installed: &Path, computer_home: &Path, cli: &str
         // One previous copy is kept.
         remove_old_copies(&backups).map_err(|e| e.to_string())?;
         let backup = backups.join(format!("app-update-{}", now_secs()));
-        std::fs::create_dir_all(&backup).map_err(|e| e.to_string())?;
+        // A folder of its own: one that is there already is not this update's.
+        std::fs::create_dir(&backup).map_err(|e| e.to_string())?;
         let kept = backup.join(HELPER);
         std::fs::rename(installed, &kept).map_err(|e| e.to_string())?;
         if let Err(e) = std::fs::rename(&staged, installed) {
@@ -321,17 +322,20 @@ fn sync_helper(bundled: &Path, installed: &Path, computer_home: &Path, cli: &str
     result.map(|backup| Some(Replaced { backup, new_signature }))
 }
 
-/// Removes the earlier helper copies `sync_helper` made, and nothing else: a folder `app-update-<Unix seconds>` that
-/// holds the helper at most (and what Finder leaves in a folder it showed). Anything else there may be the person's.
+/// Removes the earlier helper copies `sync_helper` made, and nothing else in `backups`. Only a helper whose signature is
+/// intact is deleted with its contents: a file added to it, or changed, breaks the signature. The folder around it,
+/// `app-update-<Unix seconds>`, goes when nothing is left in it.
 fn remove_old_copies(backups: &Path) -> std::io::Result<()> {
     for old in std::fs::read_dir(backups)?.flatten() {
         let named = old.file_name().to_str().and_then(|n| n.strip_prefix("app-update-"))
             .is_some_and(|at| !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit()));
-        let only_a_helper = || std::fs::read_dir(old.path())
-            .is_ok_and(|mut inside| inside.all(|e| e.is_ok_and(|e| e.file_name() == HELPER || e.file_name() == ".DS_Store")));
-        if named && old.file_type().is_ok_and(|t| t.is_dir()) && only_a_helper() {
-            let _ = std::fs::remove_dir_all(old.path());
+        // Of the entry itself: a link is not a folder here.
+        if !named || !old.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+        let helper = old.path().join(HELPER);
+        if !helper.is_symlink() && satisfies(&helper, &format!("identifier \"{HELPER_ID}\"")) {
+            let _ = std::fs::remove_dir_all(&helper);
         }
+        let _ = std::fs::remove_dir(old.path());
     }
     Ok(())
 }
@@ -476,38 +480,60 @@ mod tests {
         assert_eq!(r, Ok(None));
     }
 
+    /// A small bundle with the helper's name and identifier, signed ad hoc.
+    fn signed_helper(folder: &Path) -> PathBuf {
+        let app = folder.join(HELPER);
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::copy("/usr/bin/true", app.join("Contents/MacOS/shifu-computer-use-macos")).unwrap();
+        std::fs::write(app.join("Contents/Info.plist"), format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key>\
+<string>shifu-computer-use-macos</string><key>CFBundleIdentifier</key><string>{HELPER_ID}</string></dict></plist>")).unwrap();
+        run(Command::new("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(&app)).unwrap();
+        app
+    }
+
     #[test]
-    fn an_update_removes_only_the_helper_copies_it_made() {
+    fn an_update_removes_only_the_helper_copies_updates_made() {
         let backups = crate::test_dir::root().join(format!("shifu-helper-backups-test-{}", std::process::id()));
-        let put = |path: String| {
-            let file = backups.join(path);
+        let at = |name: &str| backups.join(name);
+        let put = |file: PathBuf| {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, "x").unwrap();
+            std::fs::write(&file, "mine").unwrap();
+            file
         };
-        // Made by an update: with the helper, with Finder's file beside it, and one that got no further than the folder.
-        put(format!("app-update-1798093244/{HELPER}/Contents/Info.plist"));
-        put(format!("app-update-1798093245/{HELPER}/Contents/Info.plist"));
-        put("app-update-1798093245/.DS_Store".into());
-        std::fs::create_dir_all(backups.join("app-update-1798093246")).unwrap();
-        // Not made by one, or with something of the person's in it.
-        put("app-update-keep/shot.png".into());
-        put(format!("app-update-mine/{HELPER}/Contents/Info.plist"));
-        put("app-update-/shot.png".into());
-        put("app-update-1798093247/shot.png".into());
-        put(format!("app-update-1798093248/{HELPER}/Contents/Info.plist"));
-        put("app-update-1798093248/shot.png".into());
-        put("app-update-1798093249".into());
-        put(format!("manual-0.4.12/{HELPER}/Contents/Info.plist"));
-        std::os::unix::fs::symlink(backups.join("manual-0.4.12"), backups.join("app-update-1798093250")).unwrap();
+        // What updates leave: a copy, and a folder when one was interrupted.
+        signed_helper(&at("app-update-1"));
+        std::fs::create_dir_all(at("app-update-2")).unwrap();
+        // A picture beside a copy: the copy goes, the picture stays.
+        let beside = put(at("app-update-3/shot.png"));
+        let copy_beside = signed_helper(&at("app-update-3"));
+        // Everything else stays whole.
+        let link_to_folder = at("app-update-4");
+        let link_to_helper = at("app-update-5").join(HELPER);
+        let stays = [
+            put(at("app-update-keep/shot.png")),
+            put(at("app-update-/shot.png")),
+            signed_helper(&at("app-update-mine")),
+            put(signed_helper(&at("app-update-6")).join("Contents/Resources/shot.png")),
+            put(signed_helper(&at("app-update-7")).join("shot.png")),
+            put(at("app-update-8").join(HELPER)),
+            put(at("app-update-9").join(HELPER).join("shot.png")),
+            put(at("app-update-10/.DS_Store/shot.png")),
+            put(at("app-update-11")),
+            signed_helper(&at("manual-0.4.12")).join("Contents/Info.plist"),
+            link_to_folder.clone(),
+            link_to_helper.clone(),
+        ];
+        std::os::unix::fs::symlink(at("manual-0.4.12"), &link_to_folder).unwrap();
+        std::fs::create_dir_all(at("app-update-5")).unwrap();
+        std::os::unix::fs::symlink(at("manual-0.4.12").join(HELPER), &link_to_helper).unwrap();
 
         remove_old_copies(&backups).unwrap();
 
-        let mut left: Vec<String> = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        left.sort();
-        assert_eq!(left, ["app-update-", "app-update-1798093247", "app-update-1798093248", "app-update-1798093249",
-            "app-update-1798093250", "app-update-keep", "app-update-mine", "manual-0.4.12"]);
-        assert!(backups.join("app-update-1798093248/shot.png").is_file());
-        assert!(backups.join(format!("manual-0.4.12/{HELPER}/Contents/Info.plist")).is_file());
+        assert!(!at("app-update-1").exists() && !at("app-update-2").exists());
+        assert!(!copy_beside.exists() && beside.is_file());
+        for path in &stays {
+            assert!(path.exists(), "{}", path.display());
+        }
         std::fs::remove_dir_all(&backups).unwrap();
     }
 }

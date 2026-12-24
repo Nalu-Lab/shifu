@@ -278,8 +278,8 @@ the bundled one satisfies `identifier "dev.longado.shifu.computer-use" and ancho
 leaf[subject.OU] = "<TEAMID>"`, where `<TEAMID>` is compiled into the app from `SHIFU_APPLE_TEAM_ID` at build time
 (the staged copy is checked again before it is moved in). Both checks are `codesign --verify -R=…`, so they rest on
 the signatures, not on what the bundles say about themselves. The previous helper is kept in
-`~/.shifu/computer/backups/app-update-<seconds>` (the next update removes it, unless something else was put in that
-folder), and the app shows one notice that macOS will ask for Accessibility and
+`~/.shifu/computer/backups/app-update-<seconds>` (the next replacement removes that copy if its signature is still
+intact, and nothing else in there), and the app shows one notice that macOS will ask for Accessibility and
 Screen Recording again. Helpers with any other signature (built from source, ad-hoc) are left alone, as before.
 
 The docs, site and release notes for the switch shipped with 0.4.7 (#199), the first notarized release; the one-time
