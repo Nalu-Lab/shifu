@@ -159,10 +159,13 @@ type Waits = Pick<AgentView, "status" | "mark"> & Said & { asleep?: boolean };
 /** The reply its last turn ended with; empty when that turn ended without one, or waits in a question tool: it has not ended. */
 export const lastReply = (agent: Said): string => agent.silent || agent.wait_kind === "question_tool" ? "" : agent.last_message ?? "";
 
+/** Whether the saved reply goes on to its closing line, which has no Markdown marks: then it says what came before it. */
+const savedWhole = (reply: string, closing: string): boolean => plainLine(reply.trimEnd().split("\n").pop() ?? "").endsWith(closing);
+
 /** A wait recorded as a question is one however it is worded ("Pick a branch:"). Else a reply asks when it ends on a
  *  question mark. `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */
 const asks = (agent: Said): boolean =>
-  agent.wait_kind === "question_tool" || agent.wait_kind === "turn_question" || endsOnQuestion(agent.waiting_for && !agent.last_message?.trimEnd().endsWith(agent.waiting_for)
+  agent.wait_kind === "question_tool" || agent.wait_kind === "turn_question" || endsOnQuestion(agent.waiting_for && !savedWhole(agent.last_message ?? "", agent.waiting_for)
     ? agent.waiting_for : lastReply(agent) || agent.waiting_for || null);
 
 export function viewKey(agent: Waits): ViewKey {
@@ -227,8 +230,15 @@ export function approvalSummary(what: string): string {
   return detail ? tr(`要用 ${name}：${detail}`, `Use ${name}: ${detail}`) : tr(`要用 ${name}`, `Use ${name}`);
 }
 
-/** One line of at most `max` characters, whitespace collapsed. A command or path is cut at its end; a sentence
- *  keeps its end, where the question is ("…要我现在合并吗？"). */
+/** Whether `line` is a closing line that can lack its beginning, which may be a "not": the hooks keep the last 1,000
+ *  characters of a longer one (hook.rs `CLOSING_LINE_CHARS`), and kept 200 until 0.4.36. */
+export function cutInFront(agent: Pick<AgentView, "status" | "waiting_for" | "wait_kind">, line: string): boolean {
+  const kept = agent.status === "needs_reply" && agent.wait_kind !== "question_tool" ? agent.waiting_for ?? "" : "";
+  return [200, 1000].includes([...kept].length) && line.trim() === kept.trim();
+}
+
+/** One line of at most `max` characters, whitespace collapsed. A command, a path or a result is cut at its end; a
+ *  question keeps its end ("…要我现在合并吗？"), and so does a result that has one there ("… Deploy it? (yes/no)"). */
 export function clip(text: string, max: number, keep: "start" | "end"): string {
   const flat = text.replace(/\s+/g, " ").trim();
   const chars = [...flat];

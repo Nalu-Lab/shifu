@@ -344,6 +344,19 @@ describe("rowSaid", () => {
     for (const status of ["running", "starting", "idle", "exited"] as const) expect(said({ status, last_message: reply }, false)).toBe("");
     expect(rowSaid({ ...agent("a", "needs_approval"), last_message: reply }, undefined)).toBe("");
   });
+
+  it("says that the beginning is missing when the hooks kept only the end of a line", () => {
+    const line = `Do not deploy the build to production ${"or to the test machines ".repeat(60)}yet. Keep the earlier release.`;
+    for (const limit of [200, 1000]) {
+      const kept = line.slice(-limit);
+      const old = { ...agent("a", "needs_reply", 1, "new"), last_message: line.slice(0, 300), waiting_for: kept };
+      const [wait] = waitingList([task("t", "/w", 1, ["a"])], [old]);
+      expect(rowSaid(old, wait)).toBe(`…${kept.trim()}`);
+      expect(rowSaid(old, { ...wait, agent: { ...wait.agent, waiting_for: line.slice(0, limit - 1).trim() } })).toBe(line.slice(0, limit - 1).trim());
+      // A question tool's words are cut at their end.
+      expect(rowSaid({ ...old, wait_kind: "question_tool" }, undefined)).toBe(kept.trim());
+    }
+  });
 });
 
 describe("taskLabel", () => {

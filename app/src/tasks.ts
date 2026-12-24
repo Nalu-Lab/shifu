@@ -1,7 +1,7 @@
 import { type WaitingSeen, type WaitingAgent, unseenWaitingAgent } from "./waitingseen";
 import { isSnoozed } from "./snooze";
 import { tr } from "./i18n";
-import { type AgentView, approvalSummary, clip, displayKey, lastReply, needsYou, plainLine, shownAsk, sortAgents, statusLabel, waitSince, waitingFor, type ViewKey } from "./format";
+import { type AgentView, approvalSummary, clip, cutInFront, displayKey, lastReply, needsYou, plainLine, shownAsk, sortAgents, statusLabel, waitSince, waitingFor, type ViewKey } from "./format";
 
 /** Mirrors `Task` / `TaskFile` in app/src-tauri/src/tasks.rs. */
 export interface Task {
@@ -322,8 +322,10 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
   if (approval) items = items.length ? [approvalSummary(items[0]), ...items.slice(1)] : [tr("要你批准一个操作", "Needs your approval for an action")];
   // An older record or a long reply leaves no closing line; its saved start still says what happened.
   if (!items.length && lastReply(agent).trim()) items = [lastReply(agent)];
-  // The line under a question starts with the word for the turn it is about.
-  const line = items.map((item, i) => clip(item, SUMMARY_CHARS, (approval && i === 0) || (agent.ask_seen && i === 1) ? "start" : "end")).join("\n");
+  // What asks keeps its end, and so does a line whose beginning is not there. An approval's command, and the line under a
+  // question, which starts with the word for the turn it is about, keep their beginning.
+  const ends = (item: string) => status === "asked" || approval || cutInFront(agent, item) || /[?？]/.test([...item].slice(-SUMMARY_CHARS).join(""));
+  const line = items.map((item, i) => clip(item, SUMMARY_CHARS, (approval && i === 0) || (agent.ask_seen && i === 1) || !ends(item) ? "start" : "end")).join("\n");
   return { status, line, full: items.join("\n") };
 }
 
@@ -337,7 +339,8 @@ export function rowSaid(agent: AgentView, wait: Waiting | undefined, nowSecs?: n
     : shownAsk(agent) || agent.pending_questions?.length ? waitingPresentation(agent, nowSecs).text
     : agent.wait_kind === "question_tool" ? agent.waiting_for
     : lastReply(agent).split("\n").map(plainLine).join("\n");
-  return text?.split("\n").find((line) => line.trim())?.trim() ?? "";
+  const said = text?.split("\n").find((line) => line.trim())?.trim() ?? "";
+  return cutInFront(agent, said) ? `…${said}` : said;
 }
 
 /** "在等你": approvals first, then questions, then finished replies; in each, the longest wait first. The order depends
