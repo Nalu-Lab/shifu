@@ -173,6 +173,9 @@ const SAVED_REPLY_CHARS = 300;
 const pointsElsewhere = (line: string): boolean =>
   /^:+[A-Za-z][^{]*\{.*\}$/.test(line) || /^\[[^\]]*\]\([^)]*\)$/.test(line) || /^(https?:\/\/|\/|~\/)\S*$/.test(line) || /[:：]$/.test(line);
 
+/** A line of a reply without its Markdown marks. "-17%", "--dry-run" and "#587" begin with none: a mark has a space after it. */
+export const plainLine = (line: string): string => line.replace(/\*\*|__|`/g, "").replace(/^(?:[\s>]|[#*+-]+(?=\s|$))+/, "").trim();
+
 /** What a waiting agent wants, in one line; empty when it does not wait or nothing says. */
 export function waitingFor(agent: Pick<AgentView, "status" | "last_message" | "waiting_for">): string {
   if (agent.status !== "needs_approval" && agent.status !== "needs_reply") return "";
@@ -181,7 +184,7 @@ export function waitingFor(agent: Pick<AgentView, "status" | "last_message" | "w
   // A record from an older `shifu`: the saved start of a reply ends where the reply does only when it was short.
   const reply = agent.last_message ?? "";
   if ([...reply].length >= SAVED_REPLY_CHARS) return "";
-  const lines = reply.split("\n").map((l) => l.replace(/\*\*|__|`/g, "").replace(/^[\s>#*+-]+/, "").trim()).filter((l) => l && !pointsElsewhere(l));
+  const lines = reply.split("\n").map(plainLine).filter((l) => l && !pointsElsewhere(l));
   return lines[lines.length - 1] ?? "";
 }
 
@@ -290,8 +293,9 @@ export function statusLine(agent: AgentView, nowSecs: number): string {
   return key === "asked" ? age : `${statusLabel(key)} ${age}`;
 }
 
-/** A task row's second line (#423): the state word first, then the conversation's title unless it nearly repeats
- *  the name on the first line. A follow-up question says no word, as in `statusLine`. */
+/** A row's second line while its conversation has nothing to say (tasks.ts `rowSaid`): the state word, then the
+ *  conversation's title unless it nearly repeats the name on the first line (#423). A follow-up question says no word, as
+ *  in `statusLine`. */
 export function rowSubline(agent: AgentView, nowSecs: number, name: string): string {
   const key = displayKey(agent, nowSecs);
   const state = key === "asked" ? "" : statusLabel(key);
