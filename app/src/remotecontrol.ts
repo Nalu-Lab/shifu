@@ -4,6 +4,7 @@ import { RemoteChannel, parsePairLink, type Credential, type RelayTarget, type T
 import { remoteMacsLoad, remoteMacsSave, remoteMacsForget, type RemoteMac } from "./api";
 import { pairingName } from "./remotenames";
 import { present, closeNewPopover } from "./newpopover";
+import { refitAfterDrag } from "./refits";
 import { specOf } from "./models";
 import { markFor, vendorIcon } from "./vendoricons";
 import { remoteAgents, remoteTaskGroups, remoteStatus, type RemoteAgent as Agent } from "./remoteagents";
@@ -123,7 +124,7 @@ class RemoteView {
     pane.append(paneHead, viewport, this.notice, form); body.append(side, pane); this.root.append(head, body);
     document.getElementById("app")!.append(this.root);
     this.term.loadAddon(this.fit); this.term.open(this.screen); this.term.onData(data => this.write(data));
-    this.observer = new ResizeObserver(() => this.resize()); this.observer.observe(this.screen);
+    this.observer = new ResizeObserver(() => refitAfterDrag(this.refit)); this.observer.observe(this.screen);
     this.channel = new RemoteChannel(target, credential, temporary, {
       save: value => remoteMacsSave({name, ...target, credential: {id: value.id, key: value.key}}),
       remove: () => remoteMacsForget(target.relay, target.host),
@@ -185,6 +186,7 @@ class RemoteView {
     if (this.pending) this.noticeText(tr("发送结果未确认，请查看远端终端后再决定是否重发。", "Delivery not confirmed. Check the remote terminal before sending again."));
     this.pending = null; clearTimeout(this.ackTimer); this.controls();
   }
+  private readonly refit = () => this.resize();
   private resize() {
     if (!this.root.isConnected || this.screen.clientHeight < 50) return;
     this.fit.fit();

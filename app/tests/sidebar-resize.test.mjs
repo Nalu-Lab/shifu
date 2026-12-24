@@ -240,6 +240,26 @@ it.skipIf(!connector)("in the app, the edge is grabbed beside the rows and the t
     expect(await resizes()).toBe(before.resizes + 2);
     expect(JSON.parse(await page.evaluate(() => localStorage.getItem("shifu.fontSizes"))).sidebarWidth).toBe(301);
 
+    // The window's edge, dragged in 40 steps: tmux is told no size on the way (each would have the agent write its
+    // conversation again, #569), then one per terminal, the size that fills its place.
+    const moving = await resizes();
+    for (let i = 1; i <= 40; i++) await page.setViewportSize({ width: 1200 + i * 6, height: 700 + i * 2 });
+    expect(await resizes()).toBe(moving);
+    await expect.poll(resizes, { timeout: 5000 }).toBe(moving + 2);
+    const wider = await cols();
+    expect(wider[0]).toBeGreaterThan(after[0]);
+    expect(wider[1]).toBeGreaterThan(after[1]);
+    // What is left beside the last column is less than one more would need (and the scroll bar's room).
+    expect(await page.evaluate(`[...document.querySelectorAll(".term-host")].map((host) => {
+      const style = getComputedStyle(host.querySelector(".xterm")), screen = host.querySelector(".xterm-screen").getBoundingClientRect();
+      const cell = screen.width / Number(window.__calls.pty_resize.at(-1).cols);
+      return host.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - screen.width < cell + 15;
+    })`)).toEqual([true, true]);
+    await page.waitForTimeout(300);
+    expect(await resizes()).toBe(moving + 2);
+    await page.setViewportSize({ width: 1200, height: 700 });
+    await expect.poll(cols, { timeout: 5000 }).toEqual(after);
+
     // 外观… shows the dragged width; its + steps from there, and the edge says so.
     await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "appearance"))`);
     const row = page.locator(".theme-pop .font-size-row", { hasText: "Sidebar Width" });

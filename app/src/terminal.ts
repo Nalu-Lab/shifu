@@ -19,7 +19,7 @@ import { cannotShow, wordFormat } from "./filekind";
 import { openFile } from "./preview";
 import { getTheme, isDark, onThemeChange, terminalTheme, type Theme } from "./theme";
 import { getFontSizes, onFontSizesChange } from "./fontsize";
-import { refitAfterSidebarDrag } from "./sidebarresize";
+import { refitAfterDrag } from "./refits";
 import { beginPtyAttach, ensurePtyClaim, register, unregister } from "./ptybus";
 import { findAgent, reportError, reportNotice, subscribe } from "./store";
 import { paintBanner } from "./launchfailure";
@@ -348,9 +348,9 @@ export class TerminalPanel implements IContentRenderer {
       void this.dropFiles(fileUris(data.getData("text/uri-list")), Array.from(data.files)).catch(reportError);
     });
     this.term.onResize(({ cols, rows }) => this.size?.want(cols, rows));
-    // A hidden panel has no size; fit and attach only once it is laid out. While the sidebar's edge is dragged, once
-    // the drag ends (sidebarresize.ts).
-    this.resizeObserver = new ResizeObserver(() => refitAfterSidebarDrag(this.refit));
+    // A hidden panel has no size; fit and attach only once it is laid out. While an edge is dragged, once the drag
+    // ends (refits.ts).
+    this.resizeObserver = new ResizeObserver(() => refitAfterDrag(this.refit));
     this.resizeObserver.observe(this.host);
     this.unsubscribe = subscribe(() => this.onAgents());
     this.onAgents();
