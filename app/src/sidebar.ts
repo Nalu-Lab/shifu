@@ -22,7 +22,7 @@ import { RoleSaves } from "./roles";
 import { teamDailyOffered } from "./teamdaily";
 import { showRecord } from "./record";
 import { CurrentRowReveal } from "./sidebarreveal";
-import { MOVED, bindPress, noteMoved, strayClick, takePress, watchOver, watchRows } from "./onetap";
+import { MOVED, bindPress, noteMoved, takePress, watchOver, watchRows } from "./onetap";
 import { waitingKeys } from "./waitingseen";
 import { setText } from "./settext";
 import { isSnoozed } from "./snooze";
@@ -459,7 +459,7 @@ class WaitingRow {
     for (const kind of ["click", "keydown"]) said.addEventListener(kind, (e) => e.stopPropagation());
     this.element.append(head, words, said, this.turn);
     watchOver(said);
-    this.element.addEventListener("click", (e) => { if (!strayClick(e, this.element)) actions.focusAgent(this.waiting.task.id, this.waiting.agent.name); });
+    this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
   }
 
   /** It holds a reply or an answer typed and not sent. */
@@ -1175,6 +1175,18 @@ export class Sidebar {
     this.waitingBox.addEventListener("focusout", this.draftMoved);
     this.waitingBox.addEventListener("pointerenter", () => { this.pointed = true; this.render(); });
     this.waitingBox.addEventListener("pointerleave", () => { this.pointed = false; this.render(); });
+    // The second click of a double click is for what the first went down on, a button or else a row: not for what lay under
+    // that, or has come out over it since (style.css `.wait-actions`). A first click that only brought the window to the front
+    // is not known here.
+    const on = (e: Event) => (e.target as Element).closest("button, .wait-row");
+    let first: Element | null | undefined;
+    document.addEventListener("mousedown", (e) => { if (e.detail < 2) first = on(e); }, true);
+    window.addEventListener("blur", () => { first = undefined; });
+    this.waitingBox.addEventListener("click", (e) => {
+      if (e.detail < 2 || first === undefined || first === on(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
     // Bound, as a row's own press is (onetap.ts), to the finished turns that were on screen when it began.
     const finished = () => JSON.stringify(this.finishedTurns());
     this.readAll.type = "button";

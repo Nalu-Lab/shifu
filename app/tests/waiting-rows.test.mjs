@@ -178,6 +178,8 @@ const click = async (page) => { await page.mouse.down(); await page.mouse.up(); 
 const middle = async (locator) => { const { left, right, top, bottom } = await box(locator); return [(left + right) / 2, (top + bottom) / 2]; };
 /** Until a press at `point` would reach the button `name`: what comes out under the pointer takes none for 0.6 s. */
 const reaches = (page, point, name) => page.waitForFunction(([x, y, name]) => document.elementFromPoint(x, y)?.textContent === name, [...point, name]);
+/** Presses a button that comes out on its row, once it takes a press. */
+const rested = async (page, title, name) => { const point = await middle(button(page, title, name)); await page.mouse.move(...point); await reaches(page, point, name); await click(page); };
 const box = (locator) => locator.evaluate((e) => { const { top, bottom, left, right } = e.getBoundingClientRect(); return { top, bottom, left, right }; });
 /** For where the buttons of a row are, not when: they come at once, and take a press at once. */
 const atOnce = (page) => page.addStyleTag({ content: ".wait-row * { transition: none !important; animation: none !important; }" });
@@ -354,7 +356,7 @@ const faults = (page) => page.evaluate(`(() => {
     if (!finished || !buttons.length) continue;
     const up = buttons.map(([, r]) => Math.round((words.bottom - r.bottom) / r.height)), zoom = getComputedStyle(document.documentElement).getPropertyValue("--sidebar-zoom");
     if (Math.min(...up)) say("no button is on the last line of its words");
-    if (Math.max(...up) && buttons.reduce((sum, [, r]) => sum + r.width + 8 * zoom, 0) < words.right - row.getBoundingClientRect().left - 2) say("its buttons take two lines with room on one");
+    if (Math.max(...up) && buttons.reduce((sum, [, r]) => sum + r.width + 8 * zoom, 0) < row.querySelector(".wait-actions").getBoundingClientRect().width - 2) say("its buttons take two lines with room on one");
   }
   return out;
 })()`);
@@ -491,8 +493,7 @@ scene("while the pointer is over the list nothing in it moves: what comes waits,
   await page.keyboard.type("Strict");
   await shot(page, "answer-open");
   await button(page, "Fix login redirect", "Cancel").click();
-  await row(page, "Fix login redirect").hover();
-  await button(page, "Fix login redirect", "Not now").click();
+  await rested(page, "Fix login redirect", "Not now");
   await shot(page, "times-open");
   await settle(page);
   await button(page, "Fix login redirect", "Not now").click();
@@ -568,10 +569,9 @@ scene("a press on a row's words opens its conversation, also where a button came
   const id = (title) => `t-${rows.find((a) => a.title === title).name}`;
   /** What was sent, which conversations were opened, and what lies open over the rows. */
   const all = async (page) => [...await outcome(page), await page.locator(":is(.wait-reply-form, .wait-snooze-menu):visible").evaluateAll((open) => open.map((e) => [e.closest(".wait-row").querySelector(".wait-task").textContent, e.className]))];
-  const point = async (page, title, name) => { const at = await middle(button(page, title, name)); await page.mouse.move(...at); return at; };
-  /** Pressed as soon as it is in sight, after 0.15 s: the row opens. And once it takes a press. */
+  const point = async (page, title, name) => page.mouse.move(...await middle(button(page, title, name)));
+  /** Pressed as soon as it is in sight, after 0.15 s: the row opens. */
   const early = async (page, title, name) => { await expect.poll(() => button(page, title, name).evaluate((b) => getComputedStyle(b.parentElement).clipPath), { interval: 20 }).toBe("inset(0px)"); await click(page); };
-  const rested = async (page, title, name) => { await reaches(page, await point(page, title, name), name); await click(page); };
   for (const reducedMotion of ["no-preference", "reduce"]) {
     const page = await open(rows);
     await page.emulateMedia({ reducedMotion });
@@ -627,7 +627,7 @@ scene("a press on a row's words opens its conversation, also where a button came
 
 scene("where a reply field or a message lay a moment ago a press sends nothing: on an answer it says so, and counts a moment later; on a finished row's words it opens the conversation", async (open) => {
   const ask = { id: "ask-1", question: "Which channel should the build go to?", options: ["Friday", "Monday", "Both, but not before the review"] };
-  const field = async (page, opener, typed) => { await button(page, "First", opener).click(); await page.keyboard.type(typed); };
+  const field = async (page, opener, typed) => { await rested(page, "First", opener); await page.keyboard.type(typed); };
   // How it comes to lie over the next row's answer, and how it goes.
   const cases = [
     ["a field that is closed", done, {}, (page) => field(page, "Reply…", ""), (page) => page.keyboard.press("Escape")],
@@ -732,9 +732,8 @@ scene("a double click on an option, on Send or Cancel or on a time does what its
   }
   for (const [what, opener, sent] of [["Send", "Reply…", [["first", "not yet"]]], ["Cancel", "Reply…", []], ["In an hour", "Not now", [["first", "put off"]]]]) {
     const page = await open([done("first", "Pricing page", 9 * MIN, "Done."), ...["Release build", "Docs", "Refunds", "Orders", "Search"].map((title, i) => done(`n${i}`, title, (5 - i) * MIN, "Done."))]);
-    await row(page, "Pricing page").hover();
     await settle(page);
-    await button(page, "Pricing page", opener).click();
+    await rested(page, "Pricing page", opener);
     if (opener === "Reply…") await page.keyboard.type("not yet");
     await row(page, "Pricing page").getByRole(what === "In an hour" ? "menuitem" : "button", { name: what, exact: true }).hover();
     await settle(page);
@@ -748,10 +747,7 @@ scene("a double click on an option, on Send or Cancel or on a time does what its
   const again = async (clickCount) => { await page.mouse.down({ clickCount }); await page.mouse.up({ clickCount }); await page.waitForTimeout(100); };
   const window_ = (event) => page.evaluate(`window.dispatchEvent(new Event("${event}"))`);
   // On Reply… it opens the field, and not the conversation too.
-  const reply = await middle(button(page, "Docs guide", "Reply…"));
-  await page.mouse.move(...reply);
-  await reaches(page, reply, "Reply…");
-  await click(page);
+  await rested(page, "Docs guide", "Reply…");
   await again(2);
   expect([await page.locator(".wait-reply-form").count(), await outcome(page)]).toEqual([1, [[], []]]);
   await button(page, "Docs guide", "Cancel").click();
@@ -856,7 +852,7 @@ scene("a question that comes while No… is being answered, and times that do no
   const low = await open(["Older", "Before", "Notes", "After", "Newer"].map((title, i) => done(title.toLowerCase(), title, HOUR - i, "Done.")), { side: 180, text: 150, height: 320 });
   await row(low, "Notes").hover();
   await settle(low);
-  await button(low, "Notes", "Not now").click();
+  await rested(low, "Notes", "Not now");
   await settle(low);
   const menu = row(low, "Notes").locator(".wait-snooze-menu");
   await shot(low, "times-scroll");
@@ -1017,6 +1013,11 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
     let pressed = 0, refused = 0, cut = 0, uncovered = 0, early = 0, doubled = 0;
     /** The reply fields and times that are open. */
     const fields = () => page.locator(".waiting :is(.wait-reply-form, .wait-snooze-menu):visible").count();
+    /** What the rows but `name`'s offer. A press can change that by itself: it takes the cursor out of another's field, which
+     *  goes then if its question has gone, and a row that changes counts as the rows moving. */
+    const others = async (name) => JSON.stringify((await page.evaluate(`[...document.querySelectorAll(".waiting .wait-row:not(.signoff-row)")]
+      .map((e) => [e.querySelector(".wait-task").textContent, ...[...e.querySelectorAll("button, input")].filter((b) => b.getClientRects().length).map((b) => b.textContent)])`))
+      .filter(([title]) => title !== TITLES[names.indexOf(name)]));
     /** One press, on something in the list. `between`: something happens while the pointer is down, or just `before` it goes
      *  down, too late for the hand to stop. */
     const press = async (between, before_ = false) => {
@@ -1030,7 +1031,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       const sure = Date.now() - changed >= 640;
       const before = await done_(page), had = await fields();
       const front = await page.evaluate(`import("/src/store.ts").then((m) => m.isWindowFocused())`);
-      const under = await at(page, target.x, target.y);
+      const under = await at(page, target.x, target.y), beside = await others(under.name);
       aimed = under.name;
       if (before_) {
         await event();
@@ -1073,7 +1074,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       if (!made.length) refused++;
       // And with nothing in its way it did act. (With times open, a press anywhere else closes them. A button can have come out
       // in the instant before it.)
-      if (!between && !before_ && sure && front && !near && !under.disabled && !under.times && hit === under.button) {
+      if (!between && !before_ && sure && front && !near && !under.disabled && !under.times && hit === under.button && await others(under.name) === beside) {
         const did = made.map((m) => m.cmd);
         const { button: b } = under;
         if (["Yes, go ahead", "Continue"].includes(b)) expect(did, why()).toEqual(["reply_to_wait"]);

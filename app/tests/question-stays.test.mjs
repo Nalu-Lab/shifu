@@ -331,6 +331,8 @@ scene("an answer half typed keeps its text and the keyboard through a turn that 
   await page.keyboard.press("Enter");
   // Not now would take it away with the row, and says where it is.
   await settle(page);
+  await row(page).hover();
+  await settle(page);
   await row(page).getByRole("button", { name: "Not now", exact: true }).click();
   expect(await row(page).locator(".wait-snooze-status").textContent()).toBe("Answer this first. The answer you started is kept and comes back after it.");
   await does(page, ended("B", "All 214 tests pass."));

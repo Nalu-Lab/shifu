@@ -828,12 +828,13 @@ for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(
         await openBell(page);
         const row = page.locator(".wait-row", { has: page.locator(".wait-snooze-open:visible") }).first();
         if (await row.count()) {
-          // It shows with the pointer on its row.
+          // It comes out with the pointer on its row, and takes a press 0.6 s later, by the browser's own clock. Nor do its
+          // buttons right after its rows moved, by the page's, which hears of that once they are drawn.
+          const notNow = row.getByRole("button", { name: "Not now", exact: true });
           await row.hover();
-          // Its buttons take no press right after its rows moved, which the page hears of once they are drawn.
-          await page.waitForTimeout(100);
+          await expect.poll(() => notNow.evaluate((b) => { const r = b.getBoundingClientRect(); return document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2) === b; })).toBe(true);
           await page.clock.runFor(700);
-          await row.getByRole("button", { name: "Not now", exact: true }).click();
+          await notNow.click();
           await row.getByRole("menuitem", { name: "In an hour" }).click();
           await expect.poll(() => row.locator(".wait-snooze-menu:visible").count()).toBe(0);
         }

@@ -8,9 +8,7 @@
  *    the one exception: a scroll that left Not now under the pointer, still for the same wait, does not count for Not
  *    now and its times, see `scrolled`);
  *  - the press began within `SETTLE_MS` of such a move, or of something going that lay over this button (`watchOver`):
- *    the person aimed at what was there a moment before;
- *  - it is the second click of a double click whose first went down on something else (`strayClick`): on the row's words,
- *    say, where this button has come out since. That one is not even told.
+ *    the person aimed at what was there a moment before.
  *  A click from the keyboard is bound to the focused button's own Space or Enter; a click with no press at all
  *  (assistive technology) is left to the owner's own check of its wait. */
 import { tr } from "./i18n";
@@ -46,8 +44,6 @@ const CLICK_AFTER_KEY_MS = 100;
 /** The last pointer press anywhere, and the last Space or Enter on a one-tap button. */
 let pointer: Press | null = null;
 let key: Press | null = null;
-/** What the last click, or the first of a double click, went down on; null when the window has been behind another since. */
-let first: Element | null = null;
 /** Each watched list (see `watchRows`) and when its rows last moved. */
 const lists = new Map<Element, number>();
 /** When what lay over the rows of each watched list last went and showed them: a menu closing (`noteMovedAround`)
@@ -95,26 +91,12 @@ function listen(): void {
     pointer = { target: e.target, at: now() };
     aimAt(e.clientX, e.clientY, e.target);
   }, true);
-  document.addEventListener("mousedown", (e) => { if (e.detail < 2) first = e.target as Element; }, true);
-  window.addEventListener("blur", () => { first = null; });
-  document.addEventListener("click", (e) => {
-    const button = (e.target as Element).closest?.("button");
-    if (!button || !owners.has(button) || !strayClick(e, button)) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-  }, true);
   // Only a pointer that really moved: the browser's own move after a scroll, at the same point, would otherwise
   // take the row the scroll brought under it for the one aimed at.
   document.addEventListener("pointermove", (e) => {
     if (!aim || aim.x !== e.clientX || aim.y !== e.clientY) aimAt(e.clientX, e.clientY, e.target);
   }, { capture: true, passive: true });
 }
-
-/** Whether `click`, on `on` (a button, or a row but for its buttons), is the second of a double click that began on something
- *  else, which its first click took away or this has come out over since. One whose first click only brought the window to the
- *  front is not: the page never saw that one. */
-export const strayClick = (click: MouseEvent, on: Element): boolean =>
-  click.detail > 1 && !!first && !(on.contains(first) && (first.closest("button") ?? on) === on);
 
 function aimAt(x: number, y: number, hit: EventTarget | null): void {
   // The browser sends a scroll's event at its next frame, after the rows have moved: a press made in between, on the
@@ -314,7 +296,6 @@ export function takePress(button: HTMLElement, click: { detail?: number }, uncov
 export function resetPresses(): void {
   pointer = null;
   key = null;
-  first = null;
   aim = null;
   lists.clear();
   uncovered.clear();

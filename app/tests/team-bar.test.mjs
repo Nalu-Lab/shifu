@@ -1451,11 +1451,13 @@ const listed = (page) => waitRows(page).then((rows) => rows.map(([title]) => tit
 /** One-tap buttons take no press that begins within onetap.ts SETTLE_MS of their rows moving (#457): a scene that has
  *  just drawn or changed them waits past it before pressing. */
 const settle = (page) => page.waitForTimeout(700);
-/** Presses Not now, or Continue or Reply… of a finished turn, which take a press once the pointer has rested on their row a moment. */
-const pressQuiet = async (row, name, rest = 650) => {
+/** Presses Not now, or Continue or Reply… of a finished turn, which take a press once they have been out under the pointer for
+ *  0.6 s. Waited for, as Playwright's own click would scroll them about until then. */
+const pressQuiet = async (row, name) => {
   const button = row.getByRole("button", { name, exact: true });
-  await row.page().mouse.move(...centre(await button.boundingBox()));
-  await row.page().waitForTimeout(rest);
+  const [x, y] = centre(await button.boundingBox());
+  await row.page().mouse.move(x, y);
+  await expect.poll(() => button.evaluate((b, [x, y]) => document.elementFromPoint(x, y) === b, [x, y])).toBe(true);
   await button.click();
 };
 /** What opens the field where a reply is typed: Reply…, or a question's No…, which fills in its start; gone while it is open. */
@@ -2400,7 +2402,7 @@ scene("a reply being typed outlives its wait being let rest or snoozed, here or 
   const lateRow = waitRow(late, "Review release PR");
   await openReply(lateRow);
   await box(lateRow).fill(text);
-  await late.evaluate(`window.__state.agents.find((a) => a.name === "codex-r").rested = true`);
+  await late.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "codex-r" ? { ...a, rested: true } : a)`);
   await box(lateRow).press("Enter");
   await expect.poll(() => status(lateRow)).toMatch(/the waiting turn changed/i);
   expect(await box(lateRow).inputValue()).toBe(text);
@@ -3423,7 +3425,7 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   await rested(moved);
   await emitAgents(moved, leaves("claude-s"));
   await expect.poll(() => listed(moved)).toEqual(["Review release PR"]);
-  await pressQuiet(movedRow, "Not now", 0);
+  await pressQuiet(movedRow, "Not now");
   const movedStatus = movedRow.locator(".wait-snooze-status");
   await expect.poll(() => movedStatus.textContent()).toMatch(/list just changed\. nothing was sent/i);
   expect(await movedRow.locator(".wait-snooze-menu").isVisible()).toBe(false);
