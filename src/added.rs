@@ -51,20 +51,7 @@ struct Note {
 fn kimi_hooks(text: &str, shifu: &str) -> Option<bool> {
     let table: toml::Table = text.parse().ok()?;
     let Some(hooks) = table.get("hooks") else { return Some(false) };
-    Some(hooks.as_array()?.iter().any(|hook| {
-        let (Some(event), Some(command)) = (hook.get("event").and_then(toml::Value::as_str), hook.get("command").and_then(toml::Value::as_str)) else { return false };
-        if !launch::KIMI_EVENTS.contains(&event) { return false; }
-        let Some(word) = command.strip_suffix(&format!(" hook kimi {event}")) else { return false };
-        // Hook writers quote a single executable. Also recognize a previous installation of the CLI.
-        let path = unquote_word(word);
-        let binary = Path::new(&path);
-        launch::sh_word(&path) == word && (path == shifu || binary.file_name().is_some_and(|name|
-            name == "shifu" || Some(name) == Path::new(shifu).file_name()))
-    }))
-}
-
-fn unquote_word(word: &str) -> String {
-    word.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(word).replace("'\\''", "'")
+    Some(hooks.as_array()?.iter().any(|hook| launch::is_kimi_hook(hook, shifu)))
 }
 
 fn antigravity_hooks(text: &str) -> Option<bool> {
@@ -76,7 +63,7 @@ fn antigravity_hooks(text: &str) -> Option<bool> {
             .is_some_and(|command| {
                 let Some((_, invocation)) = command.split_once("; then ") else { return false };
                 let Some((word, _)) = invocation.split_once(&format!(" hook antigravity {event};")) else { return false };
-                let binary = unquote_word(word);
+                let binary = launch::unquote_word(word);
                 command == launch::antigravity_hook_command(&binary, event)
             });
         entries.as_array().is_some_and(|entries| entries.iter().any(|entry| {

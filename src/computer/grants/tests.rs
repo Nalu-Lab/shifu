@@ -103,6 +103,15 @@ fn nothing_is_approved_while_stopped_and_answered_requests_are_gone() {
     assert!(approve(&dir, &second, noon()).is_err(), "a denied request was approved");
     assert_eq!(find(&dir, &[tk("b")], 1, noon()), Err(Denial::Missing));
     for bad in ["../a", "x/y", "", "UPPER"] { assert!(approve(&dir, bad, noon()).is_err() && deny(&dir, bad, noon()).is_err(), "{bad}"); }
+    // A file that is not that request stays: another program's, or a copy of a request.
+    let copied = id_of(&request(&dir, &me("c"), &tk("c"), None, &ask(&["com.apple.Notes"], false), noon()).unwrap());
+    let copy = fs::read_to_string(dir.join(REQUESTS).join(format!("{copied}.json"))).unwrap();
+    for text in ["{\"mine\":true}", "[1]", "not json", copy.as_str()] {
+        let file = dir.join(REQUESTS).join("abc.json");
+        fs::write(&file, text).unwrap();
+        assert_eq!(deny(&dir, "abc", noon()).unwrap(), None);
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -249,20 +258,34 @@ fn times_read_back_as_they_were_written() {
 fn revoking_never_skips_a_grant_it_cannot_read() {
     let dir = temp("unreadable");
     approve(&dir, &id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
-    // A grant file that does not read as one (half written, too big, damaged).
-    let damaged = dir.join(GRANTS).join(format!("{}.json", &sha256_hex(&tk("b"))[..32]));
-    fs::write(&damaged, "{ not json").unwrap();
-    // Revoking by name cannot tell whose it is: reported, not passed over as done.
-    assert!(revoke(&dir, Which::Conversation("c"), noon()).is_err());
-    assert!(damaged.exists());
-    // Another token's revoke leaves it; its own token's deletes it.
-    assert_eq!(revoke(&dir, Which::Token(&sha256_hex(&tk("z"))), noon()).unwrap(), 0);
-    assert_eq!(revoke(&dir, Which::Token(&sha256_hex(&tk("b"))), noon()).unwrap(), 1);
-    assert!(!damaged.exists());
-    // Revoking all deletes one it cannot read.
-    fs::write(&damaged, "").unwrap();
-    assert_eq!(revoke(&dir, Which::All, noon()).unwrap(), 2);
-    assert!(!damaged.exists());
+    let grant = |t: &str| dir.join(GRANTS).join(format!("{}.json", &sha256_hex(&tk(t))[..32]));
+    // A live one that cannot be read for now.
+    approve(&dir, &id_of(&request(&dir, &me("b"), &tk("b"), None, &ask(&["com.apple.Notes"], false), noon()).unwrap()), noon()).unwrap();
+    let lock = |path: &Path, mode: u32| fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    lock(&grant("b"), 0);
+    // Root reads it all the same.
+    if fs::read(grant("b")).is_err() {
+        // Revoking by name cannot tell whose it is: reported, not passed over as done.
+        assert!(revoke(&dir, Which::Conversation("c"), noon()).is_err());
+        // Another token's revoke leaves it; its own token's puts it away, and all that is not known is still there.
+        assert_eq!(revoke(&dir, Which::Token(&sha256_hex(&tk("z"))), noon()).unwrap(), 0);
+        assert!(grant("b").exists());
+        assert_eq!(revoke(&dir, Which::Token(&sha256_hex(&tk("b"))), noon()).unwrap(), 1);
+        let away = |n: &str| grant("b").with_extension(format!("json.withdrawn{n}"));
+        lock(&away(""), 0o600);
+        let kept = fs::read_to_string(away("")).unwrap();
+        assert!(kept.contains(&sha256_hex(&tk("b"))) && !grant("b").exists());
+        assert_eq!(find(&dir, &[tk("b")], 0, noon()), Err(Denial::Missing));
+        // The same again, for all: the first one put away is not replaced.
+        for which in [Which::All, Which::Before(1)] {
+            fs::write(grant("b"), &kept).unwrap();
+            assert!(find(&dir, &[tk("b")], 0, noon()).is_ok());
+            lock(&grant("b"), 0);
+            assert!(revoke(&dir, which, noon()).unwrap() >= 1);
+            assert_eq!(find(&dir, &[tk("b")], 0, noon()), Err(Denial::Missing));
+        }
+        for n in ["", ".2", ".3"] { lock(&away(n), 0o600); assert_eq!(fs::read_to_string(away(n)).unwrap(), kept, "{n}"); }
+    }
     assert_eq!(find(&dir, &[tk("a")], 0, noon()), Err(Denial::Revoked));
     // A folder that cannot be listed is an error, not "nothing to revoke".
     let blocked = temp("unlistable");
@@ -271,6 +294,30 @@ fn revoking_never_skips_a_grant_it_cannot_read() {
     assert!(revoke(&blocked, Which::All, noon()).is_err());
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&blocked);
+}
+
+#[test]
+fn revoking_leaves_what_is_no_grant_as_it_is() {
+    let dir = temp("no-grants");
+    approve(&dir, &id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
+    let folder = dir.join(GRANTS);
+    let own = folder.join(format!("{}.json", &sha256_hex(&tk("a"))[..32]));
+    // A copy of the grant is one, whatever it is called; the rest is somebody's.
+    fs::copy(&own, folder.join("copy.json")).unwrap();
+    let big = format!("[\"{}\"]", "x".repeat(FILE_LIMIT as usize));
+    let hash = format!("{{\"tokenSha256\":\"{}\",\"conversation\":\"a\"}}", sha256_hex(&tk("a")));
+    let theirs: [(&str, &[u8]); 7] = [("history.json", b"[{\"conversation\":\"a\"}]"), ("notes.json", b"{\"conversation\":\"a\",\"note\":\"mine\"}"), ("hash.json", hash.as_bytes()),
+        ("draft.json", b"{ not json"), ("empty.json", b""), ("latin1.json", b"\"caf\xe9\""), ("big.json", big.as_bytes())];
+    for (name, text) in theirs { fs::write(folder.join(name), text).unwrap(); }
+    fs::create_dir(folder.join("folder.json")).unwrap();
+    std::os::unix::fs::symlink(&own, folder.join("link.json")).unwrap();
+    std::os::unix::fs::symlink("nowhere", folder.join("dangling.json")).unwrap();
+    assert_eq!(revoke(&dir, Which::Conversation("a"), noon()).unwrap(), 2);
+    for which in [Which::Token(&sha256_hex(&tk("a"))), Which::Before(9), Which::All] { assert_eq!(revoke(&dir, which, noon()).unwrap(), 0, "{which:?}"); }
+    for (name, text) in theirs { assert!(fs::read(folder.join(name)).unwrap() == text, "{name}"); }
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), theirs.len() + 5);
+    assert_eq!(find(&dir, &[tk("a")], 0, noon()), Err(Denial::Revoked));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

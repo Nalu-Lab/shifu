@@ -4,7 +4,7 @@ use crate::agent::Res;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
     thread,
@@ -538,20 +538,28 @@ fn point_to_rules(dest: &Path) -> Res<()> {
     }
     let common = PathBuf::from(value(dest, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
     let exclude = common.join("info/exclude");
-    let current = fs::read_to_string(&exclude).unwrap_or_default();
-    let missing: Vec<&str> = ["/AGENTS.md", "/CLAUDE.md"].into_iter().filter(|l| !current.lines().any(|c| c == *l)).collect();
+    // The person's file, in whatever encoding: it is only added to, and one that cannot be read is not an empty one.
+    let current = match fs::read(&exclude) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(crate::trf!("读 {} 失败，没有改动它：{e}", "Could not read {}; it was left as it is: {e}", exclude.display())),
+    };
+    let listed = |line: &str| current.split(|b| *b == b'\n').any(|c| c.strip_suffix(b"\r").unwrap_or(c) == line.as_bytes());
+    let missing: Vec<&str> = ["/AGENTS.md", "/CLAUDE.md"].into_iter().filter(|line| !listed(line)).collect();
     if !missing.is_empty() {
         fs::create_dir_all(common.join("info")).map_err(|e| e.to_string())?;
-        let sep = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
-        fs::write(&exclude, format!("{current}{sep}{}\n", missing.join("\n"))).map_err(|e| crate::trf!("写 info/exclude 失败：{e}", "Could not write info/exclude: {e}"))?;
+        let sep = if current.is_empty() || current.ends_with(b"\n") { "" } else { "\n" };
+        fs::OpenOptions::new().create(true).append(true).open(&exclude)
+            .and_then(|mut file| file.write_all(format!("{sep}{}\n", missing.join("\n")).as_bytes()))
+            .map_err(|e| crate::trf!("写 info/exclude 失败：{e}", "Could not write info/exclude: {e}"))?;
     }
     for (name, body) in [
         ("AGENTS.md", crate::trf!("先读并遵守 {rules}（本项目不随 Git 提交的协作约定）。\n", "First read and follow {rules} (this project's working rules, not committed to Git).\n")),
         ("CLAUDE.md", format!("@{rules}\n")),
     ] {
-        let path = dest.join(name);
-        if !path.exists() {
-            fs::write(&path, body).map_err(|e| crate::trf!("写 {name} 失败：{e}", "Could not write {name}: {e}"))?;
+        match fs::OpenOptions::new().write(true).create_new(true).open(dest.join(name)).and_then(|mut file| file.write_all(body.as_bytes())) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(crate::trf!("写 {name} 失败：{e}", "Could not write {name}: {e}")),
+            _ => {}
         }
     }
     Ok(())
@@ -848,7 +856,11 @@ fn fold_changelog(root: &Path) -> Res<bool> {
         }
     }
     let path = root.join("CHANGELOG.md");
-    let log = fs::read_to_string(&path).unwrap_or_default();
+    let log = match fs::read_to_string(&path) {
+        Ok(log) => log,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(crate::trf!("读 CHANGELOG.md 失败，没有改动它：{e}", "Could not read CHANGELOG.md; it was left as it is: {e}")),
+    };
     if !text.is_empty() {
         let updated = insert_today(&log, &text)?;
         fs::write(&path, updated).map_err(|e| crate::trf!("写 CHANGELOG 失败：{e}", "Could not write CHANGELOG: {e}"))?;
@@ -976,7 +988,8 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
     report.head = value(&integ, &["rev-parse", "HEAD"])?;
     if report.head != start {
         let result = match trees.iter().find(|t| t.branch == base_name) {
-            Some(tree) => git(Path::new(&tree.path), &["merge", "--ff-only", "-q", &report.head]),
+            // Git would write over a file there that it ignores, without a word.
+            Some(tree) => git(Path::new(&tree.path), &["merge", "--ff-only", "--no-overwrite-ignore", "-q", &report.head]),
             None => git(cwd, &["update-ref", &format!("refs/heads/{base_name}"), &report.head, &start]),
         };
         match result {

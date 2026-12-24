@@ -207,7 +207,7 @@ Shifu 不提供公共托管账号，不收集遥测。状态、任务、布局�
 <summary><strong>各家 Agent 会被改动什么、额度从哪来、远程与后台托管</strong></summary>
 
 - Claude Code、Codex、CodeBuddy 的 hooks 通过启动参数挂在 Shifu 开的那个进程上，**不改**你的 `~/.claude/settings.json`、`~/.codex/config.toml`。
-- **Kimi**：Kimi 只认自己的配置文件，Shifu 会把 hooks 写进 `~/.kimi-code/config.toml`，你自己的 hook 原样保留，第一次写之前备份成 `config.toml.before-shifu`。在 Shifu 外面开的 Kimi 也会调用这些 hook，但它们发现不是 Shifu 开的就什么都不做。
+- **Kimi**：Kimi 只认自己的配置文件，Shifu 会把 hooks 写进 `~/.kimi-code/config.toml`，文件其余部分（包括你自己的 hook 和注释）原样保留，第一次写之前备份成 `config.toml.before-shifu`。在 Shifu 外面开的 Kimi 也会调用这些 hook，但它们发现不是 Shifu 开的就什么都不做。
 - **Qwen Code**：使用独立的 `SHIFU_HOME/qwen` 配置与会话；密钥从环境、本人准备的本地文件或兼容密钥库取得，Shifu 不把密钥值写入生成设置。[配置说明](docs/QWEN.md)。
 - **opencode**：状态插件写在 `SHIFU_HOME/opencode`，通过环境变量 `OPENCODE_CONFIG_CONTENT` 加载，与你的配置合并，不改 `~/.config/opencode` 和项目的 `.opencode/`。**Pi**：用你自己的 `pi`、扩展和模型，只多加一个 `--extension`（Shifu 的状态扩展，在 `SHIFU_HOME/pi`）。
 - **Antigravity**：会在 `~/.gemini/config/hooks.json` 写入 `shifu-status` 分组，保留其他分组；首次改写已有文件前备份为 `hooks.json.before-shifu`。其中的工具 hook 只对 Shifu 以「免确认」启动的 Antigravity 放行；其他情况，包括在 Shifu 之外运行的 Antigravity，都保持中立，照常由 Antigravity 自己询问。

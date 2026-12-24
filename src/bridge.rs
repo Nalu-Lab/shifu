@@ -960,9 +960,8 @@ pub(crate) fn write_reply(id: &str, reply: &Path, answer: &str) -> Res<()> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = reply.with_file_name(format!(".{id}.{}.{seq}.reply.tmp", std::process::id()));
-    let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
-        .and_then(|mut file| file.write_all(answer.as_bytes()));
-    let linked = written.and_then(|()| std::fs::hard_link(&tmp, reply));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| e.to_string())?;
+    let linked = file.write_all(answer.as_bytes()).and_then(|()| std::fs::hard_link(&tmp, reply));
     let _ = std::fs::remove_file(&tmp);
     match linked {
         Ok(()) => Ok(()),

@@ -4,6 +4,7 @@ use crate::status::{Status, WaitKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -473,8 +474,8 @@ pub fn save_new(agent: &Agent) -> Res<bool> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{}.{}.{seq}.new.tmp", agent.name, std::process::id()));
-    fs::write(&tmp, text).map_err(|e| crate::trf!("写 {} 失败: {e}", "Writing {} failed: {e}", tmp.display()))?;
-    let linked = fs::hard_link(&tmp, &dest);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| crate::trf!("写 {} 失败: {e}", "Writing {} failed: {e}", tmp.display()))?;
+    let linked = std::io::Write::write_all(&mut file, text.as_bytes()).and_then(|()| fs::hard_link(&tmp, &dest));
     let _ = fs::remove_file(&tmp);
     match linked {
         Ok(()) => Ok(true),
@@ -655,6 +656,13 @@ fn read_text(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| crate::trf!("读 {} 失败: {e}", "Reading {} failed: {e}", path.display()))
 }
 
+/// Whether `path` is where the record of `name` is saved. A disk may spell the file's name another way (case, accents).
+fn is_record_of(path: &Path, name: &str) -> bool {
+    let own = path.with_file_name(format!("{name}.json"));
+    let same = |a: fs::Metadata, b: fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
+    own == path || path.symlink_metadata().ok().zip(own.symlink_metadata().ok()).is_some_and(|(a, b)| same(a, b))
+}
+
 /// The record `text` (read from `path`) holds, or why it is left out.
 fn parse_record(path: &Path, text: &str) -> Result<Agent, String> {
     match serde_json::from_str::<Agent>(text) {
@@ -662,6 +670,13 @@ fn parse_record(path: &Path, text: &str) -> Result<Agent, String> {
         Ok(agent) if !is_safe_name(&agent.name) => Err(crate::trf!(
             "{} 里的名字 {:?} 不合法，已跳过",
             "{} names the conversation {:?}, which is not a valid name; skipped",
+            path.display(),
+            agent.name
+        )),
+        // A copy someone kept (`build-backup.json`, saying `build`) is not that conversation a second time.
+        Ok(agent) if !is_record_of(path, &agent.name) => Err(crate::trf!(
+            "{} 里写的是对话 {:?}，跟文件名不一致，已跳过",
+            "{} names the conversation {:?}, not the one its file name says; skipped",
             path.display(),
             agent.name
         )),
@@ -805,6 +820,22 @@ mod tests {
             writers.into_iter().for_each(|w| w.join().unwrap());
             assert_eq!(read_rev(&dir), start + 2, "trial {trial}: two saves, two revisions");
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_of_a_record_is_not_a_second_conversation() {
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-record-copy-{}", std::process::id()));
+        save_in(&dir, &sample("build", Status::Idle, 5, "%1")).unwrap();
+        fs::copy(dir.join("build.json"), dir.join("build-backup.json")).unwrap();
+        let (agents, problems) = list_with(&dir, read_record);
+        assert_eq!(agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["build"]);
+        assert!(problems.len() == 1 && problems[0].contains("build-backup.json") && problems[0].contains("\"build\""), "{problems:?}");
+        // Where the disk finds the record by its name, it is that record, however the disk spells it.
+        fs::remove_file(dir.join("build-backup.json")).unwrap();
+        fs::rename(dir.join("build.json"), dir.join("Build.json")).unwrap();
+        let found = usize::from(dir.join("build.json").exists());
+        assert_eq!(list_with(&dir, read_record).0.len(), found);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -97,15 +97,16 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temporary = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
-    let written = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)
-        .and_then(|mut file| { file.write_all(bytes)?; file.sync_all() })
-        .and_then(|()| fs::rename(&temporary, path));
-    if let Err(e) = written {
-        let _ = fs::remove_file(&temporary);
-        return Err(crate::trf!("写入 {} 失败：{e}", "Could not write {}: {e}", path.display()));
-    }
-    Ok(())
+    write_through(&path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id())), path, bytes)
+}
+
+/// `write_atomic` by way of `temporary`, which must not be there yet: one that is stays as it is.
+fn write_through(temporary: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let failed = |e: std::io::Error| crate::trf!("写入 {} 失败：{e}", "Could not write {}: {e}", path.display());
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(temporary).map_err(failed)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all()).and_then(|()| fs::rename(temporary, path));
+    if written.is_err() { let _ = fs::remove_file(temporary); }
+    written.map_err(failed)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -761,13 +762,26 @@ fn is_shot(path: &Path) -> bool {
         if ms.len() >= 13 && [ms, process, n].into_iter().all(number))
 }
 
-/// Whether the file is one day of the record: `<day>.jsonl`, beginning with an entry of that day (`append`).
+/// Whether the file is one day of the record: `<day>.jsonl`, beginning with an entry of that day.
 fn is_day(path: &Path) -> bool {
     let Some(day) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".jsonl")) else { return false };
     let mut line = String::new();
     let read = File::open(path).and_then(|file| std::io::BufReader::new(file.take(1024 * 1024)).read_line(&mut line));
-    read.is_ok() && serde_json::from_str::<Value>(&line)
-        .is_ok_and(|entry| entry["v"] == 1 && entry["at"].as_str().and_then(|at| at.get(..10)) == Some(day))
+    read.is_ok() && serde_json::from_str::<Value>(&line).is_ok_and(|entry| is_entry(&entry) && entry["at"].as_str().and_then(|at| at.get(..10)) == Some(day))
+}
+
+/// Whether `append` wrote the entry, by what it has had in every version: the format's number, an ID as `record_id` (an
+/// action) or `grants::request_id` (an answer) makes it, the time as `iso_time` writes it, and what was done.
+fn is_entry(entry: &Value) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let id = entry["id"].as_str().map(|id| id.split('-').collect::<Vec<_>>());
+    let made = match id.as_deref() {
+        Some([ms, process, n]) => ms.len() >= 13 && [ms, process, n].into_iter().all(|part| digits(part)),
+        Some([_, _]) => super::grants::is_request_id(entry["id"].as_str().unwrap_or_default()),
+        _ => false,
+    };
+    let timed = entry["at"].as_str().is_some_and(|at| super::grants::parse_time(at).is_some_and(|time| iso_time(time) == at));
+    entry["v"] == 1 && made && timed && entry["kind"].is_string()
 }
 
 fn write_shot(dir: &Path, name: &str, data: &str) -> Result<(), String> {

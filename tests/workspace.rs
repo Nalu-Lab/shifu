@@ -564,6 +564,28 @@ fn merge_lands_every_ready_branch_and_folds_their_changelog_notes_without_touchi
 }
 
 #[test]
+fn a_merge_does_not_write_over_a_file_git_ignores_in_the_main_checkout() {
+    let repo = Repo::new();
+    fs::write(repo.root.join(".gitignore"), "notes.md\n").unwrap();
+    commit_all(&repo.root, "ignore notes");
+    fs::write(repo.root.join("notes.md"), "my own notes\n").unwrap();
+    let (a, _) = repo.scoped("feat-a", "notes.md");
+    fs::write(a.join("notes.md"), "the branch's\n").unwrap();
+    git(&a, &["add", "-f", "notes.md"]);
+    git(&a, &["commit", "-q", "-m", "notes"]);
+    ready(&a);
+
+    let report = json(&repo.root, &["merge", "--json"]);
+    assert_eq!((&report["merged"][0], &report["main_updated"]), (&Value::from("shifu/feat-a"), &Value::from(false)));
+    assert!(report["main_error"].as_str().unwrap().contains("notes.md"), "{report}");
+    assert_eq!(fs::read_to_string(repo.root.join("notes.md")).unwrap(), "my own notes\n");
+    // Moved out of the way, the same merge goes through.
+    fs::rename(repo.root.join("notes.md"), repo.dir.join("kept.md")).unwrap();
+    assert_eq!(json(&repo.root, &["merge", "--json"])["main_updated"], true);
+    assert_eq!(fs::read_to_string(repo.root.join("notes.md")).unwrap(), "the branch's\n");
+}
+
+#[test]
 fn merge_skips_conflicts_failed_checks_and_branches_changed_after_ready() {
     let repo = Repo::new();
     let (a, _) = repo.scoped("first", "src.txt");
@@ -608,6 +630,50 @@ fn named_branches_can_be_merged_without_a_ready_mark() {
     let report = json(&repo.root, &["merge", "--branch", "old/feature", "--json"]);
     assert_eq!(report["merged"][0], "old/feature");
     assert!(repo.root.join("old.txt").exists());
+}
+
+#[test]
+fn the_exclude_file_is_only_added_to_and_a_changelog_that_does_not_read_is_left_alone() {
+    let repo = Repo::new();
+    let rules = repo.dir.join("private-rules.md");
+    fs::write(&rules, "# rules\n").unwrap();
+    git(&repo.root, &["config", "shifu.rules", rules.to_str().unwrap()]);
+    fs::write(repo.root.join("AGENTS.md"), "theirs\n").unwrap();
+    commit_all(&repo.root, "rules");
+    let exclude = repo.root.join(".git/info/exclude");
+    // Not UTF-8, with a line of its own already there, and no line end at the end.
+    let theirs: &[u8] = b"caf\xe9/\r\n/CLAUDE.md\r\nnotes";
+    fs::write(&exclude, theirs).unwrap();
+    let (a, _) = repo.scoped("feat-a", "a.txt");
+    assert_eq!(fs::read_to_string(a.join("AGENTS.md")).unwrap(), "theirs\n");
+    assert!(fs::read_to_string(a.join("CLAUDE.md")).unwrap().contains(rules.to_str().unwrap()));
+    let grown = [theirs, b"\n/AGENTS.md\n"].concat();
+    assert_eq!(fs::read(&exclude).unwrap(), grown);
+    repo.scoped("feat-b", "b.txt");
+    assert_eq!(fs::read(&exclude).unwrap(), grown, "nothing twice");
+    // One that cannot be read is not an empty one. Root reads it all the same.
+    let mode = |mode: u32| fs::set_permissions(&exclude, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o200);
+    if fs::read(&exclude).is_err() {
+        let failed = run(&repo.root, &["create", "feat-c", repo.dir.join("feat-c").to_str().unwrap(), "--goal", "c", "--scope", "c.txt"]);
+        assert!(!failed.status.success() && String::from_utf8_lossy(&failed.stderr).contains("info/exclude"), "{failed:?}");
+    }
+    mode(0o644);
+    assert_eq!(fs::read(&exclude).unwrap(), grown);
+    // A changelog in another encoding: the merge says so, and it is as it was.
+    let log: &[u8] = b"# Changelog\n\n## 2001-01-01\n\n- caf\xe9\n";
+    fs::write(repo.root.join("CHANGELOG.md"), log).unwrap();
+    commit_all(&repo.root, "changelog");
+    let (d, _) = repo.scoped("feat-d", "d.txt");
+    fs::write(d.join("d.txt"), "work\n").unwrap();
+    fs::create_dir_all(d.join("changelog.d")).unwrap();
+    fs::write(d.join("changelog.d/shifu-feat-d.md"), "- Adds D\n").unwrap();
+    commit_all(&d, "d");
+    ready(&d);
+    let merged = run(&repo.root, &["merge", "--json"]);
+    assert!(!merged.status.success() && String::from_utf8_lossy(&merged.stderr).contains("CHANGELOG.md"), "{merged:?}");
+    assert_eq!(fs::read(repo.root.join("CHANGELOG.md")).unwrap(), log);
+    assert_eq!(git(&repo.root, &["status", "--porcelain"]), "");
 }
 
 #[test]

@@ -256,6 +256,12 @@ impl Tmux {
         real(&socket_path(&self.socket)) == real(socket)
     }
 
+    /// Shifu's own tmux.conf, replaced whole: a link there, to the person's `~/.tmux.conf` say, is not written through.
+    fn write_conf(&self, text: &str) -> Res<()> {
+        crate::app_session::write_atomic(&self.conf, text)
+            .map_err(|e| crate::trf!("写 {} 失败: {e}", "Could not write {}: {e}", self.conf.display()))
+    }
+
     /// Ensure the CLI workbench exists, starting tmux if needed. The caller holds `start_lock`.
     pub fn ensure_session(&self, cwd: &Path, shifu: &Path) -> Res<()> {
         let shifu_str = shifu.to_string_lossy();
@@ -263,7 +269,7 @@ impl Tmux {
         if self.run(["has-session", "-t", &format!("={SESSION}")]).is_ok() {
             // 服务已在跑：升级后配置变了就写回并重新载入，不用重启 tmux（agent 照跑）
             if fs::read_to_string(&self.conf).ok().as_deref() != Some(conf.as_str()) {
-                fs::write(&self.conf, &conf).map_err(|e| crate::trf!("写 {} 失败: {e}", "Could not write {}: {e}", self.conf.display()))?;
+                self.write_conf(&conf)?;
                 self.run(["source-file".to_string(), self.conf.to_string_lossy().to_string()])?;
             }
             return Ok(());
@@ -271,7 +277,7 @@ impl Tmux {
         self.forget_lost_panes(None)?;
         let home = shifu_home();
         fs::create_dir_all(&home).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Could not create {}: {e}", home.display()))?;
-        fs::write(&self.conf, &conf).map_err(|e| crate::trf!("写 {} 失败: {e}", "Could not write {}: {e}", self.conf.display()))?;
+        self.write_conf(&conf)?;
 
         let mut cmd = self.server_command();
         cmd.args(["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", SESSION, "-n", "home", "-c"]);
@@ -463,6 +469,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_link_to_the_persons_own_tmux_conf_is_not_written_through() {
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-tmux-conf-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (theirs, conf) = (dir.join("mine.conf"), dir.join("tmux.conf"));
+        fs::write(&theirs, "set -g mouse on\n").unwrap();
+        std::os::unix::fs::symlink(&theirs, &conf).unwrap();
+        let tmux = Tmux { bin: "tmux".into(), socket: "unused".into(), conf };
+        for text in ["# one\n", "# two\n"] {
+            tmux.write_conf(text).unwrap();
+            assert_eq!(fs::read_to_string(&tmux.conf).unwrap(), text);
+        }
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "set -g mouse on\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
