@@ -287,6 +287,10 @@ describe("rowSaid", () => {
     expect(said({ last_message: reply, waiting_for: "41 tests pass." })).toBe("41 tests pass.");
     expect(said({ status: "running", last_message: reply, ask: { id: "q", question: "Which\nregion?", options: [] } })).toBe("Which region?");
     expect(said({ kind: "codex", status: "running", last_message: reply, pending_questions: ["Which branch?", "Squash?"], pending_question_ids: ["1", "2"] })).toBe("Which branch?");
+    // A question that is not worded as one, and a turn that was cut short: never the reply of the turn before.
+    for (const waiting_for of ["Pick one:", "请选择分支："])
+      expect(said({ last_message: reply, wait_kind: "question_tool", waiting_for })).toBe(waiting_for);
+    expect(said({ last_message: reply, turn_done: false })).toBe("");
     setChinese(true);
     expect(said({ status: "needs_approval", waiting_for: "Bash：git push" })).toBe("要运行：git push");
   });
@@ -295,11 +299,12 @@ describe("rowSaid", () => {
     expect(said({ ...read, last_message: reply }, false)).toBe("Done. See notes.md");
     expect(said({ ...read, last_message: "\n---\n> 已经完成。\n下一步？\n好" }, false)).toBe("已经完成。");
     for (const last_message of [null, "", " \n"]) expect(said({ ...read, waiting_for: null, last_message }, false)).toBe("");
+    expect(said({ ...read, waiting_for: null, last_message: reply, turn_done: false }, false)).toBe("");
   });
   it("keeps the sign, the flag or the issue number a reply begins with: only a mark with a space after it is Markdown", () => {
     const read = (last_message: string) => said({ mark: "parked", waiting_for: "More.", last_message: `${last_message}\nMore.` }, false);
-    for (const line of ["-17% vs. yesterday.", "--dry-run is on.", "#587 is ready.", "+3 tests"]) expect(read(line)).toBe(line);
-    for (const line of ["- Ready", "* Ready", "### Ready", "> Ready", ">- **Ready**", "---\nReady", "* * *\nReady"]) expect(read(line)).toBe("Ready");
+    for (const line of ["-17% vs. yesterday.", "--dry-run is on.", "#587 is ready.", "+3 tests", ">=90% coverage", "__init__.py is gone"]) expect(read(line)).toBe(line);
+    for (const line of ["- Ready", "* Ready", "### Ready", "> Ready", ">Ready", ">- **Ready**", "---\nReady", "* * *\nReady"]) expect(read(line)).toBe("Ready");
   });
   it("shows a question that is read and still open, not the reply of the turn before", () => {
     const read = { ...agent("a", "needs_reply"), mark: "parked" as const, last_message: reply, waiting_for: "region?" };

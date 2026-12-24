@@ -151,12 +151,18 @@ function endsOnQuestion(text: string | null): boolean {
   return /[?？]$/.test(plain);
 }
 
-type Waits = Pick<AgentView, "status" | "mark" | "last_message" | "waiting_for"> & { asleep?: boolean };
+type Said = Pick<AgentView, "last_message" | "waiting_for" | "wait_kind" | "turn_done">;
+type Waits = Pick<AgentView, "status" | "mark"> & Said & { asleep?: boolean };
 
-/** `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */
-const asks = (agent: Pick<AgentView, "last_message" | "waiting_for">): boolean =>
-  endsOnQuestion(agent.waiting_for && !agent.last_message?.trimEnd().endsWith(agent.waiting_for)
-    ? agent.waiting_for : agent.last_message || agent.waiting_for || null);
+/** The reply its last turn ended with. A turn that was cut short has none: `last_message` is still the turn before's. */
+export const lastReply = (agent: Said): string =>
+  agent.turn_done === false && !agent.waiting_for ? "" : agent.last_message ?? "";
+
+/** A question tool's question is one however it is worded ("Pick a branch:"); a reply asks when it ends on a question
+ *  mark. `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */
+const asks = (agent: Said): boolean =>
+  agent.wait_kind === "question_tool" || endsOnQuestion(agent.waiting_for && !agent.last_message?.trimEnd().endsWith(agent.waiting_for)
+    ? agent.waiting_for : lastReply(agent) || agent.waiting_for || null);
 
 export function viewKey(agent: Waits): ViewKey {
   if (agent.status === "exited" && agent.asleep) return "asleep";
@@ -173,16 +179,17 @@ const SAVED_REPLY_CHARS = 300;
 const pointsElsewhere = (line: string): boolean =>
   /^:+[A-Za-z][^{]*\{.*\}$/.test(line) || /^\[[^\]]*\]\([^)]*\)$/.test(line) || /^(https?:\/\/|\/|~\/)\S*$/.test(line) || /[:：]$/.test(line);
 
-/** A line of a reply without its Markdown marks. "-17%", "--dry-run" and "#587" begin with none: a mark has a space after it. */
-export const plainLine = (line: string): string => line.replace(/\*\*|__|`/g, "").replace(/^(?:[\s>]|[#*+-]+(?=\s|$))+/, "").trim();
+/** A line of a reply without its Markdown marks. "-17%", "--dry-run", "#587" and ">=90%" begin with none: a mark has a
+ *  space after it, a ">" may have the words. "__" stays, it is in names ("__init__.py"). `without_marks` in src/hook.rs. */
+export const plainLine = (line: string): string => line.replace(/\*\*|`/g, "").replace(/^(?:\s|>(?![=\d])|[#*+-]+(?=\s|$))+/, "").trim();
 
 /** What a waiting agent wants, in one line; empty when it does not wait or nothing says. */
-export function waitingFor(agent: Pick<AgentView, "status" | "last_message" | "waiting_for">): string {
+export function waitingFor(agent: Pick<AgentView, "status"> & Said): string {
   if (agent.status !== "needs_approval" && agent.status !== "needs_reply") return "";
   if (agent.status === "needs_approval") return agent.waiting_for ?? "";
-  if (agent.waiting_for && !pointsElsewhere(agent.waiting_for)) return agent.waiting_for;
+  if (agent.waiting_for && (agent.wait_kind === "question_tool" || !pointsElsewhere(agent.waiting_for))) return agent.waiting_for;
   // A record from an older `shifu`: the saved start of a reply ends where the reply does only when it was short.
-  const reply = agent.last_message ?? "";
+  const reply = lastReply(agent);
   if ([...reply].length >= SAVED_REPLY_CHARS) return "";
   const lines = reply.split("\n").map(plainLine).filter((l) => l && !pointsElsewhere(l));
   return lines[lines.length - 1] ?? "";

@@ -1,7 +1,7 @@
 import { type WaitingSeen, type WaitingAgent, unseenWaitingAgent } from "./waitingseen";
 import { isSnoozed } from "./snooze";
 import { tr } from "./i18n";
-import { type AgentView, approvalSummary, clip, displayKey, needsYou, plainLine, shownAsk, sortAgents, statusLabel, waitSince, waitingFor, type ViewKey } from "./format";
+import { type AgentView, approvalSummary, clip, displayKey, lastReply, needsYou, plainLine, shownAsk, sortAgents, statusLabel, waitSince, waitingFor, type ViewKey } from "./format";
 
 /** Mirrors `Task` / `TaskFile` in app/src-tauri/src/tasks.rs. */
 export interface Task {
@@ -315,7 +315,7 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
   let items = text ? text.split("\n") : [];
   if (approval) items = items.length ? [approvalSummary(items[0]), ...items.slice(1)] : [tr("要你批准一个操作", "Needs your approval for an action")];
   // An older record or a long reply leaves no closing line; its saved start still says what happened.
-  if (!items.length && agent.last_message?.trim()) items = [agent.last_message];
+  if (!items.length && lastReply(agent).trim()) items = [lastReply(agent)];
   // The line under a question starts with the word for the turn it is about.
   const line = items.map((item, i) => clip(item, SUMMARY_CHARS, (approval && i === 0) || (agent.ask_seen && i === 1) ? "start" : "end")).join("\n");
   return { status, line, full: items.join("\n") };
@@ -330,7 +330,7 @@ export function rowSaid(agent: AgentView, wait: Waiting | undefined, nowSecs?: n
     // A question that is read and still open. Its turn may have had no other words (#459).
     : shownAsk(agent) || agent.pending_questions?.length ? waitingPresentation(agent, nowSecs).text
     : agent.wait_kind === "question_tool" ? agent.waiting_for
-    : agent.last_message?.split("\n").map(plainLine).join("\n");
+    : lastReply(agent).split("\n").map(plainLine).join("\n");
   return text?.split("\n").find((line) => line.trim())?.trim() ?? "";
 }
 

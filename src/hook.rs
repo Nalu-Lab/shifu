@@ -180,6 +180,20 @@ fn points_elsewhere(line: &str) -> bool {
     directive || link || address || line.ends_with([':', '：'])
 }
 
+/// A line without the Markdown marks it begins with. "-17%", "--dry-run", "#587" and ">=90%" begin with none: a mark has a
+/// space after it, a ">" may have the words. `plainLine` in app/src/format.ts.
+fn without_marks(line: &str) -> &str {
+    let mut line = line.trim();
+    loop {
+        let quote = line.strip_prefix('>').filter(|rest| !rest.starts_with(|c: char| c == '=' || c.is_ascii_digit()));
+        let rest = quote.unwrap_or_else(|| line.trim_start_matches(['#', '*', '+', '-']));
+        if rest.len() == line.len() || (quote.is_none() && !rest.is_empty() && !rest.starts_with(char::is_whitespace)) {
+            return line;
+        }
+        line = rest.trim_start();
+    }
+}
+
 /// The reply's last line that says something, without its Markdown marks: where an agent says what it wants next.
 /// Commands and output inside code fences are not it. A long line keeps its end, since that is where the question is.
 fn closing_line(message: &str) -> Option<String> {
@@ -193,13 +207,13 @@ fn closing_line(message: &str) -> Option<String> {
         })
         .collect();
     prose.into_iter().rev().find_map(|line| {
-        let line = line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '>' | '#' | '-' | '*' | '+'));
+        let line = without_marks(line);
         let numbered = line.trim_start_matches(|c: char| c.is_ascii_digit());
         let line = match numbered.strip_prefix(['.', ')', '、']) {
             Some(rest) if numbered.len() < line.len() && (rest.starts_with(char::is_whitespace) || numbered.starts_with('、')) => rest,
             _ => line,
         };
-        let plain = line.replace("**", "").replace("__", "").replace('`', "");
+        let plain = line.replace("**", "").replace('`', "");
         let plain = plain.trim();
         if plain.is_empty() || points_elsewhere(plain) {
             return None;
@@ -1250,6 +1264,12 @@ mod tests {
         assert_eq!(stopped.waiting_for.as_deref(), Some("要我现在合并吗？"));
         let list = HookInput { last_message: Some("做完了：\n1. 第一步\n> - `cargo test` 通过".into()), ..Default::default() };
         assert_eq!(apply_event(&agent(Status::Running), "Stop", &list, 5).waiting_for.as_deref(), Some("cargo test 通过"));
+        // Only a mark with a space after it is Markdown: a sign, a flag, an issue number, a name keep their characters.
+        for (line, kept) in [("-17% vs. yesterday", "-17% vs. yesterday"), ("--dry-run is on", "--dry-run is on"), ("#587 is ready", "#587 is ready"),
+            (">=90% coverage", ">=90% coverage"), ("`__init__.py` is gone", "__init__.py is gone"), ("- -17%", "-17%"), ("> 90% done", "90% done"),
+            (">Ready", "Ready"), ("### Ready", "Ready"), (">- **Ready**", "Ready"), ("Ready\n\n* * *\n---", "Ready")] {
+            assert_eq!(closing_line(line).as_deref(), Some(kept), "{line}");
+        }
         let long = HookInput { last_message: Some(format!("{}结尾？", "长".repeat(400))), ..Default::default() };
         let kept = apply_event(&agent(Status::Running), "Stop", &long, 5).waiting_for.unwrap();
         assert!(kept.chars().count() == 200 && kept.ends_with("结尾？"), "{kept}");

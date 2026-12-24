@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { setChinese } from "./i18n";
-import { ageText, agentLabel, displayKey, heldSummary, heldText, nearlySame, needsYou, rowSubline, shortPath, sortAgents, statusHint, statusLabel, statusLine, viewKey, waitingFor, type AgentView, type Mark, type Status } from "./format";
+import { ageText, agentLabel, displayKey, heldSummary, heldText, lastReply, nearlySame, needsYou, rowSubline, shortPath, sortAgents, statusHint, statusLabel, statusLine, viewKey, waitingFor, type AgentView, type Mark, type Status } from "./format";
 
 function agent(name: string, status: Status, since: number, mark?: Mark, title: string | null = null, last: string | null = null): AgentView {
   return {
@@ -254,6 +254,22 @@ describe("waitingFor", () => {
     const tool = { ...agent("a", "needs_reply", 1, "new", null, "上一轮做完了。"), waiting_for: "共 2 问：用哪个数据库？" };
     expect(viewKey(tool)).toBe("asked");
     expect(viewKey({ ...agent("a", "needs_reply", 1, "new", null, "要不要推？"), waiting_for: "改动都在 HANDOFF 里。" })).toBe("new");
+  });
+
+  it("a question tool's question is one however it is worded, and is what the conversation waits for", () => {
+    for (const waiting_for of ["Choose a branch", "Pick one:", "请选择分支："]) {
+      const tool = { ...agent("a", "needs_reply", 1, "new", null, "Deployed."), wait_kind: "question_tool" as const, waiting_for };
+      expect([viewKey(tool), displayKey({ ...tool, mark: "parked" }, 5), waitingFor(tool)]).toEqual(["asked", "asked", waiting_for]);
+    }
+  });
+
+  it("a turn that was cut short says nothing: the reply on record is from the turn before", () => {
+    const cut = { ...agent("a", "needs_reply", 1, "new", null, "Deployed. Merge it?"), waiting_for: null, turn_done: false };
+    expect([viewKey(cut), waitingFor(cut), lastReply(cut)]).toEqual(["new", "", ""]);
+    // Unfinished, but with a closing line of its own (Claude still has background tasks): that turn did speak.
+    expect(lastReply({ ...cut, waiting_for: "Merge it?" })).toBe("Deployed. Merge it?");
+    // Finished, or a record from before the marker.
+    for (const turn_done of [true, undefined]) expect(viewKey({ ...cut, turn_done })).toBe("asked");
   });
 });
 

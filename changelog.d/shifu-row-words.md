@@ -1,0 +1,2 @@
+- 对话显示的总是它这一次说的话：用提问工具问你的（例如「请选择分支：」），没有问号也算提问，看过之后按提问处理，不会被当成做完了；这一轮被打断的，不再把上一轮的回复当成它说的话，通知里也一样。「>=90%」和「__init__.py」这样的字原样显示。
+- What a conversation shows is what it says now. A question asked through a question tool counts as one without a question mark too ("Pick a branch:"), and is not taken for a finished reply. A turn that was cut short no longer shows the reply of the turn before it as its own, in the sidebar and in notifications. ">=90%" and "__init__.py" keep their characters.

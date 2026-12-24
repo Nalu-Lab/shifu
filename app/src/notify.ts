@@ -3,7 +3,7 @@
  * macOS notification, and only when the window is not in front. `notified` holds `<name>|<status_since>` of
  * every such state already dealt with, so the same change never notifies twice.
  */
-import { type AgentView, agentLabel, needsYou, waitSince } from "./format";
+import { type AgentView, agentLabel, lastReply, needsYou, waitSince } from "./format";
 import { tr } from "./i18n";
 import type { Waiting } from "./tasks";
 
@@ -23,11 +23,11 @@ const BODY_MAX = 80;
 
 const keyOf = (a: Pick<AgentView, "name" | "status_since">) => `${a.name}|${a.status_since}`;
 
-/** Approval states say so, with what is to be approved when known; a reply shows its start, cut short; no text at
- *  all reads "答完了". */
-export function bodyOf(agent: Pick<AgentView, "status" | "last_message" | "waiting_for">): string {
+/** Approval states say so, with what is to be approved when known; a question tool's question is itself; a reply shows
+ *  its start, cut short; no text at all reads "答完了". */
+export function bodyOf(agent: Pick<AgentView, "status" | "last_message" | "waiting_for" | "wait_kind" | "turn_done">): string {
   if (agent.status === "needs_approval") return agent.waiting_for ? tr(`等你批准　${agent.waiting_for}`, `Needs your approval: ${agent.waiting_for}`) : tr("等你批准", "Needs your approval");
-  const text = (agent.last_message ?? "").replace(/\s+/g, " ").trim();
+  const text = ((agent.wait_kind === "question_tool" && agent.waiting_for) || lastReply(agent)).replace(/\s+/g, " ").trim();
   if (!text) return tr("答完了", "Done");
   const chars = [...text];
   return chars.length <= BODY_MAX ? text : `${chars.slice(0, BODY_MAX).join("")}…`;

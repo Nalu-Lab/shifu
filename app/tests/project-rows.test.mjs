@@ -207,6 +207,9 @@ scene("a row says what its conversation waits for or said last; the folder, the 
     running("codex", "Load test", 2 * MIN, { kind: "codex", pending_questions: ["Which region?"], pending_question_ids: ["c1"] }),
     agent("asleep", "Old notes", 2 * HOUR, { status: "exited", exited: true, asleep: true, last_message: REPLY }),
     done("old", "Refund analysis", 13 * HOUR, "Refunds are down 4%."), agent("late", "Crash on launch", 11.9 * HOUR, { last_message: REPLY, held: { count: 2, since: ago(5 * MIN), reason: "it is working" } }),
+    // A question that is not worded as one, and a turn that was cut short: neither shows the reply of the turn before.
+    turn("menu", "Pick a region", 3 * MIN, "question_tool", "Pick a region:", { last_message: "The turn before this one.", turn_done: false }),
+    turn("cut", "Cut short", 4 * MIN, "turn_done", null, { last_message: "The turn before this one.", turn_done: false }),
     agent("front", "In front", MIN),
   ];
   const page = await open_({ agents, file: file("t-front", { shop: alone(agents) }), storage: storage() });
@@ -214,6 +217,7 @@ scene("a row says what its conversation waits for or said last; the folder, the 
   const all = {
     deps: "bold: Run: git push origin chore/upgrade-deps", login: "bold: Lax or Strict?", sync: "bold: 41 tests pass.", busy: "normal: Running",
     asker: "bold: Ten or twenty a second?", codex: "bold: Which region?", asleep: "normal: Asleep", old: "bold: ", late: "normal: Idle", front: "normal: Idle",
+    menu: "bold: Pick a region:", cut: "bold: Done",
   };
   await expect.poll(said).toEqual(all);
   // One line after 12 hours; what it said is still on hover.

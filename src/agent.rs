@@ -739,10 +739,11 @@ pub struct Entry {
     pub window: Option<String>,
 }
 
-/// Within 等你回复, a question to the user comes before a finished turn, as in the app's 在等你: the hook's
-/// `waiting_for` (the question asked, or the reply's closing line) ends on a question mark.
+/// Within 等你回复, a question to the user comes before a finished turn, as in the app's 在等你: a question tool's, or a
+/// closing line (`waiting_for`) that ends on a question mark.
 fn asks_question(agent: &Agent, status: Status) -> bool {
-    status == Status::NeedsReply && agent.waiting_for.as_deref().is_some_and(crate::status::ends_on_question)
+    status == Status::NeedsReply && (agent.wait_shown(status).0 == crate::status::WaitKind::QuestionTool
+        || agent.waiting_for.as_deref().is_some_and(crate::status::ends_on_question))
 }
 
 /// 等你批准 → 等你回复（先问题、后做完的）→ 运行中 → 启动中/空闲 → 已退出；同组内等得最久的在上。
@@ -1112,9 +1113,13 @@ mod tests {
         let mut quoted = sample("example", Status::NeedsReply, 20, "%3");
         quoted.waiting_for = Some("Which option do you prefer?".into());
         let approve = sample("approve", Status::NeedsApproval, 99, "%4");
-        let order: Vec<String> = sorted_entries(vec![done, asking, approve, quoted], &live(&["%1", "%2", "%3", "%4"]))
+        // A question tool's question is one without a question mark too.
+        let mut menu = sample("menu", Status::NeedsReply, 60, "%5");
+        menu.waiting_for = Some("Pick a branch:".into());
+        menu.wait.current = Some(Wait { id: "M".into(), kind: crate::status::WaitKind::QuestionTool, key: "menu".into(), event: "PreToolUse".into(), call: None });
+        let order: Vec<String> = sorted_entries(vec![done, menu, asking, approve, quoted], &live(&["%1", "%2", "%3", "%4", "%5"]))
             .into_iter().map(|e| e.agent.name).collect();
-        assert_eq!(order, ["approve", "example", "asking", "done"]);
+        assert_eq!(order, ["approve", "example", "asking", "menu", "done"]);
     }
 
     #[test]

@@ -62,6 +62,12 @@ describe("bodyOf", () => {
     expect(bodyOf(agent("a", "needs_approval", 1))).toBe("等你批准");
     expect(bodyOf(agent("a", "needs_approval", 1, { waiting_for: "Bash：npm publish" }))).toBe("等你批准　Bash：npm publish");
   });
+  it("says a question tool's question, and never the reply of the turn before", () => {
+    const base = { status: "needs_reply" as const, last_message: "Deployed." };
+    expect(bodyOf({ ...base, wait_kind: "question_tool", waiting_for: "Pick one:" })).toBe("Pick one:");
+    expect(bodyOf({ ...base, waiting_for: null, turn_done: false })).toBe("答完了");
+    expect(bodyOf({ ...base, waiting_for: "Deployed.", turn_done: true })).toBe("Deployed.");
+  });
 });
 
 describe("staleNotices", () => {
