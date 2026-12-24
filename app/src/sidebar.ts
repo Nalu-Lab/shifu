@@ -516,7 +516,7 @@ class WaitingRow {
     const lines = agent.ask_seen ? line.split("\n") : [line];
     if (shownAsk(agent)) this.asked = { lines, full: full.split("\n")[0] };
     const [what = "", turn = ""] = leftover === "answer" ? this.asked.lines : leftover === "draft" ? [this.asked.lines[0], line] : lines;
-    // Never without a line: Continue and Not now lie over its end.
+    // Never without a line: a finished row's buttons lie over its end.
     setText(this.what, what || statusLabel(status));
     setText(this.turn, turn);
     this.turn.hidden = !turn;

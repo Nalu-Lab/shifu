@@ -103,10 +103,11 @@ describe("one-tap answers (decision queue step 2)", () => {
     }
   });
 
-  it("a question has Yes, sent at once, and No, which opens for a reason; a finished turn has Continue", () => {
+  it("a question has Yes, sent at once, and No, which opens for a reason; any other turn has Continue, sent at once, and Reply, which opens empty", () => {
     const answers = (asked: boolean) => QUICK().filter((a) => a.asked === asked).map(({ label, send, prefill }) => [label, send ?? null, prefill ?? null]);
     expect(answers(true)).toEqual([[tr("好，就这么做", "Yes, go ahead"), tr("好，就这么做", "Yes, go ahead"), null], [tr("不…", "No…"), null, tr("不，", "No, ")]]);
-    expect(answers(false)).toEqual([[tr("继续", "Continue"), tr("继续", "Continue"), null]]);
+    expect(answers(false)).toEqual([[tr("继续", "Continue"), tr("继续", "Continue"), null], [tr("回复…", "Reply…"), null, ""]]);
+    expect([readyToSend("no", ""), readyToSend("  ", "")]).toEqual([true, false]);
     expect(readyToSend("No, ", "No, ")).toBe(false);
     expect(readyToSend("  No,  ", "No, ")).toBe(false);
     expect(readyToSend("No, the tests fail first", "No, ")).toBe(true);

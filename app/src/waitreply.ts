@@ -27,13 +27,17 @@ export function quickReplies(agent: AgentView): boolean {
   return !!replyIdentity(agent) && agent.turn_done === true && !agent.ask;
 }
 
-/** What each answer button does, and whether it answers a question or a finished turn (`asked`): "No" opens the reply
- *  field with its start filled in, so a refusal always carries a reason; the others send their text at once. */
-export const QUICK = () => [
+interface Answer { label: string; send?: string; prefill?: string; asked: boolean }
+
+/** What each answer button does, and whether it answers a question or a finished turn (`asked`): "Yes" and "Continue" send
+ *  their text at once; the others open the reply field, "No" with its start filled in, so a refusal always carries a
+ *  reason. */
+export const QUICK = (): Answer[] => [
   { label: tr("好，就这么做", "Yes, go ahead"), send: tr("好，就这么做", "Yes, go ahead"), asked: true },
   { label: tr("不…", "No…"), prefill: tr("不，", "No, "), asked: true },
   { label: tr("继续", "Continue"), send: tr("继续", "Continue"), asked: false },
-] as { label: string; send?: string; prefill?: string; asked: boolean }[];
+  { label: tr("回复…", "Reply…"), prefill: "", asked: false },
+];
 
 /** Refusal words, quotes, punctuation and spaces a refusal may start with; whatever follows them is its reason. */
 const REFUSAL_START = /^(?:[\p{P}\p{S}\s]|no(?:pe)?|stop|不要|不行|不|停下|停止|停|别)+/iu;
@@ -105,13 +109,12 @@ interface Typed {
 
 /** Each receipt reserves one exact wait before invoking; refresh only queries it, never sends it again. */
 export class WaitReply {
+  /** Its answer buttons. */
   readonly element = document.createElement("div");
-  /** The reply field that No… opens, and what a press said: the row places them. */
+  /** The reply field that No… and Reply… open, and what a press said: the row places them. */
   readonly below = document.createElement("div");
   private readonly feedback = document.createElement("div");
-  private readonly quick = document.createElement("div");
-  /** The answer buttons, each with its `asked`. */
-  private readonly quickButtons = new Map<HTMLButtonElement, boolean>();
+  private readonly quickButtons = new Map<HTMLButtonElement, Answer>();
   /** An answer to this wait is on its way, or was given: it takes no other. */
   private reserved = false;
   /** A tap found its wait gone: said on the row even after it shows the next wait. */
@@ -132,8 +135,6 @@ export class WaitReply {
     this.element.hidden = true;
     this.feedback.className = "wait-reply-status";
     this.feedback.setAttribute("role", "status");
-    this.quick.className = "wait-reply-quick";
-    this.quick.hidden = true;
     for (const answer of QUICK()) {
       const b = document.createElement("button");
       b.type = "button";
@@ -150,10 +151,9 @@ export class WaitReply {
         if (answer.send) this.tap(answer.send, pressed);
         else if (this.sameWait(pressed)) this.edit(b, answer.prefill!);
       });
-      this.quickButtons.set(b, answer.asked);
-      this.quick.append(b);
+      this.quickButtons.set(b, answer);
+      this.element.append(b);
     }
-    this.element.append(this.quick);
     this.below.append(this.feedback);
     this.element.addEventListener("click", (e) => e.stopPropagation());
     this.element.addEventListener("keydown", (e) => e.stopPropagation());
@@ -163,11 +163,10 @@ export class WaitReply {
     agent = getAgents().find((current) => current.name === agent.name) ?? agent;
     this.agent = agent;
     const identity = replyIdentity(agent);
-    // An Esc keeps the wait id but ends the finished turn: its buttons go at once.
-    this.quick.hidden = !quickReplies(agent);
-    const asked = displayKey(agent) === "asked";
-    this.quick.classList.toggle("asked", asked);
-    for (const [b, forQuestion] of this.quickButtons) b.hidden = forQuestion !== asked;
+    // An Esc keeps the wait id but ends the finished turn: only Reply… is left then, at once.
+    const quick = quickReplies(agent), asked = quick && displayKey(agent) === "asked";
+    this.element.classList.toggle("asked", asked);
+    for (const [b, answer] of this.quickButtons) b.hidden = answer.asked !== asked || (!quick && !!answer.send);
     if (identity === this.identity) {
       this.typed?.redraw();
       return;

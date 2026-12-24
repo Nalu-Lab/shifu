@@ -819,8 +819,15 @@ body.fullscreen.side-hidden .team-bar {
   overflow-wrap: anywhere;
 }
 
+/* Its words, with the buttons of a finished row over the end of them: as high as the higher of the two, so that nothing
+   moves when they show. */
 .wait-words {
-  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.wait-words > * {
+  grid-area: 1 / 1;
 }
 
 /* What it waits for: two lines at most, the rest is in the tooltip. Below a question that was read and its buttons, what
@@ -5231,13 +5238,13 @@ body.fullscreen.side-hidden .team-bar {
   vertical-align: 1px;
 }
 
-/* What can be pressed on a Waiting row. Not now and a finished turn's Continue lie over the end of its last line of words;
-   Not now over the age of an approval, never over its command, and of a question that is being answered: a title so long
-   that it leaves no room ends earlier then. They show once the pointer has rested on the row a moment, so that a click on
-   its way there opens the conversation and sends nothing, and at once for the keyboard. They are there for Tab and a
-   screen reader all along. */
-.wait-actions { position: absolute; right: 0; bottom: 0; width: max-content; display: flex; gap: 10px; padding-left: 14px; background: linear-gradient(90deg, transparent, var(--row) 10px); font-size: 11px; }
-.wait-row:has(.s-needs_approval, .wait-reply-form) .wait-actions { bottom: 100%; line-height: 17px; }
+/* What can be pressed on a Waiting row. Not now, and a finished turn's Continue and Reply…, lie over the end of its last
+   line of words, Not now over the line above that in a sidebar too narrow for the three; Not now over the age of an
+   approval, never over its command, and of a row that is being answered: a title so long that it leaves no room ends
+   earlier then. They show once the pointer has rested on the row a moment, so that a click on its way there opens the
+   conversation and sends nothing, and at once for the keyboard. They are there for Tab and a screen reader all along. */
+.wait-actions { align-self: end; margin-left: -26px; display: flex; flex-wrap: wrap-reverse; justify-content: flex-end; font-size: 11px; }
+.wait-row:has(.s-needs_approval, .wait-reply-form) .wait-actions { align-self: start; margin-top: -17px; line-height: 17px; }
 .wait-row:has(.s-needs_approval, .wait-reply-form) { --not-now-room: 44px; }
 .wait-row .wait-age { min-width: 0; text-align: right; }
 .wait-row:is(:hover, :has(:focus-visible, [aria-expanded="true"])) .wait-age { min-width: var(--not-now-room, 0); transition: min-width 0s 0.15s; }
@@ -5246,14 +5253,15 @@ body.fullscreen.side-hidden .team-bar {
 .wait-row:has(:focus-visible, [aria-expanded="true"]) :is(.wait-actions, .wait-snooze, .wait-age) { clip-path: none; transition: none; }
 /* A question's answers are under it, always in view, with Not now at the end of their line, or of the line of words above
    it where they leave it no room: it takes no height of its own. */
-.wait-actions:has(.ask-reply:not([hidden])), .wait-row:not(:has(.wait-reply-form)) .wait-actions:has(.asked:not([hidden])) { --not-now: -18px 0 3px auto; --fade: 4px; position: static; width: auto; flex-wrap: wrap-reverse; align-items: flex-start; gap: 0; padding: 4px 0 2px; background: none; clip-path: none; }
-.wait-reply.covered, .wait-row:has(.wait-reply-form) .wait-reply-quick { display: none; }
-.wait-reply-quick:not([hidden]), .wait-reply-form { display: flex; flex-wrap: wrap; gap: 4px; }
+.wait-actions:has(.ask-reply:not([hidden])), .wait-row:not(:has(.wait-reply-form)) .wait-actions:has(.asked) { --not-now: -18px 0 3px auto; --fade: 4px; grid-row: 2; margin: 0; justify-content: flex-start; align-items: flex-start; padding: 4px 0 2px; clip-path: none; }
+.wait-reply:not([hidden]), .wait-reply-form { display: flex; flex-wrap: wrap; gap: 4px; }
+.wait-reply.covered, .wait-row:has(.wait-reply-form) .wait-reply { display: none; }
 .wait-row :is(.asked, .wait-reply-form) button { border: 1px solid var(--line-strong); color: var(--text); background: transparent; padding: 1px 5px; border-radius: 8px; line-height: 16px; }
 .wait-row :is(.asked, .wait-reply-form) button:hover:enabled { background: var(--bg-active); }
-.wait-reply-quick:not(.asked) button { padding: 0; border: none; background: none; color: var(--blue); }
+.wait-reply:not(.asked) { gap: 8px; margin-right: -8px; padding-right: 8px; }
+.wait-reply:not(.asked) button { padding: 0; border: none; background: none; color: var(--blue); }
 .wait-row .wait-reply-form button[type="submit"]:enabled { color: var(--blue); }
-.wait-row :is(.wait-reply-quick, .wait-reply-form) button:disabled { opacity: 0.55; }
+.wait-row :is(.wait-reply, .wait-reply-form) button:disabled { opacity: 0.55; }
 .wait-reply-form { padding: 4px 0 2px; }
 .wait-reply-form input { flex: 1 1 100%; min-width: 0; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 5px; }
 /* A shifu ask --you question (decision queue step 4): its options as buttons, a free-text answer, Open. */
@@ -5286,7 +5294,8 @@ body.fullscreen.side-hidden .team-bar {
 /* "Not now" (decision queue step 5): its times open over the rows below (above, at the foot of the list), so the row keeps
    its height and nothing moves under the pointer (onetap.ts). In a narrow sidebar with large text they are made no wider
    than the row allows, and in a very low one they scroll (notnow.ts). */
-.wait-snooze { position: relative; flex: none; margin: var(--not-now, 0); padding-left: var(--fade, 0); background: linear-gradient(90deg, transparent, var(--row) var(--fade, 0)); }
+.wait-snooze { position: relative; flex: none; margin: var(--not-now, 0); }
+.wait-snooze, .wait-reply:not(.asked) { padding-left: var(--fade, 8px); background: linear-gradient(90deg, transparent, var(--row) calc(var(--fade, 8px) / 2)); }
 .wait-snooze-open { border: none; background: transparent; color: var(--text-2); padding: 0; font: inherit; }
 .wait-snooze-open:is(:hover, [aria-expanded="true"]) { color: var(--blue); }
 .wait-snooze-menu { position: absolute; right: 0; top: calc(100% + 2px); z-index: 20; display: flex; flex-direction: column; gap: 2px;

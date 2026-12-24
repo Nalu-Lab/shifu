@@ -601,13 +601,13 @@ for (const seed of process.env.BELL_SEED ? process.env.BELL_SEED.split(",").map(
         await page.mouse.move(700, 400);
       }],
       "a row is answered": [2, async () => {
-        const row = page.locator(".wait-row", { has: page.locator(".wait-reply-quick button:visible") }).first();
+        const row = page.locator(".wait-row", { has: page.locator(".wait-reply button:visible") }).first();
         if (rule.hidden || shows() !== "waiting" || !await row.count()) return;
         const title = await row.locator(".wait-task").textContent();
         // Its buttons show with the pointer on it.
         await row.hover();
         await settle(page);
-        await row.locator(".wait-reply-quick button:visible").first().click();
+        await row.locator(".wait-reply button:visible").first().click();
         await works(page, await page.evaluate((title) => window.__state.agents.find((a) => a.title === title).name, title));
         await page.mouse.move(700, 400);
       }],

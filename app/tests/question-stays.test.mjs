@@ -251,7 +251,7 @@ for (const gone of ["answered in the drawer", "taken back"]) {
     await input.fill("");
     await page.locator(".side-search-input").focus();
     await expect.poll(lines).toEqual([other]);
-    await expect.poll(() => row(page).locator(".wait-reply-quick:visible").count()).toBeGreaterThan(0);
+    await expect.poll(() => row(page).locator(".wait-reply:visible").count()).toBeGreaterThan(0);
   }, false);
 }
 

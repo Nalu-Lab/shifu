@@ -1008,7 +1008,7 @@ scene("a question already waiting when Shifu first starts was not read: nobody h
 const twoAsk = async (open, { hideRead = true, ...codex } = {}) => {
   const sample = guardedState({ status_since: 1, ...codex });
   if (hideRead) sample.file.tasks[0].agents = ["codex-r", "claude-r"];
-  sample.agents.push({ ...agentView("claude-s", "Login bug", "needs_reply"), status_since: 5, wait_kind: "turn_question", turn_done: true, wait_id: "wait-S", session_id: "session-S", pane_id: "%5", last_message: "Which branch?" });
+  sample.agents.push({ ...agentView("claude-s", "Login bug", "needs_reply"), status_since: 5, wait_kind: "turn_question", wait_id: "wait-S", session_id: "session-S", pane_id: "%5", last_message: "Which branch?" });
   sample.file.tasks.push(solo);
   const page = await open({ ...sample, hideRead, behind: true });
   await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false], ["Login bug", false]]);
@@ -1107,7 +1107,7 @@ scene("with read questions hidden, opening one moves nothing under the pointer: 
   await openFirst();
   // Had its row gone, the next one's Cancel would be exactly here.
   await page.mouse.click(x, y);
-  expect(await no(rows[0]).isVisible()).toBe(true);
+  expect(await opener(rows[0]).isVisible()).toBe(true);
   expect(await rows[1].getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("half a thought");
   // On the way to the row below, which would move up.
   const below = rows[1].locator(".wait-task");
@@ -1136,10 +1136,10 @@ scene("with read questions hidden, the keyboard in a row keeps it, on a button o
   await away(page);
   await openFirst();
   await page.waitForTimeout(300);
-  await page.keyboard.type("build the beta");
+  await page.keyboard.type("Build the beta");
   await page.keyboard.press("Enter");
   await expect.poll(() => replyCalls(page)).toHaveLength(1);
-  expect((await replyCalls(page))[0]).toMatchObject({ name: "codex-r", waitId: "wait-A", text: "No, build the beta" });
+  expect((await replyCalls(page))[0]).toMatchObject({ name: "codex-r", waitId: "wait-A", text: "Build the beta" });
   await expect.poll(() => listed(page)).toEqual(["Login bug"]);
   await leave();
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B" } : a`);
@@ -1438,7 +1438,7 @@ scene("a conversation an agent moved into a Team task never opened before gets i
 const guardedState = (overrides = {}) => {
   const sample = state();
   sample.agents = sample.agents.filter((a) => ["claude-r", "codex-r"].includes(a.name)).map((a) => a.name !== "codex-r" ? a : {
-    ...a, status: "needs_reply", wait_kind: "turn_question", turn_done: true, wait_id: "wait-A", session_id: "session-A", pane_id: "%2",
+    ...a, status: "needs_reply", wait_kind: "turn_question", wait_id: "wait-A", session_id: "session-A", pane_id: "%2",
     last_message: "Which release should I build?", ...overrides,
   });
   sample.file.tasks = [{ ...release, agents: ["claude-r", "codex-r"] }];
@@ -1451,16 +1451,16 @@ const listed = (page) => waitRows(page).then((rows) => rows.map(([title]) => tit
 /** One-tap buttons take no press that begins within onetap.ts SETTLE_MS of their rows moving (#457): a scene that has
  *  just drawn or changed them waits past it before pressing. */
 const settle = (page) => page.waitForTimeout(700);
-/** A question's No…, which opens the field where a reply is typed, starting with "No, "; hidden while the field is open. */
-const no = (row) => row.locator(".wait-reply-quick button", { hasText: "No…" });
-const openReply = async (row) => { await settle(row.page()); await no(row).click(); };
-/** Not now or Continue, which show once the pointer has rested on their row a moment. */
+/** Presses Not now, or Continue or Reply… of a finished turn, which show once the pointer has rested on their row a moment. */
 const pressQuiet = async (row, name) => {
   const button = row.getByRole("button", { name, exact: true });
   await row.page().mouse.move(...centre(await button.boundingBox()));
   await row.page().waitForTimeout(200);
   await button.click();
 };
+/** What opens the field where a reply is typed: Reply…, or a question's No…, which fills in its start; gone while it is open. */
+const opener = (row) => row.locator(".wait-reply button:visible", { hasText: /^(Reply|No)…$/ });
+const openReply = async (row) => { await settle(row.page()); await pressQuiet(row, await opener(row).textContent()); };
 /** They show at once, as they do when the pointer has been there: for a press made as soon as the rows have moved. */
 const rested = (page) => page.addStyleTag({ content: ".wait-actions, .wait-snooze { transition: none !important; }" });
 const centre = (box) => [box.x + box.width / 2, box.y + box.height / 2];
@@ -1505,7 +1505,7 @@ scene("a replacement wait with the same timestamp cannot receive the old draft",
   expect(await replyCalls(page)).toHaveLength(0);
   await row.getByRole("button", { name: "Cancel", exact: true }).click();
   await openReply(row);
-  expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("No, ");
+  expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("");
   await row.getByRole("textbox", { name: "Reply text" }).fill("Answer for wait B");
   await row.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() => replyCalls(page)).toHaveLength(1);
@@ -1521,11 +1521,17 @@ scene("Reply is limited to identified Claude and Codex turn waits, excluding nat
   ]) {
     const page = await open(guardedState(overrides));
     await chip(page, "Review release PR").waitFor();
-    expect(await no(page).isVisible()).toBe(false);
+    expect(await opener(page).count()).toBe(0);
   }
+  // A question that Yes answers has No…; every other turn, an interrupted one too, has Reply….
+  const finished = { wait_kind: "turn_done", last_message: "Built both.", status_since: nowSecs() };
   for (const kind of ["claude", "codex"]) {
-    const page = await open(guardedState({ kind }));
-    await expect.poll(() => no(page).isVisible()).toBe(true);
+    const page = await open(guardedState({ kind, turn_done: true }));
+    await expect.poll(() => opener(page).allTextContents(), kind).toEqual(["No…"]);
+    for (const over of [{ turn_done: false }, { ...finished, turn_done: true }, { ...finished, turn_done: false }]) {
+      await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, ...${JSON.stringify(over)} } : a`);
+      await expect.poll(() => opener(page).allTextContents(), JSON.stringify([kind, over])).toEqual(["Reply…"]);
+    }
   }
 });
 
@@ -1539,7 +1545,7 @@ scene("confirmed cancellation and stale rejection permit retry; unknown stays re
   };
   await send("First attempt");
   await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/cancelled/i);
-  await expect.poll(() => no(row).isDisabled()).toBe(false);
+  await expect.poll(() => opener(row).isDisabled()).toBe(false);
   expect(await notices(page)).toEqual(["Your reply “First attempt” to “codex-r” was cancelled. Open the original conversation to check."]);
   await page.evaluate("window.__state.replyError = 'stale_wait'");
   await send("Explicit retry");
@@ -1550,7 +1556,7 @@ scene("confirmed cancellation and stale rejection permit retry; unknown stays re
   await page.evaluate("window.__state.replyError = null; window.__state.replyStatus = 'unknown'");
   await row.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/unconfirmed/i);
-  expect(await no(row).isDisabled()).toBe(true);
+  expect(await opener(row).isDisabled()).toBe(true);
   expect(await replyCalls(page)).toHaveLength(3);
 });
 
@@ -1568,7 +1574,7 @@ scene("a cancelled queued reply still warns for its original conversation after 
   expect(await replyCalls(page)).toHaveLength(1);
   // Not back in a field: B gets a reply of its own.
   expect(await row.locator(".wait-reply-form").count()).toBe(0);
-  expect(await no(row).isDisabled()).toBe(false);
+  expect(await opener(row).isDisabled()).toBe(false);
 });
 
 scene("a notice that quotes the person's own words outlives the time of an error and four later errors, and goes with its ×", async (open) => {
@@ -1610,14 +1616,13 @@ scene("an inline reply editor keeps its conversation on screen until cancelled o
   await expect.poll(names).not.toContain("codex-r");
   await openReply(row);
   await expect.poll(names).toContain("codex-r");
-  await row.getByRole("textbox", { name: "Reply text" }).fill("");
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B" } : a`);
   await expect.poll(names).not.toContain("codex-r");
 });
 
 // Decision queue step 2 (Eddie, 2026-12-16): one tap for "Yes, go ahead" on a question and "Continue" on a finished turn;
-// "No" opens a reply field, so a refusal carries a reason.
-const quickShown = (page) => page.locator(".wait-reply-quick button:visible").count();
+// "No" opens the reply field, so a refusal carries a reason.
+const quickShown = (page) => page.locator(".wait-reply button:visible", { hasNotText: "Reply…" }).count();
 
 scene("one tap sends Yes to a question, or Continue to a finished turn, at once to the wait the row shows", async (open) => {
   const done = await openFinished(open);
@@ -1625,9 +1630,9 @@ scene("one tap sends Yes to a question, or Continue to a finished turn, at once 
   await pressQuiet(waitRow(done, "Review release PR"), "Continue");
   await expect.poll(() => replyCalls(done)).toHaveLength(1);
   expect((await replyCalls(done))[0]).toMatchObject({ name: "codex-r", sessionId: "session-A", paneId: "%2", waitId: "wait-A", text: "Continue" });
-  expect(await done.locator(".wait-reply-quick button:visible").allTextContents()).toEqual(["Continue", "Continue"]);
+  expect(await done.locator(".wait-reply button:visible").allTextContents()).toEqual(["Continue", "Reply…", "Continue", "Reply…"]);
 
-  const page = await open(guardedState());
+  const page = await open(guardedState({ turn_done: true }));
   const row = waitRow(page, "Review release PR");
   await expect.poll(() => quickShown(page)).toBe(2);
   await settle(page);
@@ -1637,13 +1642,13 @@ scene("one tap sends Yes to a question, or Continue to a finished turn, at once 
   expect((await replyCalls(page))[0]).toMatchObject({ name: "codex-r", sessionId: "session-A", paneId: "%2", waitId: "wait-A", text: "Yes, go ahead" });
   await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/queued|sending/i);
   // Taken: the answers wait for the outcome, so a second tap cannot answer the same wait twice.
-  expect(await no(row).isDisabled()).toBe(true);
+  expect(await opener(row).isDisabled()).toBe(true);
   await row.getByRole("button", { name: "Yes, go ahead", exact: true }).click({ force: true });
   expect(await replyCalls(page)).toHaveLength(1);
 });
 
 scene("a tap whose wait changed only by its id sends nothing, and the row says so", async (open) => {
-  const page = await open(guardedState());
+  const page = await open(guardedState({ turn_done: true }));
   const row = waitRow(page, "Review release PR");
   await expect.poll(() => quickShown(page)).toBe(2);
   await settle(page);
@@ -1662,7 +1667,7 @@ scene("a tap whose wait changed only by its id sends nothing, and the row says s
 });
 
 scene("a new wait that replaces the old one between pressing and releasing a button gets nothing", async (open) => {
-  const page = await open(guardedState());
+  const page = await open(guardedState({ turn_done: true }));
   const row = waitRow(page, "Review release PR");
   await expect.poll(() => quickShown(page)).toBe(2);
   await settle(page);
@@ -1687,7 +1692,7 @@ scene("a new wait that replaces the old one between pressing and releasing a but
 });
 
 scene("Stop or «No» typed over the No start is still no reason", async (open) => {
-  const page = await open(guardedState());
+  const page = await open(guardedState({ turn_done: true }));
   const row = waitRow(page, "Review release PR");
   await expect.poll(() => quickShown(page)).toBe(2);
   await settle(page);
@@ -1706,8 +1711,8 @@ scene("Stop or «No» typed over the No start is still no reason", async (open) 
   expect((await replyCalls(page))[0]).toMatchObject({ waitId: "wait-A", text: "no! the notes are wrong" });
 });
 
-scene("No opens a reply field with its start filled in, and sends only with a reason", async (open) => {
-  const page = await open(guardedState());
+scene("No opens the reply field with its start filled in, and sends only with a reason", async (open) => {
+  const page = await open(guardedState({ turn_done: true }));
   const row = waitRow(page, "Review release PR");
   const box = row.getByRole("textbox", { name: "Reply text" });
   const send = row.getByRole("button", { name: "Send", exact: true });
@@ -1741,7 +1746,7 @@ scene("no one-tap answers for Antigravity, approvals, question tools, interrupte
     await page.close();
   }
   // Esc on a finished turn keeps its wait id but leaves the turn unfinished: the buttons go at once.
-  const page = await open(guardedState());
+  const page = await open(guardedState({ turn_done: true }));
   await expect.poll(() => quickShown(page)).toBe(2);
   await settle(page);
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, turn_done: false } : a`);
@@ -1877,7 +1882,7 @@ scene("an ask's option or Other above the drawer answers it: the drawer closes o
 
 scene("Yes on the same wait in Waiting for you answers the drawer's question: it closes once it goes to work (#393)", async (open) => {
   // Open in the drawer and in the list at once: with read questions shown.
-  const page = await open({ ...guardedState(), hideRead: false });
+  const page = await open({ ...guardedState({ turn_done: true, wait_kind: "turn_done" }), hideRead: false });
   await page.locator(".team-ask-answer").click();
   await inDrawer(page, "Review release PR");
   const row = waitRow(page, "Review release PR");
@@ -2004,12 +2009,12 @@ scene("the Answer drawer does not close by itself over text left in Other when a
 });
 
 // #457: a one-tap answer goes only to the conversation and the wait that were under the pointer when the press began.
-/** Two turns that ended on a question, in two tasks: codex-r (older, so listed first) and claude-s right under it. */
+/** Two finished turns in two tasks: codex-r (older, so listed first) and claude-s right under it. */
 const twoFinished = (overrides = {}) => {
   const { lower, ...upper } = overrides;
-  const sample = guardedState({ status_since: 10, ...upper });
+  const sample = guardedState({ turn_done: true, wait_kind: "turn_done", status_since: 10, ...upper });
   sample.agents.push({
-    ...agentView("claude-s", "Login bug", "needs_reply"), status_since: 20, turn_done: true, wait_kind: "turn_question",
+    ...agentView("claude-s", "Login bug", "needs_reply"), status_since: 20, turn_done: true, wait_kind: "turn_done",
     wait_id: "wait-S", session_id: "session-S", pane_id: "%5", last_message: "Should I also fix the logout?", ...lower,
   });
   sample.file.tasks.push(solo);
@@ -2256,7 +2261,7 @@ scene("Not now keeps a reply typed and not sent: the row is not snoozed until it
 const restCalls = (page) => page.evaluate("window.__calls.rest_wait ?? []");
 const REST = "Done, let it rest";
 /** `twoFinished` with turns that ask nothing; `lower` changes Login bug's. */
-const finishedAnd = (lower = {}) => twoFinished({ wait_kind: "turn_done", last_message: "The beta is built and checked.", lower: { wait_kind: "turn_done", last_message: "Fixed, with a test.", ...lower } });
+const finishedAnd = (lower = {}) => twoFinished({ last_message: "The beta is built and checked.", lower: { last_message: "Fixed, with a test.", ...lower } });
 /** Opened on `finishedAnd`, with both turns ended just now: what had finished before the app's first start counts as
  *  read (attention.ts `baselineSeen`) and is not listed. */
 const openFinished = async (open, lower) => {
@@ -2347,7 +2352,7 @@ scene("Done, let it rest is not offered on a question, an approval or a shifu as
   expect(await page.evaluate("window.__state.agents.some((a) => a.rested)")).toBe(false);
 });
 
-scene("a reply being typed outlives its wait being let rest or snoozed in another window: kept, not sent to a rested turn, gone once cancelled", async (open) => {
+scene("a reply being typed outlives its wait being let rest or snoozed, here or in another window: kept, not sent to a rested turn, gone once cancelled", async (open) => {
   const text = "Build the beta first";
   const box = (row) => row.getByRole("textbox", { name: "Reply text" });
   const status = (row) => row.locator(".wait-reply-status").textContent();
@@ -2368,15 +2373,32 @@ scene("a reply being typed outlives its wait being let rest or snoozed in anothe
     await expect.poll(() => badge(page)).toBe(1);
   };
   // Let rest in another window while the reply is typed here.
-  const page = await open(twoFinished());
+  const page = await openFinished(open);
   const row = waitRow(page, "Review release PR");
   await openReply(row);
   await box(row).fill(text);
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, rested: true } : a`);
   await refused(page, row);
 
+  // The reply is started here while this window's own rest is on its way.
+  const own = await openFinished(open);
+  const ownRow = waitRow(own, "Review release PR");
+  await settle(own);
+  await pressQuiet(ownRow, "Not now");
+  await settle(own);
+  await own.evaluate(`window.__hold("rest_wait")`);
+  await ownRow.getByRole("menuitem", { name: REST }).click();
+  await expect.poll(() => own.evaluate(`window.__parked("rest_wait")`)).toBe(1);
+  await openReply(ownRow);
+  await box(ownRow).fill(text);
+  await own.evaluate(`window.__unhold("rest_wait")`);
+  await expect.poll(() => own.evaluate(`window.__state.agents.some((a) => a.rested)`)).toBe(true);
+  // The watcher's next list (`emitAgents` numbers its lists past the ones the fake `agents_list` answers with).
+  await emitAgents(own, "(a) => a");
+  await refused(own, ownRow);
+
   // The rest is in the home, but this window has not heard: the backend refuses, and the text stays.
-  const late = await open(twoFinished());
+  const late = await openFinished(open);
   const lateRow = waitRow(late, "Review release PR");
   await openReply(lateRow);
   await box(lateRow).fill(text);
@@ -2386,7 +2408,7 @@ scene("a reply being typed outlives its wait being let rest or snoozed in anothe
   expect(await box(lateRow).inputValue()).toBe(text);
 
   // Snoozed in another window: the wait is still on, so the reply can go to it.
-  const snoozed = await open(twoFinished());
+  const snoozed = await openFinished(open);
   const snoozedRow = waitRow(snoozed, "Review release PR");
   await openReply(snoozedRow);
   await box(snoozedRow).fill(text);
@@ -2400,8 +2422,8 @@ scene("a reply being typed outlives its wait being let rest or snoozed in anothe
 
 scene("a typed reply stays with its row whatever takes the row off the list, says why it cannot go, and goes to its own wait once it can", async (open) => {
   const text = "Build the beta first";
-  const start = async () => {
-    const page = await open(twoFinished());
+  const start = async (lower) => {
+    const page = await openFinished(open, lower);
     const row = waitRow(page, "Review release PR");
     await openReply(row);
     await row.getByRole("textbox", { name: "Reply text" }).fill(text);
@@ -2410,15 +2432,19 @@ scene("a typed reply stays with its row whatever takes the row off the list, say
       become: (change) => emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, ...${JSON.stringify(change)} } : a`) };
   };
 
-  // Snoozed elsewhere, its time comes, and it is opened: read, it is off the list again, but not its text.
+  // Snoozed elsewhere with its conversation in front, then its time comes: looked at, it counts as read and is off the
+  // list, but not its text.
   const back = await start();
   await back.page.evaluate("document.querySelector('.wait-reply-form input').dataset.same = 'yes'");
-  await back.become({ snoozed_until: nowSecs() + 3 });
+  const until = nowSecs() + 8;
+  await back.become({ snoozed_until: until });
   await expect.poll(() => badge(back.page)).toBe(1);
-  await expect.poll(() => badge(back.page), { timeout: 6000 }).toBe(2);
-  await back.row.locator(".wait-task").click();
-  await expect.poll(() => badge(back.page)).toBe(1);
-  await away(back.page);
+  await asTab(back.page, "Review release PR");
+  expect(nowSecs()).toBeLessThan(until);
+  // Past its time, and the moment a conversation in front takes to count as read.
+  await back.page.waitForTimeout((until - nowSecs()) * 1000 + 3000);
+  await emitAgents(back.page, "(a) => a");
+  expect(await badge(back.page)).toBe(1);
   expect(await back.box.inputValue()).toBe(text);
   expect(await back.box.getAttribute("data-same")).toBe("yes");
   expect(await back.send.isDisabled()).toBe(false);
@@ -2465,7 +2491,7 @@ scene("a typed reply stays with its row whatever takes the row off the list, say
 
 scene("a kept editor emptied and typed in again, with new lists in between, is still for its own wait; left empty, its row goes", async (open) => {
   const ask = { id: "ask-you-1", question: "Merge PR 12?", options: ["Yes, merge", "Not yet"] };
-  for (const [label, over] of [["Reply text", { wait_kind: "turn_question", last_message: "Build it?" }], ["Other answer", { ask }]]) {
+  for (const [label, over] of [["Reply text", {}], ["Other answer", { ask }]]) {
     const page = await openFinished(open);
     await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, ...${JSON.stringify(over)} } : a`);
     const row = waitRow(page, "Review release PR");
@@ -2504,17 +2530,16 @@ scene("a kept editor emptied and typed in again, with new lists in between, is s
 });
 
 const drafts = (page) => page.evaluate(`import("/src/store.ts").then((s) => [...s.conversationsWithDrafts()])`);
-/** The three fields a text is typed in, each with its call, where it is and where it says what became of the text; `start`:
- *  what it holds when it opens. */
+/** The three fields a text is typed in, each with its call, where it is and where it says what became of the text. */
 const typedFields = {
-  "the sidebar's Reply": { cmd: "reply_to_wait", poll: "wait_reply_status", error: "replyError", status: "replyStatus", over: { wait_kind: "turn_question", last_message: "Build it?" }, name: "Reply text", start: "No, ",
+  "the sidebar's Reply": { cmd: "reply_to_wait", poll: "wait_reply_status", error: "replyError", status: "replyStatus", over: {}, name: "Reply text",
     at: (page) => waitRow(page, "Review release PR"), says: ".wait-reply-status" },
   "the sidebar's Other": { cmd: "answer_ask", poll: "ask_answer_status", error: "answerError", status: "answerStatus", over: { ask: { id: "ask-you-1", question: "Merge PR 12?", options: ["Yes, merge"] } }, name: "Other answer",
     at: (page) => waitRow(page, "Review release PR"), says: ".ask-status" },
   "the drawer's Other": { cmd: "answer_ask", poll: "ask_answer_status", error: "answerError", status: "answerStatus", over: { ask: { id: "ask-you-1", question: "Merge PR 12?", options: ["Yes, merge"] } }, name: "Other answer", drawer: true,
     at: (page) => page.locator(".agent-drawer-top .ask-reply"), says: ".ask-status" },
 };
-/** Opens `field` on codex-r's turn, and sends `text` from it (`send`) while the call's return or its poll is held back. */
+/** Opens `field` on codex-r's finished turn, and sends `text` from it (`send`) while the call's return or its poll is held back. */
 const openField = async (open, field) => {
   const page = await openFinished(open);
   const become = async (change) => { await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, ask: null, ...${JSON.stringify(change)} } : a`); await page.waitForTimeout(100); };
@@ -2593,13 +2618,13 @@ for (const [where, field] of Object.entries(typedFields)) scene(`text sent from 
     await expect.poll(() => notices(page), label).toEqual([expect.stringContaining(`“${text}” to “codex-r”`)]);
     expect(await drafts(page), label).toEqual([]);
     await page.locator(".side-search-input").fill("");
-    // Asked again: answered with a new field, as on a new wait.
+    // Asked again: answered with an empty field, as on a new wait.
     await become(waits);
     if (field.cmd === "reply_to_wait") {
       expect(await row.locator(".wait-reply-form").count(), label).toBe(0);
       await openReply(row);
     }
-    expect([await box.inputValue(), await box.isDisabled()], label).toEqual([field.start ?? "", false]);
+    expect([await box.inputValue(), await box.isDisabled()], label).toEqual(["", false]);
     expect(await notices(page), label).toHaveLength(1);
   }
 });
@@ -2616,7 +2641,7 @@ scene("a queued reply whose row left and came back is quoted all the same when t
   await page.evaluate(`window.__state.replyStatus = "cancelled"`);
   await become(waits);
   await expect.poll(() => notices(page)).toEqual([expect.stringContaining("“Build the beta first” to “codex-r”")]);
-  await expect.poll(() => no(row).isDisabled()).toBe(false);
+  await expect.poll(() => opener(row).isDisabled()).toBe(false);
 });
 
 for (const where of ["the sidebar's Other", "the drawer's Other"]) scene(`text sent from ${where} whose field another question took before the call failed is quoted in a notice`, async (open) => {
@@ -2720,7 +2745,7 @@ scene("a reply whose editor was closed before its call failed is quoted in a not
     await expect.poll(() => notices(page), error).toEqual([expect.stringMatching(new RegExp(`your reply “Build the beta first” to “codex-r” ${said}`, "i"))]);
     // Nothing of it under the next wait.
     expect([await row.locator(".wait-reply-status").textContent(), await row.locator(".wait-reply-form").count()], error).toEqual(["", 0]);
-    expect(await no(row).isDisabled(), error).toBe(false);
+    expect(await opener(row).isDisabled(), error).toBe(false);
   }
 });
 
@@ -3048,7 +3073,7 @@ for (const [press, kept] of [["Send", "sends nothing"], ["Cancel", "keeps the dr
 
 scene("a menu whose row was reordered and then leaves the list is still a menu going: the next row's draft Send pressed at once sends nothing", async (open) => {
   const sample = twoFinished();
-  sample.agents.push({ ...agentView("codex-m", "Middle", "needs_reply"), status_since: 15, turn_done: true, wait_kind: "turn_question",
+  sample.agents.push({ ...agentView("codex-m", "Middle", "needs_reply"), status_since: 15, turn_done: true, wait_kind: "turn_done",
     wait_id: "wait-M", session_id: "session-M", pane_id: "%15", last_message: "Should I keep going?" });
   sample.file.tasks = sample.file.tasks.map((t) => t.id === "t-solo" ? { ...t, agents: ["claude-s", "codex-m"] } : t);
   const page = await open(sample);
@@ -3124,7 +3149,7 @@ for (const [width, size] of [[180, 100], [180, 150], [248, 150]]) {
     await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes({ sidebarWidth: ${width}, sidebar: ${size} }))`);
     await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
     const lower = waitRow(page, "Login bug");
-    const reply = no(lower);
+    const reply = opener(lower);
     const side = page.locator(".waiting");
     const sideways = () => side.evaluate((s) => s.scrollWidth - s.clientWidth);
     // At 180 px and 150 % a task row's state already reaches 2 px past the edge, before any editor opens.
@@ -3425,7 +3450,7 @@ scene("a Waiting row's title shares its line with the dot and the age alone; Not
   expect(title.width).toBeGreaterThan(head.width - 100);
   expect(await row.locator(".wait-task").evaluate((t) => t.scrollWidth <= t.clientWidth)).toBe(true);
   await shot(page, "waiting-title-line");
-  await no(row).focus();
+  await opener(row).focus();
   await pressTab(page);
   expect(await page.evaluate("document.activeElement?.textContent")).toBe("Not now");
   await settle(page);
@@ -3627,7 +3652,7 @@ scene("decision queue end to end: reports, a list change under the pointer and a
   // Another task with two finished turns that end on a question, listed under the drawer's: the older first, the other
   // right under it.
   const finished = (name, title, since, wait, said) => ({ ...agentView(name, title, "needs_reply"), status_since: since, turn_done: true,
-    wait_kind: "turn_question", wait_id: wait, session_id: "session-" + wait, pane_id: "%" + since, last_message: said });
+    wait_kind: "turn_done", wait_id: wait, session_id: "session-" + wait, pane_id: "%" + since, last_message: said });
   sample.agents.push(finished("codex-s", "Session refactor", 15, "wait-T", "Merge the refactor?"), finished("claude-s", "Login bug", 20, "wait-S", "Fix the logout too?"));
   sample.file.tasks.push({ ...solo, agents: ["claude-s", "codex-s"] });
   // With read questions shown, the one open in the drawer stays in the list.

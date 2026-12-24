@@ -265,36 +265,44 @@ const SAID = ["Done.", "Pages are 38% lighter; three images need a new crop.", "
   "已经改好，测试全部通过；要不要顺便把旧的迁移脚本也删掉？", "See averyveryveryverylongfilenamewithoutanyspacesinit/and/another/one/index.test.ts"];
 
 /** The buttons of a row that a press at their middle would reach now, by name. */
-const offered = (page, title) => row(page, title).evaluate((e) => [...e.querySelectorAll("button")].filter((b) => {
+const inSight = (row) => row.evaluate((e) => [...e.querySelectorAll("button")].filter((b) => {
   const r = b.getBoundingClientRect();
   return b.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2));
 }).map((b) => b.textContent));
+const offered = (page, title) => inSight(row(page, title));
 
 /** What is wrong with how the rows lie, as words, none when it is right: a title is one line with its age at the end of
  *  it, its words are at most two lines below it, and a button that is in sight lies inside the row, over no title, no other
- *  button and no command that waits for approval, and over other words only at the end of their last line. */
+ *  button and no command that waits for approval, over an age only there and while a reply is typed, and over other words
+ *  only at the end of their last line. Those of a finished row take the line above too only where one is too short. */
 const faults = (page) => page.evaluate(`(() => {
   const out = [], list = document.querySelector(".waiting"), edge = list.getBoundingClientRect();
   const over = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
   // Both are whole numbers: a zoomed width can round up in one and down in the other.
   if (list.scrollWidth > list.clientWidth + 1) out.push("the list is " + (list.scrollWidth - list.clientWidth) + " px too wide");
   for (const row of list.querySelectorAll(".wait-row")) {
-    const [title, age, what] = [".wait-task", ".wait-age", ".wait-what"].map((s) => row.querySelector(s).getBoundingClientRect());
+    const [title, age, what, words] = [".wait-task", ".wait-age", ".wait-what", ".wait-words"].map((s) => row.querySelector(s).getBoundingClientRect());
     const say = (...words) => out.push([row.querySelector(".wait-task").textContent.slice(0, 24) + ":", ...words].join(" "));
     if (title.height > age.height * 1.4) say("its title wraps");
     if (Math.abs(title.top - age.top) > 2 || age.left < title.right - 0.5 || age.right > edge.right) say("its age is not at the end of its title");
     if (what.top < title.bottom - 2 || what.height > title.height * 2 || what.height < title.height * 0.7) say("its words are not one or two lines below its title");
     const buttons = [...row.querySelectorAll("button")].map((b) => [b, b.getBoundingClientRect()])
       .filter(([b, r]) => r.width && b.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2)));
-    const [command, finished] = [".s-needs_approval", ".s-new"].map((s) => !!row.querySelector(s));
+    const [command, typing] = [".s-needs_approval", ".wait-reply-form"].map((s) => !!row.querySelector(s));
+    const finished = !typing && !!row.querySelector(".s-new");
     buttons.forEach(([b, r], i) => {
       if (r.left < edge.left || r.right > edge.right) say(b.textContent, "is cut off");
       if (over(r, title)) say(b.textContent, "lies over its title");
-      if (over(r, what) && (command || r.top < what.bottom - title.height * 1.1)) say(b.textContent, "lies over its words");
-      if (finished && Math.abs(r.bottom - what.bottom) > 3) say(b.textContent, "is not on the last line of its words");
+      if (over(r, age) && !command && !typing) say(b.textContent, "lies over its age");
+      if (over(r, what) && (command || (!finished && r.top < what.bottom - title.height * 1.1))) say(b.textContent, "lies over its words");
+      if (finished && (r.top < words.top - 1 || r.bottom > words.bottom + 1)) say(b.textContent, "is not beside its words");
       if (r.bottom > row.getBoundingClientRect().bottom + 0.5) say(b.textContent, "reaches out of its row");
       for (const [other, o] of buttons.slice(0, i)) if (over(r, o)) say(b.textContent, "lies over", other.textContent);
     });
+    if (!finished || !buttons.length) continue;
+    const up = buttons.map(([, r]) => Math.round((words.bottom - r.bottom) / r.height)), zoom = getComputedStyle(document.documentElement).getPropertyValue("--sidebar-zoom");
+    if (Math.min(...up)) say("no button is on the last line of its words");
+    if (Math.max(...up) && buttons.reduce((sum, [, r]) => sum + r.width + 8 * zoom, 0) < words.right - row.getBoundingClientRect().left - 2) say("its buttons take two lines with room on one");
   }
   return out;
 })()`);
@@ -306,7 +314,7 @@ scene("a row is a title with its age, and up to two lines of its words; a questi
     expect(await listed(page)).toEqual(["Needs you", "Upgrade dependencies", "Push notifications", "Fix login redirect", "Finished", "Speed up images", "Invoice PDF export", "Sync queue", "Vector database"]);
     expect([await offered(page, "Upgrade dependencies"), await offered(page, "Fix login redirect"), await offered(page, "Speed up images"), await faults(page)]).toEqual([[], ["Yes, go ahead", "No…"], [], []]);
     await shot(page, `rows-${theme}`);
-    for (const [title, buttons] of [["Upgrade dependencies", ["Not now"]], ["Fix login redirect", ["Yes, go ahead", "No…", "Not now"]], ["Speed up images", ["Continue", "Not now"]]]) {
+    for (const [title, buttons] of [["Upgrade dependencies", ["Not now"]], ["Fix login redirect", ["Yes, go ahead", "No…", "Not now"]], ["Speed up images", ["Continue", "Reply…", "Not now"]]]) {
       await row(page, title).hover();
       await expect.poll(() => offered(page, title)).toEqual(buttons);
       expect(await faults(page)).toEqual([]);
@@ -337,8 +345,11 @@ scene("long titles and words, Chinese, options and a half-sent turn keep their l
     done("stopped", "Load test", 30 * MIN, "", { turn_done: false, last_message: null, waiting_for: null }),
     done("one", "Notes", 9 * MIN, "Done."),
   ];
-  for (const [theme, chinese, sizes] of [["dark", false, [[180, 100], [180, 150], [248, 120], [520, 100]]], ["light", true, [[180, 120], [248, 100], [248, 150], [520, 150]]]]) {
+  const answers = { command: [], ask: [...ask.options, "Send", "Open"], chinese: ["Yes, go ahead", "No…"], short: ["Yes, go ahead", "No…"], stopped: ["Reply…"] };
+  const words = { Send: "发送", Open: "打开", "Yes, go ahead": "好，就这么做", "No…": "不…", Continue: "继续", "Reply…": "回复…", "Not now": "稍后" };
+  for (const [theme, chinese, sizes] of [["dark", false, [[180, 100], [180, 120], [180, 150], [248, 120], [248, 150], [520, 100]]], ["light", true, [[180, 120], [180, 150], [248, 100], [520, 150]]]]) {
     const page = await open(agents, { theme, chinese, height: 1500, scale: 2 });
+    await watchPlaces(page);
     for (const [sidebarWidth, sidebar] of sizes) {
       await away(page);
       await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes(${JSON.stringify({ sidebarWidth, sidebar })}))`);
@@ -348,13 +359,18 @@ scene("long titles and words, Chinese, options and a half-sent turn keep their l
       for (const { name, title } of agents) {
         const it_ = page.locator(".waiting .wait-row").nth(agents.findIndex((a) => a.name === name));
         await it_.hover({ position: { x: 60, y: 8 } });
-        const not = it_.getByRole("button", { name: chinese ? "稍后" : "Not now", exact: true });
-        await expect.poll(async () => [at_, title, await not.evaluate((b) => { const r = b.getBoundingClientRect(); return b.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2)); })]).toEqual([at_, title, true]);
+        const all = [...(answers[name] ?? ["Continue", "Reply…"]), "Not now"].map((word) => (chinese && words[word]) || word);
+        await expect.poll(async () => [at_, title, await inSight(it_)]).toEqual([at_, title, all]);
         expect([at_, title, await faults(page)]).toEqual([at_, title, []]);
+        const [last, not] = [await box(it_.getByRole("button", { name: all.at(-2), exact: true }).last()), await box(it_.locator(".wait-snooze-open"))];
         // With room for it, a question's Not now is beside its answers.
-        if (name === "short" && sidebarWidth === 520) expect((await box(not)).top).toBeGreaterThan((await box(it_.locator(".wait-what"))).bottom);
+        if (name === "short" && sidebarWidth === 520) expect(not.top).toBeGreaterThan((await box(it_.locator(".wait-what"))).bottom);
+        // The three of a finished row take two lines in the narrowest sidebar with the largest text, and one at the usual size.
+        if (name === "one" && (sidebar === 100 || !chinese && sidebarWidth / sidebar === 1.2)) expect([at_, not.top < last.top - 3]).toEqual([at_, sidebar === 150]);
+        if (["one", "words"].includes(name)) await shot(page, `three-${sidebarWidth}-${sidebar}-${theme}-${name}`, { clip: { x: 0, y: 0, width: 580, height: 1500 } });
       }
     }
+    expect(await page.evaluate("window.__moved")).toEqual([]);
     await page.close();
   }
 }, 90);
@@ -516,7 +532,7 @@ scene("a question that comes while No… is being answered, and times that do no
   await shot(page, "asked-over-draft");
   await page.close();
   // Its times scroll in a very low window. A press on its way as they do so is for the one that was there.
-  const low = await open(["Older", "Before", "Notes", "After", "Newer"].map((title, i) => done(title.toLowerCase(), title, HOUR - i, "Done.")), { side: 180, text: 150, height: 400 });
+  const low = await open(["Older", "Before", "Notes", "After", "Newer"].map((title, i) => done(title.toLowerCase(), title, HOUR - i, "Done.")), { side: 180, text: 150, height: 320 });
   await row(low, "Notes").hover();
   await settle(low);
   await button(low, "Notes", "Not now").click();
@@ -537,7 +553,7 @@ scene("with the keyboard alone every button is reached in reading order, in sigh
   const page = await open(sample(), { text: 120, height: 420 });
   await page.locator(".side-search-input").focus();
   const stops = [];
-  for (let i = 0; i < 18; i++) {
+  for (let i = 0; i < 22; i++) {
     await pressTab(page);
     // Its name, the row a screen reader says it is in, and whether it is in sight, over everything else.
     stops.push(await page.evaluate(`(() => {
@@ -546,8 +562,8 @@ scene("with the keyboard alone every button is reached in reading order, in sigh
     })()`));
   }
   const question = (title) => ["Yes, go ahead", "No…", "Not now"].map((name) => [name, `group ${title}, Needs reply`, true]);
-  const finished = (title) => ["Continue", "Not now"].map((name) => [name, `group ${title}, Done`, true]);
-  expect(stops.slice(0, 16)).toEqual([["Not now", "group Upgrade dependencies, Needs your approval", true], ...question("Push notifications"), ...question("Fix login redirect"), ["Mark all read", null, true],
+  const finished = (title) => ["Continue", "Reply…", "Not now"].map((name) => [name, `group ${title}, Done`, true]);
+  expect(stops.slice(0, 20)).toEqual([["Not now", "group Upgrade dependencies, Needs your approval", true], ...question("Push notifications"), ...question("Fix login redirect"), ["Mark all read", null, true],
     ...["Speed up images", "Invoice PDF export", "Sync queue", "Vector database"].flatMap(finished)]);
   // An answer, a reply that is given up, a time and Mark all read.
   await button(page, "Push notifications", "Yes, go ahead").focus();
@@ -558,12 +574,21 @@ scene("with the keyboard alone every button is reached in reading order, in sigh
   expect(await page.evaluate("document.activeElement.value")).toBe("No, ");
   await page.keyboard.press("Escape");
   expect(await focused(page)).toBe("No…");
+  // On a finished row, words of one's own in a field that starts empty.
+  await button(page, "Invoice PDF export", "Reply…").focus();
+  await page.keyboard.press("Enter");
+  expect(await page.evaluate("document.activeElement.value")).toBe("");
+  await page.keyboard.type("Ship it");
+  expect(await faults(page)).toEqual([]);
+  await shot(page, "reply-open");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => calls(page, "reply_to_wait")).toMatchObject([{ name: "push" }, { name: "invoice", waitId: "w-invoice", text: "Ship it" }]);
   await button(page, "Sync queue", "Not now").focus();
   await page.keyboard.press("Enter");
   await pressTab(page);
   await page.keyboard.press("Enter");
   await expect.poll(() => calls(page, "snooze_wait")).toMatchObject([{ name: "sync", waitId: "w-sync" }]);
-  await expect.poll(() => listed(page)).toEqual(["Needs you", "Upgrade dependencies", "Fix login redirect", "Finished", "Speed up images", "Invoice PDF export", "Vector database"]);
+  await expect.poll(() => listed(page)).toEqual(["Needs you", "Upgrade dependencies", "Fix login redirect", "Finished", "Speed up images", "Vector database"]);
 });
 
 scene("the bell stays readable under its number of one, two and three digits, and the number stays inside the strip", async (open) => {
@@ -713,7 +738,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
         if (["Yes, go ahead", "Continue"].includes(b)) expect(did, why()).toEqual(["reply_to_wait"]);
         else if (["Stable", "Beta", "Both, but not before Monday"].includes(b)) expect(did, why()).toEqual(["answer_ask"]);
         else if (under.time) expect(did, why()).toEqual([b === "Done, let it rest" ? "rest_wait" : "snooze_wait"]);
-        else if (b === "No…") expect(await page.locator(".wait-reply-form input").evaluateAll((all) => all.some((e) => e === document.activeElement)), why()).toBe(true);
+        else if (["No…", "Reply…"].includes(b)) expect(await page.locator(".wait-reply-form input").evaluateAll((all) => all.some((e) => e === document.activeElement)), why()).toBe(true);
         else if (under.opens) expect(await page.evaluate("window.__state.file.current"), why()).toBe(`t-${under.name}`);
         else if (!b) expect(did, why()).toEqual([]);
       }
@@ -737,10 +762,16 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       "a press on its way when something happens": [5, () => press(false, true)],
       "the wheel": [2, async () => { await page.mouse.wheel(0, pick([-400, -90, 90, 400])); await page.waitForTimeout(450); changed = Date.now(); walked.push("the wheel"); }],
       "typing": [3, async () => {
-        if (!await page.evaluate("document.activeElement?.matches('.waiting input') ?? false")) return walked.push("(no field)");
+        const row = await page.evaluate("document.activeElement?.matches('.waiting input') ? document.activeElement.closest('.wait-row').querySelector('.wait-task').textContent : null");
+        if (!row) return walked.push("(no field)");
+        const before = await done_(page);
         await page.keyboard.type(pick(["x", "wait for CI", "先等测试"]));
         if (next() < 0.4) await page.keyboard.press(pick(["Enter", "Escape"]));
         walked.push("typing");
+        // What is typed goes to the conversation whose row it is in.
+        const after = await done_(page);
+        const sent = ["reply_to_wait", "answer_ask"].flatMap((cmd) => after[cmd].slice(before[cmd].length));
+        expect(sent.map(({ name }) => TITLES[names.indexOf(name)]), why()).toEqual(sent.map(() => row));
       }],
       "Tab": [1.5, async () => { for (let i = Math.floor(next() * 4); i >= 0; i--) await pressTab(page, next() < 0.3); await page.waitForTimeout(450); changed = Date.now(); walked.push("Tab"); }],
       "the window goes away": [1, async () => {
