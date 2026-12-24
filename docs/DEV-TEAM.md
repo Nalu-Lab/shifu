@@ -207,7 +207,8 @@ kept here.
   the person is using it, so each review found one more bad moment for a press, typed text or the focus. And 11 of the
   36 merges, the release included, were neither asked for nor something Eddie would notice. He confirmed these changes
   on December 23 and 24:
-  - **Work starts from Eddie's word**: step 1 of the standing loop.
+  - **Work starts from Eddie's word**: step 1 of the standing loop. The seventh goal's four hours now count for P1
+    issues and for what Eddie asked for; a P2 waiting for his word is not late.
   - **One role, one job, then the agent ends**: steps 3 and 5 of "How a piece of work moves". Every step of an agent
     reads its whole conversation again, and Builders woken up for later rounds ended at 243,000 to 364,000 tokens,
     against 116,000 and 140,000 for two fresh ones with an exact brief. That is a hint and not proof: the fresh ones

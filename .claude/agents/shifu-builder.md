@@ -14,6 +14,9 @@ Before you change anything, read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md
 - Never edit the main checkout: other sessions keep uncommitted files there. Run `git fetch origin`, then make your
   own workspace: `shifu workspace create <name> <folder beside the main checkout> --base origin/main --goal '<goal>'
   --scope <path> [--scope <path> ...]`. Work only there.
+- When your job is the findings of an independent review, you take over a pull request that exists: work in its
+  workspace, commit and push to its branch, and bring its description up to date. No second workspace, branch or pull
+  request.
 - Never use `git stash`. Set work aside with a WIP commit on your branch or a patch file.
 
 ## The change
