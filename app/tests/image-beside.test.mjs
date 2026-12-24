@@ -41,7 +41,7 @@ function scene(name, width, height, body) {
         const { Workspace } = await import("/src/workspace.ts");
         const { openFile } = await import("/src/preview.ts");
         // Undo (\`reopenClosed\`) switches to the closed tab's task first; here that task is already on screen.
-        const hooks = { activeChanged() {}, tabClosed() {}, async selectTask() {} };
+        const hooks = { activeChanged() {}, tabClosed() {}, wentOnTo() {}, async selectTask() {} };
         window.ws = new Workspace(document.querySelector("#dock"), hooks);
         window.agents = (names) => setAgents(names.map((name) => ({ name, kind: "claude", session_id: "s-" + name, cwd: "/tmp", status: "idle" })));
         window.setup = (names) => {

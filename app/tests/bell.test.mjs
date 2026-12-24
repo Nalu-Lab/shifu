@@ -592,7 +592,11 @@ for (const seed of process.env.BELL_SEED ? process.env.BELL_SEED.split(",").map(
       })()`)],
       "a notification is clicked": [2, () => page.evaluate(`window.__emit("notify-jump", { agent: ${JSON.stringify(pick(names))} })`)],
       "⌘J": [2, () => menu(page, "jump")],
-      "a row is opened": [5, () => press(page.locator({ projects: ".projects .row-task:visible", waiting: ".waiting .wait-task:visible", "search-results": ".search-row" }[shows()]))],
+      "a row is opened": [5, async () => {
+        await press(page.locator({ projects: ".projects .row-task:visible", waiting: ".waiting .wait-task:visible", "search-results": ".search-row" }[shows()]));
+        // Under the pointer the row of a question that was read stays, though it is no longer on the list.
+        await page.mouse.move(700, 400);
+      }],
       "a row is answered": [2, async () => {
         const row = page.locator(".wait-row", { has: page.locator(".wait-reply-quick button:visible") }).first();
         if (rule.hidden || shows() !== "waiting" || !await row.count()) return;

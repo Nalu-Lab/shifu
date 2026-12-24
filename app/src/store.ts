@@ -2,7 +2,7 @@ import { workbenchOnlyText } from "./attacherror";
 import { markAgents, recordViewed, type Seen } from "./attention";
 import type { AgentView, AgentsSnapshot } from "./format";
 import { type AwaitingSignoff, type Task, type TaskFile, signoffRows, waitingGroup, waitingList } from "./tasks";
-import { type WaitingSeen, forgetWaitingOpened, recordWaitingOpened } from "./waitingseen";
+import { type WaitingSeen, forgetWaitingOpened, recordWaitingOpened, waitingKeys } from "./waitingseen";
 import { isSnoozed } from "./snooze";
 
 type Listener = () => void;
@@ -30,6 +30,12 @@ let unreadHold: string | null = null;
 let pinnedTasks: ReadonlySet<string> = new Set();
 let savePinned: (ids: string[]) => void = () => {};
 let settleTimer: ReturnType<typeof setTimeout> | undefined;
+/** Something lies over the panel in front (`setCovered`). */
+let covered = false;
+/** The conversation in front of the person, what it asks them, and since when (ms). */
+let front: { agent?: AgentView; asks?: string; since: number } = { since: 0 };
+/** The last question that was in front for `VIEW_SETTLE_MS`: it counts as opened once they open another conversation. */
+let lastRead: AgentView | undefined;
 let lastAttention = -1;
 const listeners = new Set<Listener>();
 const seenListeners = new Set<(seen: Seen) => void>();
@@ -37,7 +43,7 @@ const attentionListeners = new Set<(count: number) => void>();
 const waitingOpenedListeners = new Set<(seen: WaitingSeen) => void>();
 const receivedListeners = new Set<() => void>();
 /** "Hide conversations I've read from Waiting for you" (Appearance, hideread.ts). */
-let hideRead = false;
+let hideRead = true;
 
 /** The Dock badge counts exactly the rows of Waiting for you, seen ones included (#422), so the two never disagree.
  *  Told on every change of agents, tasks or openings, and only when the count moves. */
@@ -85,6 +91,11 @@ export const getActiveAgent = () => activeAgent;
 export const getCurrentTask = () => tasks.find((t) => t.id === currentId);
 export const findAgent = (name: string) => agents.find((a) => a.name === name);
 
+/** What is asked in front is about to change: was it there long enough to be read? */
+function noteRead(): void {
+  if (front.asks && performance.now() - front.since >= VIEW_SETTLE_MS) lastRead = front.agent;
+}
+
 /** Marks the agents, first recording the one in front of the user as seen, then tells whoever listens. */
 function refresh(): void {
   const viewed = viewSettled && activeAgent !== unreadHold ? activeAgent : null;
@@ -111,6 +122,17 @@ function refresh(): void {
     seen = next;
     seenListeners.forEach((l) => l(seen));
   }
+  // What is asked in front of the person: nothing by a conversation marked unread, or whose wait is put aside.
+  const unread = (name: string | null) => name === unreadHold || rawAgents.some((a) => a.name === name && isSnoozed(a, now));
+  const agent = windowFocused && !covered && !unread(activeAgent) ? rawAgents.find((a) => a.name === activeAgent) : undefined;
+  // It is the same question while its conversation works on, or ends a turn, under it: `state` is left out.
+  const asks = agent && waitingGroup(agent) === "asked" ? JSON.stringify([agent.name, agent.session_id, { ...waitingKeys(agent), state: null }]) : undefined;
+  if (asks !== front.asks) {
+    noteRead();
+    front = { asks, since: performance.now() };
+  }
+  front.agent = agent;
+  if (lastRead && unread(lastRead.name)) lastRead = undefined;
   agents = markAgents(rawAgents, seen);
   emit();
   wakeAtSnoozeEnd(now);
@@ -166,13 +188,24 @@ export function initWaitingOpened(initial: WaitingSeen): void {
   waitingOpened = initial;
 }
 
-/** Called only after a user-requested opening succeeded. Polling and active-panel restoration do not dismiss. */
+/** Called only after a user-requested opening succeeded. Polling and active-panel restoration do not dismiss. With read
+ *  questions hidden, the one they had read in the conversation they came from counts as opened too. A conversation opened
+ *  where they cannot see it, under something that stays over it (`setCovered`) or in a window that is away, is in front
+ *  and no more. */
 export function dismissWaitingFor(name: string): void {
+  // The drawer says what was opened before the panel in front changes.
+  noteRead();
+  if (hideRead && lastRead && lastRead.name !== name) recordOpened(lastRead, findAgent(lastRead.name));
+  lastRead = undefined;
   const agent = agents.find((a) => a.name === name);
-  if (!agent || isSnoozed(agent, Date.now() / 1000)) return;
+  if (covered || !windowFocused || !agent || isSnoozed(agent, Date.now() / 1000)) return;
   // Opened again, it is no longer held unread.
   if (name === unreadHold) unreadHold = null;
-  const next = recordWaitingOpened(waitingOpened, agent);
+  recordOpened(agent);
+}
+
+function recordOpened(agent: AgentView, now = agent): void {
+  const next = recordWaitingOpened(waitingOpened, agent, false, now);
   if (next === waitingOpened) return;
   waitingOpened = next;
   waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
@@ -185,7 +218,9 @@ export function markUnread(name: string): void {
   const { [name]: _opened, ...restOpened } = waitingOpened;
   seen = restSeen;
   waitingOpened = restOpened;
-  unreadHold = name;
+  // One marked elsewhere leaves the one in front as it is.
+  if (name === activeAgent) unreadHold = name;
+  else if (name === lastRead?.name) lastRead = undefined;
   seenListeners.forEach((l) => l(seen));
   waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
   refresh();
@@ -245,8 +280,17 @@ export function setWindowFocused(focused: boolean): void {
   refresh();
 }
 
-/** Restart the wait before the panel in front counts as seen. */
+/** Something came to lie over the panel in front, or went: a question that comes up under it is not in front. */
+export function setCovered(on: boolean): void {
+  if (on === covered) return;
+  covered = on;
+  refresh();
+}
+
+/** Restart the wait before the panel in front counts as seen, and what is asked there as read. */
 function settle(): void {
+  noteRead();
+  front.since = performance.now();
   viewSettled = false;
   clearTimeout(settleTimer);
   settleTimer = setTimeout(() => {
