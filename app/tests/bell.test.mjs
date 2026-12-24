@@ -202,7 +202,7 @@ scene("the projects start right under the search field, however much waits, and 
   for (const [theme, colours] of [["dark", {}], ["light", LIGHT]]) {
     const page = await open(sample({ roles: ["pm", "daily"], bots: cats(3), storage: storage({ sidebar: 120, ...colours }) }), { scale: 2 });
     await expect.poll(() => number(page)).toBe("7");
-    // At this size, with these seven, the first project was 1,380 px down this window of 900.
+    // At this size, with all of these, the first project was 1,459 px down this window of 900.
     const field = await box(page.locator(".side-search"));
     const project = await box(page.locator(".sidebar .project").first());
     expect(project.top - field.bottom).toBeGreaterThanOrEqual(0);
