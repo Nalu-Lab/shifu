@@ -1,10 +1,11 @@
 import { present } from "./newpopover";
 import { tr } from "./i18n";
-import { appRelaunch, languageSet } from "./api";
+import { appRelaunch, languageSet, showTeamDailySet } from "./api";
 import { LANGUAGE_CHOICES, chooseLanguage, getLanguage, languageName, onLanguageChange, restartHint, restartPending } from "./language";
 import { getHideRead, reportError } from "./store";
 import { chooseHideRead } from "./hideread";
 import type { sidebarSignoffs } from "./sidebarsignoffs";
+import { setTeamDailyShown, teamDailyOffered } from "./teamdaily";
 import { SIDEBAR_RANGE, SIDEBAR_WIDTH_RANGE, TERMINAL_RANGE, getFontSizes, onFontSizesChange, setFontSizes, type FontSizes } from "./fontsize";
 import { PRESETS, type Theme, getTheme, resetTheme, sameTheme, setTheme } from "./theme";
 
@@ -96,6 +97,9 @@ export function showAppearancePopover(anchor: HTMLElement, signoffs: ReturnType<
     return row;
   };
   const signoffRow = switchRow(tr("在侧栏显示待签收任务", "Show sign-offs in the sidebar"), signoffs.visible, (on) => void signoffs.setVisible(on));
+  // Saved first: a choice that cannot be saved changes nothing, and the tick goes back.
+  const teamDailyRow = switchRow(tr("显示团队模式和每日分析", "Show Team mode and the daily analysis"), teamDailyOffered(), (on) =>
+    void showTeamDailySet(on).then(() => setTeamDailyShown(on)).catch(reportError).then(() => { teamDailyRow.querySelector("input")!.checked = teamDailyOffered(); }));
   const hideRow = switchRow(tr("看过的对话不再留在「在等你」里", "Hide conversations I've read from Waiting for you"), getHideRead(), chooseHideRead);
   const hideNote = document.createElement("div");
   hideNote.className = "theme-note";
@@ -165,6 +169,7 @@ export function showAppearancePopover(anchor: HTMLElement, signoffs: ReturnType<
     label(tr("字号（终端 ⌘= ⌘- ⌘0，侧栏 ⌥⌘= ⌥⌘- ⌥⌘0）", "Text Size (terminal ⌘= ⌘- ⌘0, sidebar ⌥⌘= ⌥⌘- ⌥⌘0)")),
     ...sizes.map((size) => size.row),
     signoffRow,
+    teamDailyRow,
     hideRow,
     hideNote,
     label(tr("语言", "Language")),

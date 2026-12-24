@@ -177,6 +177,7 @@ Conversation search, quotas and process usage live in the same window. The rest 
 | See the overall state or relay a message | The project manager, an icon at the left edge; relaying still requires your explicit instruction |
 | View daily analysis | Daily Analysis, an icon at the left edge, with your own data sources; [scheduling and missed-report catch-up](docs/DAILY-ANALYSIS.md#english) |
 | Follow up on existing Codex sessions while away | [Bounded background follow-up](docs/AUTOPILOT.md#english), a script requiring reviewed goals, authorization and a deadline; also included in the preview package |
+| Add the daily analysis, or give a task a lead the others report to (Team mode) | Turn on **Appearance → Show Team mode and the daily analysis** first (it is on already if you use either). Daily Analysis is then in My Bots, under **Add Bots**, and **Turn On Team Mode** on a task's menu |
 | Add input to a working conversation and track actual batch outcomes | A durable input queue and receipt-based task progress, with stalled outcomes reported to the original controller. [Setup and limits](docs/AUTOPILOT.md#queued-input-and-outcome-progress-037-preview); needs the matching app and CLI |
 | Record Git worktree handoffs or restore an exited session | [`workspace` / `resume`](docs/WORKSPACES.md) |
 | Use Bailian Token Plan with Qwen Code | [Qwen setup](docs/QWEN.md#english), requiring your own Qwen CLI and key |

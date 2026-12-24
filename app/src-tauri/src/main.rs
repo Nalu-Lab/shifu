@@ -45,6 +45,7 @@ mod stale;
 mod statusline;
 mod tasks;
 mod taskgoals;
+mod teamdaily;
 mod update;
 
 use agents::{Branches, HeldMessages, PendingQuestions};
@@ -1050,7 +1051,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let chinese = ui_chinese();
     let tr = |zh: &'static str, en: &'static str| if chinese { zh } else { en };
     let item = |id: &str, text: &str, accel: &str| MenuItemBuilder::with_id(id, text).accelerator(accel).build(app);
-    let app_menu = SubmenuBuilder::new(app, "Shifu")
+    let app_menu = SubmenuBuilder::with_id(app, "shifu", "Shifu")
         .about(None)
         .item(&MenuItemBuilder::with_id("check-update", tr("检查更新…", "Check for Updates…")).build(app)?)
         .separator()
@@ -1058,8 +1059,6 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&language::submenu(app, chinese)?)
         .item(&MenuItemBuilder::with_id("setup-check", tr("准备情况…", "Setup Checklist…")).build(app)?)
         .item(&folder_access::submenu(app, chinese)?)
-        // What Team mode adds, and turning it on: the pop-up shown once after updating (teamintro.ts).
-        .item(&MenuItemBuilder::with_id("team-mode", tr("团队模式…", "Team Mode…")).build(app)?)
         // Always there, whether or not an agent acted lately; it says so while Stop is on (computerwatch.rs).
         .item(&MenuItemBuilder::with_id(computerwatch::MENU_ID, computerwatch::menu_label(chinese, false, 0)).build(app)?)
         .separator()
@@ -1127,6 +1126,7 @@ fn main() {
     // Before anything writes into the home: an existing user's home keeps starting agents as before (`bypass`),
     // a fresh one is marked so the window asks before its first agent (`shifu::launch::settle_permissions_in`).
     shifu::launch::settle_permissions();
+    teamdaily::SHOWN.store(shifu::launch::settle_show_team_daily(&cfg), std::sync::atomic::Ordering::Relaxed);
     std::fs::create_dir_all(&cfg.home).unwrap_or_else(|e| panic!("cannot create {}: {e}", cfg.home.display()));
     if let Err(e) = tasks::mark_shared(&cfg) { eprintln!("shifu: marking the task list failed: {e}"); }
     // Recorded for the CLI and the agents' hooks, which follow the Mac when no language is chosen (`shifu::lang`).
@@ -1186,6 +1186,7 @@ fn main() {
             }
         })
         .setup(|app| {
+            teamdaily::mark_menu(app.handle());
             clis::spawn_shell_read(app.handle().clone(), app.state::<Config>().home.clone());
             power::spawn_watcher(app.handle().clone());
             agents::spawn_watcher(app.handle().clone());
@@ -1287,6 +1288,8 @@ fn main() {
             team_intro_seen_set,
             team_default_get,
             team_default_set,
+            teamdaily::show_team_daily_get,
+            teamdaily::show_team_daily_set,
             task_set_team,
             clis::clis_detect,
             setup::setup_run,

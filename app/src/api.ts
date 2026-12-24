@@ -358,6 +358,9 @@ export const teamIntroSeenSet = () => invoke<void>("team_intro_seen_set");
 /** Whether new tasks start in Team mode (`task_mode` in settings.json; Simple unless "team"). */
 export const teamDefaultGet = () => invoke<boolean>("team_default_get");
 export const teamDefaultSet = (team: boolean) => invoke<void>("team_default_set", { team });
+/** Whether Shifu offers Team mode and the daily analysis (`show_team_daily` in settings.json); see teamdaily.ts. */
+export const showTeamDailyGet = () => invoke<boolean>("show_team_daily_get");
+export const showTeamDailySet = (on: boolean) => invoke<void>("show_team_daily_set", { on });
 /** A task's Team mode switch. Turned on, its stored lead and the others are told who leads. */
 export const taskSetTeam = (task: string, team: boolean) => invoke<TaskFile>("task_set_team", { task, team });
 

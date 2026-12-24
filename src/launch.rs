@@ -486,6 +486,34 @@ pub fn save_shown_roles(roles: &[String]) -> Result<(), String> {
     save_setting_in(&settings_path(), "shown_roles", json!(roles))
 }
 
+/// The settings key for "Show Team mode and the daily analysis" (Appearance).
+const SHOW_TEAM_DAILY: &str = "show_team_daily";
+
+/// Whether the app offers Team mode and 每日分析 in this run; asked once, at its start. Nothing stored yet: on when either
+/// is in use (a task in Team mode, new tasks starting in it, 每日分析 in 我的 Bot), and saved; after that only the checkbox
+/// changes it. A settings file that cannot be read stays as it is and counts as off. A task list that cannot be read,
+/// with nothing else in use, counts as off too, but nothing is saved: the next start decides.
+pub fn settle_show_team_daily(cfg: &crate::app_session::Config) -> bool {
+    let mut on = false;
+    // The permission choice comes before any write that may be the home's first.
+    let saved = settle_permissions_before_write(&cfg.home).and_then(|()| edit_settings_in(&cfg.home.join("settings.json"), |settings| {
+        let stored = settings.get(SHOW_TEAM_DAILY).and_then(Value::as_bool);
+        let team_default = crate::taskmode::is_team_mode(settings.get(TASK_MODE).and_then(Value::as_str));
+        let daily = settings.get("shown_roles").and_then(Value::as_array).is_some_and(|roles| roles.contains(&json!("daily")));
+        let team_task = || crate::taskfile::read(cfg).ok().map(|file| file.iter().flat_map(|f| &f.tasks).any(|t| t.is_team()));
+        if let Some(decided) = stored.or_else(|| (team_default || daily).then_some(true)).or_else(team_task) {
+            on = decided;
+            settings.insert(SHOW_TEAM_DAILY.into(), json!(on));
+        }
+    }));
+    if let Err(e) = saved { eprintln!("shifu: whether to show Team mode and the daily analysis was not saved: {e}"); }
+    on
+}
+
+pub fn save_show_team_daily(on: bool) -> Result<(), String> {
+    save_setting_in(&settings_path(), SHOW_TEAM_DAILY, json!(on))
+}
+
 /// Sets one key of settings.json, keeping the others.
 pub(crate) fn save_setting_in(path: &std::path::Path, key: &str, value: Value) -> Result<(), String> {
     edit_settings_in(path, |settings| {
@@ -997,6 +1025,111 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         if unreadable { assert!(read.is_err()); }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn app_config(home: &std::path::Path) -> crate::app_session::Config {
+        crate::app_session::Config { home: home.to_path_buf(), socket: "test".into(), shifu_bin: "/test/shifu".into(), user_statusline: None }
+    }
+
+    /// A home that holds these files, asked whether to show Team mode and the daily analysis, and what it then stores.
+    fn decided(tag: &str, settings_json: Option<&str>, tasks_json: Option<&str>) -> (bool, Value) {
+        let home = temp_home(tag);
+        std::fs::create_dir_all(&home).unwrap();
+        if let Some(text) = settings_json { std::fs::write(home.join("settings.json"), text).unwrap(); }
+        if let Some(text) = tasks_json { std::fs::write(home.join("tasks.json"), text.replace("HOME", home.to_str().unwrap())).unwrap(); }
+        let on = settle_show_team_daily(&app_config(&home));
+        assert_eq!(settle_show_team_daily(&app_config(&home)), on, "{tag}: the same at the next start");
+        let stored = settings(&home)[SHOW_TEAM_DAILY].clone();
+        std::fs::remove_dir_all(&home).unwrap();
+        (on, stored)
+    }
+
+    fn task_list(modes: &[(&str, &str)]) -> String {
+        let tasks: Vec<Value> = modes.iter().enumerate()
+            .map(|(i, (project, mode))| json!({"id": format!("t-{i}"), "project": project, "name": "t", "created_at": 1, "mode": mode})).collect();
+        json!({ "tasks": tasks }).to_string()
+    }
+
+    #[test]
+    fn team_mode_and_the_daily_analysis_show_at_first_only_where_either_is_in_use() {
+        let simple = task_list(&[("/w/a", "simple"), ("/w/b", "Team")]);
+        // A pinned role's own folder is never Team, whatever is stored for it (`crate::taskmode`).
+        let role = task_list(&[("HOME/daily", "team"), ("/w/a", "simple")]);
+        for (tag, settings_json, tasks_json) in [
+            ("unused-empty", None, None),
+            ("unused-settings", Some(r#"{"guide_done": true, "task_mode": "simple", "shown_roles": ["pm"], "team_intro_seen": true}"#), None),
+            ("unused-tasks", Some(r#"{"shown_roles": []}"#), Some(simple.as_str())),
+            ("unused-role", None, Some(role.as_str())),
+            ("unused-odd", Some(r#"{"task_mode": true, "shown_roles": "daily", "show_team_daily": "yes"}"#), Some("{}")),
+        ] {
+            assert_eq!(decided(tag, settings_json, tasks_json), (false, json!(false)), "{tag}");
+        }
+        let one = task_list(&[("/w/a", "simple"), ("/w/b", "team")]);
+        for (tag, settings_json, tasks_json) in [
+            ("used-task", None, Some(one.as_str())),
+            ("used-default", Some(r#"{"task_mode": "team"}"#), None),
+            ("used-daily", Some(r#"{"shown_roles": ["pm", "daily"]}"#), Some(simple.as_str())),
+        ] {
+            assert_eq!(decided(tag, settings_json, tasks_json), (true, json!(true)), "{tag}");
+        }
+        // Once stored, the choice wins over what is in use, both ways.
+        assert_eq!(decided("stored-off", Some(r#"{"show_team_daily": false, "task_mode": "team", "shown_roles": ["daily"]}"#), Some(&one)), (false, json!(false)));
+        assert_eq!(decided("stored-on", Some(r#"{"show_team_daily": true}"#), Some(&simple)), (true, json!(true)));
+    }
+
+    #[test]
+    fn showing_team_mode_and_the_daily_analysis_is_decided_once_and_keeps_the_other_settings() {
+        let home = temp_home("show-once");
+        let (cfg, path) = (app_config(&home), home.join("settings.json"));
+        // The very first write into a fresh home: it stays one that is asked how agents may act.
+        assert!(!settle_show_team_daily(&cfg));
+        assert_eq!(settings(&home), json!({"permissions_ask": true, "show_team_daily": false}));
+        assert_eq!(settle_permissions_in(&home), None);
+        // Put into use later: only the checkbox changes the answer.
+        save_setting_in(&path, TASK_MODE, json!("team")).unwrap();
+        assert!(!settle_show_team_daily(&cfg));
+        save_setting_in(&path, SHOW_TEAM_DAILY, json!(true)).unwrap();
+        save_setting_in(&path, TASK_MODE, json!("simple")).unwrap();
+        assert!(settle_show_team_daily(&cfg));
+        assert_eq!(settings(&home), json!({"permissions_ask": true, "show_team_daily": true, "task_mode": "simple"}));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn what_cannot_be_read_hides_team_mode_and_the_daily_analysis_for_this_run_and_is_not_written_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home("show-unreadable");
+        std::fs::create_dir_all(&home).unwrap();
+        let (cfg, path) = (app_config(&home), home.join("settings.json"));
+        std::fs::write(home.join("tasks.json"), task_list(&[("/w/a", "team")])).unwrap();
+        for text in ["not json", "", "[]", "null", r#"{"show_team_daily": true"#] {
+            std::fs::write(&path, text).unwrap();
+            assert!(!settle_show_team_daily(&cfg), "{text:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{text:?} is left as it was");
+        }
+        let valid = r#"{"show_team_daily": true}"#;
+        std::fs::write(&path, valid).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        let unreadable = std::fs::read_to_string(&path).is_err();
+        let on = settle_show_team_daily(&cfg);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if unreadable { assert!(!on); }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), valid);
+        assert!(settle_show_team_daily(&cfg), "readable again: as stored");
+
+        // A task list that cannot be read says nothing about Team mode: no answer is saved, and the next start decides.
+        std::fs::write(&path, r#"{"agent_permissions": "own"}"#).unwrap();
+        std::fs::write(home.join("tasks.json"), "{ not json").unwrap();
+        assert!(!settle_show_team_daily(&cfg));
+        assert_eq!(settings(&home), json!({"agent_permissions": "own"}));
+        std::fs::write(home.join("tasks.json"), task_list(&[("/w/a", "team")])).unwrap();
+        assert!(settle_show_team_daily(&cfg));
+        // Something else in use answers without it.
+        std::fs::write(&path, r#"{"agent_permissions": "own", "shown_roles": ["daily"]}"#).unwrap();
+        std::fs::write(home.join("tasks.json"), "{ not json").unwrap();
+        assert!(settle_show_team_daily(&cfg));
+        assert_eq!(settings(&home)[SHOW_TEAM_DAILY], json!(true));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

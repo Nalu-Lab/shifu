@@ -19,6 +19,7 @@ import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
 import { agentMemory } from "./memory";
 import { RoleSaves } from "./roles";
+import { teamDailyOffered } from "./teamdaily";
 import { showRecord } from "./record";
 import { CurrentRowReveal } from "./sidebarreveal";
 import { watchRows } from "./onetap";
@@ -797,7 +798,7 @@ class TaskView {
       ...(mine.length === 1 ? restartItem(mine[0]) : []),
       ...(mine.length === 1 ? readFolderItems(mine[0]) : []),
       ...pinItem(id),
-      ...(this.actions.setTeam ? [isTeam(this.task) ? {
+      ...(this.actions.setTeam && teamDailyOffered(isTeam(this.task)) ? [isTeam(this.task) ? {
         label: tr("关闭团队模式", "Turn Off Team Mode"),
         hint: tr("回到简单模式：没有组长、团队栏和自动汇报；组长顺序留着", "Back to Simple: no lead, team bar or automatic reports; the lead is kept for later"),
         run: () => this.actions.setTeam?.(id, false),
@@ -1458,7 +1459,8 @@ export class Sidebar {
 
   /** 项目经理 always; 每日分析 once its folder is known. */
   private pickerRoles(): PickerRole[] {
-    return Object.values(this.pinned).filter((row) => row.role === "pm" || row.dir !== null).map((row) => ({
+    // Not offered (teamdaily.ts), 每日分析 is listed only while it is in 我的 Bot, to take it off.
+    return Object.values(this.pinned).filter((row) => row.role === "pm" || (row.dir !== null && teamDailyOffered(this.shownRoles.has(row.role)))).map((row) => ({
       id: row.role, name: row.name, purpose: row.description, icon: ROLE_ICONS[row.role], joined: this.shownRoles.has(row.role),
     }));
   }

@@ -71,6 +71,7 @@ async function start(browser, server, state) {
         case "language_get": return "en";
         case "ui_chinese": return false;
         case "guide_done_get": return false;
+        case "show_team_daily_get": return state.showTeamDaily ?? null;
         case "fullscreen_inset": return { fullscreen: false, top: 0 };
         case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
         case "bot_list": if (state.botsFail) throw "bots/tabby/.shifu-cat.json is not valid JSON"; return [];
@@ -248,7 +249,7 @@ it.skipIf(!connector)("applies two My Bots changes made during settings recovery
   const file = { current: null, tasks: [{ id: "w", project: "/w/mine", name: "Mine", auto_name: false, created_at: 1, agents: [] }] };
   try {
     await server.listen();
-    const page = await start(browser, server, { file, roles: { shown: [], present: [] }, recent: [], rolesGetFailFirst: 3, rolesGetDelay: 400 });
+    const page = await start(browser, server, { file, roles: { shown: [], present: [] }, recent: [], rolesGetFailFirst: 3, rolesGetDelay: 400, showTeamDaily: true });
     try {
       await expect.poll(() => page.evaluate("window.__calls.roles_get.length"), { timeout: 5000 }).toBe(3);
       await page.locator(".header-cat").click();

@@ -22,6 +22,7 @@ import { currentDefaultKind, setDefaultKind } from "./newpopover";
 import { reportError } from "./store";
 import { endSetupWait, installItems, pageLinks, pageOnly, rowsElement, signInItems } from "./setupcheck";
 import { projectName } from "./tasks";
+import { onTeamDailyChange, teamDailyOffered } from "./teamdaily";
 import { markFor, vendorIcon } from "./vendoricons";
 
 /** Shown only on a fresh start: nothing created yet and the guide not done. */
@@ -197,6 +198,7 @@ export function showGuide(createTasks: CreateTasks, saveMode: SaveMode): void {
   let moreOpen = false;
   const close = () => {
     stop();
+    stopOffer();
     // 开始 can finish while the guide waits behind 返回 for a Sign In or Install tab.
     endSetupWait(overlay);
     overlay.remove();
@@ -374,7 +376,7 @@ export function showGuide(createTasks: CreateTasks, saveMode: SaveMode): void {
       if (permKnown) await permissionsSet((permBox.checked ? "bypass" : "own") as Permissions);
       setDefaultKind(chosen);
       // The tasks 开始 makes start in the chosen mode, and so do later ones.
-      await saveMode(mode === "team");
+      if (teamDailyOffered()) await saveMode(mode === "team");
       if ((await createTasks(projects, chosen)) > 0) close();
       else {
         busy = false;
@@ -400,11 +402,15 @@ export function showGuide(createTasks: CreateTasks, saveMode: SaveMode): void {
   foot.append(why, skip, start);
 
   // Mode: Simple or Team, each with its line. Team turns the agent step into the lead's.
+  const modeTitle = el("div", "guide-step-title", tr("模式", "Mode"));
   const modeBox = el("div", "guide-modes");
   modeBox.setAttribute("role", "radiogroup");
   modeBox.setAttribute("aria-label", tr("模式", "Mode"));
   const leadStep = el("div", "guide-step-title guide-lead-step");
   const paintMode = () => {
+    // Offered or not (teamdaily.ts): Appearance can change it while the guide is open.
+    modeTitle.hidden = modeBox.hidden = !teamDailyOffered();
+    if (modeBox.hidden) mode = "simple";
     modeBox.replaceChildren(...guideModes().map((m) => {
       const choice = btn("", "guide-mode", () => {
         mode = m.mode;
@@ -423,7 +429,7 @@ export function showGuide(createTasks: CreateTasks, saveMode: SaveMode): void {
   card.append(
     el("h1", "guide-title", tr("开始使用 Shifu", "Welcome to Shifu")),
     el("p", "guide-lead", guideLead()),
-    el("div", "guide-step-title", tr("模式", "Mode")),
+    modeTitle,
     modeBox,
     leadStep,
     agentBox,
@@ -434,6 +440,7 @@ export function showGuide(createTasks: CreateTasks, saveMode: SaveMode): void {
     foot,
   );
   const stop = onClisChange(paintAgents);
+  const stopOffer = onTeamDailyChange(() => { paintMode(); paintAgents(); });
   paintAgents();
   void runScan(false);
   document.body.append(overlay);

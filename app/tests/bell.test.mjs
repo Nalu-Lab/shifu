@@ -103,6 +103,7 @@ async function start(browser, server, state, { width = 1440, height = 900, scale
         case "daily_dir": return "/h/daily";
         case "bots_dir": return "/h/bots";
         case "roles_get": return { shown: state.roles, present: [] };
+        case "show_team_daily_get": return true;
         case "bot_list": return copy(state.bots);
         case "bot_rename":
           if (state.renameFails) throw state.renameFails;
