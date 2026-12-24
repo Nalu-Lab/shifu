@@ -304,6 +304,10 @@ describe("rowSaid", () => {
   it("keeps the sign, the flag or the issue number a reply begins with: only a mark with a space after it is Markdown", () => {
     const read = (last_message: string) => said({ mark: "parked", waiting_for: "More.", last_message: `${last_message}\nMore.` }, false);
     for (const line of ["-17% vs. yesterday.", "--dry-run is on.", "#587 is ready.", "+3 tests", ">=90% coverage", "__init__.py is gone"]) expect(read(line)).toBe(line);
+    // "__" is bold around words, and part of a name. As in src/hook.rs.
+    for (const [line, plain] of [["__Sources:__", "Sources:"], ["- __Next step:__ proceed?", "Next step: proceed?"], ["__init__.py and `__main__` are gone", "__init__.py and __main__ are gone"],
+      ["See __one__, (__two words__) and __**three**__.", "See __one__, (two words) and three."], ["请看__来源：__第 2 条", "请看来源：第 2 条"], ["a__b c__d", "a__b c__d"],
+      ["__ spaced __", "__ spaced __"], ["one __open and __two", "one __open and __two"], ["___x y___", "_x y_"], ["____", "____"]]) expect(read(line)).toBe(plain);
     for (const line of ["- Ready", "* Ready", "### Ready", "> Ready", ">Ready", ">- **Ready**", "---\nReady", "* * *\nReady"]) expect(read(line)).toBe("Ready");
   });
   it("shows a question that is read and still open, not the reply of the turn before", () => {

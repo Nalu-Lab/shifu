@@ -1332,7 +1332,7 @@ scene("with read questions hidden, Answer on the team bar opens the question of 
   await leavesOnceAway(page);
 });
 
-scene("with read questions hidden, a click on the task leaves its lead's question listed while the drawer is over the lead, and resumes an ended lead as before", async (open) => {
+scene("with read questions hidden, a click on the task closes the drawer over its lead, whose question then leaves the list, and resumes an ended lead as before", async (open) => {
   const page = await teammateOpen(open);
   await asks(page, "claude-r", "Release plan");
   // The folded task's second line, there while one of its conversations changed within twelve hours, opens its lead.
@@ -1340,11 +1340,9 @@ scene("with read questions hidden, a click on the task leaves its lead's questio
   const line = taskEl(page, "t-release").locator(".task-fold");
   await openProjects(page);
   await line.click();
-  await staysListed(page, "Release plan");
-  expect(await drawerShows(page)).toBe("Review release PR");
-  await openBell(page);
-  await waitRow(page, "Release plan").locator(".wait-task").click();
   await expect.poll(() => drawerShows(page)).toBe(null);
+  await frontIs(page, "Release plan");
+  await openBell(page);
   await leavesOnceAway(page);
   await chip(page, "Review release PR").click();
   await inDrawer(page, "Review release PR");

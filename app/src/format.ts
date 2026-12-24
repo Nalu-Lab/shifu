@@ -181,8 +181,11 @@ const pointsElsewhere = (line: string): boolean =>
   /^:+[A-Za-z][^{]*\{.*\}$/.test(line) || /^\[[^\]]*\]\([^)]*\)$/.test(line) || /^(https?:\/\/|\/|~\/)\S*$/.test(line) || /[:：]$/.test(line);
 
 /** A line of a reply without its Markdown marks. "-17%", "--dry-run", "#587" and ">=90%" begin with none: a mark has a
- *  space after it, a ">" may have the words. "__" stays, it is in names ("__init__.py"). `without_marks` in src/hook.rs. */
-export const plainLine = (line: string): string => line.replace(/\*\*|`/g, "").replace(/^(?:\s|>(?![=\d])|[#*+-]+(?=\s|$))+/, "").trim();
+ *  space after it, a ">" may have the words. "__" around one name is part of it ("__init__.py"), around other words it is
+ *  bold ("__Sources:__"). `without_marks` and `without_bold` in src/hook.rs. */
+export const plainLine = (line: string): string => line
+  .replace(/(^|\W)__(?=\S)(.*?)__(?!\w)/g, (all: string, before: string, words: string) => (/\W/.test(words) ? before + words : all))
+  .replace(/\*\*|`/g, "").replace(/^(?:\s|>(?![=\d])|[#*+-]+(?=\s|$))+/, "").trim();
 
 /** What a waiting agent wants, in one line; empty when it does not wait or nothing says. */
 export function waitingFor(agent: Pick<AgentView, "status"> & Said): string {

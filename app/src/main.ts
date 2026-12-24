@@ -372,16 +372,17 @@ async function main() {
     // Team, one window per task (#369): it opens on its lead; what another conversation waits for shows in the
     // lead's window (the team bar's line). Opening is the user's own click, so an exited lead resumes below, as a
     // click on its row would. Simple, as before: the active conversation if it works, else the first one working. The row
-    // of a task of one conversation is that conversation's own: collapsed, it opens from there, whatever it is doing.
-    const collapsed = task.agents.length === 1 && !workspace.api.getPanel(task.agents[0]) ? findAgent(task.agents[0]) : undefined;
-    const door = isTeam(task)
-      ? taskLead(task, getAgents(), getAgentOrder()[id])
-      : collapsed ?? runningMember(task, getAgents(), workspace.activeAgent(), getAgentOrder()[id]);
+    // of a task of one conversation is that conversation's own: it opens from there, whatever it is doing.
+    const door = isTeam(task) ? taskLead(task, getAgents(), getAgentOrder()[id])
+      : task.agents.length === 1 ? findAgent(task.agents[0])
+      : runningMember(task, getAgents(), workspace.activeAgent(), getAgentOrder()[id]);
+    // Nothing stays over it: the drawer goes, and a file's tab in front of it goes behind.
+    const over = drawer.showing !== null;
+    drawer.close(false);
     if (door && door.name !== workspace.activeAgent()) workspace.open(door.name);
     const opened = workspace.activeAgent();
-    // The drawer stays open over it: what it waits for was not seen.
-    if (opened && drawer.showing) resumeExited(opened);
-    else if (opened) openedByUser(opened);
+    if (opened && over) focusSoon(opened);
+    if (opened) openedByUser(opened);
   };
   /** A click on a conversation (a request of its own), or the end of a flow that holds `nav`. */
   const focusAgent = async (taskId: string, name: string, nav = beginNav()) => {
@@ -1097,7 +1098,7 @@ async function main() {
       } else drawer.show(name, true);
     },
     drawerShowing: () => drawer.showing,
-    waiting: () => getWaitingList().map((w) => w.agent.name),
+    waiting: getWaitingList,
   });
   dock.prepend(teamBar.element);
   // A conversation with a tab has no chip (#386): hovering its tab, when another is in front, shows its last lines.

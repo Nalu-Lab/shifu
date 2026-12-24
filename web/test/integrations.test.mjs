@@ -190,3 +190,28 @@ test('opencode：不保留用户消息正文，删除的会话被清掉，Stop�
     assert.equal(events.find(e => e.event === 'Stop').input.last_assistant_message, 'the answer');
   } finally { await box.cleanup(); }
 });
+
+test('opencode：下一轮一句话没说就失败，报的是失败，不是上一轮的回复', { skip: windows, timeout: 10000 }, async () => {
+  const box = await sandbox();
+  try {
+    const o = await opencode(box);
+    const turn = async (say, end) => {
+      await o.send('session.status', { sessionID: 's', status: { type: 'busy' } });
+      await say();
+      await o.send('session.status', { sessionID: 's', status: { type: 'busy' } }); // Again, while the turn goes on.
+      if (end) await o.send('session.error', { sessionID: 's', error: end });
+      await o.send('session.idle', { sessionID: 's' });
+    };
+    const says = (id, text) => async () => {
+      await o.send('message.updated', { info: { id, sessionID: 's', role: 'assistant' } });
+      await o.send('message.part.updated', { part: { id: `${id}-p`, messageID: id, sessionID: 's', type: 'text', text } });
+    };
+    await turn(says('a', 'Deployed.'));
+    await turn(async () => {}, { name: 'APIError', data: { message: 'Unable to connect' } });
+    await turn(async () => {});
+    await turn(says('b', 'Deployed again.'));
+    let stops = [];
+    for (let i = 0; i < 60 && stops.length < 4; i++) { await sleep(50); stops = (await box.lines()).filter(e => e.event === 'Stop'); }
+    assert.deepEqual(stops.map(e => e.input.last_assistant_message), ['Deployed.', 'Error: Unable to connect', undefined, 'Deployed again.']);
+  } finally { await box.cleanup(); }
+});

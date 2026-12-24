@@ -441,6 +441,50 @@ scene("the line of a folded Team task and the team bar of its lead start with th
   await expect.poll(both).toEqual(["Load test: Run: npm run load", "Load test"]);
   await becomes(page, "ok", { status: "running", wait_id: null, wait_kind: null, waiting_for: null });
   await expect.poll(both).toEqual(["Reader: British spelling?", "Reader"]);
+  // With the questions one has read still listed, both go on naming it; and one asked while its conversation works.
+  await page.evaluate('import("/src/store.ts").then((store) => store.setHideRead(false))');
+  await page.locator(".team-ask-answer").click();
+  await read(page);
+  await page.locator(".agent-drawer-close").click();
+  await expect.poll(both).toEqual(["Reader: British spelling?", "Reader"]);
+  await becomes(page, "ask", { status: "running", wait_id: null, wait_kind: null, waiting_for: null, ask: { id: "q1", question: "Ten or twenty a second?", options: [], at: ago(MIN) } });
+  await expect.poll(both).toEqual(["Reader: Ten or twenty a second?", "Reader"]);
+  expect(await page.locator(".team-ask-text").textContent()).toBe("Reader: Ten or twenty a second? (+1 more)");
+});
+
+scene("a click on a task's row brings what the row speaks of in front, whatever is over it", async (open_) => {
+  const page = await open_({ storage: storage(), agents: [running("lead", "Limiter", 5 * MIN), asks("ask", "Reader", 20 * MIN, "British spelling?"),
+    asks("one", "Login bug", 3 * MIN, "Lax or Strict?"), running("two", "Load test", MIN), agent("three", "Docs", HOUR)],
+  file: file("t-one", { shop: [["t-team", "Rate limiting", ["lead", "ask"], { mode: "team" }]], desk: [["t-one", "Login bug", ["one"], { auto_name: true }], ["t-pair", "Pair", ["two", "three"]]] }) });
+  const file_ = () => page.evaluate('import("/src/preview.ts").then((preview) => preview.openFile("/w/notes.md"))');
+  await expect.poll(() => inFront(page)).toBe("one");
+  await read(page);
+  // One conversation, behind a file, asks again.
+  await file_();
+  await expect.poll(() => inFront(page)).toBe(null);
+  await becomes(page, "one", { wait_id: "w-one-2", waiting_for: "Merge it?" });
+  await expect.poll(() => waiting(page)).toEqual(["ask", "one"]);
+  await open(page, "one");
+  await expect.poll(() => inFront(page)).toBe("one");
+  await expect.poll(() => waiting(page)).toEqual(["ask"]);
+  // A Team task: the drawer of a teammate is over its lead, then a file.
+  await taskRow(page, "t-team").click();
+  await expect.poll(() => inFront(page)).toBe("lead");
+  await page.locator(".team-chip").click();
+  await page.locator(".agent-drawer:visible").waitFor();
+  await read(page);
+  const line = taskRow(page, "t-team").locator(".task-fold");
+  await line.click();
+  await expect.poll(() => page.locator(".agent-drawer:visible").count()).toBe(0);
+  expect(await inFront(page)).toBe("lead");
+  await expect.poll(() => page.evaluate('document.activeElement?.closest(".term-panel") !== null')).toBe(true);
+  await file_();
+  await expect.poll(() => inFront(page)).toBe(null);
+  await line.click();
+  await expect.poll(() => inFront(page)).toBe("lead");
+  // Several without a lead, none waiting: the task opens as it was left.
+  await taskRow(page, "t-pair").click();
+  await expect.poll(() => inFront(page)).toBe("two");
 });
 
 scene("a question marked unread where the person is stays so through a restart, and leaves once they open it again", async (open_, restart_) => {

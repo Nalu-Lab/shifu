@@ -56,22 +56,23 @@ pub fn parse_input(raw: &str) -> HookInput {
         return HookInput::default();
     };
     let field = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
+    // Antigravity sends the call as `toolCall`, its arguments inside.
+    let arguments = v.get("tool_input").unwrap_or(&v["toolCall"]["args"]);
     HookInput {
         tool_name: field("tool_name").or_else(|| v["toolCall"]["name"].as_str().map(str::to_string)),
         session_id: field("session_id").or_else(|| field("conversationId")),
         source: field("source"),
         last_message: field("last_assistant_message"),
         prompt: field("prompt"),
-        tool_detail: tool_detail(&v["tool_input"]),
+        tool_detail: tool_detail(arguments),
         from_sub_agent: field("agent_id").is_some_and(|id| id != "main"),
         sub_agent: field("agent_id").filter(|id| id != "main"),
-        call: call_detail(&v["tool_input"]),
+        call: call_detail(arguments),
         background_work: v.get("fullyIdle").and_then(Value::as_bool) == Some(false),
         // Both arrays are there whenever Claude can read its task registry, empty when nothing is in flight or
         // scheduled; an older Claude sends neither.
         pending_work: ["background_tasks", "session_crons"].iter().any(|key| v.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty())),
         cwd: field("cwd"),
-        // Antigravity sends the call as `toolCall`, its arguments inside.
         tool_input: v.get("tool_input").or_else(|| v.get("toolCall")).filter(|input| !input.is_null()).map(Value::to_string),
         call_id: field("tool_use_id").filter(|id| !id.is_empty()),
         turn_id: field("turn_id").filter(|id| !id.is_empty()),
@@ -194,6 +195,30 @@ fn without_marks(line: &str) -> &str {
     }
 }
 
+/// A line without the "__" around words in bold ("__Sources:__"). Around one name they are part of it ("__init__.py").
+/// `plainLine` in app/src/format.ts.
+fn without_bold(line: &str) -> String {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let (mut out, mut rest) = (String::new(), line);
+    while let Some(at) = rest.find("__") {
+        let after = &rest[at + 2..];
+        out.push_str(&rest[..at]);
+        if word(out.chars().last()) || after.starts_with(char::is_whitespace) {
+            out.push_str("__");
+            rest = after;
+            continue;
+        }
+        let ends = |&end: &usize| after.as_bytes()[end..].starts_with(b"__") && !word(after[end + 2..].chars().next());
+        let Some(end) = (0..after.len()).find(ends) else {
+            rest = &rest[at..];
+            break;
+        };
+        out.push_str(if after[..end].chars().all(|c| word(Some(c))) { &rest[at..at + end + 4] } else { &after[..end] });
+        rest = &after[end + 2..];
+    }
+    out + rest
+}
+
 /// The reply's last line that says something, without its Markdown marks: where an agent says what it wants next.
 /// Commands and output inside code fences are not it. A long line keeps its end, since that is where the question is.
 fn closing_line(message: &str) -> Option<String> {
@@ -207,7 +232,8 @@ fn closing_line(message: &str) -> Option<String> {
         })
         .collect();
     prose.into_iter().rev().find_map(|line| {
-        let line = without_marks(line);
+        let line = without_bold(line);
+        let line = without_marks(&line);
         let numbered = line.trim_start_matches(|c: char| c.is_ascii_digit());
         let line = match numbered.strip_prefix(['.', ')', '、']) {
             Some(rest) if numbered.len() < line.len() && (rest.starts_with(char::is_whitespace) || numbered.starts_with('、')) => rest,
@@ -1290,7 +1316,12 @@ mod tests {
         // Only a mark with a space after it is Markdown: a sign, a flag, an issue number, a name keep their characters.
         for (line, kept) in [("-17% vs. yesterday", "-17% vs. yesterday"), ("--dry-run is on", "--dry-run is on"), ("#587 is ready", "#587 is ready"),
             (">=90% coverage", ">=90% coverage"), ("`__init__.py` is gone", "__init__.py is gone"), ("- -17%", "-17%"), ("> 90% done", "90% done"),
-            (">Ready", "Ready"), ("### Ready", "Ready"), (">- **Ready**", "Ready"), ("Ready\n\n* * *\n---", "Ready")] {
+            (">Ready", "Ready"), ("### Ready", "Ready"), (">- **Ready**", "Ready"), ("Ready\n\n* * *\n---", "Ready"),
+            // "__" as in app/src/tasks.test.ts.
+            ("Proceed?\n\n__Sources:__\n[one](https://example.com)", "Proceed?"), ("- __Next step:__ proceed?", "Next step: proceed?"),
+            ("__init__.py and `__main__` are gone", "__init__.py and __main__ are gone"), ("See __one__, (__two words__) and __**three**__.", "See __one__, (two words) and three."),
+            ("请看__来源：__第 2 条", "请看来源：第 2 条"), ("a__b c__d", "a__b c__d"), ("__ spaced __", "__ spaced __"), ("one __open and __two", "one __open and __two"),
+            ("___x y___", "_x y_"), ("____", "____")] {
             assert_eq!(closing_line(line).as_deref(), Some(kept), "{line}");
         }
         let long = HookInput { last_message: Some(format!("{}结尾？", "长".repeat(400))), ..Default::default() };
@@ -1846,6 +1877,14 @@ mod tests {
         assert_eq!(wait_of(&moved), (WaitKind::None, None));
         let again = apply_event(&moved, "PermissionRequest", &parse_input(r#"{"session_id":"s2","tool_name":"Bash","tool_input":{"command":"git push"}}"#), 302);
         assert!(wait_of(&again).1.is_some_and(|id| id.ends_with("-2")), "{:?}", wait_of(&again));
+    }
+
+    /// Antigravity's call has its arguments one level further in than the others'.
+    #[test]
+    fn a_question_antigravity_asks_is_what_its_conversation_waits_for() {
+        let input = parse_input(r#"{"conversationId":"c","toolCall":{"name":"ask_question","args":{"question":"Which region?"}}}"#);
+        let asked = apply_event(&Agent { kind: Kind::Antigravity, ..agent(Status::Running) }, "PreToolUse", &input, 300);
+        assert_eq!((asked.status, asked.waiting_for.as_deref(), wait_of(&asked).0), (Status::NeedsReply, Some("Which region?"), WaitKind::QuestionTool));
     }
 
     #[test]

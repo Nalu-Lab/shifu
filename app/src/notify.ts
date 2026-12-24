@@ -23,10 +23,11 @@ const BODY_MAX = 80;
 
 const keyOf = (a: Pick<AgentView, "name" | "status_since">) => `${a.name}|${a.status_since}`;
 
-/** Approval states say so, with what is to be approved when known; a question tool's question is itself; a reply shows
- *  its start, cut short; no text at all reads "答完了". */
+/** Approval states say so, with what is to be approved when known; a question tool's question is itself, and one that is
+ *  not known is said to be one; a reply shows its start, cut short; no text at all reads "答完了". */
 export function bodyOf(agent: Pick<AgentView, "status" | "last_message" | "waiting_for" | "wait_kind" | "silent">): string {
   if (agent.status === "needs_approval") return agent.waiting_for ? tr(`等你批准　${agent.waiting_for}`, `Needs your approval: ${agent.waiting_for}`) : tr("等你批准", "Needs your approval");
+  if (agent.wait_kind === "question_tool" && !agent.waiting_for) return tr("有问题问你", "Has a question for you");
   // A turn can end on its question to the person (`shifu ask --you`) without another word.
   const text = ((agent.wait_kind === "question_tool" && agent.waiting_for) || lastReply(agent) || agent.waiting_for || "").replace(/\s+/g, " ").trim();
   if (!text) return tr("答完了", "Done");

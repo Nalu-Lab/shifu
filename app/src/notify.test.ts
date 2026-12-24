@@ -65,6 +65,8 @@ describe("bodyOf", () => {
   it("says a question tool's question, and never the reply of the turn before", () => {
     const base = { status: "needs_reply" as const, last_message: "Deployed." };
     expect(bodyOf({ ...base, wait_kind: "question_tool", waiting_for: "Pick one:" })).toBe("Pick one:");
+    // The tool did not say its question.
+    for (const silent of [true, false]) expect(bodyOf({ ...base, wait_kind: "question_tool", waiting_for: null, silent })).toBe("有问题问你");
     expect(bodyOf({ ...base, waiting_for: null, silent: true })).toBe("答完了");
     // It ended on its question to the person, without another word.
     expect(bodyOf({ ...base, wait_kind: "turn_question", waiting_for: "Which color?", silent: true })).toBe("Which color?");
