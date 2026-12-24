@@ -10,7 +10,10 @@ use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 const LAST_MESSAGE_CHARS: usize = 300;
+/// An approval's words: a command keeps its beginning.
 const WAITING_FOR_CHARS: usize = 200;
+/// A closing line is kept whole: real ones stay below this. The rest of a longer one is its end.
+const CLOSING_LINE_CHARS: usize = 1000;
 
 /// hook 送来的 JSON 里用得到的字段。
 #[derive(Debug, Default, PartialEq)]
@@ -245,7 +248,7 @@ fn closing_line(message: &str) -> Option<String> {
             return None;
         }
         let chars: Vec<char> = plain.chars().collect();
-        Some(chars[chars.len().saturating_sub(WAITING_FOR_CHARS)..].iter().collect())
+        Some(chars[chars.len().saturating_sub(CLOSING_LINE_CHARS)..].iter().collect())
     })
 }
 
@@ -254,7 +257,7 @@ fn closing_line(message: &str) -> Option<String> {
 pub(crate) fn asked_line(question: &str) -> Option<String> {
     closing_line(question).or_else(|| {
         let flat: Vec<char> = question.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
-        (!flat.is_empty()).then(|| flat[flat.len().saturating_sub(WAITING_FOR_CHARS)..].iter().collect())
+        (!flat.is_empty()).then(|| flat[flat.len().saturating_sub(CLOSING_LINE_CHARS)..].iter().collect())
     })
 }
 
@@ -1285,6 +1288,9 @@ mod tests {
         assert_eq!(apply_event(&agent(Status::Running), "PermissionRequest", &codex, 5).waiting_for.as_deref(), Some("shell：bash -lc git push"));
         let bare = parse_input(r#"{"tool_name":"Bash"}"#);
         assert_eq!(apply_event(&agent(Status::Running), "PermissionRequest", &bare, 5).waiting_for.as_deref(), Some("Bash"));
+        // A long command is cut at its end.
+        let long = parse_input(&format!(r#"{{"tool_name":"Bash","tool_input":{{"command":"echo {}"}}}}"#, "x".repeat(300)));
+        assert_eq!(apply_event(&agent(Status::Running), "PermissionRequest", &long, 5).waiting_for, Some(format!("Bash：echo {}", "x".repeat(195))));
         assert_eq!(apply_event(&approval, "PostToolUse", &shell, 6).waiting_for, None);
     }
 
@@ -1323,9 +1329,16 @@ mod tests {
             ("___x y___", "_x y_"), ("____", "____")] {
             assert_eq!(closing_line(line).as_deref(), Some(kept), "{line}");
         }
-        let long = HookInput { last_message: Some(format!("{}结尾？", "长".repeat(400))), ..Default::default() };
-        let kept = apply_event(&agent(Status::Running), "Stop", &long, 5).waiting_for.unwrap();
-        assert!(kept.chars().count() == 200 && kept.ends_with("结尾？"), "{kept}");
+        // A long line is kept whole, its beginning and its end; one longer than any real one keeps its end.
+        let kept = |line: String| apply_event(&agent(Status::Running), "Stop", &HookInput { last_message: Some(line), ..Default::default() }, 5).waiting_for.unwrap();
+        for line in [format!("开头{}结尾？", "长".repeat(400)), format!("Built {}", "x ".repeat(490) + "it.")] {
+            assert_eq!(kept(line.clone()), line);
+        }
+        let over = kept(format!("{}结尾？", "长".repeat(1200)));
+        assert!(over.chars().count() == 1000 && over.ends_with("长结尾？"), "{over}");
+        // So is a question that is only a link, which is no closing line.
+        let link = format!("https://example.com/{}", "a".repeat(300));
+        assert_eq!((closing_line(&link), asked_line(&link)), (None, Some(link.clone())));
         let fenced = HookInput { last_message: Some("装好了，重启后生效。\n\n要看的话跑这条：\n```sh\nopen -a Preview '/tmp/a.pdf'\n```\n---\n".into()), ..Default::default() };
         assert_eq!(apply_event(&agent(Status::Running), "Stop", &fenced, 5).waiting_for.as_deref(), Some("装好了，重启后生效。"));
         // Replies often end on citations, sources or file paths; the closing line is the sentence before them.

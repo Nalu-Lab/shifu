@@ -259,8 +259,10 @@ fn cmd_withdraw(args: &[String]) -> Res<()> {
 /// nothing, with no quick replies on its row. It is the same wait, so a row that was read stays read. None when its
 /// record does not say the question.
 fn asks_nothing(agent: &Agent, question: &str) -> Option<Agent> {
-    let on_question = agent.status == Status::NeedsReply && agent.waiting_for.is_some()
-        && agent.waiting_for == crate::hook::asked_line(&printable(question));
+    let asked = crate::hook::asked_line(&printable(question)).unwrap_or_default();
+    // 0.4.36 and earlier kept only the last 200 characters of that line.
+    let on_question = agent.status == Status::NeedsReply
+        && agent.waiting_for.as_ref().is_some_and(|said| *said == asked || said.chars().count() == 200 && asked.ends_with(said.as_str()));
     let wait = agent.wait.current.as_ref().filter(|wait| on_question && wait.event == "Stop")?;
     let mut settled = agent.clone();
     settled.waiting_for = None;

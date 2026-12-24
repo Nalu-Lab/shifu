@@ -980,6 +980,15 @@ fn a_silent_turn_whose_question_was_taken_back_asks_nothing_and_stays_the_same_w
     for other in [&words, &approval, &with_status(&a, Status::Running), &settled] {
         assert!(asks_nothing(other, "Smoke test: which color?").is_none(), "{:?}", other.status);
     }
+    // A long question is on the record whole; one recorded by 0.4.36 or earlier has its last 200 characters.
+    let long = format!("{}Ship it?", "The tests passed. ".repeat(14));
+    let says = |line: &str| Agent { waiting_for: Some(line.into()), ..a.clone() };
+    for line in [&long[..], &long[long.len() - 200..]] {
+        assert_eq!(asks_nothing(&says(line), &long).expect(line).waiting_for, None);
+    }
+    for line in ["Ship it?", &long[long.len() - 199..], &long[..200]] {
+        assert!(asks_nothing(&says(line), &long).is_none(), "{line}");
+    }
     std::fs::remove_dir_all(&home).unwrap();
 }
 

@@ -101,14 +101,25 @@ describe("one line on what happened", () => {
   it("falls back to the saved reply, or to a plain approval, when the record says nothing more", () => {
     const old = agent("a", { mark: "new", last_message: `${"很长的回复".repeat(80)}`, waiting_for: null });
     const summary = waitingSummary(old);
-    expect(summary.line.startsWith("…") && [...summary.line].length === 72).toBe(true);
+    expect(summary.line).toBe(`${"很长的回复".repeat(80).slice(0, 71)}…`);
     expect(waitingSummary(agent("b", { status: "needs_approval", waiting_for: null })).line).toBe("要你批准一个操作");
     expect(waitingSummary(agent("c", { mark: "new", last_message: null, waiting_for: null })).line).toBe("");
+  });
+
+  it("shows a long result from its beginning and a long question with its end; the whole line is in `full`", () => {
+    const long = "改好了三处，测试都过了。".repeat(20);
+    const row = (waiting_for: string, over = {}) => waitingSummary(agent("a", { mark: "new", last_message: "改好了。", waiting_for, ...over }));
+    expect(row(long)).toEqual({ status: "new", line: `${long.slice(0, 71)}…`, full: long });
+    const asks = `${long}要我现在合并吗？`;
+    const end = `…${asks.slice(-71)}`;
+    expect(row(asks)).toEqual({ status: "asked", line: end, full: asks });
+    expect(row(`${long}选一个：`, { wait_kind: "question_tool" }).line).toBe(`…${`${long}选一个：`.slice(-71)}`);
   });
 
   it("puts the approval above a Codex conversation's open questions, each on its own line", () => {
     const both = { ...approval("a", 1, "shell：bash -lc cargo test"), kind: "codex", pending_questions: ["选哪个分支？"] };
     expect(waitingSummary(both)).toEqual({ status: "needs_approval", line: "要运行：cargo test\n选哪个分支？", full: "要运行：cargo test\n选哪个分支？" });
+    expect(waitingSummary({ ...both, pending_questions: [`${"前文".repeat(50)}选哪个分支？`] }).line).toBe(`要运行：cargo test\n…${"前文".repeat(50).slice(-65)}选哪个分支？`);
   });
 });
 

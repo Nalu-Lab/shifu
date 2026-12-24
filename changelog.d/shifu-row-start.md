@@ -1,0 +1,2 @@
+- What a finished conversation shows starts at the beginning of its last line. Shifu kept only the last 200 characters of a longer one, so the row could begin in the middle of a word, and its tooltip had no more either. The whole line is kept now. A conversation that finished before this update keeps the short one until its next turn.
+- 做完的对话，显示的是它最后一行从头开始的话。以前太长的只留最后 200 个字，所以那一行可能从半个词开始，悬停提示里也没有更多。现在整行都留着。更新前就做完的对话，要到它的下一轮才会变。

@@ -322,8 +322,9 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
   if (approval) items = items.length ? [approvalSummary(items[0]), ...items.slice(1)] : [tr("要你批准一个操作", "Needs your approval for an action")];
   // An older record or a long reply leaves no closing line; its saved start still says what happened.
   if (!items.length && lastReply(agent).trim()) items = [lastReply(agent)];
-  // The line under a question starts with the word for the turn it is about.
-  const line = items.map((item, i) => clip(item, SUMMARY_CHARS, (approval && i === 0) || (agent.ask_seen && i === 1) ? "start" : "end")).join("\n");
+  // Only a question keeps its end. The line under one starts with the word for the turn it is about.
+  const asks = (i: number) => (approval ? i > 0 : status === "asked" && !(agent.ask_seen && i === 1));
+  const line = items.map((item, i) => clip(item, SUMMARY_CHARS, asks(i) ? "end" : "start")).join("\n");
   return { status, line, full: items.join("\n") };
 }
 

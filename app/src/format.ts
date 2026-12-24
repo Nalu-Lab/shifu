@@ -227,8 +227,8 @@ export function approvalSummary(what: string): string {
   return detail ? tr(`要用 ${name}：${detail}`, `Use ${name}: ${detail}`) : tr(`要用 ${name}`, `Use ${name}`);
 }
 
-/** One line of at most `max` characters, whitespace collapsed. A command or path is cut at its end; a sentence
- *  keeps its end, where the question is ("…要我现在合并吗？"). */
+/** One line of at most `max` characters, whitespace collapsed. A command, a path or a result is cut at its end; a
+ *  question keeps its end ("…要我现在合并吗？"). */
 export function clip(text: string, max: number, keep: "start" | "end"): string {
   const flat = text.replace(/\s+/g, " ").trim();
   const chars = [...flat];
