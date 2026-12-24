@@ -48,6 +48,9 @@ const lists = new Map<Element, number>();
 /** When what lay over the rows of each watched list last went and showed them: a menu closing (`noteMovedAround`)
  *  or leaving the list, open, with its row (`overRows`). */
 const uncovered = new Map<Element, number>();
+/** When what lay over a one-tap button last went, and the look at each row that finds out (`watchOver`). */
+const bared = new WeakMap<Element, number>();
+const looks = new Set<() => void>();
 /** What lies open over the rows now, held by a row of the list (`overRows`). */
 const over = new Set<Element>();
 const owners = new WeakMap<Element, () => string | null>();
@@ -84,6 +87,8 @@ function listen(): void {
   if (listening || typeof document === "undefined") return;
   listening = true;
   document.addEventListener("pointerdown", (e) => {
+    // A tap can be over before the browser tells of a new size, at its next frame.
+    for (const look of looks) look();
     pointer = { target: e.target, at: now() };
     aimAt(e.clientX, e.clientY, e.target);
   }, true);
@@ -205,6 +210,29 @@ export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []
   look();
 }
 
+/** Watches the parts of a row, one under the other in `body`. The last of them, what a press opened or said, can lie over
+ *  the rows below: where it no longer does, a press was aimed at it a moment ago, and the buttons it covered take none.
+ *  The others do: what an answer's row said goes with that row while the person presses the next one. */
+export function watchOver(body: HTMLElement): void {
+  if (typeof ResizeObserver === "undefined") return;
+  const parts = Array.from(body.children);
+  let reach = 0;
+  const look = () => {
+    if (!body.isConnected) return void looks.delete(look);
+    const was = reach;
+    reach = parts.reduce((sum, part) => sum + part.getBoundingClientRect().height, 0);
+    if (reach >= was) return;
+    const { top } = body.getBoundingClientRect();
+    for (const button of Array.from(listOf(body)?.querySelectorAll("button") ?? [])) {
+      const at = button.getBoundingClientRect();
+      if (at.bottom > top && at.top < top + was && !parts.at(-1)!.contains(button)) bared.set(button, now());
+    }
+  };
+  looks.add(look);
+  const sizes = new ResizeObserver(look);
+  for (const part of parts) sizes.observe(part);
+}
+
 /** When the rows of `list` last moved for a press on `button`: a scroll spared for its control, while it shows the
  *  same wait, does not count. */
 function movedFor(list: Element, button: Element): number {
@@ -255,7 +283,8 @@ export function takePress(button: HTMLElement, click: { detail?: number }, uncov
   // A wait that changed under the press is the owner's to tell: it says so in its own words.
   if (identity !== (owners.get(button)?.() ?? null)) return identity;
   const list = listOf(button);
-  const moved = !list ? -Infinity : uncoveredOnly ? uncovered.get(list) ?? -Infinity : movedFor(list, button);
+  const moved = Math.max(bared.get(button) ?? -Infinity,
+    !list ? -Infinity : uncoveredOnly ? uncovered.get(list) ?? -Infinity : movedFor(list, button));
   if (moved >= p.at || p.at - moved < SETTLE_MS) return MOVED;
   return identity;
 }

@@ -768,8 +768,8 @@ body.fullscreen.side-hidden .team-bar {
   background: var(--bg-hover);
 }
 
-/* A row keeps its height while the pointer is over the list (sidebar.ts `render`). What a press opens or says then, and
-   what changes elsewhere, reaches over the next row while the pointer or the keyboard is on this one, and lies under it
+/* While the pointer is over the list a row only ever grows (`min-height`, sidebar.ts `render`), and what a press opens or
+   says then takes no room: it reaches over the next row while the pointer or the keyboard is on this one, and lies under it
    otherwise. `contain`: it makes the list no longer to scroll, which would move the rows once it is gone. */
 .wait-row {
   --row: var(--bg-side);
@@ -841,7 +841,7 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 .wait-turn {
-  margin-top: 6px;
+  padding-top: 6px;
 }
 
 /* What a press said, and the reply field it opened: in sight also at the foot of the list, over the row's own words. */
@@ -849,6 +849,16 @@ body.fullscreen.side-hidden .team-bar {
   position: sticky;
   bottom: 0;
   background: var(--row);
+}
+
+.wait-row[style*="min-height"] .wait-said {
+  float: left;
+  width: 100%;
+  margin-bottom: -100vh;
+}
+
+.wait-row.gone:not(:active) .wait-said {
+  display: none;
 }
 
 /* The agent's mark beside its name: which program does the work, at a glance. */
@@ -5276,6 +5286,8 @@ body.fullscreen.side-hidden .team-bar {
 .ask-reply.ask-answered :is(.ask-option, .ask-other input, .ask-other button):disabled { opacity: 0.35; border-style: dashed; cursor: default; }
 .ask-reply.ask-answered .ask-option.ask-chosen:disabled { opacity: 1; border-style: solid; background: var(--bg-active); }
 .ask-option.ask-chosen::before { content: "\2713\00a0"; }
+/* The mark takes no room in a row: it could need another line, and the rows below would move. */
+.wait-row .ask-chosen { margin-right: -1.1em; }
 .ask-option { max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ask-more { color: var(--text-2); font-size: 11px; align-self: center; }
 .ask-other { display: flex; gap: 4px; flex: 1 1 12em; min-width: 0; }

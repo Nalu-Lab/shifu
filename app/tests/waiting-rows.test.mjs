@@ -1,6 +1,7 @@
 // Run with SHIFU_TEST_CONNECTOR. The rows of Waiting for you: a press acts on exactly the row under it when the pointer
-// went down, and nothing in the list moves while the pointer is over it. The real main.ts in the browser, against a small
-// backend that answers as the native one does.
+// went down, and nothing in the list moves while the pointer is over it, but for the rows below one that now asks something
+// longer: they go down, and take no press for a moment. The real main.ts in the browser, against a small backend that answers
+// as the native one does.
 // SHIFU_SHOTS=<dir> saves pictures; WAITING_SEED=<n> walks the random walk another way.
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
@@ -192,27 +193,40 @@ const random = (seed) => () => {
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 };
 
-/** Notes, frame by frame, while the pointer is over the list of the window in front: every heading and row in sight that
- *  changed its place in the list, and a scroll of the list that is not the person's own, by the wheel or a key (Tab goes to
- *  a button, typing to its field): `window.__moved`. With none of its rows left it is another list. */
+/** Notes, frame by frame, while the pointer is over the list of the window in front: every row that got smaller, every
+ *  heading and row in sight that changed its place by anything else than what rows above it grew, and a scroll of the list that
+ *  is not the person's own, by the wheel or a key (Tab goes to a button, typing to its field): `window.__moved`. With none of
+ *  its rows left it is another list. Also when a row last grew, and what that was when the pointer last came up, with when it
+ *  had gone down: `window.__grew`, `window.__press`. */
 const watchPlaces = (page) => page.evaluate(`(() => {
   window.__moved = [];
   window.__scrolls = [];
-  let base = null, own = 0, front = true;
+  window.__grew = -1e9;
+  let base = null, own = 0, front = true, down = 0;
+  document.addEventListener("pointerdown", () => { down = performance.now(); }, true);
+  document.addEventListener("pointerup", () => { window.__press = { down, grew: window.__grew }; }, true);
   for (const kind of ["wheel", "keydown", "input"]) document.addEventListener(kind, () => { own = performance.now() + 400; }, { capture: true, passive: true });
   window.addEventListener("blur", () => { front = false; base = null; });
   window.addEventListener("focus", () => { front = true; });
   const frame = () => {
     const list = document.querySelector(".waiting");
     // scrollTop is in the list's own pixels, drawn larger by the text size.
-    const now = { scrolled: list.scrollTop * getComputedStyle(document.documentElement).getPropertyValue("--sidebar-zoom"), tops: new Map([...list.children].filter((e) => getComputedStyle(e).visibility === "visible").map((e) => [e, e.getBoundingClientRect().top])) };
+    const now = { scrolled: list.scrollTop * getComputedStyle(document.documentElement).getPropertyValue("--sidebar-zoom"),
+      places: new Map([...list.children].map((e) => { const { top, height } = e.getBoundingClientRect(); return [e, { top, height, seen: getComputedStyle(e).visibility === "visible" }]; })) };
     if (!front || !list.matches(":hover")) base = null;
     else if (base) {
-      const by = now.scrolled - base.scrolled, stays = [...now.tops.keys()].some((e) => e.matches(".wait-row") && base.tops.has(e));
+      const by = now.scrolled - base.scrolled, stays = [...now.places].some(([e, { seen }]) => seen && e.matches(".wait-row") && base.places.get(e)?.seen);
       if (Math.abs(by) > 0.1 && stays && performance.now() > own) window.__moved.push(["the list scrolled", Math.round(by * 10) / 10]);
       if (Math.abs(by) > 0.1) window.__scrolls.push([Math.round(base.scrolled), Math.round(now.scrolled), document.activeElement?.tagName].join(" "));
-      for (const [e, top] of now.tops) if (stays && base.tops.has(e) && Math.abs(base.tops.get(e) - top - by) > (by ? 1.5 : 0.1)) {
-        window.__moved.push([(e.querySelector(".wait-task") ?? e).textContent.slice(0, 40), Math.round((top + by - base.tops.get(e)) * 10) / 10]);
+      let pushed = 0;
+      if (stays) for (const [e, { top, height, seen }] of now.places) {
+        const was = base.places.get(e), name = (e.querySelector(".wait-task") ?? e).textContent.slice(0, 40);
+        if (!was) continue;
+        const off = top + by - was.top - pushed, more = height - was.height;
+        if (seen && was.seen && Math.abs(off) > (by ? 1.5 : 0.1)) window.__moved.push([name, Math.round(off * 10) / 10]);
+        if (more < -0.1) window.__moved.push([name, "smaller by", Math.round(-more * 10) / 10]);
+        if (more > 0.1) window.__grew = performance.now();
+        if (Math.abs(more) > 0.1) pushed += more;
       }
     }
     if (front && list.matches(":hover")) base = now;
@@ -251,7 +265,8 @@ const look = (page) => page.evaluate(`(async () => {
   return {
     over: list.matches(":hover") && isWindowFocused(), front: isWindowFocused(),
     rows: shown.filter((e) => e.matches(".wait-row:not(.signoff-row)")).map(word), order: shown.filter((e) => !e.matches(".signoff-row")).map(word), signoffs: shown.filter((e) => e.matches(".signoff-row")).length,
-    places: [...list.querySelectorAll(".wait-row")].map(word).join(), gone: list.querySelectorAll(".gone").length, locked: [...list.children].some((e) => e.style.height),
+    places: [...list.querySelectorAll(".wait-row")].map(word).join(), gone: list.querySelectorAll(".gone").length, locked: [...list.children].some((e) => e.style.minHeight),
+    spilt: ${SPILT}, grew: performance.now() - window.__grew,
     waits: waits.map((w) => [w.agent.title, waitingGroup(w.agent) === "new" ? "Finished" : "Needs you"]),
     number: bell.hidden ? 0 : Number(bell.textContent), badge: window.__calls.set_attention?.at(-1).count ?? 0,
     form: list.querySelectorAll(".wait-reply-form").length, menu: !!list.querySelector('[aria-expanded="true"]'), scrolled: list.scrollTop > 0,
@@ -468,6 +483,160 @@ scene("while the pointer is over the list nothing in it moves: what comes waits,
   for (const name of ["deps", "invoice", "sync", "vector", "late", "images"]) await works(page, name);
   await expect.poll(() => listed(page)).toEqual(["Nothing is waiting for you"]);
 });
+
+/** Where the rows are and how high, in whole pixels, by title. */
+const places = (page) => page.evaluate(`Object.fromEntries([...document.querySelectorAll(".waiting .wait-row")].map((e) => { const r = e.getBoundingClientRect(); return [e.querySelector(".wait-task").textContent, [Math.round(r.top), Math.round(r.height)]]; }))`);
+/** The rows whose words or answers lie over the next row. */
+const SPILT = `[...document.querySelectorAll(".waiting :is(.wait-words, .wait-turn)")].filter((e) => e.getClientRects().length && e.getBoundingClientRect().bottom > e.closest(".wait-row").getBoundingClientRect().bottom + 0.6).map((e) => e.closest(".wait-row").querySelector(".wait-task").textContent)`;
+const REFUSED = "The list just changed. Nothing was sent.";
+/** Every answer sent and wait ended, as who and what, and the task that was opened. */
+const outcome = async (page) => {
+  const { reply_to_wait, answer_ask, snooze_wait, rest_wait, task_set_current } = await done_(page);
+  return [[...reply_to_wait, ...answer_ask, ...snooze_wait, ...rest_wait].map(({ name, text }) => [name, text ?? "put off"]), task_set_current.map(({ id }) => id)];
+};
+
+scene("a row that now asks something longer pushes the rows below it down and lies over none; taken back or gone, it keeps its place", async (open) => {
+  const ask = { id: "ask-1", question: "Which channel should the build go to?", options: ["Friday", "Monday", "Both, but not before the review"] };
+  const page = await open([asks("first", "Pricing page", 9 * MIN, "Ship it?"), asks("second", "Release build", 5 * MIN, "Push to production?"), done("third", "Docs", 3 * MIN, "The guide is ready.")]);
+  await watchPlaces(page);
+  const start = await places(page);
+  await row(page, "Pricing page").hover();
+  await settle(page);
+  await becomes(page, "first", { wait_id: "w-first-2", waiting_for: ask.question, ask });
+  await drawn(page);
+  // The next row's answer comes under the hand: it takes no press for a moment.
+  await page.mouse.move(...await middle(button(page, "Release build", "Yes, go ahead")));
+  await click(page);
+  await expect.poll(() => row(page, "Release build").innerText()).toContain(REFUSED);
+  const grown = await places(page), more = grown["Pricing page"][1] - start["Pricing page"][1], below = ([top, height]) => [top + more, height];
+  expect([more > 40, grown, await page.evaluate(SPILT), await outcome(page)]).toEqual([true, { "Pricing page": [start["Pricing page"][0], start["Pricing page"][1] + more], "Release build": below(start["Release build"]), Docs: below(start.Docs) }, [], [[], []]]);
+  await row(page, "Pricing page").hover();
+  await shot(page, "grown");
+  await becomes(page, "first", { ask: null });
+  await drawn(page);
+  expect([await places(page), await faults(page)]).toEqual([grown, []]);
+  // Then it goes to work as the hand is over the next answer. That one stays where it was, and nothing had lain over it, so it
+  // counts at once.
+  await button(page, "Release build", "Yes, go ahead").hover();
+  await settle(page);
+  await works(page, "first");
+  await drawn(page);
+  await click(page);
+  await expect.poll(() => outcome(page)).toEqual([[["second", "Yes, go ahead"]], []]);
+  expect([await places(page), await page.evaluate("window.__moved")]).toEqual([grown, []]);
+  await away(page);
+  await expect.poll(() => listed(page)).toEqual(["Finished", "Docs"]);
+});
+
+scene("where a reply field or a message lay a moment ago a press sends nothing and says so; a moment later it counts", async (open) => {
+  const ask = { id: "ask-1", question: "Which channel should the build go to?", options: ["Friday", "Monday", "Both, but not before the review"] };
+  const field = async (page, opener, typed) => { await button(page, "First", opener).click(); await page.keyboard.type(typed); };
+  // How it comes to lie over the next row's answer, and how it goes.
+  const cases = [
+    ["a field that is closed", done, {}, (page) => field(page, "Reply…", ""), (page) => page.keyboard.press("Escape")],
+    ["a field that goes with its row", done, {}, (page) => field(page, "Reply…", ""), (page) => works(page, "first")],
+    ["a field whose text went in", done, {}, (page) => field(page, "Reply…", "Ship it"), (page) => page.keyboard.press("Enter")],
+    ["a field under a question that is taken back", asks, {}, async (page) => { await field(page, "No…", "only on Monday"); await becomes(page, "first", { ask }); }, (page) => becomes(page, "first", { ask: null })],
+    // In the narrowest sidebar it is several lines.
+    ["a message that goes with its row", done, { side: 180, text: 150 }, async (page) => {
+      await button(page, "First", "Continue").hover();
+      await settle(page);
+      await becomes(page, "first", { wait_id: "w-first-2" });
+      await click(page);
+      await expect.poll(() => row(page, "First").innerText()).toContain(REFUSED);
+    }, (page) => works(page, "first")],
+  ];
+  for (const [name, kind, options, comes, goes] of cases) {
+    const page = await open([kind("first", "First", 9 * MIN, "Now?"), kind("second", "Second", 5 * MIN, "Now?")].map((a) => ({ ...a, ...(kind === done && { waiting_for: "Done.", last_message: "Done." }) })), options);
+    await watchPlaces(page);
+    const answer = kind === done ? "Continue" : "Yes, go ahead";
+    await row(page, "First").hover();
+    await settle(page);
+    await comes(page);
+    const point = await middle(button(page, "Second", answer));
+    await page.mouse.move(...point);
+    await settle(page);
+    const before = await outcome(page);
+    expect([name, (await at(page, ...point)).name]).toEqual([name, "first"]);
+    await goes(page);
+    // The pointer rests there: a finished row's buttons come 0.15 s after it has the pointer.
+    await page.waitForFunction(([x, y, answer]) => document.elementFromPoint(x, y).textContent === answer, [...point, answer]);
+    await click(page);
+    await expect.poll(() => row(page, "Second").innerText()).toContain(REFUSED);
+    const sent = name.endsWith("went in") ? [...before[0], ["first", "Ship it"]] : before[0];
+    expect([name, await outcome(page)]).toEqual([name, [sent, []]]);
+    await settle(page);
+    await click(page);
+    await expect.poll(async () => [name, (await outcome(page))[0]]).toEqual([name, [...sent, ["second", answer]]]);
+    expect([name, await page.evaluate("window.__moved")]).toEqual([name, []]);
+    await page.close();
+  }
+}, 60);
+
+scene("down the list each press on the next answer counts at once, though the row before it goes meanwhile with what it said", async (open) => {
+  const ask = { id: "ask-1", question: "Which channel should the build go to?", options: ["Stable", "Beta", "Nightly", "None"] };
+  const page = await open([asks("a", "Alpha", 9 * MIN, "Ship it?"), asks("b", "Bravo", 8 * MIN, "Built both.", { ask }), asks("c", "Charlie", 7 * MIN, "Later?"),
+    ...["Delta", "Echo", "Foxtrot"].map((title, i) => done(title[0].toLowerCase(), title, (6 - i) * MIN, "Done."))]);
+  await watchPlaces(page);
+  // When each row went, and when the pointer went down.
+  await page.evaluate(`{
+    window.__went = new Map();
+    window.__downs = [];
+    new MutationObserver((all) => { for (const { target } of all) if (target.matches(".wait-row.gone") && !window.__went.has(target)) window.__went.set(target, performance.now()); }).observe(document.querySelector(".waiting"), { subtree: true, attributeFilter: ["class"] });
+    document.addEventListener("pointerdown", () => window.__downs.push(performance.now()), true);
+  }`);
+  const answers = [["Alpha", "Yes, go ahead"], ["Bravo", "None"], ["Charlie", "Yes, go ahead"], ["Delta", "Continue"], ["Echo", "Continue"], ["Foxtrot", "Continue"]];
+  await button(page, ...answers[0]).hover();
+  await settle(page);
+  for (const [i, [title, name]] of answers.entries()) {
+    if (i) await expect.poll(() => listed(page), { interval: 20 }).not.toContain(answers[i - 1][0]);
+    await page.mouse.move(...await middle(button(page, title, name)));
+    // A finished row's buttons come 0.15 s after the pointer.
+    if (name === "Continue") await page.waitForTimeout(200);
+    await click(page);
+  }
+  await expect.poll(async () => (await outcome(page))[0].sort()).toEqual([["a", "Yes, go ahead"], ["b", "None"], ["c", "Yes, go ahead"], ["d", "Continue"], ["e", "Continue"], ["f", "Continue"]]);
+  expect((await outcome(page))[1]).toEqual([]);
+  // The mark on the option that was chosen gave its row no other line, and the presses came as soon as they are meant to.
+  expect([await page.evaluate("window.__moved"), await page.evaluate("window.__grew < 0")]).toEqual([[], true]);
+  expect(await page.evaluate("Math.min(...[...window.__went.values()].map((went, i) => (window.__downs[i + 1] ?? Infinity) - went))")).toBeLessThan(600);
+});
+
+scene("a double click on an option, on Send or Cancel or on a time does what its first click does, and nothing to the row below", async (open) => {
+  const question = "Which channel should the build go to?";
+  const four = { id: "ask-1", question, options: ["Ship it on Friday", "Wait until Monday morning", "Both, but not before the review", "Ask the team first"] };
+  const nexts = { answers: asks("second", "Release build", 5 * MIN, "Push to production?"), options: asks("second", "Release build", 5 * MIN, question, { ask: { id: "ask-2", question, options: ["Stable", "Beta"] } }) };
+  const twice = async (page) => { await click(page); await page.waitForTimeout(250); await page.mouse.down({ clickCount: 2 }); await page.mouse.up({ clickCount: 2 }); await page.waitForTimeout(300); };
+  // The row under the pointer comes to ask with four options: one of them where the next row's own answer was.
+  for (const [name, next] of Object.entries(nexts)) {
+    const page = await open([asks("first", "Pricing page", 9 * MIN, "Ship it?"), next, done("third", "Docs", 3 * MIN, "The guide is ready.")]);
+    await watchPlaces(page);
+    await row(page, "Pricing page").hover();
+    await page.waitForTimeout(300);
+    const was = await box(row(page, "Release build").locator(".wait-reply button:visible, .ask-option").first());
+    await becomes(page, "first", { wait_id: "w-first-2", waiting_for: question, ask: four });
+    await drawn(page);
+    const options = await Promise.all(four.options.map(async (text) => [text, await box(button(page, "Pricing page", text))]));
+    const [chosen, there] = options.find(([, r]) => r.top < was.bottom - 4 && r.bottom > was.top + 4);
+    await page.mouse.move(was.left + 20, (Math.max(there.top, was.top) + Math.min(there.bottom, was.bottom)) / 2);
+    await settle(page);
+    await twice(page);
+    expect([name, await outcome(page), await page.evaluate("window.__moved")]).toEqual([name, [[["first", chosen]], []], []]);
+    await page.close();
+  }
+  for (const [what, opener, sent] of [["Send", "Reply…", [["first", "not yet"]]], ["Cancel", "Reply…", []], ["In an hour", "Not now", [["first", "put off"]]]]) {
+    const page = await open([done("first", "Pricing page", 9 * MIN, "Done."), ...["Release build", "Docs", "Refunds", "Orders", "Search"].map((title, i) => done(`n${i}`, title, (5 - i) * MIN, "Done."))]);
+    await row(page, "Pricing page").hover();
+    await settle(page);
+    await button(page, "Pricing page", opener).click();
+    if (opener === "Reply…") await page.keyboard.type("not yet");
+    await row(page, "Pricing page").getByRole(what === "In an hour" ? "menuitem" : "button", { name: what, exact: true }).hover();
+    await settle(page);
+    await twice(page);
+    expect([what, await outcome(page)]).toEqual([what, [sent, []]]);
+    await page.close();
+  }
+}, 60);
 
 scene("a press on its way to what a row showed a moment ago does nothing to what it shows now, and Mark all read leaves a result that came into another row's place", async (open) => {
   const ask = { id: "ask-1", question: "Publish the build?", options: ["Not yet", "Beta", "Stable"] };
@@ -728,6 +897,10 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
         if (waitId !== undefined && cmd !== "answer_ask") expect(waitId, why()).toBe(under.wait);
         if (askId !== undefined) expect(askId, why()).toBe(under.ask);
       }
+      // Nor does it answer anything, or put anything off, within 600 ms of rows going down as one above them grew, or when they
+      // do before it ends. Send gives what the person typed to the conversation it was typed for, wherever that is by then.
+      const { down: at_, grew } = await page.evaluate("window.__press");
+      if (grew > at_ - 590 && under.button !== "Send") expect(made.filter(({ cmd }) => cmd !== "task_set_current"), why()).toEqual([]);
       pressed++;
       if (between || before_) cut++;
       if (!made.length) refused++;
@@ -790,7 +963,8 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       if (now.places !== places) changed = Date.now();
       places = now.places;
       if (process.env.WAITING_TRACE && now.moved.length) console.log("moved", JSON.stringify(now), JSON.stringify(await page.evaluate("window.__log ?? []")));
-      expect(now.moved, why()).toEqual([]);
+      expect([now.moved, now.spilt], why()).toEqual([[], []]);
+      changed = Math.max(changed, Date.now() - now.grew);
       const titles = now.waits.map(([title]) => title);
       expect([now.number, now.badge], why()).toEqual([titles.length, titles.length]);
       // Free, the list is what waits and what holds the person's text or keyboard, under its two headings, all in place.

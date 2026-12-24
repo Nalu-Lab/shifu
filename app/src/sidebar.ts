@@ -22,7 +22,7 @@ import { RoleSaves } from "./roles";
 import { teamDailyOffered } from "./teamdaily";
 import { showRecord } from "./record";
 import { CurrentRowReveal } from "./sidebarreveal";
-import { MOVED, bindPress, noteMoved, takePress, watchRows } from "./onetap";
+import { MOVED, bindPress, noteMoved, takePress, watchOver, watchRows } from "./onetap";
 import { waitingKeys } from "./waitingseen";
 import { setText } from "./settext";
 import { isSnoozed } from "./snooze";
@@ -457,9 +457,11 @@ class WaitingRow {
     said.append(this.ask.feedback, this.reply.below, this.notNow.status);
     // The reply field's clicks and keys are its own.
     for (const kind of ["click", "keydown"]) said.addEventListener(kind, (e) => e.stopPropagation());
-    body.append(words, said, this.turn);
+    body.append(words, this.turn, said);
+    watchOver(body);
     this.element.append(head, body);
-    this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
+    // Once for a double click, as a row under the projects: its first click may have closed what lay over this one.
+    this.element.addEventListener("click", (e) => { if (e.detail < 2) actions.focusAgent(this.waiting.task.id, this.waiting.agent.name); });
   }
 
   /** It holds a reply or an answer typed and not sent. */
@@ -1522,9 +1524,7 @@ export class Sidebar {
 
   /** A row that is only kept goes once nothing keeps it: its text was sent or cancelled, or left empty, or the pointer
    *  and the keyboard have left. */
-  private readonly draftMoved = () => void setTimeout(() => {
-    if (this.shownWaiting().length !== this.waitingRows.size) this.render();
-  });
+  private readonly draftMoved = () => void setTimeout(() => this.render());
 
   /** The pointer is over Waiting for you, in the window in front. */
   private get pointing(): boolean {
@@ -1586,8 +1586,10 @@ export class Sidebar {
     this.waitingBox.hidden = this.showing !== "waiting";
     this.projectBox.hidden = this.showing !== "projects";
     this.pointed &&= !this.waitingBox.hidden;
-    // Nothing in Waiting for you moves while the pointer is over it: until it leaves, a row that goes leaves its place
-    // empty, no other comes, and none changes its height. Unless everything in it is gone, but for a row being pressed.
+    // Nothing in Waiting for you moves up while the pointer is over it: until it leaves, a row that goes leaves its place
+    // empty, no other comes, and none gets smaller. Only one that now asks something longer grows, so that it never lies
+    // over the next: the rows below move down then, and take no press for a moment (onetap.ts). Unless everything in it is
+    // gone, but for a row being pressed.
     const held = this.pointing && (this.signoffs.length > 0 || waiting.some((w) => this.waitingRows.has(w.agent.name)) || !!this.waitingBox.querySelector(".wait-row:active"));
     this.pinned.pm.element.hidden = !this.shownRoles.has("pm");
     this.pinned.daily.element.hidden = this.pinned.daily.dir === null || !this.shownRoles.has("daily");
@@ -1640,11 +1642,11 @@ export class Sidebar {
     const typing = this.waitingBox.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
     syncChildren(this.waitingBox, children);
     if (typing?.isConnected && document.activeElement !== typing) typing.focus({ preventScroll: true });
-    // The height a row keeps, read from all before it is set on one. The hair more keeps it from being rounded down:
-    // onetap.ts would take that for rows that moved, and refuse a press.
+    // The least height a row has, the most it had so far, read from all before it is set on one. The hair more keeps it
+    // from being rounded down: onetap.ts would take that for rows that moved, and refuse a press.
     const rows = [...this.waitingRows.values()].map((row) => row.element);
-    const heights = rows.map((row) => this.pointing ? row.style.height || `${parseFloat(getComputedStyle(row).height) + 0.004}px` : "");
-    rows.forEach((row, i) => { row.style.height = heights[i]; });
+    const heights = rows.map((row) => this.pointing ? `${parseFloat(getComputedStyle(row).height) + 0.004}px` : "");
+    rows.forEach((row, i) => { row.style.minHeight = heights[i]; });
 
     const projects = this.shownProjects();
     const views = cached(this.projectViews, projects.map((p) => p.path), (path) =>
