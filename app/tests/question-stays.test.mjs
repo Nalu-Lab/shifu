@@ -122,8 +122,10 @@ function scene(name, now, body, hideRead) {
 const does = (page, now) => page.evaluate(`window.__does(${JSON.stringify(now)})`);
 const answers = (page) => page.evaluate("window.__answers");
 const answer = { name: "codex-r", askId: ask.id, sessionId: "s-codex-r" };
-/** The rows of Waiting for you, by title, and the asker's own. */
-const listed = (page) => page.locator(".wait-row .wait-task").allTextContents();
+/** The rows that say their conversation works, to a pointer that rests on them and to a screen reader. */
+const works_ = (page) => page.locator('.wait-row[aria-label*="Running"][title*="Running"] .wait-task').allTextContents();
+/** The rows of Waiting for you in sight, by title, and the asker's own. */
+const listed = (page) => page.locator(".wait-row:not(.gone) .wait-task").allTextContents();
 const all = ["Login bug", "Release build", "Changelog"];
 const row = (page) => page.locator(".wait-row", { has: page.locator(".wait-task", { hasText: "Release build" }) });
 const options = (page) => row(page).locator(".ask-option:visible").allTextContents();
@@ -158,9 +160,8 @@ scene("a question whose conversation works is its row, which says so, in its pla
   // By when it was asked, two hours ago: the conversation has worked for seconds.
   await expect.poll(() => listed(page), { timeout: 5000 }).toEqual(all);
   expect(await row(page).locator(".wait-what").textContent()).toBe(ask.question);
-  expect(await page.locator(".wait-working:visible").allTextContents()).toEqual(["Running"]);
-  expect(await row(page).locator(".wait-working").isVisible()).toBe(true);
-  expect(await row(page).locator(".wait-age-now").textContent()).toBe("2h");
+  expect([await row(page).getAttribute("aria-label"), await works_(page)]).toEqual([expect.stringMatching(/^Release build, Needs reply, Running, /), ["Release build"]]);
+  expect(await row(page).locator(".wait-age").textContent()).toBe("2h");
   expect(await options(page)).toEqual(ask.options);
   await shot(page, "question-at-work");
   await settle(page);
@@ -185,7 +186,7 @@ for (const hideRead of [false, true]) {
     await expect.poll(() => page.locator(".wait-turn:visible").allTextContents()).toEqual(["Done: All 214 tests pass."]);
     expect(await listed(page)).toEqual(all);
     expect([await row(page).locator(".wait-what").textContent(), await row(page).locator(".wait-turn").count(), await options(page)]).toEqual([ask.question, 1, ask.options]);
-    expect([await page.locator(".wait-working:visible").count(), await row(page).locator(".wait-age-now").textContent()]).toEqual([0, "2h"]);
+    expect([await works_(page), await row(page).locator(".wait-age").textContent()]).toEqual([[], "2h"]);
     if (!hideRead) await shot(page, "question-later-turn");
     await openRow(page);
     await closeDrawer(page);
@@ -274,7 +275,7 @@ scene("under an approval nothing of the question shows, in the row and in the dr
   await does(page, approval());
   const approvalOnly = async () => {
     await expect.poll(() => row(page).locator(".wait-what").textContent()).toBe("Run: npm publish");
-    expect(await page.locator(".ask-reply :visible, .wait-working:visible, .wait-turn:visible").count()).toBe(0);
+    expect([await page.locator(".ask-reply :visible, .wait-turn:visible").count(), await works_(page)]).toEqual([0, []]);
     expect(await text(page)).not.toContain(ask.question);
   };
   /** The approval comes with the keyboard in the empty field: what is typed at it is in no answer to the question. */
@@ -293,7 +294,8 @@ scene("under an approval nothing of the question shows, in the row and in the dr
   await approvalOnly();
   await typedAtIt(row(page));
   await approvalOnly();
-  // An approval comes first.
+  // An approval comes first, once the pointer is off the list.
+  await page.mouse.move(700, 400);
   expect(await listed(page)).toEqual(["Release build", "Login bug", "Changelog"]);
   await openRow(page);
   await approvalOnly();
@@ -320,7 +322,7 @@ scene("an answer half typed keeps its text and the keyboard through a turn that 
   await other.click();
   await page.keyboard.type("Neither");
   await does(page, works());
-  await expect.poll(() => row(page).locator(".wait-working").isVisible()).toBe(true);
+  await expect.poll(() => works_(page)).toEqual(["Release build"]);
   expect(await draft()).toEqual(["Neither", false, ""]);
   await page.keyboard.type(" yet: wait for");
   await does(page, approval());

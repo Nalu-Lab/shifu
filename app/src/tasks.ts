@@ -293,14 +293,10 @@ export function waitingPresentation(agent: WaitingAgent, nowSecs?: number): { st
 export const rowKey = (agent: AgentView, nowSecs?: number): ViewKey =>
   waitingPresentation(agent, nowSecs).status === "asked" ? "asked" : displayKey(agent, nowSecs);
 
-/** How urgent a waiting row is, most urgent first: blocked on an approval, asking the user something, finished
- *  with a result to look at. `label` is the quiet heading the sidebar shows over each group. */
-export const WAITING_GROUPS = [
-  { key: "needs_approval", get label() { return statusLabel("needs_approval"); } },
-  { key: "asked", get label() { return statusLabel("asked"); } },
-  { key: "new", get label() { return statusLabel("new"); } },
-] as const;
-export type WaitingGroup = (typeof WAITING_GROUPS)[number]["key"];
+/** How urgent a waiting row is, most urgent first: blocked on an approval, asking the user something (the sidebar has
+ *  both under "Needs you"), finished with a result to look at ("Finished"). */
+const WAITING_GROUPS = ["needs_approval", "asked", "new"] as const;
+export type WaitingGroup = (typeof WAITING_GROUPS)[number];
 
 /** A row's group. Approvals are told apart by the hooks (PermissionRequest); a question is an explicit question
  *  tool or a turn that ended on a question mark (`displayKey`), the rest of the finished turns are results. */
@@ -378,7 +374,7 @@ export function waitingList(tasks: readonly Task[], agents: readonly AgentView[]
 
 /** Sorts the rows of `waitingList` in place, in its order. */
 export function inWaitingOrder(rows: Waiting[]): Waiting[] {
-  const rank = (w: Waiting) => WAITING_GROUPS.findIndex((g) => g.key === waitingGroup(w.agent));
+  const rank = (w: Waiting) => WAITING_GROUPS.indexOf(waitingGroup(w.agent));
   return rows.sort(
     (a, b) => rank(a) - rank(b) || waitSince(a.agent) - waitSince(b.agent) || a.agent.name.localeCompare(b.agent.name),
   );

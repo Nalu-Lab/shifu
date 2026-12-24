@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { approvalSummary, clip, waitSince, type AgentView } from "./format";
-import { type Task, WAITING_GROUPS, waitingGroup, waitingList, waitingSummary } from "./tasks";
+import { type Task, waitingGroup, waitingList, waitingSummary } from "./tasks";
 import { recordWaitingOpened } from "./waitingseen";
 
 const agent = (name: string, overrides: Partial<AgentView> = {}): AgentView => ({
@@ -18,7 +18,6 @@ describe("在等你 order", () => {
     const agents = [finished("a", 10), question("b", 50), approval("c", 90), finished("d", 5), question("e", 20), approval("f", 30)];
     expect(names(agents)).toEqual(["f", "c", "e", "b", "d", "a"]);
     expect(waitingList([task], agents).map((w) => waitingGroup(w.agent))).toEqual(["needs_approval", "needs_approval", "asked", "asked", "new", "new"]);
-    expect(WAITING_GROUPS.map((g) => g.label)).toEqual(["等你批准", "待回复", "做完了"]);
   });
 
   it("does not depend on the order the backend lists agents in, so rows do not swap between polls", () => {

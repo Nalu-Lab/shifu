@@ -828,6 +828,8 @@ for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(
         await openBell(page);
         const row = page.locator(".wait-row", { has: page.locator(".wait-snooze-open:visible") }).first();
         if (await row.count()) {
+          // It shows with the pointer on its row.
+          await row.hover();
           // Its buttons take no press right after its rows moved, which the page hears of once they are drawn.
           await page.waitForTimeout(100);
           await page.clock.runFor(700);

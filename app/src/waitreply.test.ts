@@ -103,11 +103,10 @@ describe("one-tap answers (decision queue step 2)", () => {
     }
   });
 
-  it("sends Yes and Continue at once, and opens No and Stop for a reason", () => {
-    const answers = QUICK();
-    expect(answers.filter((a) => a.send).map((a) => a.send)).toEqual([tr("好，就这么做", "Yes, go ahead"), tr("继续", "Continue")]);
-    expect(answers.filter((a) => a.prefill).map((a) => a.prefill)).toEqual([tr("不，", "No, "), tr("停下，", "Stop, ")]);
-    expect(answers.every((a) => !!a.send !== !!a.prefill)).toBe(true);
+  it("a question has Yes, sent at once, and No, which opens for a reason; a finished turn has Continue", () => {
+    const answers = (asked: boolean) => QUICK().filter((a) => a.asked === asked).map(({ label, send, prefill }) => [label, send ?? null, prefill ?? null]);
+    expect(answers(true)).toEqual([[tr("好，就这么做", "Yes, go ahead"), tr("好，就这么做", "Yes, go ahead"), null], [tr("不…", "No…"), null, tr("不，", "No, ")]]);
+    expect(answers(false)).toEqual([[tr("继续", "Continue"), tr("继续", "Continue"), null]]);
     expect(readyToSend("No, ", "No, ")).toBe(false);
     expect(readyToSend("  No,  ", "No, ")).toBe(false);
     expect(readyToSend("No, the tests fail first", "No, ")).toBe(true);
@@ -133,8 +132,8 @@ describe("one-tap answers (decision queue step 2)", () => {
   type Tapper = { tap(text: string, pressed?: string | null): void; feedback: { textContent: string }; staleTap: boolean; identity: string | null; agent: AgentView };
   function row(shown: AgentView): Tapper {
     const view = Object.create(WaitReply.prototype) as Record<string, unknown>;
-    Object.assign(view, { form: null, button: { disabled: false }, quickButtons: [], identity: replyIdentity(shown),
-      agent: shown, element: { isConnected: true }, feedback: { textContent: "" }, epoch: 1, staleTap: false, outstanding: new Set() });
+    Object.assign(view, { form: null, reserved: false, quickButtons: new Map(), identity: replyIdentity(shown),
+      agent: shown, element: { isConnected: true, closest: () => null }, feedback: { textContent: "" }, epoch: 1, staleTap: false, outstanding: new Set() });
     return view as unknown as Tapper;
   }
 

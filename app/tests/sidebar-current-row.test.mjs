@@ -333,7 +333,7 @@ scene("a click in the sidebar never scrolls it: Waiting for you's rows and butto
   await openBell(page);
   await waitRow(page, "Colour question").waitFor();
   // Where the person works: Waiting for you, in a window too short for it, moved down a little.
-  await page.setViewportSize({ width: 1200, height: 380 });
+  await page.setViewportSize({ width: 1200, height: 320 });
   await page.locator(".sidebar .waiting").evaluate((el) => { el.scrollTop = 12; });
   await page.waitForTimeout(700);
   expect(await scrollTop(page, "waiting")).toBe(12);
@@ -348,7 +348,7 @@ scene("a click in the sidebar never scrolls it: Waiting for you's rows and butto
 
   // An answer button on another task's row: the answer goes, and the list stays.
   await page.waitForTimeout(700);
-  await press(page, waitRow(page, "Beta question").getByRole("button", { name: "Continue", exact: true }));
+  await press(page, waitRow(page, "Beta question").getByRole("button", { name: "Yes, go ahead", exact: true }));
   await expect.poll(() => page.evaluate("window.__state.replies?.length ?? 0")).toBe(1);
   await page.waitForTimeout(1200);
   expect(await scrollTop(page, "waiting")).toBe(12);
@@ -463,120 +463,4 @@ scene("a click on the task a glide of ours is heading for stops the glide where 
   await page.waitForTimeout(1200);
   expect(await inView(page, "t0")).toBe(false);
   expect(await scrollTop(page)).toBe(stopped);
-});
-
-/** Waiting for you's rows of each kind (#495): an approval (Not now alone), the one-tap answers with Reply…, a
- *  question with options, and a conversation with nothing to press in the row. Ages of a few minutes. */
-function titleBackend() {
-  const state = backend("t20");
-  for (const agent of state.agents) if (agent.status === "needs_reply") Object.assign(agent, { status: "idle", mark: undefined });
-  const wait = (name, title, extra) => Object.assign(state.agents.find((a) => a.name === name),
-    { title, mark: undefined, exited: false, status: "needs_reply", last_message: `${title}, shall I go on?`, ...extra });
-  const turn = (name) => ({ wait_kind: "turn_question", turn_done: true, wait_id: `w-${name}`, session_id: `s-${name}`, pane_id: `%${name}` });
-  wait("a0", "Deploy the site to prod", { status: "needs_approval", wait_id: "w-a0", waiting_for: "Run: git push origin main" });
-  wait("a1", "Sidebar search ranking", turn("a1"));
-  wait("a2", "Onboarding guide draft", { ...turn("a2"), ask: { id: "ask-a2", question: "Which audience first?", options: ["New users", "Team admins"] } });
-  wait("a3", "Login bug: session expiry", {});
-  return state;
-}
-
-/** A Waiting row's mark and age: where they are ("head", beside the title, or "end", before Not now), and the row's
- *  height as it is and with them beside the title, where they were before (#495). The second is read at once, before
- *  the row can put them back. */
-const meta = (row) => row.evaluate((r) => {
-  const meta = r.querySelector(".wait-meta");
-  const visible = [...r.querySelectorAll(".wait-age, .row-mark-box")].filter((e) => e.getClientRects().length > 0).length;
-  const place = meta.closest(".wait-head") ? "head" : "end";
-  const height = r.getBoundingClientRect().height;
-  const back = meta.parentElement;
-  r.querySelector(".wait-head").append(meta);
-  const before = r.getBoundingClientRect().height;
-  if (back !== meta.parentElement) back.prepend(meta);
-  const m = meta.getBoundingClientRect(), n = r.querySelector(".wait-snooze").getBoundingClientRect();
-  const line = r.querySelector(".wait-actions").getBoundingClientRect();
-  return { visible, place, height, before, next: n.left - m.right, middle: Math.abs((m.top + m.bottom) / 2 - (n.top + n.bottom) / 2),
-    notNowEnd: line.right - n.right };
-});
-
-const ACTING = ["Deploy the site to prod", "Sidebar search ranking", "Onboarding guide draft"];
-
-scene("a Waiting row's title has the first line to itself, its mark and age go before Not now, no row grows (#495)", async (open) => {
-  for (const chinese of [false, true]) {
-    const page = await openBell(await open({ current: "t20", state: titleBackend(), chinese, height: 1000 }));
-    await waitRow(page, "Login bug").waitFor();
-    await shot(page, `wait-title-${chinese ? "zh" : "en"}`);
-    for (const title of ACTING) {
-      const row = waitRow(page, title);
-      // The title reaches the end of its line, all of it shown (before, the mark and the age cut it to 18 letters).
-      const box = await row.locator(".wait-head").evaluate((head) => {
-        const task = head.querySelector(".wait-task");
-        return { gap: head.getBoundingClientRect().right - task.getBoundingClientRect().right, whole: task.scrollWidth <= task.clientWidth };
-      });
-      expect(box.gap).toBeLessThan(1);
-      expect(box.whole).toBe(true);
-      expect((await meta(row)).place).toBe("end");
-      expect(await row.locator(".wait-end .wait-age-now").textContent()).toBe(chinese ? "7 分钟" : "7m");
-    }
-    // A row with nothing to press keeps its mark and age beside the title: there is no line below to take them.
-    const plain = waitRow(page, "Login bug");
-    expect(await plain.locator(".wait-actions").isVisible()).toBe(false);
-    expect((await meta(plain)).place).toBe("head");
-    // The approval loses its wait, and with it Not now: they go back beside the title; and down again when it returns.
-    const deploy = waitRow(page, "Deploy the site to prod");
-    const waitOf = async (id, seq) => emit(page, "agents",
-      { seq, agents: (await page.evaluate("window.__state.agents")).map((a) => a.name === "a0" ? { ...a, wait_id: id } : a) });
-    await waitOf(null, 5000);
-    await expect.poll(() => deploy.locator(".wait-snooze").isVisible()).toBe(false);
-    expect(await deploy.locator(".wait-actions").isVisible()).toBe(false);
-    expect((await meta(deploy)).place).toBe("head");
-    await waitOf("w-a0", 5001);
-    await expect.poll(async () => (await meta(deploy)).place).toBe("end");
-  }
-  // At any width and text size, in either language: one mark and one age; before Not now, on its line, only where the
-  // row is no taller for it; Not now at the end of its line, inside it.
-  const sizes = [180, 214, 248, 268, 300, 420].map((width) => [width, 100]).concat([[180, 150], [248, 150]]);
-  for (const [width, text] of sizes) for (const chinese of [false, true]) {
-    const page = await openBell(await open({ current: "t20", state: titleBackend(), chinese, width, height: 1000 }));
-    await waitRow(page, "Login bug").waitFor();
-    if (text !== 100) {
-      await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes({ sidebarWidth: ${width}, sidebar: ${text} }))`);
-      await page.waitForTimeout(100);
-    }
-    for (const title of ACTING) {
-      const at = { width, text, chinese, title, ...await meta(waitRow(page, title)) };
-      expect(at.visible, JSON.stringify(at)).toBe(2);
-      expect(at.height, JSON.stringify(at)).toBeLessThanOrEqual(at.before + 0.5);
-      expect(Math.abs(at.notNowEnd), JSON.stringify(at)).toBeLessThan(1);
-      if (at.place === "end") {
-        expect(at.next, JSON.stringify(at)).toBeGreaterThan(0);
-        expect(at.next, JSON.stringify(at)).toBeLessThan(12);
-        expect(at.middle, JSON.stringify(at)).toBeLessThan(2);
-      }
-    }
-    await page.close();
-  }
-  // An age counting up moves nothing beside it: Other…'s Send, Open and Not now stay put under a pointer that rests
-  // there, also where they share the line with the mark and the age ("just now" to "1m" once moved Send under it, and
-  // a press sent a draft).
-  for (const [width, chinese] of [[380, false], [440, false], [380, true], [520, true]]) {
-    const page = await openBell(await open({ current: "t20", state: titleBackend(), chinese, width, height: 1000 }));
-    const row = waitRow(page, "Onboarding guide draft");
-    await row.waitFor();
-    const ago = async (secs, seq) => emit(page, "agents", { seq, agents: (await page.evaluate("window.__state.agents"))
-      .map((a) => a.name === "a2" ? { ...a, status_since: Math.floor(Date.now() / 1000) - secs } : a) });
-    // In the row (other rows may sort above it as it ages).
-    const spots = () => row.evaluate((r) => [".ask-other button", ".ask-open", ".wait-snooze"].map((sel) => {
-      const [b, at] = [r.querySelector(sel).getBoundingClientRect(), r.getBoundingClientRect()];
-      return [sel, Math.round(b.left - at.left), Math.round(b.top - at.top)];
-    }));
-    await ago(20, 6000);
-    await expect.poll(() => row.locator(".wait-age-now").textContent()).toBe(chinese ? "刚刚" : "just now");
-    const before = await spots();
-    for (const [secs, shown] of [[90, chinese ? "1 分钟" : "1m"], [600, chinese ? "10 分钟" : "10m"], [7200, chinese ? "2 小时" : "2h"]]) {
-      await ago(secs, 6000 + secs);
-      await expect.poll(() => row.locator(".wait-age-now").textContent()).toBe(shown);
-      expect(await spots(), `${width} ${shown}`).toEqual(before);
-    }
-    await page.close();
-  }
 });

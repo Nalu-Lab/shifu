@@ -304,7 +304,7 @@ scene("the bell has the Dock badge's number: amber with an approval among them, 
   await expect.poll(() => page.evaluate(`import("/src/store.ts").then((m) => m.getWaitingList().find((w) => w.agent.name === "deps").seen)`)).toBe(true);
   await becomes(page, "deps", { pending_questions: ["Which branch?"], pending_question_ids: ["call-1:0"] });
   await expect.poll(() => page.locator(".wait-row", { hasText: "Upgrade dependencies" }).innerText()).toContain("Which branch?");
-  expect([await page.locator(".waiting .wait-group").allTextContents(), await number(page), await amber()]).toEqual([["Needs reply", "Done"], "7", true]);
+  expect([await page.locator(".waiting .wait-group").allTextContents(), await number(page), await amber()]).toEqual([["Needs you", "FinishedMark all read"], "7", true]);
   await becomes(page, "deps", { snoozed_until: ago(-HOUR) });
   await expect.poll(amber).toBe(false);
   expect(await number(page)).toBe("7");
@@ -327,14 +327,16 @@ scene("each view, and a search, is where it was scrolled to; a search covers bot
   await wheel("projects", 130);
   await bell(page).click();
   expect(await at("waiting")).toEqual(["waiting", 0]);
-  await wheel("waiting", 210);
+  await wheel("waiting", 110);
   await bell(page).click();
   expect(await at("projects")).toEqual(["projects", 130]);
   await bell(page).click();
-  expect(await at("waiting")).toEqual(["waiting", 210]);
+  expect(await at("waiting")).toEqual(["waiting", 110]);
   // Text half typed in a row is there after a look at the projects.
   const row = page.locator(".wait-row", { hasText: "Push notifications" });
-  await row.getByRole("button", { name: "Reply…" }).click();
+  await row.getByRole("button", { name: "No…" }).hover();
+  await settle(page);
+  await row.getByRole("button", { name: "No…" }).click();
   await row.getByRole("textbox", { name: "Reply text" }).fill("Only for approvals");
   const typed = await scrollTop(page, "waiting");
   await first(page).click();
@@ -595,16 +597,19 @@ for (const seed of process.env.BELL_SEED ? process.env.BELL_SEED.split(",").map(
       "⌘J": [2, () => menu(page, "jump")],
       "a row is opened": [5, async () => {
         await press(page.locator({ projects: ".projects .row-task:visible", waiting: ".waiting .wait-task:visible", "search-results": ".search-row" }[shows()]));
-        // Under the pointer the row of a question that was read stays, though it is no longer on the list.
+        // Under the pointer a row that is off the list leaves its place empty.
         await page.mouse.move(700, 400);
       }],
       "a row is answered": [2, async () => {
         const row = page.locator(".wait-row", { has: page.locator(".wait-reply-quick button:visible") }).first();
         if (rule.hidden || shows() !== "waiting" || !await row.count()) return;
         const title = await row.locator(".wait-task").textContent();
+        // Its buttons show with the pointer on it.
+        await row.hover();
         await settle(page);
-        await row.getByRole("button", { name: "Continue", exact: true }).click();
+        await row.locator(".wait-reply-quick button:visible").first().click();
         await works(page, await page.evaluate((title) => window.__state.agents.find((a) => a.title === title).name, title));
+        await page.mouse.move(700, 400);
       }],
       "Progress is opened": [1, () => icon(page, "Progress").click()],
       "a bot is opened": [1, () => icon(page, pick(["Project Manager", "Daily Analysis", "Snowball"])).click()],

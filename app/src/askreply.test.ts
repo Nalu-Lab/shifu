@@ -22,6 +22,9 @@ const agent: AgentView = { name: "a", kind: "codex", cwd: "/w", dir_name: "w", b
 class FakeElement {
   className = ""; textContent = ""; title = ""; type = ""; placeholder = ""; value = "";
   hidden = false; disabled = false; isConnected = true;
+  /** The row's empty place, once it has gone from under the pointer. */
+  place: string | null = null;
+  closest(selector: string) { return selector === this.place ? this : null; }
   dataset: Record<string, string> = {};
   readonly children: FakeElement[] = [];
   readonly attrs = new Map<string, string>();
@@ -782,12 +785,15 @@ describe("the panel", () => {
     await flush();
     expect(status(panel)).toMatch(/Nothing was sent/);
     expect(errors).toEqual([]);
-    panel.update(agent);
-    option(panel, "Yes, merge").click();
-    // Read, and hidden from the list once the pointer has left (sidebar.ts).
-    Object.assign(panel.element, { isConnected: false });
-    await flush();
-    expect(errors.join()).toMatch(/Your answer to “a” was not sent/);
+    // Read, and hidden from the list once the pointer has left (sidebar.ts); while the pointer is there its place is kept.
+    for (const left of [{ isConnected: false }, { isConnected: true, place: ".gone" }]) {
+      panel.update(agent);
+      option(panel, "Yes, merge").click();
+      Object.assign(panel.element, left);
+      await flush();
+      expect(errors.splice(0).join()).toMatch(/Your answer to “a” was not sent/);
+      Object.assign(panel.element, { isConnected: true, place: null });
+    }
   });
 
   it("an answer by button counts for the Answer drawer, and one that did not go in is taken back (#393)", async () => {

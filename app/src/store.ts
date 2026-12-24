@@ -226,17 +226,26 @@ function holdUnread(name: string | null): void {
 export function dismissWaitingFor(name: string): void {
   // The drawer says what was opened before the panel in front changes.
   noteRead();
-  if (hideRead && lastRead && lastRead.name !== name) recordOpened(lastRead, findAgent(lastRead.name));
+  if (hideRead && lastRead && lastRead.name !== name) recordOpened([lastRead]);
   lastRead = undefined;
   const agent = agents.find((a) => a.name === name);
   if (covered || !windowFocused || !agent || isSnoozed(agent, Date.now() / 1000)) return;
   // Opened again, it is no longer held unread.
   if (name === unreadHold) holdUnread(null);
-  recordOpened(agent);
+  recordOpened([agent]);
 }
 
-function recordOpened(agent: AgentView, now = agent): void {
-  const next = recordWaitingOpened(waitingOpened, agent, false, now);
+/** "Mark all read": these finished turns count as opened and as seen, as a click on each would have it, all in one go. One
+ *  that has moved on since is left as it is now: what it says since was not read. */
+export function markRead(turns: readonly AgentView[]): void {
+  if (turns.some(({ name }) => name === unreadHold)) holdUnread(null);
+  seen = turns.reduce((all, { name }) => recordViewed(all, turns, name, true), seen);
+  seenListeners.forEach((l) => l(seen));
+  recordOpened(turns);
+}
+
+function recordOpened(shown: readonly AgentView[]): void {
+  const next = shown.reduce((opened, agent) => recordWaitingOpened(opened, agent, false, findAgent(agent.name)), waitingOpened);
   if (next === waitingOpened) return;
   waitingOpened = next;
   waitingOpenedListeners.forEach((listener) => listener(waitingOpened));

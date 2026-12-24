@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { PAGE_OWNER } from "./api";
-import type { AgentView } from "./format";
+import { type AgentView, displayKey } from "./format";
 import { tr } from "./i18n";
 import { getAgents, reportError, reportKept } from "./store";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
@@ -21,20 +21,19 @@ export function replyIdentity(agent: AgentView): string | null {
 }
 
 /** One-tap answers (decision queue step 2, Eddie 2026-12-16): only on a turn that finished, never on an interrupted
- *  one (`turn_done` false), and only where the typed Reply is offered. A turn that ended on a `shifu ask --you`
- *  question gets none: a "Yes" sent as a new prompt would not answer that question (its options are step 4). */
+ *  one (`turn_done` false), and only where a reply can go in. A turn that ended on a `shifu ask --you` question gets
+ *  none: a "Yes" sent as a new prompt would not answer that question (its options are step 4). */
 export function quickReplies(agent: AgentView): boolean {
   return !!replyIdentity(agent) && agent.turn_done === true && !agent.ask;
 }
 
-/** What each answer button does: the first two send their text at once; "No" and "Stop" open the Reply box with
- *  their start filled in, so a refusal always carries a reason. */
+/** What each answer button does, and whether it answers a question or a finished turn (`asked`): "No" opens the reply
+ *  field with its start filled in, so a refusal always carries a reason; the others send their text at once. */
 export const QUICK = () => [
-  { label: tr("好，就这么做", "Yes, go ahead"), send: tr("好，就这么做", "Yes, go ahead") },
-  { label: tr("继续", "Continue"), send: tr("继续", "Continue") },
-  { label: tr("不…", "No…"), prefill: tr("不，", "No, ") },
-  { label: tr("停下…", "Stop…"), prefill: tr("停下，", "Stop, ") },
-] as { label: string; send?: string; prefill?: string }[];
+  { label: tr("好，就这么做", "Yes, go ahead"), send: tr("好，就这么做", "Yes, go ahead"), asked: true },
+  { label: tr("不…", "No…"), prefill: tr("不，", "No, "), asked: true },
+  { label: tr("继续", "Continue"), send: tr("继续", "Continue"), asked: false },
+] as { label: string; send?: string; prefill?: string; asked: boolean }[];
 
 /** Refusal words, quotes, punctuation and spaces a refusal may start with; whatever follows them is its reason. */
 const REFUSAL_START = /^(?:[\p{P}\p{S}\s]|no(?:pe)?|stop|不要|不行|不|停下|停止|停|别)+/iu;
@@ -71,6 +70,9 @@ export function validReply(text: string): boolean {
   return !!text.trim() && Array.from(text).length <= 200 && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(text);
 }
 
+/** Whether what a panel says can be read there: its row is on the list, and not only its empty place (sidebar.ts). */
+export const inSight = (panel: Element): boolean => panel.isConnected && !panel.closest(".gone");
+
 type Phase = "queued" | "delivering" | "written" | "received" | "unknown" | "cancelled";
 const pending = (phase: string) => ["queued", "delivering", "written"].includes(phase);
 const message = (phase: string) => ({
@@ -104,13 +106,18 @@ interface Typed {
 /** Each receipt reserves one exact wait before invoking; refresh only queries it, never sends it again. */
 export class WaitReply {
   readonly element = document.createElement("div");
-  private readonly button = document.createElement("button");
+  /** The reply field that No… opens, and what a press said: the row places them. */
+  readonly below = document.createElement("div");
   private readonly feedback = document.createElement("div");
   private readonly quick = document.createElement("div");
-  private readonly quickButtons: HTMLButtonElement[] = [];
+  /** The answer buttons, each with its `asked`. */
+  private readonly quickButtons = new Map<HTMLButtonElement, boolean>();
+  /** An answer to this wait is on its way, or was given: it takes no other. */
+  private reserved = false;
   /** A tap found its wait gone: said on the row even after it shows the next wait. */
   private staleTap = false;
-  private identity: string | null = null;
+  /** The wait its buttons answer. */
+  identity: string | null = null;
   private agent: AgentView | null = null;
   private form: HTMLFormElement | null = null;
   /** The open editor: the wait it was opened for, which its text goes to or to none, and how it is drawn again. */
@@ -123,9 +130,6 @@ export class WaitReply {
   constructor(private readonly onDraft: () => void = () => {}) {
     this.element.className = "wait-reply";
     this.element.hidden = true;
-    this.button.type = "button";
-    this.button.className = "wait-reply-open";
-    this.button.textContent = tr("回复…", "Reply…");
     this.feedback.className = "wait-reply-status";
     this.feedback.setAttribute("role", "status");
     this.quick.className = "wait-reply-quick";
@@ -144,15 +148,15 @@ export class WaitReply {
           return;
         }
         if (answer.send) this.tap(answer.send, pressed);
-        else if (this.sameWait(pressed)) this.edit(answer.prefill);
+        else if (this.sameWait(pressed)) this.edit(b, answer.prefill!);
       });
-      this.quickButtons.push(b);
+      this.quickButtons.set(b, answer.asked);
       this.quick.append(b);
     }
-    this.element.append(this.quick, this.button, this.feedback);
+    this.element.append(this.quick);
+    this.below.append(this.feedback);
     this.element.addEventListener("click", (e) => e.stopPropagation());
     this.element.addEventListener("keydown", (e) => e.stopPropagation());
-    this.button.addEventListener("click", () => this.edit());
   }
 
   update(agent: AgentView): void {
@@ -161,6 +165,9 @@ export class WaitReply {
     const identity = replyIdentity(agent);
     // An Esc keeps the wait id but ends the finished turn: its buttons go at once.
     this.quick.hidden = !quickReplies(agent);
+    const asked = displayKey(agent) === "asked";
+    this.quick.classList.toggle("asked", asked);
+    for (const [b, forQuestion] of this.quickButtons) b.hidden = forQuestion !== asked;
     if (identity === this.identity) {
       this.typed?.redraw();
       return;
@@ -173,7 +180,7 @@ export class WaitReply {
     this.feedback.textContent = this.isSending ? submitting() : "";
     if (this.staleTap && identity) this.feedback.textContent = changed();
     this.staleTap = false;
-    this.element.hidden = !identity && !this.form;
+    this.element.hidden = !identity;
     this.busy(false);
     this.typed?.redraw(true);
     if (!identity) return;
@@ -209,8 +216,8 @@ export class WaitReply {
   }
 
   private busy(on: boolean): void {
-    this.button.disabled = on;
-    for (const b of this.quickButtons) b.disabled = on;
+    this.reserved = on;
+    for (const b of this.quickButtons.keys()) b.disabled = on;
   }
 
   /** Whether the row still shows the wait a press began on; if not, says so and nothing happens. */
@@ -224,7 +231,7 @@ export class WaitReply {
   /** One tap: the text goes at once to the wait this row shows, through the same guarded path as a typed reply.
    *  `pressed` is the wait shown when the press began (null for a click with no press, onetap.ts). */
   private tap(text: string, pressed: string | null = null): void {
-    if (this.form || this.button.disabled || !this.identity || !this.agent) return;
+    if (this.form || this.reserved || !this.identity || !this.agent) return;
     if (!this.sameWait(pressed)) return;
     const agent = { ...this.agent };
     const identity = this.identity;
@@ -238,12 +245,13 @@ export class WaitReply {
   }
 
   private current(): boolean {
-    return !!this.identity && this.element.isConnected
+    return !!this.identity && inSight(this.element)
       && getAgents().some((a) => replyIdentity(a) === this.identity);
   }
 
-  private edit(prefill?: string): void {
-    if (this.form || this.button.disabled || !this.current()) return;
+  /** `opener`: the button that opened it, where the keyboard goes back to. */
+  private edit(opener: HTMLElement, prefill: string): void {
+    if (this.form || this.reserved || !this.current()) return;
     // Bind the editor to the original destination, even if a queued event outlives its form.
     const agent = { ...this.agent! };
     const identity = this.identity!;
@@ -253,7 +261,7 @@ export class WaitReply {
     const input = document.createElement("input");
     input.type = "text";
     input.placeholder = tr("回复（最多 200 字）", "Reply (up to 200 characters)");
-    if (prefill) input.value = prefill;
+    input.value = prefill;
     input.setAttribute("aria-label", tr("回复内容", "Reply text"));
     const send = document.createElement("button");
     send.type = "submit";
@@ -280,8 +288,7 @@ export class WaitReply {
       if (this.form !== form) return;
       this.dropForm();
       this.feedback.textContent = "";
-      this.element.hidden = !this.identity;
-      if (this.identity === identity) this.button.focus();
+      if (this.identity === identity) opener.focus({ preventScroll: true });
       // The row may have been kept for this text alone (sidebar.ts).
       this.onDraft();
     };
@@ -316,9 +323,11 @@ export class WaitReply {
     form.append(input, send, cancel);
     this.form = form;
     this.typed = typed;
-    this.element.append(form);
-    input.focus();
-    if (prefill) input.setSelectionRange(input.value.length, input.value.length);
+    this.below.prepend(form);
+    // At the foot of the list style.css keeps it in sight: the rows do not scroll. Laid out first, or WebKit scrolls to
+    // it a moment later all the same.
+    void input.offsetHeight;
+    input.focus({ preventScroll: true });
   }
 
   /** Reserves the wait, then hands the text to the backend's guarded reply, which checks the wait again. */
@@ -433,7 +442,8 @@ export class WaitReply {
       // Given back: it answered nothing (the identity is name, session, pane, wait id).
       dropButtonAnswer(name, JSON.parse(identity)[3]);
       this.release(name, requestId, identity);
-      if (visible) this.busy(false);
+      // Also with its row hidden under the pointer (sidebar.ts `render`), which may show this wait again.
+      if (epoch === this.epoch && identity === this.identity) this.busy(false);
     }
     // Typed words that did not go in are told whatever this row shows, or whether anyone sees it.
     const text = phase === "cancelled" ? typedTexts.get(requestId) : undefined;

@@ -9,7 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { type AgentView, menuUp, shownAsk } from "./format";
 import { tr } from "./i18n";
 import { getAgents, reportError, reportKept } from "./store";
-import { quoted, validReply } from "./waitreply";
+import { inSight, quoted, validReply } from "./waitreply";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
 import { MOVED, bindPress, movedText, takePress } from "./onetap";
 import { setText } from "./settext";
@@ -59,9 +59,11 @@ export class AskReply {
   private readonly input = document.createElement("input");
   private readonly send = document.createElement("button");
   private readonly open = document.createElement("button");
-  private readonly feedback = document.createElement("div");
+  /** What a press said: here, or where the row places it. */
+  readonly feedback = document.createElement("div");
   private agent: AgentView | null = null;
-  private identity: string | null = null;
+  /** The question its buttons answer. */
+  identity: string | null = null;
   /** The options drawn now, so a poll that changes nothing rebuilds nothing (and a press is never cut short). */
   private drawn = "";
   /** The identity shown when the free-text answer's Enter or Send press began; null for one without a press. */
@@ -262,7 +264,7 @@ export class AskReply {
       }
       if (!this.settled) this.feedback.textContent = this.said();
     }
-    this.element.hidden = covered || (!ask && !this.settled && !keep);
+    this.element.hidden = this.feedback.hidden = covered || (!ask && !this.settled && !keep);
     if (!ask) {
       // Nothing asked any more: a refusal said earlier is not carried to the next question. A draft that stays says why it
       // is not sent now: the question can be taken back while an approval covers it.
@@ -407,7 +409,7 @@ export class AskReply {
         this.sending = null;
         this.why = why;
         this.feedback.textContent = this.said();
-      } else if (!typed && identity === this.identity && this.element.isConnected) this.feedback.textContent = why;
+      } else if (!typed && identity === this.identity && inSight(this.element)) this.feedback.textContent = why;
       else {
         // The panel shows another question now, or its row has left the list: what happened to this one is told instead.
         (typed ? reportKept : reportError)(tr(`给「${agent.name}」的答复${quoted(words)}没有送出（${reason}），请打开原对话查看。`,
@@ -428,7 +430,7 @@ export class AskReply {
   /** What became of an answer the backend took. The panel stays on its wait with it; a cancelled one frees the
    *  question to be answered again. `words`: what was typed, in no field any more. */
   private settle(name: string, wait: string | null, phase: Phase, words?: string): void {
-    const here = this.element.isConnected && wait !== null && (wait === this.settled
+    const here = inSight(this.element) && wait !== null && (wait === this.settled
       || (this.identity !== null && this.chosen?.ask === this.drawnAsk && wait === waitOf(this.agent)));
     if (phase === "cancelled" && this.settled === wait) this.settled = null;
     // Given back: it answered nothing (the wait string is name, session, pane, wait id).
