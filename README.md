@@ -71,7 +71,7 @@ Verify on its own first, and continue only when every line says `OK`:
 shasum -a 256 -c SHA256SUMS
 ```
 
-Then install the CLI. This block verifies again and changes nothing if verification fails; an existing `web` folder is renamed as a backup, not deleted:
+Then install the CLI. This block verifies again and changes nothing if verification fails; an existing `web` folder, which `shifu web` runs from, is renamed as a backup, not deleted:
 
 ```bash
 shasum -a 256 -c SHA256SUMS && (
@@ -79,7 +79,7 @@ shasum -a 256 -c SHA256SUMS && (
   mkdir -p "$HOME/.cargo/bin"
   install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
   if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
-  ditto bin/web "$HOME/.cargo/bin/web"   # runtime for shifu web
+  ditto bin/web "$HOME/.cargo/bin/web"
 )
 export PATH="$HOME/.cargo/bin:$PATH"
 ```

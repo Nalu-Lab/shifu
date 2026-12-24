@@ -107,14 +107,15 @@ def check_install_texts():
 
 def check_package_guides():
     """The guides inside the package install the CLI with the install guide's own block and nothing beside it: a failed
-    checksum changes nothing, a failed step ends it, and an existing ~/.cargo/bin/web is renamed. They once deleted it."""
+    checksum changes nothing, a failed step ends it, and an existing ~/.cargo/bin/web is renamed. They once deleted it.
+    No comment in the block: zsh takes none at its prompt, and one after `ditto …` made that step fail."""
     def block(rel):
         found = re.findall(r"^( *)shasum -a 256 -c SHA256SUMS && \(\n(.*?)^\1\)$", read(rel), re.M | re.S)
-        return [re.sub(r"\s+#.*", "", line).strip() for line in found[0][1].splitlines()] if len(found) == 1 else None
+        return [line.strip() for line in found[0][1].splitlines()] if len(found) == 1 else None
     web = ".cargo/bin/web"  # in any spelling: a command beside the block would change how often it is named
     want = block("docs/INSTALL.md")
     for rel in ["docs/INSTALL.md", "docs/INSTALL.zh-CN.md", "scripts/release/INSTALL.en.md", "scripts/release/INSTALL.zh-CN.md"]:
-        if not want or want[0] != "set -e" or block(rel) != want or read(rel).count(web) != "\n".join(want).count(web):
+        if not want or want[0] != "set -e" or "#" in "".join(want) or block(rel) != want or read(rel).count(web) != "\n".join(want).count(web):
             fail(f"{rel}: the block that installs the CLI in ~/.cargo/bin is not docs/INSTALL.md's; copy it from there, whole")
 
 

@@ -802,7 +802,7 @@ fn remove_agents(prefix: &Path) -> std::io::Result<()> {
 pub struct Removed {
     /// The version that was in use, whether or not it still ran.
     pub version: String,
-    /// What is left of it and of `npm-global`: there may be files of the person's in it.
+    /// What is left in the runtime folder, an earlier version too: there may be files of the person's in it.
     pub kept: Vec<PathBuf>,
 }
 
@@ -822,7 +822,8 @@ pub fn remove(layout: &Layout) -> Result<Option<Removed>, String> {
     fs::remove_file(layout.node_link()).map_err(|e| failed(&layout.node_link(), e))?;
     if let Some(dir) = node.as_ref().filter(|dir| as_unpacked(dir)) { fs::remove_dir_all(dir).map_err(|e| failed(dir, e))?; }
     let _ = fs::remove_dir(&layout.root);
-    let kept = [node, agents].into_iter().flatten().filter(|path| path.exists()).collect();
+    let mut kept: Vec<PathBuf> = fs::read_dir(&layout.root).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    kept.sort();
     Ok(Some(Removed { version, kept }))
 }
 
@@ -1079,10 +1080,10 @@ mod tests {
         }
     }
 
-    /// `remove`, when it leaves nothing of what it removes: the version that was in use.
+    /// `remove`: the version that was in use. What it says it left is what is there, all of it.
     fn removed(layout: &Layout) -> Option<String> {
         let done = remove(layout).unwrap()?;
-        assert_eq!(done.kept, Vec::<PathBuf>::new());
+        assert_eq!(done.kept, entries(&layout.root).iter().map(|name| layout.root.join(name)).collect::<Vec<_>>());
         Some(done.version)
     }
 
@@ -1701,7 +1702,11 @@ mod tests {
         npm_install(&layout, "@openai/codex", "codex");
         // Named as what goes: only what does.
         assert_eq!(status(&layout).agents, ["codex"]);
-        assert_eq!(remove(&layout).unwrap(), Some(Removed { version: VERSION.into(), kept: vec![prefix.clone()] }));
+        // An older version, as an update by an earlier Shifu left it: named as well.
+        let old = layout.root.join("node-v22.0.0");
+        fs::create_dir(&old).unwrap();
+        assert_eq!(remove(&layout).unwrap(), Some(Removed { version: VERSION.into(), kept: vec![old.clone(), prefix.clone()] }));
+        fs::remove_dir(&old).unwrap();
         for file in files { assert_eq!(fs::read_to_string(prefix.join(file)).unwrap(), "mine", "{file}"); }
         for (link, target) in links { assert_eq!(fs::read_link(layout.npm_bin().join(link)).unwrap(), Path::new(target)); }
         assert_eq!((entries(&layout.root), entries(&layout.npm_bin())), (vec!["npm-global".to_string()], ["folder", "out", "run.sh", "scope", "tool"].map(String::from).to_vec()));

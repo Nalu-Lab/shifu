@@ -631,7 +631,8 @@ fn a_merge_does_not_write_over_a_file_git_ignores_in_the_integration_workspace()
     git(&repo.root, &["add", "-f", "local.json"]);
     git(&repo.root, &["commit", "-q", "-m", "track local.json"]);
     let out = run(&repo.root, &["merge"]);
-    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("local.json"), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("local.json") && said.contains(kept.to_str().unwrap()), "{out:?}");
     assert_eq!(mine(), ["mine\n"; 3]);
 }
 

@@ -55,7 +55,7 @@ App 自带同版命令行（`Shifu.app/Contents/Resources/bin/shifu`），对话
 shasum -a 256 -c SHA256SUMS
 ```
 
-再安装命令行。这一段会先重新校验，校验不过就什么都不改；已有的 `web` 目录先改名备份，不直接删除：
+再安装命令行。这一段会先重新校验，校验不过就什么都不改；已有的 `web` 目录（`shifu web` 的运行文件）先改名备份，不直接删除：
 
 ```bash
 shasum -a 256 -c SHA256SUMS && (
@@ -63,7 +63,7 @@ shasum -a 256 -c SHA256SUMS && (
   mkdir -p "$HOME/.cargo/bin"
   install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
   if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
-  ditto bin/web "$HOME/.cargo/bin/web"   # shifu web 的运行文件
+  ditto bin/web "$HOME/.cargo/bin/web"
 )
 export PATH="$HOME/.cargo/bin:$PATH"
 ```

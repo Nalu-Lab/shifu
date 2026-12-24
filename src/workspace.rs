@@ -998,7 +998,10 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
         if !git(&integ, &["status", "--porcelain"])?.trim().is_empty() {
             return Err(crate::trf!("集成工作区有未提交内容，先处理再合并：{integ_str}", "The integration workspace has uncommitted changes; deal with them before merging: {integ_str}"));
         }
-        git(&integ, &["checkout", "-q", "--no-overwrite-ignore", "--detach", &start])?;
+        let files = go(&integ, &start)?;
+        if !files.is_empty() {
+            return Err(crate::trf!("集成工作区 {integ_str} 里有没提交的文件，{base_name} 现在也有它们：{}。先把它们从集成工作区移走，再重新合并。", "The integration workspace {integ_str} has files that are not committed, and {base_name} now has them too: {}. Move them out of the integration workspace, then merge again.", files.join(", ")));
+        }
     } else if integ.exists() {
         return Err(crate::trf!("集成工作区位置已被占用且不是本仓库的工作区：{integ_str}", "The integration workspace location is taken by something that is not a workspace of this repository: {integ_str}"));
     } else {
