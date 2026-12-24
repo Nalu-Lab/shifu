@@ -1335,7 +1335,8 @@ scene("with read questions hidden, Answer on the team bar opens the question of 
 scene("with read questions hidden, a click on the task leaves its lead's question listed while the drawer is over the lead, and resumes an ended lead as before", async (open) => {
   const page = await teammateOpen(open);
   await asks(page, "claude-r", "Release plan");
-  // The folded task's second line opens its lead.
+  // The folded task's second line, there while one of its conversations changed within twelve hours, opens its lead.
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status_since: Math.floor(Date.now() / 1000) - 600 } : a`);
   const line = taskEl(page, "t-release").locator(".task-fold");
   await openProjects(page);
   await line.click();

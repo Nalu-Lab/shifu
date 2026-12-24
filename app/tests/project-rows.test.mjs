@@ -244,11 +244,11 @@ scene("a row is as tall as the rule says whatever it holds, in the narrowest and
     asks("long", LONG, MIN, `${LONG}?`), done("unbroken", "w".repeat(140), HOUR, "x".repeat(280)),
     asks("chinese", "把支付回调改成幂等，并给对账脚本补上回归测试", 2 * HOUR, "对账脚本跑完了，有 3 笔对不上，要我先发邮件给财务，再把差额记到新表里吗？"),
     running("emoji", "🚀 Launch 👩‍👩‍👧‍👦 \u0e17\u0e35\u0e48\u0e19\u0e35\u0e48", 9 * MIN, { held: { count: 3, since: ago(HOUR), reason: "it is working" } }), agent("old", LONG, 3 * DAY, { kind: "codex" }),
-    approval("lead", LONG, MIN, `rm -r build && ${"y".repeat(200)}`, { held: { count: 12, since: ago(HOUR), reason: "it waits" } }), running("mate", "Tests", 5 * MIN),
+    approval("lead", LONG, 0, `rm -r build && ${"y".repeat(200)}`), running("mate", LONG, 0), approval("busy", LONG, MIN, "make", { held: { count: 12, since: ago(HOUR), reason: "it waits" } }),
     done("folded", LONG, 50 * MIN, LONG), agent("other", "Idle one", DAY),
   ];
-  const projects = { shop: [...alone(agents.slice(0, 5)), ["t-team", LONG, ["lead", "mate"], { mode: "team" }]], [`far-${"folder-".repeat(20)}`]: [["t-pair", LONG, ["folded", "other"]]] };
-  const expected = { long: 38, unbroken: 38, chinese: 38, emoji: 38, old: 25, "t-team": 25, lead: 38, mate: 38, "t-pair": 38 };
+  const projects = { shop: [...alone(agents.slice(0, 5)), ["t-team", LONG, ["lead", "mate", "busy"], { mode: "team" }]], [`far-${"folder-".repeat(20)}`]: [["t-pair", LONG, ["folded", "other"]]] };
+  const expected = { long: 38, unbroken: 38, chinese: 38, emoji: 38, old: 25, "t-team": 25, lead: 38, mate: 38, busy: 38, "t-pair": 38 };
   for (const [sidebar, width, colours] of [[100, 180, {}], [100, 520, LIGHT], [120, 180, LIGHT], [120, 520, {}], [150, 248, {}]]) {
     const page = await open_({ agents, file: file("t-team", projects), fresh: { "t-emoji": 12, "t-pair": 3 }, storage: storage({ sidebar, width, ...colours }) }, { scale: 2 });
     await page.locator(".task-new:visible").first().waitFor();
@@ -256,20 +256,38 @@ scene("a row is as tall as the rule says whatever it holds, in the narrowest and
     // To a tenth of a pixel: the engines lay out in 64ths.
     const drawn = Object.entries({ ...expected, "/w/shop": 25, [`/w/${Object.keys(projects)[1]}`]: 25 }).map(([key, height]) => [key, (height * sidebar / 100).toFixed(1)]);
     expect(Object.fromEntries((await rows(page)).map((r) => [r.key, r.height.toFixed(1)])), `${sidebar}% ${width}px`).toEqual(Object.fromEntries(drawn));
-    // What does not fit is cut, a name first, then "Lead"; the age, the counts and the arrow stay whole inside the row.
+    // "Lead" is beside a name that keeps 3em, or not there: the name then has as much room as a teammate's.
+    const heads = Object.fromEntries(await page.locator(".projects .row:visible").evaluateAll((all) => all.map((row) => {
+      const [name, lead] = [".row-name", ".row-lead"].map((part) => row.querySelector(part).getBoundingClientRect());
+      return [row.dataset.agent, { room: name.width, tagged: lead.width > 0 && lead.top < name.bottom }];
+    })));
+    expect(Object.keys(heads).filter((name) => heads[name].tagged), `${sidebar}% ${width}px`).toEqual(width === 520 ? ["lead"] : []);
+    if (heads.lead.tagged) expect(heads.lead.room).toBeGreaterThanOrEqual(39 * sidebar / 100);
+    else expect(Math.abs(heads.lead.room - heads.mate.room), `${sidebar}% ${width}px: ${JSON.stringify(heads)}`).toBeLessThan(1);
+    // What else does not fit is cut in the name; the age, the counts and the arrow stay whole inside the row.
     expect(await page.locator(".sidebar .projects").evaluate((list) => {
       const edge = list.getBoundingClientRect().right;
       const out = [...list.querySelectorAll("*")].filter((e) => e.getClientRects().length && getComputedStyle(e).opacity !== "0" && e.getBoundingClientRect().right > edge + 0.5);
       const cut = [...list.querySelectorAll(".row-age, .row-held, .task-new, .task-disclosure")].filter((e) => e.getClientRects().length && e.scrollWidth > e.clientWidth + 1);
       return [...out, ...cut].map((e) => e.className);
     }), `${sidebar}% ${width}px`).toEqual([]);
-    // Renamed in place: the field is no taller than the name was.
+    // Renamed in place: no row moves, and the field is all there, taller than the line it is in.
     const before = places(await rows(page));
     await page.locator('.projects .row[data-agent="long"]').dblclick();
     await page.locator(".projects .task-edit").waitFor();
     await read(page);
     expect(places(await rows(page))).toEqual(before);
+    expect(await page.locator(".projects .task-edit").evaluate((field) => {
+      const { left, width, top, bottom } = field.getBoundingClientRect();
+      return [top + 1, bottom - 1].map((y) => document.elementsFromPoint(left + width / 2, y).includes(field));
+    }), `${sidebar}% ${width}px`).toEqual([true, true]);
     await shot(page, `rows-${sidebar}-${width}`);
+    await page.keyboard.press("Escape");
+    expect(places(await rows(page))).toEqual(before);
+    await page.locator('.projects .row[data-agent="lead"]').click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Rename" }).click();
+    expect(await page.locator(".projects .task-edit").evaluate((field) => field.getBoundingClientRect().width), `${sidebar}% ${width}px`).toBeGreaterThanOrEqual(heads.mate.room - 1);
+    await shot(page, `rename-${sidebar}-${width}`);
     await page.keyboard.press("Escape");
     expect(places(await rows(page))).toEqual(before);
     await page.close();
@@ -356,6 +374,26 @@ scene("opening a finished conversation of a task moves none of its rows, also on
   expect(await names()).toEqual(["second", "third", "first"]);
 });
 
+/** It goes to the end of its task's own order, as when it was moved to another task and back. */
+const toTheEnd = async (page, name) => {
+  const order = await page.evaluate(`(async () => {
+    const task = window.__state.file.tasks.find((t) => t.agents.includes("${name}"));
+    task.agents = [...task.agents.filter((a) => a !== "${name}"), "${name}"];
+    await window.__emit("tasks-changed");
+    return task.agents.join();
+  })()`);
+  await expect.poll(() => page.evaluate(`import("/src/store.ts").then((s) => s.getTasks().find((t) => t.agents.includes("${name}")).agents.join())`)).toBe(order);
+};
+scene("the first row of a Team task is its lead's and says so, also once the task's own order is all that changed", async (open_) => {
+  const page = await open_({ storage: storage(), agents: [running("first", "Plan", 3 * MIN), running("second", "Build", 2 * MIN), running("third", "Check", MIN)],
+    file: file("t-crew", { shop: [["t-crew", "Crew", ["first", "second", "third"], { mode: "team" }]] }) });
+  await taskRow(page, "t-crew").locator(".task-disclosure").click();
+  const lead = async () => [(await rows(page))[2].key, ...await page.locator(".projects .row", { has: page.locator(".row-lead:visible") }).evaluateAll((all) => all.map((e) => e.dataset.agent))];
+  expect(await lead()).toEqual(["first", "first"]);
+  await toTheEnd(page, "first");
+  await expect.poll(lead).toEqual(["second", "second"]);
+});
+
 /** The same numbers for the same seed (mulberry32). */
 const random = (seed) => () => {
   seed = (seed + 0x6d2b79f5) | 0;
@@ -377,7 +415,7 @@ const LATER = ["kit", "liv"];
 // long ago it last changed, so a press in the sidebar never moves another row. What the agents and the person can do, in
 // an order nobody chose. A fold is the one press meant to move rows, and it moves only those below it. These two seeds
 // reach all 19 kinds of row between them.
-for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(Number) : [17, 19]) {
+for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(Number) : [24, 30]) {
   scene(`a random walk (seed ${seed}): the bold rows are the waiting list's, and no press moves another row`, async (open_) => {
     const next = random(seed);
     const pick = (all) => all[Math.floor(next() * all.length)];
@@ -411,9 +449,11 @@ for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(
     }));
     /** The rows, and what they go by, at one moment. */
     const look = () => page.evaluate(`(async () => {
-      const [{ getWaitingList, getAgents, getTasks, getCurrentId }, { taskAgents }] = await Promise.all([import("/src/store.ts"), import("/src/tasks.ts")]);
+      const [{ getWaitingList, getAgents, getAgentOrder, getTasks, getCurrentId }, { taskAgents, taskLead }] = await Promise.all([import("/src/store.ts"), import("/src/tasks.ts")]);
       const now = Date.now() / 1000;
-      return { all: ${ROWS}, current: getCurrentId(), waits: getWaitingList().map(({ agent }) => ({ name: agent.name, approval: agent.status === "needs_approval" && !(agent.snoozed_until > now) })),
+      return { all: ${ROWS}, current: getCurrentId(), lead: taskLead(getTasks().find((t) => t.id === "t-crew"), getAgents(), getAgentOrder()["t-crew"])?.name,
+        tagged: [...document.querySelectorAll(".projects .row-lead")].filter((e) => e.getClientRects().length).map((e) => e.closest(".row").dataset.agent),
+        waits: getWaitingList().map(({ agent }) => ({ name: agent.name, approval: agent.status === "needs_approval" && !(agent.snoozed_until > now) })),
         changed: Object.fromEntries(getAgents().map((a) => [a.name, now - a.status_since < 12 * 3600])),
         byState: Object.fromEntries(getTasks().map((t) => [t.id, taskAgents(t, getAgents()).map((a) => a.name).join()])) };
     })()`);
@@ -426,6 +466,7 @@ for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(
       const { all } = at;
       const wanted = asked(at);
       expect(Object.fromEntries(all.map(({ key, bold, height, number }) => [key, { bold, height: Math.round(height), number }])), why()).toEqual(wanted);
+      expect(at.tagged, `${why()} (tagged "Lead")`).toEqual(!by.projects.has("beta") && unfolded(taskWith("t-crew")) ? [at.lead] : []);
       for (const [key, { bold, height, number }] of Object.entries(wanted)) {
         const task = taskWith(key);
         const kind = !task ? (by.projects.has(key.slice(3)) ? "folded project" : "project") : key !== task.id ? (task.names.length > 1 ? "in a task" : "alone")
@@ -499,6 +540,7 @@ for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(
         there.delete(name);
         await page.evaluate(`window.__state.agents = window.__state.agents.filter((a) => a.name !== ${JSON.stringify(name)}); window.__push()`);
       }],
+      "one goes to the end of its task": [2, () => toTheEnd(page, pick([...there]))],
       "six hours pass": [3, () => page.clock.fastForward(6 * HOUR * 1000)],
       // The person.
       "a row is opened": [5, press(() => openOne(".row"))],

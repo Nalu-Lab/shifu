@@ -173,8 +173,8 @@ const SAVED_REPLY_CHARS = 300;
 const pointsElsewhere = (line: string): boolean =>
   /^:+[A-Za-z][^{]*\{.*\}$/.test(line) || /^\[[^\]]*\]\([^)]*\)$/.test(line) || /^(https?:\/\/|\/|~\/)\S*$/.test(line) || /[:：]$/.test(line);
 
-/** A line of a reply without its Markdown marks. */
-export const plainLine = (line: string): string => line.replace(/\*\*|__|`/g, "").replace(/^[\s>#*+-]+/, "").trim();
+/** A line of a reply without its Markdown marks. "-17%", "--dry-run" and "#587" begin with none: a mark has a space after it. */
+export const plainLine = (line: string): string => line.replace(/\*\*|__|`/g, "").replace(/^(?:[\s>]|[#*+-]+(?=\s|$))+/, "").trim();
 
 /** What a waiting agent wants, in one line; empty when it does not wait or nothing says. */
 export function waitingFor(agent: Pick<AgentView, "status" | "last_message" | "waiting_for">): string {

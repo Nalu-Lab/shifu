@@ -327,7 +327,8 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
 export function rowSaid(agent: AgentView, wait: Waiting | undefined, nowSecs?: number): string {
   const text = wait ? waitingSummary(wait.agent, nowSecs).full
     : agent.status !== "needs_reply" ? ""
-    // Its question tool is still up, read but not answered: the turn has not ended.
+    // A question that is read and still open. Its turn may have had no other words (#459).
+    : shownAsk(agent) || agent.pending_questions?.length ? waitingPresentation(agent, nowSecs).text
     : agent.wait_kind === "question_tool" ? agent.waiting_for
     : agent.last_message?.split("\n").map(plainLine).join("\n");
   return text?.split("\n").find((line) => line.trim())?.trim() ?? "";

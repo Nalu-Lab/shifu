@@ -935,6 +935,25 @@ body.fullscreen.side-hidden .team-bar {
   white-space: nowrap;
 }
 
+/* The name, and "Lead" beside it while that leaves the name 3em; else "Lead" wraps to a line that is not seen. */
+.row-who {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  height: 17px;
+  overflow: hidden;
+}
+
+.row-who .row-name {
+  flex-basis: 3em;
+}
+
+/* The field it is renamed in is taller than the line, and has the room of "Lead" too. */
+.row-who:has(.task-edit) { overflow: visible; }
+.row-who:has(.task-edit) .row-lead { display: none; }
+
 .row :is(.row-mark-box, .row-mark) {
   width: 12px;
   height: 12px;
@@ -1139,8 +1158,6 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 .row-lead[hidden] { display: none; }
-/* In a narrow sidebar it gives way before the age does. */
-.row .row-lead { flex-shrink: 1; overflow: hidden; }
 
 /* The task record button (#359): only while the task row is hovered or has focus inside it. Until then its room, 20px
    and a gap of 6px, is the name's. */

@@ -296,9 +296,17 @@ describe("rowSaid", () => {
     expect(said({ ...read, last_message: "\n---\n> 已经完成。\n下一步？\n好" }, false)).toBe("已经完成。");
     for (const last_message of [null, "", " \n"]) expect(said({ ...read, waiting_for: null, last_message }, false)).toBe("");
   });
-  it("shows a question its tool still asks, not the reply of the turn before", () => {
-    const asked = { ...agent("a", "needs_reply"), wait_kind: "question_tool" as const, last_message: reply, waiting_for: "Which region?" };
-    expect(rowSaid(asked, undefined)).toBe("Which region?");
+  it("keeps the sign, the flag or the issue number a reply begins with: only a mark with a space after it is Markdown", () => {
+    const read = (last_message: string) => said({ mark: "parked", waiting_for: "More.", last_message: `${last_message}\nMore.` }, false);
+    for (const line of ["-17% vs. yesterday.", "--dry-run is on.", "#587 is ready.", "+3 tests"]) expect(read(line)).toBe(line);
+    for (const line of ["- Ready", "* Ready", "### Ready", "> Ready", ">- **Ready**", "---\nReady", "* * *\nReady"]) expect(read(line)).toBe("Ready");
+  });
+  it("shows a question that is read and still open, not the reply of the turn before", () => {
+    const read = { ...agent("a", "needs_reply"), mark: "parked" as const, last_message: reply, waiting_for: "region?" };
+    expect(rowSaid({ ...read, wait_kind: "question_tool", waiting_for: "Pick one:" }, undefined)).toBe("Pick one:");
+    // The turn ended on the question itself, without a word of its own (#459).
+    expect(rowSaid({ ...read, ask: { id: "q", question: "Which\nregion?", options: [] } }, undefined)).toBe("Which region?");
+    expect(rowSaid({ ...read, kind: "codex", pending_questions: ["Which branch?", "Squash?"] }, undefined)).toBe("Which branch?");
   });
   it("is empty in every other state: the last message is the turn before", () => {
     for (const status of ["running", "starting", "idle", "exited"] as const) expect(said({ status, last_message: reply }, false)).toBe("");

@@ -336,11 +336,12 @@ class Row {
   ) {
     this.element.draggable = !taskHooks;
     this.element.dataset.agent = agentName;
-    const head = el("div", "row-head");
+    const head = el("div", "row-head"), who = el("span", "row-who");
+    who.append(this.name, this.leadTag);
     this.leadTag.hidden = true;
     this.leadTag.title = tr("其他对话向它汇报；打开任务时先到它（除非别的对话在等你）。右键别的对话可「设为组长」。",
       "The others report to it, and opening the task lands here unless another conversation needs you. Right-click another conversation to make it the lead.");
-    head.append(this.dot, this.mark, this.name, this.leadTag, this.held.element, ...(taskHooks?.fresh ? [taskHooks.fresh.element] : []), this.age);
+    head.append(this.dot, this.mark, who, this.held.element, ...(taskHooks?.fresh ? [taskHooks.fresh.element] : []), this.age);
     this.element.append(head, this.words);
     this.element.classList.toggle("row-task", !!taskHooks);
 
@@ -965,7 +966,7 @@ class TaskView {
     this.disclosure.setAttribute("aria-label", disclosureLabel);
     this.agentBox.hidden = !expanded;
     // Worked out anew when a conversation changes, not when its reply is read: opening one moves no other row.
-    const states = JSON.stringify([team, order, mine.map((a) => [a.name, a.status, a.status_since].join()).sort()]);
+    const states = JSON.stringify([team, order, task.agents, mine.map((a) => [a.name, a.status, a.status_since].join()).sort()]);
     if (states !== this.placedFor) {
       this.placedFor = states;
       this.placed = (team ? leadFirst(task, agents, order) : inDraggedOrder(mine, order)).map((a) => a.name);
