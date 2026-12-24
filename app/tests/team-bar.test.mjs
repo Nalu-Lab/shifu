@@ -1225,7 +1225,12 @@ const asks = async (page, name, title) => {
 };
 /** The setting as it is for someone who never touched it. */
 const untouched = (over) => ({ ...quietTeam(), hideRead: undefined, ...over });
-const otherTask = (page) => taskEl(page, "t-solo").locator(".row-task").click();
+/** To another task by its row in the projects; then Waiting for you again, whose rows the scenes check. */
+const otherTask = async (page) => {
+  await openProjects(page);
+  await taskEl(page, "t-solo").locator(".row-task").click();
+  await openBell(page);
+};
 /** Opened: off the badge at once, and off the list once the pointer has left it. */
 const leavesOnceAway = async (page) => {
   await expect.poll(() => badge(page)).toBe(0);
@@ -1263,7 +1268,7 @@ for (const [how, go] of Object.entries({ "from a teammate's chip": (page) => chi
 
 const farMac = { name: "Far Mac", relay: "https://relay.example", host: "1".repeat(32), credential: { id: "2".repeat(32), key: "3".repeat(64) } };
 for (const [where, { hide, show, go = otherTask }] of Object.entries({
-  "under the Progress page": { hide: (page) => page.locator(".nav-row", { hasText: "Progress" }).click() },
+  "under the Progress page": { hide: (page) => page.locator(".tool-rail").getByRole("button", { name: "Progress" }).click() },
   "under the Setup Checklist": {
     hide: (page) => menuItem(page, "setup-check"),
     show: (page) => page.locator(".setup-overlay").getByRole("button", { name: "Close", exact: true }).click(),
