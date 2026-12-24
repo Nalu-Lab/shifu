@@ -681,6 +681,42 @@ fn a_merge_keeps_changes_in_the_integration_workspace_that_are_not_committed() {
 }
 
 #[test]
+fn a_git_that_cannot_try_a_merge_first_merges_only_where_no_ignored_file_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    for (name, file) in [("first", "one.txt"), ("second", "two.txt"), ("third", "three.txt"), ("fourth", "four.txt"), ("tracks", "target/result.txt")] {
+        let (tree, _) = repo.scoped(name, file);
+        fs::create_dir_all(tree.join(file).parent().unwrap()).unwrap();
+        fs::write(tree.join(file), format!("from {name}\n")).unwrap();
+        git(&tree, &["add", "-f", file]);
+        commit_all(&tree, name);
+    }
+    // As Git before 2.38: it knows no `merge-tree --write-tree`.
+    let old = repo.dir.join("old");
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("git"), "#!/bin/sh\ncase \" $* \" in *' merge-tree '*) echo 'usage: git merge-tree <base-tree> <branch1> <branch2>' >&2; exit 129;; esac\nPATH=${PATH#*:}\nexec git \"$@\"\n").unwrap();
+    fs::set_permissions(old.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let merge = |branches: &[&str], check: &str| {
+        let branches = branches.iter().flat_map(|name| ["--branch".to_string(), format!("shifu/{name}")]);
+        Command::new(env!("CARGO_BIN_EXE_shifu")).args(["workspace", "merge", "--json", "--check", check]).args(branches).current_dir(&repo.root)
+            .env("SHIFU_HOME", &repo.dir).env("PATH", format!("{}:{}", old.display(), std::env::var("PATH").unwrap())).output().unwrap()
+    };
+    // A new workspace, then the one kept from that merge: nothing in there could be lost.
+    for (branches, merged) in [(&["first", "second"][..], serde_json::json!(["shifu/first", "shifu/second"])), (&["third"], serde_json::json!(["shifu/third"]))] {
+        let out = merge(branches, "true");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["merged"], merged);
+    }
+    // The first branch's check leaves a file there that Git ignores, and the next branch has one by that name.
+    let main = git(&repo.root, &["rev-parse", "main"]);
+    let out = merge(&["fourth", "tracks"], "mkdir -p target && echo mine > target/result.txt");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("2.38") && said.contains("git worktree remove"), "{out:?}");
+    let kept = repo.dir.join("repo with 空格-integrate-wt");
+    assert_eq!((fs::read_to_string(kept.join("target/result.txt")).unwrap().as_str(), git(&repo.root, &["rev-parse", "main"])), ("mine\n", main));
+}
+
+#[test]
 fn merge_skips_conflicts_failed_checks_and_branches_changed_after_ready() {
     let repo = Repo::new();
     let (a, _) = repo.scoped("first", "src.txt");

@@ -793,16 +793,16 @@ fn go_back(dir: &Path, before: &str, branch: &str) -> Res<()> {
 
 /// The files in the workspace `dir`, at commit `before`, that merging `branch` would write over. `git merge` itself writes
 /// over a file it ignores without a word, with `--no-overwrite-ignore` too unless it only moves forward. So the result is
-/// made first, without touching the workspace, and checked out there. A Git too old for that stops the merge, unless the
-/// workspace is one this merge made (not `kept`).
-fn in_the_way(dir: &Path, before: &str, branch: &str, kept: bool) -> Res<Vec<String>> {
+/// made first, without touching the workspace, and checked out there. With a Git too old for that, branches are merged
+/// only while the workspace holds no such file, whoever left it: the person, or a check just now.
+fn in_the_way(dir: &Path, before: &str, branch: &str) -> Res<Vec<String>> {
     let trial = git_output(dir, &["merge-tree", "--write-tree", "--allow-unrelated-histories", before, branch])?;
     // 1: with conflicts, which are in the tree as the merge would leave them.
     if !matches!(trial.status.code(), Some(0 | 1)) {
-        if !kept {
+        if git(dir, &["ls-files", "--others", "--ignored", "--exclude-standard"])?.is_empty() {
             return Ok(Vec::new());
         }
-        return Err(crate::trf!("分不清合并会不会盖掉 {} 里被 git 忽略的文件（需要 Git 2.38 或更新）：{}\n更新 Git，或者那里没有要留的东西时用 git worktree remove 删掉它，再重新合并。", "Cannot tell whether the merge would write over files git ignores in {} (this needs Git 2.38 or later): {}\nUpdate Git, or remove that workspace with git worktree remove when nothing in it is needed, and merge again.",
+        return Err(crate::trf!("分不清合并会不会盖掉 {} 里被 git 忽略的文件（需要 Git 2.38 或更新）：{}\n更新 Git。或者一次只合并一个分支，每次先用 git worktree remove 删掉那个工作区，前提是里面没有要留的东西。", "Cannot tell whether the merge would write over files git ignores in {} (this needs Git 2.38 or later): {}\nUpdate Git. Or merge one branch at a time and remove that workspace before each (git worktree remove), if nothing in it is to be kept.",
             dir.display(), String::from_utf8_lossy(&trial.stderr).lines().next().unwrap_or_default()));
     }
     let tree = String::from_utf8_lossy(&trial.stdout).lines().next().unwrap_or_default().to_owned();
@@ -993,8 +993,7 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
     let integ_str = integ.to_str().ok_or(crate::lang::tr("集成工作区路径不是 UTF-8", "The integration workspace path is not UTF-8"))?.to_owned();
     report.integration = integ_str.clone();
     // One kept from an earlier merge may hold files of the person's that Git ignores, such as settings for the checks.
-    let kept = trees.iter().any(|t| Path::new(&t.path) == integ);
-    if kept {
+    if trees.iter().any(|t| Path::new(&t.path) == integ) {
         if !git(&integ, &["status", "--porcelain"])?.trim().is_empty() {
             return Err(crate::trf!("集成工作区有未提交内容，先处理再合并：{integ_str}", "The integration workspace has uncommitted changes; deal with them before merging: {integ_str}"));
         }
@@ -1010,7 +1009,7 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
 
     for branch in candidates {
         let before = value(&integ, &["rev-parse", "HEAD"])?;
-        let files = in_the_way(&integ, &before, &branch, kept)?;
+        let files = in_the_way(&integ, &before, &branch)?;
         if !files.is_empty() {
             report.would_overwrite.push(Skipped { branch, files, ..Default::default() });
             continue;

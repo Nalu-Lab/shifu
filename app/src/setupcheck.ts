@@ -5,7 +5,7 @@
  *  checklist steps aside meanwhile and comes back by itself once the detection sees the result. Nothing runs
  *  without a click. Shown on the empty page and in the first-run guide until ready, and from the app menu any
  *  time. */
-import { type CliFound, type CliReport, type SetupExtras, type SetupTabAction, clipboardWrite, pathOpen, setupExtras, setupNodeRemove, setupOpen, setupTabIdle } from "./api";
+import { type CliFound, type CliReport, type SetupExtras, type SetupTabAction, clipboardWrite, pathOpen, pathReveal, setupExtras, setupNodeRemove, setupOpen, setupTabIdle } from "./api";
 import { getClis, onClisChange, refreshClis, splitAgents } from "./models";
 import { missingLine } from "./newpopover";
 import { reportError } from "./store";
@@ -420,12 +420,12 @@ export function removeWarning(agents: string[]): string {
 /** What removing Shifu's Node left where it was, said in the checklist it was removed from. */
 const leftBehind = new WeakMap<HTMLElement, string[]>();
 
-/** Each path opens in the Finder: the folder it is in is a hidden one. */
+/** Each path is shown in the Finder, not opened: it can be a program, and the folder it is in is a hidden one. */
 function keptNote(paths: string[]): HTMLElement {
   const note = document.createElement("div");
   note.className = "setup-detail";
   note.append(tr("Node.js 已移除。这些还在，里面可能有你自己的文件，不需要就删掉：", "Node.js is removed. Still there, because there may be files of your own in it (delete what you do not need): "));
-  for (const path of paths) note.append(button(path, "link-btn setup-kept", () => pathOpen(path).catch(reportError)), " ");
+  for (const path of paths) note.append(button(path, "link-btn setup-kept", () => pathReveal(path).catch(reportError)), " ");
   return note;
 }
 

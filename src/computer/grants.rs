@@ -432,7 +432,7 @@ pub fn answer(dir: &Path, id: &str, token: &str, since: SystemTime, now: SystemT
             Err(refused) => naming(refused, id),
         });
     }
-    if json_files(&dir.join(REQUESTS)).iter().any(|(_, value)| value["tokenSha256"] == hash.as_str()) {
+    if requests(dir).iter().any(|(_, value)| value["tokenSha256"] == hash.as_str()) {
         return Some(wait_refusal(id, "grant_request_replaced", crate::trf!("申请 {id} 已被这个对话后来的一次申请替换；等那一次的答复",
             "Request {id} was replaced by a newer request from this conversation; wait for the answer to that one"), "wait_for_approval"));
     }

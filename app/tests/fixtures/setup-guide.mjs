@@ -316,7 +316,7 @@ scene("an armed Remove for Shifu's Node.js stays armed when the checklist repain
   expect(await calls(page, "setup_node_remove")).toBe(1);
 });
 
-scene("removing Shifu's Node.js says in the checklist what was left, and opens it", { ...returning(), kept: ["/Users/me/.shifu/runtime/node-v24.11.0", "/Users/me/.shifu/runtime/npm-global"] }, async (page) => {
+scene("removing Shifu's Node.js says in the checklist what was left, and shows it in the Finder", { ...returning(), kept: ["/Users/me/.shifu/runtime/node-v24.11.0", "/Users/me/.shifu/runtime/npm-global"] }, async (page) => {
   await openChecklist(page);
   expect(await checklist(page).getByText("Still there").count()).toBe(0);
   await nodeRow(page).getByRole("button", { name: "Remove…" }).click();
@@ -327,7 +327,7 @@ scene("removing Shifu's Node.js says in the checklist what was left, and opens i
   // Whole, within the list's width.
   expect(await paths.evaluateAll((all) => all.filter((el) => el.getBoundingClientRect().right > el.closest(".setup-check").getBoundingClientRect().right + 1).length)).toBe(0);
   await paths.last().click();
-  expect(await calls(page, "path_open")).toBe(1);
+  expect([await calls(page, "path_reveal"), await calls(page, "path_open")]).toEqual([1, 0]);
   // Installed again without closing the checklist: those folders are in use, and no longer offered for deleting.
   await nodeRow(page).getByRole("button", { name: "Install" }).click();
   await back(page).waitFor({ timeout: 5000 });

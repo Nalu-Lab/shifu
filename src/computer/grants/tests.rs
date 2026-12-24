@@ -681,6 +681,9 @@ fn a_file_that_is_no_launch_or_request_of_shifus_is_never_cleared_away() {
     let next = id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.Notes"], false), noon()).unwrap());
     assert!(!file(REQUESTS, &old).exists() && file(REQUESTS, &next).exists());
     kept("asked again");
+    // Denied: a copy with its token in it does not stand for a newer request.
+    deny(&dir, &next, noon()).unwrap();
+    assert_eq!(answer(&dir, &next, &tk("a"), noon(), noon()).unwrap()["error"]["code"], "grant_denied");
     // It is launched again, closed, and much later another one asks: too old, and malformed ones of Shifu's, go.
     fs::write(file(LAUNCHES, &"1".repeat(64)), "{\"v\":1,\"launchedAt\":\"?\"}").unwrap();
     fs::write(file(REQUESTS, "1798119972139-0000cafe"), "{\"id\":\"1798119972139-0000cafe\"}").unwrap();
