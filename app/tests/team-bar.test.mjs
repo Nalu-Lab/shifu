@@ -188,6 +188,9 @@ async function start(browser, server, state, again) {
     await import("/src/main.ts");
   })()`);
   await page.locator(".sidebar .new-task").waitFor({ timeout: 5000 });
+  // What comes out with the pointer on a row is there at once, and takes a press at once: that it does not has scenes of its own
+  // (waiting-rows.test.mjs).
+  await page.addStyleTag({ content: ".wait-row * { transition: none !important; animation: none !important; }" });
   return openBell(page);
 }
 
@@ -1451,20 +1454,15 @@ const listed = (page) => waitRows(page).then((rows) => rows.map(([title]) => tit
 /** One-tap buttons take no press that begins within onetap.ts SETTLE_MS of their rows moving (#457): a scene that has
  *  just drawn or changed them waits past it before pressing. */
 const settle = (page) => page.waitForTimeout(700);
-/** Presses Not now, or Continue or Reply… of a finished turn, which take a press once they have been out under the pointer for
- *  0.6 s. Waited for, as Playwright's own click would scroll them about until then. */
+/** Presses Not now, or Continue or Reply… of a finished turn, which come out with the pointer on their row. */
 const pressQuiet = async (row, name) => {
   const button = row.getByRole("button", { name, exact: true });
-  const [x, y] = centre(await button.boundingBox());
-  await row.page().mouse.move(x, y);
-  await expect.poll(() => button.evaluate((b, [x, y]) => document.elementFromPoint(x, y) === b, [x, y])).toBe(true);
+  await row.page().mouse.move(...centre(await button.boundingBox()));
   await button.click();
 };
 /** What opens the field where a reply is typed: Reply…, or a question's No…, which fills in its start; gone while it is open. */
 const opener = (row) => row.locator(".wait-reply button:visible", { hasText: /^(Reply|No)…$/ });
 const openReply = async (row) => { await settle(row.page()); await pressQuiet(row, await opener(row).textContent()); };
-/** They take a press at once, as they do when the pointer has been there: for one made as soon as the rows have moved. */
-const rested = (page) => page.addStyleTag({ content: ".wait-row * { transition: none !important; animation: none !important; }" });
 const centre = (box) => [box.x + box.width / 2, box.y + box.height / 2];
 
 scene("guarded reply sends the typed answer to the exact live wait once, even while delivery is pending", async (open) => {
@@ -2185,7 +2183,6 @@ scene("a Not now press goes through the one-tap binding: a list change under it,
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   await settle(page);
   // The upper row leaves just before the pointer comes to its Not now: the lower one's is there.
-  await rested(page);
   const [x, y] = centre(await waitRow(page, "Review release PR").getByRole("button", { name: "Not now", exact: true }).boundingBox());
   await emitAgents(page, leaves("codex-r"));
   await expect.poll(() => listed(page)).toEqual(["Login bug"]);
@@ -3422,7 +3419,6 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   const moved = await open(twoFinished());
   const movedRow = waitRow(moved, "Review release PR");
   await atFoot(moved, movedRow);
-  await rested(moved);
   await emitAgents(moved, leaves("claude-s"));
   await expect.poll(() => listed(moved)).toEqual(["Review release PR"]);
   await pressQuiet(movedRow, "Not now");
