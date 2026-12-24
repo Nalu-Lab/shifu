@@ -379,21 +379,21 @@ scene("two new tasks asked for in a row end on the second, also when it finishes
 });
 
 scene("a new task asked for from the progress page is shown when it has started; the page opened after asking stays", orig(), async (page) => {
-  const progressRow = page.locator(".sidebar .nav-row", { hasText: "Progress" });
-  await progressRow.click({ timeout: 5000 });
-  await page.locator(".sidebar .nav-row.active").waitFor({ timeout: 5000 });
+  const progress = page.locator(".tool-rail").getByRole("button", { name: "Progress" });
+  await progress.click({ timeout: 5000 });
+  await page.locator('.tool-rail .active[aria-label="Progress"]').waitFor({ timeout: 5000 });
   await newTask(page, "Alpha");
   await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Alpha work"]);
-  expect(await page.locator(".sidebar .nav-row.active").count()).toBe(0); // the new task is not left under the page
+  expect(await page.locator('.tool-rail .active[aria-label="Progress"]').count()).toBe(0); // the new task is not left under the page
   // The other way round: the progress page opened while the next task is still starting.
   await hold(page, "task_new");
   await newTask(page, "Beta");
   await parked(page, "task_new", 1);
-  await progressRow.click({ timeout: 5000 });
+  await progress.click({ timeout: 5000 });
   await release(page, "task_new");
   await expect.poll(() => sidebarText(page), { timeout: 5000 }).toContain("Beta");
   await settle(page);
-  expect(await page.locator(".sidebar .nav-row.active").count()).toBe(1);
+  expect(await page.locator('.tool-rail .active[aria-label="Progress"]').count()).toBe(1);
   expect(await page.evaluate((id) => window.__state.file.tasks.find((t) => t.id === id).name, await selected(page))).toBe("Alpha");
 });
 
@@ -535,12 +535,12 @@ scene("the progress page opened after asking for a new task stays open when noth
   await parked(page, "task_new", 1);
   await deleteTask(page, "o");
   await expect.poll(() => selected(page), { timeout: 5000 }).toBeNull();
-  await page.locator(".sidebar .nav-row", { hasText: "Progress" }).click({ timeout: 5000 });
-  await page.locator(".sidebar .nav-row.active").waitFor({ timeout: 5000 });
+  await page.locator(".tool-rail").getByRole("button", { name: "Progress" }).click({ timeout: 5000 });
+  await page.locator('.tool-rail .active[aria-label="Progress"]').waitFor({ timeout: 5000 });
   await release(page, "task_new");
   await expect.poll(() => selected(page), { timeout: 5000 }).toBe("t1"); // not a blank dock underneath
   await settle(page);
-  expect(await page.locator(".sidebar .nav-row.active").count()).toBe(1);
+  expect(await page.locator('.tool-rail .active[aria-label="Progress"]').count()).toBe(1);
   expect(await tabs(page)).toEqual(["Alpha work"]);
 });
 

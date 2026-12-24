@@ -191,7 +191,7 @@ it.skipIf(!connector)("shows Add again in the open picker when saving My Bots fa
     // The save fails: the picker offers Add again, the sidebar shows no Project Manager.
     let page = await start(browser, server, { file: done, roles: { shown: [], present: [] }, recent: [], rolesSetFail: true });
     try {
-      await page.getByRole("button", { name: "Add or Remove Bots" }).click();
+      await page.locator(".header-cat").click();
       await page.getByRole("button", { name: "Add Project Manager" }).click();
       await page.getByRole("button", { name: "Add Project Manager" }).waitFor({ timeout: 5000 });
       expect(await page.getByRole("button", { name: "Open Conversation" }).count()).toBe(0);
@@ -203,7 +203,7 @@ it.skipIf(!connector)("shows Add again in the open picker when saving My Bots fa
     try {
       await expect.poll(() => page.evaluate("(window.__calls.roles_get ?? []).length"), { timeout: 5000 }).toBe(3);
       expect(await page.getByLabel("Project Manager", { exact: true }).isHidden()).toBe(true);
-      await page.getByRole("button", { name: "Add or Remove Bots" }).click();
+      await page.locator(".header-cat").click();
       await page.getByRole("button", { name: "Add Project Manager" }).click();
       await expect.poll(() => page.evaluate("(window.__calls.roles_get ?? []).length")).toBe(4);
       expect(await page.evaluate("window.__calls.roles_set")).toBeUndefined();
@@ -252,7 +252,7 @@ it.skipIf(!connector)("applies two My Bots changes made during settings recovery
     const page = await start(browser, server, { file, roles: { shown: [], present: [] }, recent: [], rolesGetFailFirst: 3, rolesGetDelay: 400, showTeamDaily: true });
     try {
       await expect.poll(() => page.evaluate("window.__calls.roles_get.length"), { timeout: 5000 }).toBe(3);
-      await page.getByRole("button", { name: "Add or Remove Bots" }).click();
+      await page.locator(".header-cat").click();
       await page.getByRole("button", { name: "Add Project Manager" }).click();
       await page.getByRole("button", { name: "Add Daily Analysis" }).click();
       await expect.poll(() => page.evaluate("window.__calls.roles_set"), { timeout: 5000 }).toEqual([{ roles: ["pm"] }, { roles: ["pm", "daily"] }]);
@@ -271,13 +271,15 @@ it.skipIf(!connector)("keeps a reopened picker in step with a save that fails af
     await server.listen();
     const page = await start(browser, server, { file, roles: { shown: [], present: [] }, recent: [], rolesSetFail: true, rolesSetDelay: 800 });
     try {
-      const addOrRemove = page.getByRole("button", { name: "Add or Remove Bots" });
-      await addOrRemove.click();
+      const cat = page.locator(".header-cat");
+      await cat.click();
       await page.getByRole("button", { name: "Add Project Manager" }).click();
       await page.keyboard.press("Escape");
       await page.locator(".bot-picker").waitFor({ state: "detached" });
-      await addOrRemove.click();
+      await cat.click();
       // Reopened while the write is pending: it shows the change, then what was saved once the write fails.
+      await page.getByRole("button", { name: "Open Conversation" }).waitFor({ timeout: 5000 });
+      await page.locator(".bot-picker-tabs").getByRole("button", { name: "Add Bots" }).click();
       await page.getByRole("button", { name: "Add Project Manager" }).waitFor({ timeout: 5000 });
       expect(await page.getByRole("button", { name: "Open Conversation" }).count()).toBe(0);
     } finally { await page.close(); }

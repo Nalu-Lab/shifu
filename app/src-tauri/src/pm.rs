@@ -1,4 +1,4 @@
-//! 项目经理：侧栏最上面常驻的那个 Claude。它在自己的文件夹里开（`<home>/pm`），那里的 CLAUDE.md（Codex、Kimi
+//! 项目经理：左边图标栏里常驻的那个 Claude。它在自己的文件夹里开（`<home>/pm`），那里的 CLAUDE.md（Codex、Kimi
 //! 读 AGENTS.md）写着它的职责和两条命令（`shifu status`、`shifu tell`），所以重开、续接、/clear 之后都还记得。
 
 use crate::config::Config;

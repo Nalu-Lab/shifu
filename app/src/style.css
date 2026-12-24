@@ -378,49 +378,70 @@ button {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   padding: 46px 0 6px;
   border-right: 0.5px solid var(--line);
   background: var(--bg-side);
 }
 
 .tool-rail .icon-btn {
+  position: relative;
+  flex: none;
   width: 30px;
   height: 30px;
 }
 
-.tool-rail .icon-btn[aria-expanded="true"] {
+/* The view the sidebar shows, the open update card, and the page or bot on screen. */
+.tool-rail .icon-btn:is([aria-pressed="true"], [aria-expanded="true"], .active) {
   background: var(--bg-active);
+  color: var(--text);
 }
 
 .tool-rail .update-button {
   margin-top: auto;
 }
 
-/* What waits for you, counted on the sidebar button while the sidebar is hidden (#421): the Dock badge's number. */
-.tool-rail .side-toggle {
-  position: relative;
-}
-
-.side-toggle-count {
+/* How many conversations wait for you, the Dock badge's number; amber when one is stopped at an approval. */
+.bell-count {
   position: absolute;
   top: -4px;
-  right: -4px;
-  min-width: 14px;
+  right: -3px;
+  min-width: 16px;
   padding: 0 4px;
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--blue);
   color: var(--bg);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
-  line-height: 14px;
+  line-height: 16px;
   text-align: center;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
 }
 
-.side-toggle-count[hidden] {
-  display: none;
+/* Amber is the same in every theme, so its text is dark in all of them. */
+.bell-count.approval {
+  background: var(--amber);
+  color: #1d1a16;
+}
+
+/* Progress, the pinned roles and the bots: more than fit scroll here, so the update button below stays in the window.
+   The padding leaves room for a focus ring. */
+.resident-section {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  align-self: stretch;
+  min-height: 0;
+  margin: -4px 0;
+  padding: 4px 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.resident-bots {
+  display: contents;
 }
 
 .sidebar {
@@ -639,7 +660,7 @@ body.fullscreen.side-hidden .team-bar {
   color: var(--text-3);
 }
 
-.search-results {
+.side-scroll.search-results {
   padding-top: 2px;
 }
 
@@ -716,10 +737,6 @@ body.fullscreen.side-hidden .team-bar {
   padding: 6px 10px 4px;
   font-size: 12px;
   color: var(--text-3);
-}
-
-.waiting {
-  margin-bottom: 8px;
 }
 
 /* 在等你's urgency groups (等你批准, 待回复, 做完了): quieter than the section label above them. */
@@ -2879,24 +2896,6 @@ body.fullscreen.side-hidden .team-bar {
 
 /* ---------- progress page ---------- */
 
-.nav-row {
-  margin-bottom: 6px;
-  color: var(--text-2);
-  cursor: pointer;
-}
-
-.pm-row {
-  width: 100%;
-  border: none;
-  background: transparent;
-  text-align: left;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 2px;
-  color: var(--text);
-}
-
 .pm-icon {
   display: inline-flex;
   position: relative;
@@ -2915,20 +2914,6 @@ body.fullscreen.side-hidden .team-bar {
   background-color: var(--bg-side);
 }
 
-.pm-name {
-  flex: 1;
-  font-size: 12px;
-  color: var(--text-2);
-}
-
-.pm-note {
-  min-width: 18px;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-  font-size: 12px;
-  color: var(--amber);
-}
-
 .pm-icon .dot.s-needs_approval {
   background-color: transparent;
 }
@@ -2938,87 +2923,23 @@ body.fullscreen.side-hidden .team-bar {
   border: 1px solid var(--text-3);
 }
 
-/* 我的 Bot displays its avatars separately from conversation rows. */
-.resident-section {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 2px;
-  padding: 0 6px 8px;
+.pm-row .resident-portrait {
+  width: 24px;
+  height: 24px;
 }
 
-.resident-section > .side-label-row {
-  grid-column: 1 / -1;
-  margin: 0 -6px;
-}
-
-.resident-section > .resident-bots {
-  display: contents;
-}
-
-.resident-section .pm-row {
-  position: relative;
-  flex-direction: column;
-  gap: 4px;
-  margin: 0;
-  padding: 8px 2px 6px;
-  text-align: center;
-}
-
-/* A bot being renamed takes the whole line, so its name fits while it is typed. */
-.resident-section .pm-row.editing {
-  grid-column: 1 / -1;
-  flex-direction: row;
-  padding: 4px 6px;
-}
-
-.resident-section .pm-row.editing .task-edit {
-  font-size: 12px;
-}
-
-.resident-section .pm-icon,
-.resident-section .resident-portrait {
-  width: 32px;
-  height: 32px;
-}
-
-.resident-section .pm-icon {
-  align-items: center;
-  justify-content: center;
-}
-
-.resident-section .pm-icon svg {
-  width: 22px;
-  height: 22px;
-}
-
-.resident-section .pm-name {
-  flex: none;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.resident-section .row-held {
+/* Messages held for a bot, over the corner of its icon. */
+.pm-row .row-held {
   position: absolute;
-  top: 4px;
-  left: 6px;
-}
-
-.resident-section .pm-note {
-  position: absolute;
-  top: 4px;
-  right: 6px;
-  min-width: 0;
-}
-
-.nav-row:hover {
-  background: var(--bg-hover);
-}
-
-.nav-row.active {
-  background: var(--bg-active);
-  color: var(--text);
+  top: -2px;
+  right: -4px;
+  gap: 1px;
+  padding: 0 2px;
+  border: 0.5px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--bg-pop);
+  font-size: 10px;
+  line-height: 13px;
 }
 
 /* The page's empty first 28 px are its border, so they stay when it scrolls: the Computer Use button is over them. */
@@ -3725,19 +3646,6 @@ body.fullscreen.side-hidden .team-bar {
 .task-receipts { display: grid; justify-items: start; }
 .task-receipt { margin-top: 4px; padding: 2px 0; border: 0; background: transparent; color: var(--text); font: inherit; text-align: start; text-decoration: underline; cursor: pointer; }
 .task-receipt:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-
-.side-label-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-right: 4px;
-}
-
-.side-label-add {
-  width: 20px;
-  height: 20px;
-  color: var(--text-3);
-}
 
 /* 外观… text size rows: name on the left, − value + on the right, like the color rows. */
 .font-size-controls {

@@ -13,7 +13,7 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, findAgent, isWindowFocused, onError, reportError, subscribe } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, attentionCount, findAgent, isWindowFocused, onError, reportError, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -24,6 +24,7 @@ import { showRecord } from "./record";
 import { CurrentRowReveal } from "./sidebarreveal";
 import { watchRows } from "./onetap";
 import { setText } from "./settext";
+import { isSnoozed } from "./snooze";
 import { whileShown } from "./visibility";
 import {
   isOwnedDir,
@@ -87,9 +88,9 @@ export interface SidebarActions {
   computerBadge?(): string | null;
   /** `project` preselects a folder (the "+" on a project row). */
   requestNewTask(anchor: HTMLElement, project?: string): void;
-  /** The 进度 row: every project's GOALS.md checklist in the main area. */
+  /** The 进度 button: every project's GOALS.md checklist in the main area. */
   showProgress(): void;
-  /** A pinned role's row (项目经理, 每日分析): its task; started (after asking which agent, the first time) when it has none. */
+  /** A pinned role's button (项目经理, 每日分析): its task; started (after asking which agent, the first time) when it has none. */
   openRole(role: Role, anchor: HTMLElement): void;
   /** Forget the role's agent and model; the next start asks again. */
   repickRole(role: Role): void;
@@ -102,7 +103,7 @@ export interface SidebarActions {
   /** Off 我的 Bot; its folder and conversation stay for when it is added back. */
   leaveBot(id: BotId): Promise<readonly ResidentBot[]>;
   saveBot(id: BotId, profile: BotProfile): Promise<readonly ResidentBot[]>;
-  /** A new name alone, from the bot's row; its role and look stay as saved. */
+  /** A new name alone, from the bot's menu; its role and look stay as saved. */
   renameBot(id: BotId, name: string): Promise<readonly ResidentBot[]>;
   openBot(bot: ResidentBot, anchor: HTMLElement): void;
 }
@@ -119,12 +120,25 @@ const ROLE_ICONS: Record<Role, string> = {
   daily: '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="12" rx="2"/><path d="M2.5 7.5h13M6 2v3M12 2v3M6 12.5l2 1.5 4-3.5"/></svg>',
 };
 
-/** A row pinned at the top of the sidebar for a resident role. Its task (the one whose project is the role's own
- *  folder) is shown here instead of under a project. */
+const SIDEBAR_ICON = '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="3" width="14" height="12" rx="2"/><path d="M7 3v12"/></svg>';
+const BELL_ICON = '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12.8c1-1 1.4-2.3 1.4-4.9a4.1 4.1 0 0 1 8.2 0c0 2.6.4 3.9 1.4 4.9zM7.6 15.4h2.8"/></svg>';
+const PROGRESS_ICON = '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2.5 15.5h13M5 12.5v-3M9 12.5v-9M13 12.5v-6"/></svg>';
+
+/** What a button of the icon strip says: its name first, on hover with whatever `more` there is, and to a screen
+ *  reader with its `state`. */
+function describe(button: HTMLElement, name: string, state: string, ...more: string[]): void {
+  button.title = [name, ...more].filter(Boolean).join("\n");
+  button.setAttribute("aria-label", [name, state].filter(Boolean).join(tr("，", ", ")));
+}
+
+const removeItem = (run: () => void): MenuItem => ({ label: tr("从我的 Bot 移除", "Remove from My Bots"),
+  hint: tr("对话保留，可点侧栏顶上的猫加回", "The conversation is kept; add it back from the cat at the top"), run });
+
+/** A resident role's button in the icon strip. Its task (the one whose project is the role's own folder) opens here
+ *  instead of being listed under a project. */
 class PinnedRow {
-  readonly element = el("button", "row nav-row pm-row");
+  readonly element = el("button", "icon-btn pm-row");
   private readonly dot = el("span", "dot");
-  private readonly note = el("span", "pm-note");
   private readonly held = new HeldMark();
   dir: string | null = null;
 
@@ -133,32 +147,24 @@ class PinnedRow {
     const icon = el("span", "pm-icon");
     icon.innerHTML = ROLE_ICONS[role];
     icon.append(this.dot);
-    this.element.append(icon, el("span", "pm-name", name), this.held.element, this.note);
-    this.element.setAttribute("aria-label", name);
-    this.element.title = description;
-    this.note.hidden = true;
+    this.element.append(icon, this.held.element);
     this.element.addEventListener("click", () => actions.openRole(role, this.element));
     this.element.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       showMenu(e.clientX, e.clientY, [
         { label: tr("换 agent 或模型", "Change Agent or Model"), hint: tr(`下次开${name}时重新选`, `Pick again next time you open ${name}`), run: () => actions.repickRole(role) },
-        { label: tr("从我的 Bot 移除", "Remove from My Bots"), hint: tr("对话保留，可从＋加回", "The conversation is kept; add it back with +"), run: remove },
+        removeItem(remove),
       ]);
     });
   }
 
-  /** `waiting`: how many things wait for 用户 elsewhere (only the project manager shows it). */
-  update(currentId: string | null, waiting = 0): void {
+  update(currentId: string | null): void {
     const task = this.dir === null ? undefined : getTasks().find((t) => t.project === this.dir);
-    setText(this.note, waiting ? String(waiting) : "");
-    this.note.hidden = waiting === 0;
-    this.note.title = waitingText(waiting);
     const status = task ? taskStatus(task, getAgents()) : null;
     const hint = status === "unready" || status === "asked" ? `${statusLabel(status)}${tr("：", ": ")}${statusHint(status)}` : "";
     const held = heldIn(this.dir, nowSecs());
     this.held.set(held.count, held.text);
-    this.element.title = [hint || this.description, held.text].filter(Boolean).join("\n");
-    this.element.setAttribute("aria-label", [this.name, waiting ? waitingText(waiting) : "", hint].filter(Boolean).join(tr("，", ", ")));
+    describe(this.element, this.name, hint, hint || this.description, held.text);
     this.dot.className = `dot ${status ? `s-${status}` : "pm-idle"}`;
     this.element.classList.toggle("active", !!task && task.id === currentId);
   }
@@ -1016,12 +1022,22 @@ class ProjectView {
   }
 }
 
+/** What the sidebar shows when nothing is searched for. */
+export type SidebarView = "projects" | "waiting";
+
+/** The sidebar, and the buttons of the icon strip beside it that are its own (main.ts places them there). */
 export class Sidebar {
   readonly element = el("aside", "sidebar");
+  /** The strip's first button stands for the projects, the bell for Waiting for you; main.ts says what a press does. */
+  readonly projectsButton = el("button", "icon-btn side-toggle");
+  readonly bell = el("button", "icon-btn waiting-bell");
+  private readonly bellCount = el("span", "bell-count");
+  /** As the person chose it: only `show` changes it, so no arriving question, answer, opened chat or changed task does. */
+  private view: SidebarView = "projects";
   private readonly headerCat = el("button", "header-cat");
   private readonly catImage = el("img", "header-cat-portrait");
-  private readonly botSection = el("div", "resident-section");
-  private readonly addBot = el("button", "icon-btn side-label-add");
+  /** The strip's Progress, pinned roles and bots: the part of it that scrolls. */
+  readonly botSection = el("div", "resident-section");
   /** None until `setShownRoles`: a new user's 我的 Bot starts empty, so nothing shows before the choice is read. */
   private shownRoles = new Set<Role>();
   private roleSaves = this.newRoleSaves([]);
@@ -1034,19 +1050,22 @@ export class Sidebar {
   /** `<home>/bots`: every resident bot's folder is in it (`setBotsRoot`). */
   private botsRoot: string | null = null;
   private readonly botRows = el("div", "resident-bots");
-  /** Each bot row's held-messages mark and its usual tooltip, by the bot's folder. */
-  private readonly botHeld = new Map<string, { mark: HeldMark; purpose: string }>();
+  /** Each bot button's held-messages mark and what it says, by the bot's folder. */
+  private readonly botHeld = new Map<string, { mark: HeldMark; name: string; purpose: string }>();
   private bots: readonly ResidentBot[] = [];
   private readonly waitingLabel = el("div", "side-label", tr("在等你", "Waiting for you"));
-  private readonly waitingBox = el("div", "waiting");
-  private readonly projectBox = el("div", "projects");
+  private readonly waitingNone = el("div", "search-empty", tr("没有事在等你", "Nothing is waiting for you"));
+  // One of these three shows at a time. Each scrolls by itself, so it is found again where it was left.
+  private readonly waitingBox = el("div", "side-scroll waiting");
+  private readonly projectBox = el("div", "side-scroll projects");
+  private readonly results = el("div", "side-scroll search-results");
   /** Errors, one notice each (see `withNotice`); the box itself has no frame. */
   private readonly errorBox = el("div", "sidebar-errors");
   private errors: Notice[] = [];
   private nextErrorId = 0;
   private readonly noticeBox = el("div", "sidebar-error");
   private readonly waitingRows = new Map<string, WaitingRow>();
-  /** The pointer is over the list, where everything below a row of Waiting for you moves up when that one leaves. */
+  /** The pointer is over Waiting for you, where everything below a row moves up when that one leaves. */
   private pointed = false;
   private readonly signoffViews = new Map<string, SignoffRowView>();
   private readonly signoffLabel = el("div", "wait-group", tr("等你签字", "Awaiting your sign-off"));
@@ -1065,34 +1084,27 @@ export class Sidebar {
   /** What is new in each task's record since it was last looked at (#373). */
   private fresh: ReadonlyMap<string, number> = new Map();
   readonly newButton = el("button", "icon-btn new-task");
-  private readonly progressRow = el("div", "row nav-row", tr("进度", "Progress"));
+  private readonly progressButton = el("button", "icon-btn");
   private readonly pinned: Record<Role, PinnedRow>;
   private readonly searchInput = el("input", "side-search-input");
-  private readonly results = el("div", "search-results");
   private query = "";
   private hits: Hit[] = [];
   private searchSeq = 0;
   private searchTimer: number | undefined;
-  /** Brings the current task's row into view when the current task changes (#423). */
+  /** Brings the current task's row into view when the current task changes (#423), and its icon if it is a role's or a
+   *  bot's. */
   private readonly reveal: CurrentRowReveal;
-  /** `actions` for the rows of the list: what a row opens is first told to `reveal` as the task it asked for, so a
-   *  click there does not scroll the list (#491). Search results keep `actions`: they are shown when search closes. */
+  private readonly iconReveal = new CurrentRowReveal(this.botSection, () => Array.from(this.botSection.querySelectorAll<HTMLElement>(".pm-row.active")));
+  /** `actions` for the projects' rows: what a row opens is first told to `reveal` as the task it asked for, so a
+   *  click there does not scroll the list (#491). The rows of Waiting for you and of a search keep `actions`: what they
+   *  opened is brought into view when the projects are shown again. */
   private readonly listActions: SidebarActions;
 
   constructor(private readonly actions: SidebarActions) {
-    // The task a role's or a bot's row opens, found as main.ts finds it: the one with a conversation, else the one its
-    // conversation starts again in. None when a new task has to be made.
-    const roleTask = (role: Role) => {
-      const own = getTasks().filter((t) => t.project === this.pinned[role].dir);
-      return (own.find((t) => t.agents.length > 0) ?? own[0])?.id;
-    };
-    const botTask = (bot: ResidentBot) => getTasks().find((t) => t.project === bot.dir)?.id;
     this.listActions = {
       ...actions,
       selectTask: (id) => { this.reveal.picked(id); actions.selectTask(id); },
       focusAgent: (taskId, name) => { this.reveal.picked(taskId); actions.focusAgent(taskId, name); },
-      openRole: (role, anchor) => { this.reveal.picked(roleTask(role)); actions.openRole(role, anchor); },
-      openBot: (bot, anchor) => { this.reveal.picked(botTask(bot)); actions.openBot(bot, anchor); },
     };
     const header = el("div", "sidebar-head");
     // "deep": a press anywhere in the row moves the window, gaps between the buttons included; the buttons still
@@ -1116,8 +1128,11 @@ export class Sidebar {
     this.newButton.setAttribute("aria-label", tr("新建任务", "New Task"));
     this.newButton.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>';
     this.newButton.addEventListener("click", () => actions.requestNewTask(this.newButton));
-    const scroll = el("div", "side-scroll");
-    this.waitingBox.append(this.waitingLabel);
+    this.projectsButton.innerHTML = SIDEBAR_ICON;
+    this.projectsButton.setAttribute("aria-label", tr("项目", "Projects"));
+    this.bell.innerHTML = BELL_ICON;
+    this.bellCount.setAttribute("aria-hidden", "true");
+    this.bell.append(this.bellCount);
     this.signoffMore.type = "button";
     this.signoffMore.addEventListener("click", () => {
       const held = document.activeElement === this.signoffMore;
@@ -1129,35 +1144,28 @@ export class Sidebar {
       if (first) first.focus();
       else if (!this.signoffsAll) this.signoffMore.scrollIntoView?.({ block: "nearest" });
     });
-    this.progressRow.addEventListener("click", () => actions.showProgress());
+    this.progressButton.innerHTML = PROGRESS_ICON;
+    describe(this.progressButton, tr("进度", "Progress"), "");
+    this.progressButton.addEventListener("click", () => actions.showProgress());
     this.pinned = {
-      pm: new PinnedRow(this.listActions, "pm", tr("项目经理", "Project Manager"), tr("常驻的助理：问它哪些在等你、某件事做到哪了，也能替你给某个对话传话", "Your resident assistant: ask what's waiting for you or how something is going; it can also pass a message to a conversation"),
+      pm: new PinnedRow(actions, "pm", tr("项目经理", "Project Manager"), tr("常驻的助理：问它哪些在等你、某件事做到哪了，也能替你给某个对话传话", "Your resident assistant: ask what's waiting for you or how something is going; it can also pass a message to a conversation"),
         () => void this.setRoleShown("pm", false)),
-      daily: new PinnedRow(this.listActions, "daily", tr("每日分析", "Daily Analysis"), tr("汇总各项目推进与阻碍；安全、云机和用量报告需自行配置来源", "Sums up each project's progress and blockers; security, cloud machine and usage reports need their sources set up"),
+      daily: new PinnedRow(actions, "daily", tr("每日分析", "Daily Analysis"), tr("汇总各项目推进与阻碍；安全、云机和用量报告需自行配置来源", "Sums up each project's progress and blockers; security, cloud machine and usage reports need their sources set up"),
         () => void this.setRoleShown("daily", false)),
     };
     // Hidden until its folder is known (an older backend without the role leaves it hidden).
     this.pinned.daily.element.hidden = true;
-    const botLabel = el("div", "side-label side-label-row");
-    this.addBot.type = "button";
-    this.addBot.title = tr("添加或移除 Bot", "Add or Remove Bots");
-    this.addBot.setAttribute("aria-label", this.addBot.title);
-    this.addBot.setAttribute("aria-haspopup", "dialog");
-    this.addBot.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>';
-    this.addBot.addEventListener("click", () => void this.showBots(this.addBot, true).catch(reportError));
-    botLabel.append(el("span", "", tr("我的 Bot", "My Bots")), this.addBot);
-    this.botSection.append(botLabel, this.pinned.pm.element, this.pinned.daily.element, this.botRows);
-    scroll.append(this.results, this.botSection, this.progressRow, this.waitingBox, this.projectBox);
+    this.botSection.append(this.progressButton, this.pinned.pm.element, this.pinned.daily.element, this.botRows);
     // Its rows answer in one tap: a press right after they moved under the pointer sends nothing (#457).
-    watchRows(this.waitingBox, [this.results, this.botSection, this.progressRow, scroll]);
+    watchRows(this.waitingBox, [this.waitingBox]);
     addDraftSource(() => [...this.waitingRows].filter(([, row]) => row.hasDraft).map(([name]) => name));
     this.waitingBox.addEventListener("focusout", this.draftMoved);
-    scroll.addEventListener("pointerenter", () => { this.pointed = true; });
-    scroll.addEventListener("pointerleave", () => { this.pointed = false; this.draftMoved(); });
-    this.reveal = new CurrentRowReveal(scroll, (id) => {
+    this.waitingBox.addEventListener("pointerenter", () => { this.pointed = true; });
+    this.waitingBox.addEventListener("pointerleave", () => { this.pointed = false; this.draftMoved(); });
+    this.reveal = new CurrentRowReveal(this.projectBox, (id) => {
       const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
-      // A role's or a resident bot's task has its row up in 我的 Bot.
-      if (!task) return Array.from(this.botSection.querySelectorAll<HTMLElement>(".pm-row.active"));
+      // A role's or a resident bot's task has no row here.
+      if (!task) return [];
       const lines = Array.from(task.querySelectorAll<HTMLElement>(":scope > .task-row, :scope > .task-fold, :scope > .task-solo"));
       // In a folded project, its heading stands for the task.
       if (lines.some((line) => line.offsetHeight > 0)) return lines;
@@ -1167,8 +1175,8 @@ export class Sidebar {
     this.errorBox.hidden = true;
     this.noticeBox.hidden = true;
     this.noticeBox.setAttribute("role", "alert");
-    this.element.append(header, this.searchBar(), scroll, this.noticeBox, this.errorBox);
-    bindSidebarReorder(this.projectBox, scroll, actions.reorderProject, actions.reorderTask);
+    this.element.append(header, this.searchBar(), this.results, this.waitingBox, this.projectBox, this.noticeBox, this.errorBox);
+    bindSidebarReorder(this.projectBox, this.projectBox, actions.reorderProject, actions.reorderTask);
 
     subscribe(() => this.render());
     this.render();
@@ -1204,7 +1212,18 @@ export class Sidebar {
     this.searchInput.select();
   }
 
-  /** The lists again, in place of what was found. */
+  /** What is under the search field now. */
+  get showing(): SidebarView | "results" {
+    return this.query.trim() ? "results" : this.view;
+  }
+
+  /** The person asked for this view: it shows, in place of what a search found too. */
+  show(view: SidebarView): void {
+    this.view = view;
+    this.clearSearch();
+  }
+
+  /** The view again, in place of what was found. */
   clearSearch(): void {
     this.searchInput.value = "";
     this.setQuery("");
@@ -1214,6 +1233,7 @@ export class Sidebar {
   private setQuery(query: string): void {
     this.query = query;
     this.hits = [];
+    this.results.scrollTop = 0;
     this.render();
     window.clearTimeout(this.searchTimer);
     if (!query.trim()) return;
@@ -1268,24 +1288,22 @@ export class Sidebar {
     this.botRows.replaceChildren();
     this.botHeld.clear();
     for (const bot of joined) {
-      const row = el("button", "row nav-row pm-row resident-row");
+      const row = el("button", "icon-btn pm-row resident-row");
       row.type = "button";
       row.dataset.project = bot.dir;
-      row.title = bot.purpose;
       const image = el("img", "resident-portrait");
       image.src = residentPortrait(bot);
       image.alt = "";
+      image.draggable = false;
       const held = new HeldMark();
-      this.botHeld.set(bot.dir, { mark: held, purpose: bot.purpose });
-      const name = el("span", "pm-name", bot.name);
-      row.append(image, name, held.element);
+      this.botHeld.set(bot.dir, { mark: held, name: bot.name, purpose: bot.purpose });
+      row.append(image, held.element);
       row.addEventListener("click", () => this.chatWithBot(bot, row));
       row.addEventListener("contextmenu", (e) => {
         e.preventDefault();
         showMenu(e.clientX, e.clientY, [
-          { label: tr("重命名", "Rename"), run: () => this.renameBot(bot, row, name) },
-          { label: tr("从我的 Bot 移除", "Remove from My Bots"), hint: tr("对话保留，可从＋加回", "The conversation is kept; add it back with +"),
-            run: () => void this.actions.leaveBot(bot.id).then((bots) => this.setBots(bots)).catch(reportError) },
+          { label: tr("重命名", "Rename"), run: () => this.renameBot(bot, row) },
+          removeItem(() => void this.actions.leaveBot(bot.id).then((bots) => this.setBots(bots)).catch(reportError)),
         ]);
       });
       this.botRows.append(row);
@@ -1293,29 +1311,35 @@ export class Sidebar {
     this.render();
   }
 
-  /** Rename a bot in its row, as a conversation's row is renamed (`editInPlace`): the name alone is saved (its role
-   *  and look stay as saved, `Bots::rename`), under the editor's name rule. The row shows the new name at once; a failed save puts
-   *  the old one back and says why. The row is a button, which may not hold an input, so a look-alike of it holds
-   *  the input while it is edited. */
-  private renameBot(bot: ResidentBot, row: HTMLButtonElement, name: HTMLElement): void {
+  /** Rename a bot as a conversation's row is renamed (`editInPlace`), in a field that floats beside its icon: the name
+   *  alone is saved (its role and look stay as saved, `Bots::rename`), under the editor's name rule. The icon says the
+   *  new name at once; a failed save puts the old one back and says why. */
+  private renameBot(bot: ResidentBot, row: HTMLElement): void {
     if (!row.isConnected) return;
-    const editing = el("div", `${row.className} editing`);
-    const slot = el("span", "pm-name", bot.name);
-    const image = row.querySelector("img")?.cloneNode(true);
-    editing.append(...(image ? [image] : []), slot);
-    row.replaceWith(editing);
+    const box = el("div", "popup bot-rename");
+    const slot = el("span", "");
+    box.append(slot);
+    document.body.append(box);
+    const called = (name: string) => {
+      const said = this.botHeld.get(bot.dir);
+      if (said) said.name = name;
+      this.render();
+    };
     editInPlace(slot, bot.name, (next) => {
-      editing.replaceWith(row);
+      box.remove();
       if (next === null) return;
       const invalid = botNameError(next);
       if (invalid) return reportError(invalid);
-      name.textContent = next;
+      called(next);
       void this.saveBot(bot.id, () => this.actions.renameBot(bot.id, next))
         .catch((reason) => {
-          name.textContent = bot.name;
+          called(bot.name);
           reportError(reason);
         });
     }, ["click", "dblclick", "contextmenu", "keydown", "keyup"]);
+    const at = row.getBoundingClientRect();
+    box.style.left = `${at.right + 4}px`;
+    box.style.top = `${Math.min(at.top, window.innerHeight - box.offsetHeight - 4)}px`;
   }
 
   /** Saves a change to a bot (`write`) and shows what was saved. Its own task, while still named as the bot was,
@@ -1411,9 +1435,9 @@ export class Sidebar {
     }));
   }
 
-  private async showBots(anchor: HTMLElement = this.headerCat, adding = false): Promise<void> {
+  private async showBots(): Promise<void> {
     if (!this.bots.length) this.setBots(await this.actions.listBots());
-    showBotPicker(anchor, this.bots, this.pickerRoles(), {
+    showBotPicker(this.headerCat, this.bots, this.pickerRoles(), {
       leave: async (id) => {
         const bots = await this.actions.leaveBot(id);
         this.setBots(bots);
@@ -1439,14 +1463,13 @@ export class Sidebar {
         const bot = this.bots.find((candidate) => candidate.id === id && candidate.joined);
         if (bot) this.chatWithBot(bot, anchor);
       },
-    }, adding);
+    });
   }
 
   private chatWithBot(bot: ResidentBot, anchor: HTMLElement): void {
     this.catImage.src = residentPortrait(bot);
     localStorage.setItem(HEADER_CAT_KEY, bot.id);
-    // Its row in the list, or its card in the bots dialog (not a click in the list, so `picked` ignores it).
-    this.listActions.openBot(bot, anchor);
+    this.actions.openBot(bot, anchor);
   }
 
   setRoleDir(role: Role, dir: string): void {
@@ -1454,16 +1477,8 @@ export class Sidebar {
     this.render();
   }
 
-  private renderPinned(currentId: string | null): void {
-    const pm = getTasks().find((t) => t.project === this.pinned.pm.dir);
-    const own = new Set(pm?.agents ?? []);
-    const waiting = getWaitingList().filter((w) => !own.has(w.agent.name)).length;
-    this.pinned.pm.update(currentId, waiting);
-    this.pinned.daily.update(currentId);
-  }
-
   setProgressActive(on: boolean): void {
-    this.progressRow.classList.toggle("active", on);
+    this.progressButton.classList.toggle("active", on);
   }
 
   /** What is new in each task's record since it was last looked at (#373). */
@@ -1487,7 +1502,7 @@ export class Sidebar {
 
   /** The rows of Waiting for you: `getWaitingList`, and any row that left it while it holds text not sent, whatever
    *  took it off. A question that is hidden as it was read keeps its row too, so that reading moves nothing under the
-   *  person's hand: while the pointer is over the sidebar's list and the window is in front, or while the keyboard is in
+   *  person's hand: while the pointer is over them and the window is in front, or while the keyboard is in
    *  Waiting for you, on a button (not where a click left the focus) or in a text field. Such rows are not waiting, so
    *  the badge, ⌘J and the daily nudge, which read the list, leave them out. */
   private shownWaiting(): Waiting[] {
@@ -1502,16 +1517,34 @@ export class Sidebar {
     return kept.length ? inWaitingOrder([...list, ...kept]) : list;
   }
 
+  /** Which view shows (none with the sidebar hidden or during a search), and how many conversations wait: the Dock
+   *  badge's number, amber when one of them is stopped at an approval. */
+  paintStrip(): void {
+    const hidden = document.body.classList.contains("side-hidden");
+    const { showing } = this;
+    this.projectsButton.setAttribute("aria-pressed", String(!hidden && showing === "projects"));
+    this.projectsButton.title = showing === "waiting" ? tr("项目", "Projects")
+      : hidden ? tr("显示侧栏  ⌘B", "Show Sidebar  ⌘B") : tr("隐藏侧栏  ⌘B", "Hide Sidebar  ⌘B");
+    this.bell.setAttribute("aria-pressed", String(!hidden && showing === "waiting"));
+    const count = attentionCount();
+    describe(this.bell, count ? waitingText(count) : tr("在等你", "Waiting for you"), "");
+    setText(this.bellCount, count ? String(count) : "");
+    this.bellCount.hidden = count === 0;
+    // Also when its row shows a question asked since; not for an approval that was put off.
+    this.bellCount.classList.toggle("approval", getWaitingList().some(({ agent }) => agent.status === "needs_approval" && !isSnoozed(agent, nowSecs())));
+  }
+
   private render(): void {
     const waiting = this.shownWaiting();
     this.headerCat.dataset.state = getWaitingList().length ? "waiting"
       : getAgents().some((agent) => agent.status === "running") ? "working" : "idle";
-    const searching = this.query.trim() !== "";
-    this.results.hidden = !searching;
-    this.pinned.pm.element.hidden = searching || !this.shownRoles.has("pm");
-    this.pinned.daily.element.hidden = searching || this.pinned.daily.dir === null || !this.shownRoles.has("daily");
-    this.progressRow.hidden = searching;
-    this.botSection.hidden = searching;
+    this.paintStrip();
+    this.results.hidden = this.showing !== "results";
+    this.waitingBox.hidden = this.showing !== "waiting";
+    this.projectBox.hidden = this.showing !== "projects";
+    this.pinned.pm.element.hidden = !this.shownRoles.has("pm");
+    this.pinned.daily.element.hidden = this.pinned.daily.dir === null || !this.shownRoles.has("daily");
+    for (const role of ROLES) this.pinned[role].update(getCurrentId());
     const currentProject = getTasks().find((task) => task.id === getCurrentId())?.project;
     this.botSection.querySelectorAll<HTMLElement>(".resident-row").forEach((row) => {
       row.classList.toggle("active", row.dataset.project === currentProject);
@@ -1519,30 +1552,27 @@ export class Sidebar {
       if (!shown) return;
       const held = heldIn(row.dataset.project ?? null, nowSecs());
       shown.mark.set(held.count, held.text);
-      row.title = [shown.purpose, held.text].filter(Boolean).join("\n");
+      describe(row, shown.name, held.text, shown.purpose, held.text);
     });
-    this.projectBox.hidden = searching;
+    this.iconReveal.rendered(getCurrentId());
     // Folded again once no more than SIGNOFFS_SHOWN are left (none while they are hidden in Appearance), also while a
     // search hides the list.
     const allSignoffs = getSignoffRows();
     if (allSignoffs.length <= SIGNOFFS_SHOWN) this.signoffsAll = false;
-    if (searching) {
-      this.waitingBox.hidden = true;
+    if (this.showing === "results") {
       this.renderResults(findAgents(this.query, getTasks(), getAgents(), this.hits));
       return;
     }
     const ctx: Ctx = { now: nowSecs(), currentId: getCurrentId(), activeAgent: this.activeName, fresh: this.fresh };
-    this.renderPinned(ctx.currentId);
     const gone = [...this.waitingRows.values()];
-    const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.listActions, waiting.find((w) => w.agent.name === name)!, this.draftMoved));
+    const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.actions, waiting.find((w) => w.agent.name === name)!, this.draftMoved));
     for (const row of gone) if (!rows.includes(row)) row.dispose();
     waiting.forEach((w, i) => rows[i].update(w, ctx.now));
     const signoffs = this.signoffsAll ? allSignoffs : allSignoffs.slice(0, SIGNOFFS_SHOWN);
-    const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.listActions, signoffs.find((s) => s.task.id === id)!));
+    const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.actions, signoffs.find((s) => s.task.id === id)!));
     signoffs.forEach((s, i) => signoffViews[i].update(s, ctx.now));
-    this.waitingBox.hidden = waiting.length === 0 && allSignoffs.length === 0;
     // The label stays first; each group's heading comes before its rows, which are already in group order.
-    const children: HTMLElement[] = [this.waitingLabel];
+    const children: HTMLElement[] = [waiting.length || allSignoffs.length ? this.waitingLabel : this.waitingNone];
     let group: WaitingGroup | null = null;
     waiting.forEach((w, i) => {
       const next = waitingGroup(w.agent);
@@ -1568,7 +1598,8 @@ export class Sidebar {
     );
     projects.forEach((p, i) => views[i].update(p, this.collapsed.has(p.path), ctx));
     syncChildren(this.projectBox, views.map((v) => v.element));
-    this.reveal.rendered(ctx.currentId);
+    // Told only while the projects show: a change made meanwhile is new to it when the person comes back to them.
+    if (this.showing === "projects") this.reveal.rendered(ctx.currentId);
   }
 
   /** Project folders in sidebar order, excluding resident bot folders. */

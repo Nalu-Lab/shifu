@@ -49,17 +49,16 @@ function button(text: string, className = "btn"): HTMLButtonElement {
   return element;
 }
 
-/** Choose what is on 我的 Bot: join or remove a companion or role, or edit a cat while keeping its conversation.
- *  `adding` opens on 添加 Bot. */
+/** Choose what is on 我的 Bot: join or remove a companion or role, or edit a cat while keeping its conversation. */
 /** Why `name` cannot be a bot's name (1–24 characters once trimmed, as `bots.rs` checks), or "" when it can. The
- *  editor here and the rename on a bot's sidebar row both use it. */
+ *  editor here and the rename from a bot's menu both use it. */
 export function botNameError(name: string): string {
   const trimmed = name.trim();
   return trimmed.length === 0 || [...trimmed].length > 24 ? tr("名字需要 1–24 个字", "Name must be 1–24 characters") : "";
 }
 
 export function showBotPicker(anchor: HTMLElement, bots: readonly ResidentBot[], builtIn: readonly PickerRole[],
-  actions: BotPickerActions, adding = false): void {
+  actions: BotPickerActions): void {
   const pop = document.createElement("div");
   pop.className = "popup bot-picker";
   pop.setAttribute("role", "dialog");
@@ -69,7 +68,7 @@ export function showBotPicker(anchor: HTMLElement, bots: readonly ResidentBot[],
   });
   let roster = bots;
   let roles = builtIn;
-  let showingJoined = !adding && (roster.some((bot) => bot.joined) || roles.some((role) => role.joined));
+  let showingJoined = roster.some((bot) => bot.joined) || roles.some((role) => role.joined);
   let draft: Draft | null = null;
   let busy = false;
   let error = "";

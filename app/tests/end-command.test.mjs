@@ -7,6 +7,7 @@
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
 import { createServer } from "vite";
+import { openBell } from "./open-bell.mjs";
 
 const connector = process.env.SHIFU_TEST_CONNECTOR;
 
@@ -407,6 +408,7 @@ for (const first of ["agents", "tasks"]) {
     for (const [name, title, buttons] of [["claude-helper", "Helper", false], ["claude-second", "Second", true], ["claude-third", "Third", true]]) {
       await page.evaluate(`window.__asks(${JSON.stringify(agent(name, title))}, ${buttons})`);
     }
+    await openBell(page);
     const row = (title) => page.locator(".wait-row", { hasText: title });
     const reply = row("Helper").getByRole("textbox", { name: "Reply text" });
     const other = row("Second").getByRole("textbox", { name: "Other answer" });

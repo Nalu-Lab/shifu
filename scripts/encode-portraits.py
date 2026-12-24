@@ -2,10 +2,11 @@
 """Re-encode the painted cat portraits (app/src/assets/cats/painted) from their lossless masters.
 
 The app draws a full portrait at most 152x152 CSS pixels (object-fit: contain, so 135x152 for the 8:9 painting:
-.cat-editor-portrait in botpicker.css, a popover outside the zoomed sidebar) and a face at most 48x48 (32 px in the
-sidebar's 我的 Bot grid, style.css .resident-section, times the 150% sidebar text size; 40 px in the bot picker,
-28 px in the header). At device pixel ratio 2 that is 270x304 and 96x96, so the files are stored at 272x306 and
-96x96, as lossy WebP with lossy alpha. app/tests/cat-portraits.test.mjs holds the sizes and the byte budget.
+.cat-editor-portrait in botpicker.css, a popover outside the zoomed sidebar) and a face at most 40x40 (in the bot
+picker; 28 px in the header, 24 px in the icon strip, style.css .resident-portrait). At device pixel ratio 2 that is
+270x304 and 80x80; the files are stored at 272x306 and 96x96 (the sidebar drew a face at up to 48 px before the bots
+moved to the strip), as lossy WebP with lossy alpha. app/tests/cat-portraits.test.mjs holds the sizes and the byte
+budget.
 
 The masters (lossless, 384x432 and 256x256) are not in the tree any more; they are read from git at MASTERS_REV, the
 last commit that had them, unless --from names a folder of them. The script refuses to run when an output file would

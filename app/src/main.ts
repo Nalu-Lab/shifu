@@ -101,7 +101,7 @@ import { type RelaunchAction, relaunchAllowed, relaunchCommand, setRelaunch, sho
 import { endSetupWait, setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
 import { startPtyBus } from "./ptybus";
 import { beginNav, coalescingSync, isLatestNav, latestWriter } from "./nav";
-import { HIDDEN_ROLES_KEY, ROLES as ROLE_IDS, Sidebar, type Role } from "./sidebar";
+import { HIDDEN_ROLES_KEY, ROLES as ROLE_IDS, Sidebar, type Role, type SidebarView } from "./sidebar";
 import { initialShownRoles, knownRoles } from "./roles";
 import { storedItem } from "./storedjson";
 import { botKindKey } from "./botpicker";
@@ -132,7 +132,6 @@ import {
   findAgent,
   initSeen,
   onAttentionChange,
-  attentionCount,
   onSeenChange,
   reportError,
   receiveAgents,
@@ -813,16 +812,6 @@ async function main() {
   const tools = document.createElement("nav");
   tools.className = "tool-rail";
   tools.setAttribute("aria-label", tr("工作区工具栏", "Workspace tools"));
-  const sideToggle = document.createElement("button");
-  sideToggle.className = "icon-btn side-toggle";
-  sideToggle.innerHTML =
-    '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="3" width="14" height="12" rx="2"/><path d="M7 3v12"/></svg>';
-  // With the sidebar hidden, "Waiting for you" is out of sight: the button counts what waits, the Dock badge's number.
-  const sideCount = document.createElement("span");
-  sideCount.className = "side-toggle-count";
-  sideCount.setAttribute("aria-hidden", "true");
-  sideCount.hidden = true;
-  sideToggle.append(sideCount);
   const search = document.createElement("button");
   search.className = "icon-btn";
   search.title = tr("搜索对话  ⌘K", "Search Conversations  ⌘K");
@@ -833,7 +822,7 @@ async function main() {
     sidebar.focusSearch();
   };
   search.addEventListener("click", focusSearch);
-  tools.append(sideToggle, search, updateButton());
+  tools.append(sidebar.projectsButton, sidebar.bell, search, sidebar.botSection, updateButton());
   const statusbar = document.createElement("footer");
   statusbar.className = "statusbar";
   statusbar.setAttribute("aria-label", tr("用量与进程监控", "Usage & Process Monitor"));
@@ -1180,8 +1169,7 @@ async function main() {
     tabAsk.dataset.ask = ask.id;
     const show = Object.assign(document.createElement("button"), { type: "button", className: "btn", textContent: tr("放回「在等你」", "Show in Waiting for you") });
     show.addEventListener("click", () => {
-      setSidebarHidden(false);
-      sidebar.clearSearch();
+      showView("waiting");
       markUnread(agent.name);
     });
     tabAsk.replaceChildren(tabAskText, show);
@@ -1257,24 +1245,19 @@ async function main() {
   const setSidebarHidden = (hidden: boolean) => {
     if (hidden) limitsBar.close();
     document.body.classList.toggle("side-hidden", hidden);
-    sideToggle.setAttribute("aria-expanded", String(!hidden));
-    labelSideToggle();
+    sidebar.paintStrip();
     localStorage.setItem(SIDEBAR_KEY, hidden ? "1" : "0");
   };
-  /** The button's label, and its count while the sidebar is hidden and something waits for the user (#421). */
-  function labelSideToggle(): void {
-    const hidden = document.body.classList.contains("side-hidden");
-    const waiting = hidden ? attentionCount() : 0;
-    sideCount.hidden = waiting === 0;
-    sideCount.textContent = waiting === 0 ? "" : String(waiting);
-    const label = !hidden ? tr("隐藏侧栏", "Hide Sidebar")
-      : waiting === 0 ? tr("显示侧栏", "Show Sidebar")
-      : tr(`显示侧栏 — ${waiting} 个在等你`, `Show Sidebar — ${waiting} waiting for you`);
-    sideToggle.title = `${label}  ⌘B`;
-    sideToggle.setAttribute("aria-label", label);
-  }
-  onAttentionChange(labelSideToggle);
-  sideToggle.addEventListener("click", () => setSidebarHidden(!document.body.classList.contains("side-hidden")));
+  const sidebarHidden = () => document.body.classList.contains("side-hidden");
+  const toggleSidebar = () => setSidebarHidden(!sidebarHidden());
+  // Which view the sidebar shows changes with the person's press alone: these two buttons, and "Show in Waiting for
+  // you" under a terminal. The first stands for the projects, and puts the sidebar away when they are what it shows.
+  const showView = (view: SidebarView) => {
+    setSidebarHidden(false);
+    sidebar.show(view);
+  };
+  sidebar.projectsButton.addEventListener("click", () => sidebar.showing === "waiting" ? showView("projects") : toggleSidebar());
+  sidebar.bell.addEventListener("click", () => showView(!sidebarHidden() && sidebar.showing === "waiting" ? "projects" : "waiting"));
   // With the sidebar hidden, the top-left tab group leaves room for the macOS traffic lights.
   const markCorner = () => {
     dock.querySelectorAll(".under-lights").forEach((g) => g.classList.remove("under-lights"));
@@ -1433,7 +1416,7 @@ async function main() {
     else if (payload === "open-file") void openPickedFiles().catch(reportError);
     else if (payload === "split-down") split("below");
     else if (payload === "split-right") split("right");
-    else if (payload === "sidebar") sideToggle.click();
+    else if (payload === "sidebar") toggleSidebar();
     else if (payload === "computer-watch") {
       hideProgress();
       watch.open();

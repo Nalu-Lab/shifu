@@ -21,7 +21,6 @@ export const parts = [
     // this part, and the others are added in proportion to a run on a Mac.
     "tests/computer-watch.test.mjs": 115,
     "tests/preview-sandbox.test.mjs": 31,
-    "tests/sidebar-count.test.mjs": 4,
     "tests/task-record.test.mjs": 3,
     "tests/large-drop.test.mjs": 2,
     "tests/composition-wrap.test.mjs": 2,
@@ -49,6 +48,8 @@ export const parts = [
     "tests/end-command.test.mjs": 63,
     // New with #563, from its pull request's run.
     "tests/question-stays.test.mjs": 9,
+    // The sidebar's two views and the icon strip, from its pull request's run.
+    "tests/bell.test.mjs": 33,
   },
 ];
 
