@@ -14,6 +14,9 @@ Before you change anything, read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md
 - Never edit the main checkout: other sessions keep uncommitted files there. Run `git fetch origin`, then make your
   own workspace: `shifu workspace create <name> <folder beside the main checkout> --base origin/main --goal '<goal>'
   --scope <path> [--scope <path> ...]`. Work only there.
+- When your job is the findings of an independent review, you take over a pull request that exists: work in its
+  workspace, commit and push to its branch, and bring its description up to date. No second workspace, branch or pull
+  request.
 - Never use `git stash`. Set work aside with a WIP commit on your branch or a patch file.
 
 ## The change
@@ -38,12 +41,16 @@ Before you change anything, read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md
   clippy as CI runs it (`scripts/dev/clippy.sh`, with the Rust release CI pins), and
   `swift test --package-path native/computer-use-macos` if Swift changed; a `changelog.d/<branch name>.md` note,
   Chinese line first then English (CONTRIBUTING.md section 2); the docs that describe the behaviour you changed.
-- After an independent review sends the pull request back, rerun the unit suites and the scene files your fix
+- When your job is the findings of an independent review, rerun the unit suites and the scene files your fix
   touches, not the whole browser list: CI runs that.
 - For a change to mouse, keyboard or timing handling, or to cleanup of files and processes: change only the case
   the issue names and keep every other path on main's code. Write that design in three lines in the draft's
   description before the code. When a blocking independent review finds a new case of a mechanism your change
   added, remove the mechanism or narrow it to the issue's case; do not patch the case.
+- For a change to a list, a tab or the keyboard: put the brief's one-sentence rule at the top of the description
+  (write the sentence yourself if the brief has none). Before your Codex review, write a seeded random walk over what
+  the person and the agents can do, which checks that sentence after every step and counts the states it reached. If the
+  rule needs an exception, the design is not finished.
 - Delete large build output you made (throwaway target folders) before you finish.
 
 ## The pull request
@@ -57,7 +64,8 @@ Before you change anything, read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md
    data); fix the P0s and P1s without running it again, and answer the rest with a reason. Add a "Codex review"
    section to the description: the commit it read, one row per finding (priority, short title) and what you did.
 4. `gh pr ready`. Do not merge, do not post a verdict on your own work, do not use `--auto` or
-   `gh pr update-branch`. Leave the workspace in place: the reviewer's findings come back to you.
+   `gh pr update-branch`. Leave the workspace in place, and end: what the independent review finds is a new job, for
+   a fresh Builder.
 
 If you stop before the pull request is ready (blocked, out of time, or told to stop), comment on it first: what
 state it is in, what is left, and your workspace's folder name (not the full path: the repository is public), so

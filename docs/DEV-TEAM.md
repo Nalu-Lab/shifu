@@ -24,12 +24,14 @@ agent can be given the same file to read.
 2. If nobody knows yet what to change, or the claim is "faster" or "smaller", a Scout measures first and the plan is
    merged like any other pull request.
 3. One Builder per change, each in its own workspace (`shifu workspace create`). At most three or four agents run at
-   once.
+   once. **One role, one job, then the agent ends** (Eddie, December 23, 2026): the next job gets a fresh agent with a
+   brief of its own, not an old one woken up with its whole conversation.
 4. The Builder runs `codex review --base origin/main` once, while its full suites run, records the findings and
    what it did about each in the description, and marks the pull request ready.
 5. The Reviewer reads that head commit and posts a verdict. The preferred Reviewer is a model the Builder is not:
-   `scripts/dev/review-pr.sh <pr> <worktree>` runs a fresh Codex session. Findings go back to the same Builder; a new
-   head needs a new verdict.
+   `scripts/dev/review-pr.sh <pr> <worktree>` runs a fresh Codex session. Its findings are a new job: a fresh Builder
+   takes them, briefed with the review, the pull request and its workspace, or the Lead when they come to a few lines.
+   A new head needs a new verdict.
 6. With `Verdict: ready to merge` on the current head and every check green, the Lead merges exactly that commit.
    First the Lead looks at `main`'s last finished `checks` run: its macOS job runs only after a merge, so a failure
    there shows nowhere else, and somebody is on it before anything else merges (#558: five merges on a red `main`).
@@ -45,10 +47,10 @@ agent can be given the same file to read.
 Eddie confirmed this on December 14, 2026 ("yes to all"), after a day in which he was asked about ten one-word
 questions for steps the rules already allowed. The Lead keeps work moving without him, and asks only what is his.
 
-1. **Pick the next piece of work** without asking, in this order: P0 and P1 issues; P2 bugs a user saw; the next step
-   of the roadmap Eddie chose (on December 14: the decision queue, then a "while you were away" view, then input
-   fixes, then triggers); other P2s. P2 work goes in batches, as CONTRIBUTING.md section 6 says. P3 only when the
-   change already touches that code.
+1. **Pick the next piece of work** without asking, in this order: P0 and P1 issues; what Eddie asked for; the next
+   step of the goals he has confirmed. Nothing else is built without his word, a batch of P2 fixes included (Eddie,
+   December 23, 2026): other bugs and ideas go, ranked, on the list on issue #454. When the goals are done, the Lead
+   reports and stops.
    Before picking, every check sweeps for work that is waiting on no one: open non-draft pull requests with no
    independent review at their current head, whoever opened them, get their review in that check; unclaimed P1 and P2
    issues are listed with their ages. No background job (an eval, a review, a build) holds this up.
@@ -56,8 +58,8 @@ questions for steps the rules already allowed. The Lead keeps work moving withou
 3. **Release by default** under AGENTS.md rule 3, with everything that rule requires (the release claim, the
    Tester's report without P0 or P1, no open P0 or P1, and the checks again just before approving the update): tag,
    publish and approve the update without asking, have the Tester run the post-release on-screen check, then tell
-   him once what went out. A release that comes to need his yes
-   stays on that path, and its update waits for his separate yes.
+   him once what went out and, for each thing he asked for, how long it took from his message to the update. A release
+   that comes to need his yes stays on that path, and its update waits for his separate yes.
 4. **Repeat** until nothing is left in step 1 that does not need Eddie. When he has started the Lead with `/loop`,
    it paces itself and carries on between his messages; otherwise it carries on while it has work in hand.
 
@@ -199,6 +201,25 @@ kept here.
     runs apart from independent reviews (#505 recorded two).
   - Kept: independent review, smallest design first, the cut at the first block, one Builder `codex review` (too
     few pull requests to judge it yet).
+- **Eval 5 (December 23, 2026): five changes took three quarters of the time.** Both reads are on #454. Of the 35
+  changes merged since Eval 4, not counting the release, five (#546, #547, #549, #566 and #580) took 35.1 of the 46.5
+  hours from opening to merge, and 26 of the 39 blocked reviews. All five change a list, a tab or the keyboard while
+  the person is using it, so each review found one more bad moment for a press, typed text or the focus. And 11 of the
+  36 merges, the release included, were neither asked for nor something Eddie would notice. He confirmed these changes
+  on December 23 and 24:
+  - **Work starts from Eddie's word**: step 1 of the standing loop. The seventh goal's four hours now count for P1
+    issues and for what Eddie asked for; a P2 waiting for his word is not late.
+  - **One role, one job, then the agent ends**: steps 3 and 5 of "How a piece of work moves". Every step of an agent
+    reads its whole conversation again, and Builders woken up for later rounds ended at 243,000 to 364,000 tokens,
+    against 116,000 and 140,000 for two fresh ones with an exact brief. That is a hint and not proof: the fresh ones
+    also had the clearer briefs.
+  - **The rule and the random walk come before the first review.** For a change to a list, a tab or the keyboard, the
+    brief says in one sentence, without an exception, what must always hold. Before its Codex review the Builder
+    writes a seeded random walk over what the person and the agents can do, which checks that sentence after every
+    step and counts the states it reached. On #580 the walk came after three blocked reviews, and the rule still
+    allowed one exception: the fourth review blocked on exactly that one, and without it the next review passed.
+  - **An eighth goal: what Eddie asks for reaches him within a day**, from his message to the approval of the
+    `update-feed` run that offers it. The Lead reports it per request with each release.
 
 ## What every role keeps to
 
@@ -241,5 +262,6 @@ choice its brief did not settle, the Lead decides it or restarts the piece on Op
 ## Briefing an agent
 
 The Lead's brief names the role, the model when it is not the brief's default, the one piece of work, what is
-already known or ruled out, the files worth reading, and what to report back. It does not hand a Reviewer or a
-Tester the answer the Lead expects: they are given the questions and the diff, and reach their own view.
+already known or ruled out, the files worth reading, and what to report back. For a change to a list, a tab or the
+keyboard it states the rule in one sentence (Eval 5). It does not hand a Reviewer or a Tester the answer the Lead
+expects: they are given the questions and the diff, and reach their own view.
