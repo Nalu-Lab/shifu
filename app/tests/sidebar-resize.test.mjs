@@ -285,3 +285,62 @@ it.skipIf(!connector)("in the app, the edge is grabbed beside the rows and the t
     await server.close();
   }
 }, 30000);
+
+it.skipIf(!connector)("the terminal of a conversation on another Mac takes one size when the window's edge rests", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  // The connection to the other Mac is replaced by one that keeps what is sent to its terminal.
+  const channel = "\0drag-test-remote-channel";
+  const server = await createServer({
+    configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+    plugins: [{
+      name: "drag-test-remote-channel",
+      enforce: "pre", // the real file is there too
+      resolveId(id) { if (id.endsWith("/remote/channel")) return channel; },
+      load(id) {
+        if (id === channel) return `export const parsePairLink = () => null;
+          export class RemoteChannel {
+            authorized = true; supportsSessionCreate = false;
+            constructor(target) { this.target = target; }
+            async list() { return [{ name: "far", title: "Far work", kind: "claude", task: null, status: "running", cwd: "/w" }]; }
+            open() {
+              const socket = { send: (message) => window.__sent.push(JSON.parse(message)), close() {} };
+              setTimeout(() => socket.onmessage({ data: JSON.stringify({ type: "ready", cols: 80, rows: 24 }) }));
+              return socket;
+            }
+            fail() {}
+          }`;
+      },
+    }],
+  });
+  try {
+    await server.listen();
+    const page = await browser.newPage();
+    await page.setViewportSize({ width: 1200, height: 700 });
+    await page.route("**/remote-drag", route => route.fulfill({ contentType: "text/html", body: '<div id="app"><button id="remote">Remote</button></div>' }));
+    await page.goto(server.resolvedUrls.local[0] + "remote-drag");
+    await page.evaluate(`(async () => {
+      window.__sent = [];
+      const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
+      mockIPC(async (cmd) => cmd === "remote_macs_load" ? [{ name: "Far Mac", relay: "https://relay.example", host: "1".repeat(32), credential: { id: "2".repeat(32), key: "3".repeat(64) } }] : null);
+      await import("/node_modules/@xterm/xterm/css/xterm.css");
+      await import("/src/style.css");
+      await import("/src/remote.css");
+      (await import("/src/refits.ts")).holdRefitsWhileWindowResizes();
+      (await import("/src/remotecontrol.ts")).showRemoteController(document.querySelector("#remote"), () => {}, () => {});
+    })()`);
+    await page.getByRole("button", { name: "Far Mac" }).first().click();
+    await page.locator('button[data-name="far"]').click();
+    const sizes = () => page.evaluate(`window.__sent.filter((message) => message.type === "resize").map(({ cols }) => cols)`);
+    await expect.poll(async () => (await sizes()).length, { timeout: 5000 }).toBeGreaterThan(0);
+    await page.waitForTimeout(300);
+    const before = await sizes();
+    for (let i = 1; i <= 40; i++) await page.setViewportSize({ width: 1200 + i * 6, height: 700 + i * 2 });
+    expect(await sizes()).toEqual(before);
+    await expect.poll(async () => (await sizes()).length, { timeout: 5000 }).toBe(before.length + 1);
+    expect((await sizes()).at(-1)).toBeGreaterThan(before.at(-1));
+    await page.close();
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+}, 30000);
