@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -97,15 +97,16 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temporary = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
-    let written = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)
-        .and_then(|mut file| { file.write_all(bytes)?; file.sync_all() })
-        .and_then(|()| fs::rename(&temporary, path));
-    if let Err(e) = written {
-        let _ = fs::remove_file(&temporary);
-        return Err(crate::trf!("写入 {} 失败：{e}", "Could not write {}: {e}", path.display()));
-    }
-    Ok(())
+    write_through(&path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id())), path, bytes)
+}
+
+/// `write_atomic` by way of `temporary`, which must not be there yet: one that is stays as it is.
+fn write_through(temporary: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let failed = |e: std::io::Error| crate::trf!("写入 {} 失败：{e}", "Could not write {}: {e}", path.display());
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(temporary).map_err(failed)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all()).and_then(|()| fs::rename(temporary, path));
+    if written.is_err() { let _ = fs::remove_file(temporary); }
+    written.map_err(failed)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -171,17 +172,19 @@ fn write_control(dir: &Path, stopped: bool, now: SystemTime, resuming: Option<u6
     let path = dir.join(CONTROL_FILE);
     // Keep what the desktop app wrote (overlay and anything newer).
     let mut control = stored_control(dir);
-    let generation = control["stopGeneration"].as_u64().unwrap_or(0);
+    let counted = control["stopGeneration"].as_u64();
+    let generation = counted.unwrap_or(0);
     let was_stopped = control["stopped"] == true;
     if resuming.is_some_and(|confirmed| confirmed != generation) {
         return Err(crate::lang::tr("确认期间又有人按了停止；没有恢复，需要本人再运行一次 shifu computer resume", "Someone stopped agents again while you were confirming; nothing was resumed. Run shifu computer resume again").into());
     }
     control["v"] = json!(1);
     if stopped {
-        control["stopGeneration"] = json!(generation + 1);
+        control["stopGeneration"] = json!(super::grants::next_stop(dir, generation));
         if !was_stopped || !control["stoppedAt"].is_string() { control["stoppedAt"] = json!(iso_time(now)); }
     } else {
-        control["stopGeneration"] = json!(generation);
+        // A switch whose count cannot be read counted as stopped: lifting that ends what was approved before, as a Stop does.
+        control["stopGeneration"] = json!(if counted.is_none() && path.exists() { super::grants::next_stop(dir, 0) } else { generation });
         control["stoppedAt"] = Value::Null;
     }
     control["stopped"] = json!(stopped);
@@ -454,18 +457,19 @@ impl Relay {
 
     fn actions(&self) -> PathBuf { self.dir.join("actions") }
 
-    /// Deletes record files and screenshots older than `RETENTION`. Run when a relay starts.
+    /// Deletes days of the record and its screenshots older than `RETENTION`: files Shifu can tell it wrote (`is_day`,
+    /// `is_shot`), in folders of its own, not where a link leads. Anything else there is someone else's, and
+    /// `actions.lock` stays. Run when a relay starts.
     pub fn prune(&self) {
         let now = (self.clock)();
         let actions = self.actions();
-        for (folder, all) in [(actions.join("shots"), true), (actions, false)] {
-            let Ok(entries) = fs::read_dir(&folder) else { continue };
+        for (folder, ours) in [(&actions, is_day as fn(&Path) -> bool), (&actions.join("shots"), is_shot)] {
+            if !fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) { return; }
+            let Ok(entries) = fs::read_dir(folder) else { continue };
             for entry in entries.flatten() {
-                // In actions/ only the daily files: actions.lock stays, whatever its age.
-                if !all && entry.path().extension().is_none_or(|e| e != "jsonl") { continue; }
                 let Ok(meta) = entry.metadata() else { continue };
                 let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > RETENTION);
-                if meta.is_file() && old { let _ = fs::remove_file(entry.path()); }
+                if meta.is_file() && old && ours(&entry.path()) { let _ = fs::remove_file(entry.path()); }
             }
         }
     }
@@ -744,6 +748,42 @@ fn extension(screenshot: &Value) -> Option<&'static str> {
         Some("jpeg") => Some("jpg"),
         Some(_) => None,
     }
+}
+
+/// Whether the file is a screenshot of an action, by its name: `<record_id>-before.png` (or `-after`, or `.jpg`), or the
+/// one `write_atomic` writes it under first, which a crash leaves: `.<name>.<process>.<n>.tmp`.
+fn is_shot(path: &Path) -> bool {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let name = match name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")).map(|n| n.rsplitn(3, '.').collect::<Vec<_>>()).as_deref() {
+        Some([n, process, name]) if number(n) && number(process) => name,
+        _ => name,
+    };
+    let Some((stem, "png" | "jpg")) = name.rsplit_once('.') else { return false };
+    matches!(stem.split('-').collect::<Vec<_>>()[..], [ms, process, n, "before" | "after"]
+        if ms.len() >= 13 && [ms, process, n].into_iter().all(number))
+}
+
+/// Whether the file is one day of the record: `<day>.jsonl`, beginning with an entry of that day.
+fn is_day(path: &Path) -> bool {
+    let Some(day) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".jsonl")) else { return false };
+    let mut line = String::new();
+    let read = File::open(path).and_then(|file| std::io::BufReader::new(file.take(1024 * 1024)).read_line(&mut line));
+    read.is_ok() && serde_json::from_str::<Value>(&line).is_ok_and(|entry| is_entry(&entry) && entry["at"].as_str().and_then(|at| at.get(..10)) == Some(day))
+}
+
+/// Whether `append` wrote the entry, by what it has had in every version: the format's number, an ID as `record_id` (an
+/// action) or `grants::request_id` (an answer) makes it, the time as `iso_time` writes it, and what was done.
+fn is_entry(entry: &Value) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let id = entry["id"].as_str().map(|id| id.split('-').collect::<Vec<_>>());
+    let made = match id.as_deref() {
+        Some([ms, process, n]) => ms.len() >= 13 && [ms, process, n].into_iter().all(|part| digits(part)),
+        Some([_, _]) => super::grants::is_request_id(entry["id"].as_str().unwrap_or_default()),
+        _ => false,
+    };
+    let timed = entry["at"].as_str().is_some_and(|at| super::grants::parse_time(at).is_some_and(|time| iso_time(time) == at));
+    entry["v"] == 1 && made && timed && entry["kind"].is_string()
 }
 
 fn write_shot(dir: &Path, name: &str, data: &str) -> Result<(), String> {

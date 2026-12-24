@@ -4,7 +4,7 @@ use crate::agent::Res;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
     thread,
@@ -538,20 +538,28 @@ fn point_to_rules(dest: &Path) -> Res<()> {
     }
     let common = PathBuf::from(value(dest, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
     let exclude = common.join("info/exclude");
-    let current = fs::read_to_string(&exclude).unwrap_or_default();
-    let missing: Vec<&str> = ["/AGENTS.md", "/CLAUDE.md"].into_iter().filter(|l| !current.lines().any(|c| c == *l)).collect();
+    // The person's file, in whatever encoding: it is only added to, and one that cannot be read is not an empty one.
+    let current = match fs::read(&exclude) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(crate::trf!("读 {} 失败，没有改动它：{e}", "Could not read {}; it was left as it is: {e}", exclude.display())),
+    };
+    let listed = |line: &str| current.split(|b| *b == b'\n').any(|c| c.strip_suffix(b"\r").unwrap_or(c) == line.as_bytes());
+    let missing: Vec<&str> = ["/AGENTS.md", "/CLAUDE.md"].into_iter().filter(|line| !listed(line)).collect();
     if !missing.is_empty() {
         fs::create_dir_all(common.join("info")).map_err(|e| e.to_string())?;
-        let sep = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
-        fs::write(&exclude, format!("{current}{sep}{}\n", missing.join("\n"))).map_err(|e| crate::trf!("写 info/exclude 失败：{e}", "Could not write info/exclude: {e}"))?;
+        let sep = if current.is_empty() || current.ends_with(b"\n") { "" } else { "\n" };
+        fs::OpenOptions::new().create(true).append(true).open(&exclude)
+            .and_then(|mut file| file.write_all(format!("{sep}{}\n", missing.join("\n")).as_bytes()))
+            .map_err(|e| crate::trf!("写 info/exclude 失败：{e}", "Could not write info/exclude: {e}"))?;
     }
     for (name, body) in [
         ("AGENTS.md", crate::trf!("先读并遵守 {rules}（本项目不随 Git 提交的协作约定）。\n", "First read and follow {rules} (this project's working rules, not committed to Git).\n")),
         ("CLAUDE.md", format!("@{rules}\n")),
     ] {
-        let path = dest.join(name);
-        if !path.exists() {
-            fs::write(&path, body).map_err(|e| crate::trf!("写 {name} 失败：{e}", "Could not write {name}: {e}"))?;
+        match fs::OpenOptions::new().write(true).create_new(true).open(dest.join(name)).and_then(|mut file| file.write_all(body.as_bytes())) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(crate::trf!("写 {name} 失败：{e}", "Could not write {name}: {e}")),
+            _ => {}
         }
     }
     Ok(())
@@ -756,6 +764,72 @@ fn landed(cwd: &Path, commit: &str, base: &str) -> Res<bool> {
     Ok(merged.lines().next() == Some(value(cwd, &["rev-parse", &format!("{base}^{{tree}}")])?.as_str()))
 }
 
+/// Goes to `commit` in the workspace `dir`. What is there and not committed stays: where Git would have to write over some
+/// of it, nothing moves, and the answer is those files.
+fn go(dir: &Path, commit: &str) -> Res<Vec<String>> {
+    let there = git_output(dir, &["checkout", "-q", "--no-overwrite-ignore", "--detach", commit])?;
+    if there.status.success() {
+        return Ok(Vec::new());
+    }
+    // Git names each on a line of its own, after a tab.
+    let said = String::from_utf8_lossy(&there.stderr).into_owned();
+    let files: Vec<String> = said.lines().filter_map(|line| line.strip_prefix('\t')).map(str::to_owned).collect();
+    if files.is_empty() { Err(said.trim().to_owned()) } else { Ok(files) }
+}
+
+/// Goes back to `before` after `branch` was tried in the workspace `dir`. Changes there that are not committed, in files of
+/// that branch, stop the merge: nobody can tell a check's from a person's.
+fn go_back(dir: &Path, before: &str, branch: &str) -> Res<()> {
+    let files = go(dir, before)?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    Err(crate::trf!(
+        "集成工作区 {} 里，{branch} 也改到的文件有还没提交的改动：{}。可能是检查写的，也可能是你的，所以留着没动；合并停在这里，这次没有合入任何分支。在那里提交、复制或撤销它们，再重新合并。如果检查每次都会改它们，还要用 --branch 写出其他分支，先不合 {branch}。",
+        "In the integration workspace {}, files that {branch} changes too have changes that are not committed: {}. A check may have made them, or you, so they were left as they are. The merge stops here and merged nothing. Commit, copy or undo them there, then merge again. If the check changes them each time, leave {branch} out as well: name the other branches with --branch.",
+        dir.display(), files.join(", ")
+    ))
+}
+
+/// What merging a branch in a workspace comes to.
+enum Trial {
+    Fine,
+    /// It conflicts: the files, and what git says of it.
+    Conflict(Vec<String>, String),
+    /// These files are there, not committed, and it would write over them.
+    Overwrite(Vec<String>),
+}
+
+/// Tries to merge `branch` in the workspace `dir`, at commit `before`. `git merge` itself writes over a file it ignores
+/// without a word, with `--no-overwrite-ignore` too unless it only moves forward, and not every conflict can be taken back
+/// (`git merge --abort` fails after one between a folder and a file). So the result is made first, without touching the
+/// workspace, and checked out there if it has no conflict. With a Git too old for that, branches are merged only while the
+/// workspace holds no ignored file, whoever left it: the person, or a check just now.
+fn trial(dir: &Path, before: &str, branch: &str) -> Res<Trial> {
+    let made = git_output(dir, &["merge-tree", "--write-tree", "--name-only", "-z", "--allow-unrelated-histories", "HEAD", branch])?;
+    let said = String::from_utf8_lossy(&made.stdout);
+    let mut parts = said.split('\0');
+    let tree = parts.next().unwrap_or_default();
+    match made.status.code() {
+        Some(0) => {}
+        Some(1) => {
+            // The files, an empty part, and then in parts what it says of each: the last is a sentence.
+            let files = parts.by_ref().take_while(|part| !part.is_empty()).map(str::to_owned).collect();
+            return Ok(Trial::Conflict(files, parts.rfind(|part| !part.trim().is_empty()).unwrap_or_default().trim().to_owned()));
+        }
+        _ if git(dir, &["ls-files", "--others", "--ignored", "--exclude-standard"])?.is_empty() => return Ok(Trial::Fine),
+        _ => return Err(crate::trf!("分不清合并会不会盖掉 {} 里被 git 忽略的文件（需要 Git 2.38 或更新）：{}\n更新 Git。或者一次只合并一个分支，每次先用 git worktree remove 删掉那个工作区，前提是里面没有要留的东西。", "Cannot tell whether the merge would write over files git ignores in {} (this needs Git 2.38 or later): {}\nUpdate Git. Or merge one branch at a time and remove that workspace before each (git worktree remove), if nothing in it is to be kept.",
+            dir.display(), String::from_utf8_lossy(&made.stderr).lines().next().unwrap_or_default())),
+    }
+    let result = value(dir, &["commit-tree", tree, "-p", before, "-m", "trial"])?;
+    let files = go(dir, &result)?;
+    if !files.is_empty() {
+        return Ok(Trial::Overwrite(files));
+    }
+    go_back(dir, before, branch)?;
+    Ok(Trial::Fine)
+}
+
 /// Other workspaces still working (task note, not yet merged) whose scope overlaps `scope`.
 fn overlaps(cwd: &Path, base: &str, scope: &[String]) -> Res<Vec<(String, String, String)>> {
     let mut found = Vec::new();
@@ -827,39 +901,66 @@ fn insert_today(log: &str, text: &str) -> Res<String> {
     Ok(format!("{}\n\n## {}\n\n{text}", log.trim_end(), today(false)?))
 }
 
-/// Moves every changelog.d/*.md note under today's heading in CHANGELOG.md and commits. Returns whether it did.
-fn fold_changelog(root: &Path) -> Res<bool> {
-    let dir = root.join("changelog.d");
-    let Ok(entries) = fs::read_dir(&dir) else { return Ok(false) };
-    let mut notes: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "README.md"))
+/// Moves every changelog.d/*.md note under today's heading in CHANGELOG.md and commits. Notes are ordinary files that are
+/// committed: a link may lead to any file, and that one's text is nobody's note. Where CHANGELOG.md or a note is not as
+/// committed, or git ignores it, nothing is moved, and the answer is those files.
+fn fold_changelog(root: &Path) -> Res<Vec<String>> {
+    // "<mode> <object> <stage>\t<path>"; an ordinary file's mode begins with 100.
+    let listed = git(root, &["ls-files", "-s", "-z", "--", "changelog.d"])?;
+    let notes: Vec<&str> = listed
+        .split('\0')
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(about, path)| about.starts_with("100") && Path::new(path).parent() == Some(Path::new("changelog.d")))
+        .map(|(_, path)| path)
+        .filter(|path| Path::new(path).extension().is_some_and(|x| x == "md") && *path != "changelog.d/README.md")
+        // One left out of this workspace (a sparse checkout) stays a note.
+        .filter(|path| root.join(path).symlink_metadata().is_ok())
         .collect();
     if notes.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
-    notes.sort();
+    // On most Macs a `Changelog.md` is the same file.
+    let ask = ["status", "--porcelain", "-z", "--ignored", "--untracked-files=all", "--", ":(icase)CHANGELOG.md"];
+    let changed = git(root, &[&ask[..], &notes].concat())?;
+    if !changed.is_empty() {
+        return Ok(changed.split('\0').filter_map(|line| line.get(3..)).map(str::to_owned).collect());
+    }
+    let path = root.join("CHANGELOG.md");
+    let found = path.symlink_metadata().ok();
+    if found.as_ref().is_some_and(|found| !found.is_file()) {
+        return Err(crate::trf!(
+            "集成工作区 {} 里的 CHANGELOG.md 是链接或文件夹，不是普通文件，所以 changelog.d 里的说明没有移进去。合并停在这里，这次没有合入任何分支。把它改成普通文件并提交，或者从分支里去掉这些说明，再重新合并。",
+            "In the integration workspace {}, CHANGELOG.md is a link or a folder, not an ordinary file, so the notes in changelog.d were not moved into it. The merge stops here and merged nothing. Make it an ordinary file and commit that, or take the notes out of the branch, then merge again.",
+            root.display()
+        ));
+    }
+    let there = found.is_some();
     let mut text = String::new();
     for note in &notes {
-        let body = fs::read_to_string(note).map_err(|e| crate::trf!("读 {} 失败：{e}", "Could not read {}: {e}", note.display()))?;
+        let body = fs::read_to_string(root.join(note)).map_err(|e| crate::trf!("读 {note} 失败：{e}", "Could not read {note}: {e}"))?;
         if !body.trim().is_empty() {
             text.push_str(body.trim());
             text.push('\n');
         }
     }
-    let path = root.join("CHANGELOG.md");
-    let log = fs::read_to_string(&path).unwrap_or_default();
     if !text.is_empty() {
+        let log = if there {
+            fs::read_to_string(&path).map_err(|e| crate::trf!("读 CHANGELOG.md 失败，没有改动它：{e}", "Could not read CHANGELOG.md; it was left as it is: {e}"))?
+        } else {
+            String::new()
+        };
         let updated = insert_today(&log, &text)?;
-        fs::write(&path, updated).map_err(|e| crate::trf!("写 CHANGELOG 失败：{e}", "Could not write CHANGELOG: {e}"))?;
-        git(root, &["add", "--", "CHANGELOG.md"])?;
+        fs::OpenOptions::new().write(true).truncate(there).create_new(!there).open(&path).and_then(|mut file| file.write_all(updated.as_bytes()))
+            .map_err(|e| crate::trf!("写 CHANGELOG 失败：{e}", "Could not write CHANGELOG: {e}"))?;
+        if let Err(e) = git(root, &["add", "--", "CHANGELOG.md"]) {
+            // Made just now, and git ignores the name: not left there for the next merge to find.
+            if !there { let _ = fs::remove_file(&path); }
+            return Err(e);
+        }
     }
-    let mut rm = vec!["rm", "-q", "--"];
-    let names: Vec<String> = notes.iter().map(|n| n.strip_prefix(root).unwrap_or(n).to_string_lossy().into_owned()).collect();
-    rm.extend(names.iter().map(String::as_str));
-    git(root, &rm)?;
+    git(root, &[&["rm", "-q", "--"][..], &notes].concat())?;
     git(root, &["commit", "-q", "--no-verify", "-m", "docs: changelog"])?;
-    Ok(true)
+    Ok(Vec::new())
 }
 
 #[derive(Default, Serialize)]
@@ -877,6 +978,8 @@ struct MergeReport {
     conflicts: Vec<Skipped>,
     check_failed: Vec<Skipped>,
     changed_after_ready: Vec<Skipped>,
+    /// Skipped for the `files` in the integration workspace that are not committed and the merge would write over.
+    would_overwrite: Vec<Skipped>,
     head: String,
     main_updated: bool,
     main_error: Option<String>,
@@ -928,11 +1031,17 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
     let integ = primary.parent().ok_or(crate::lang::tr("主工作区路径不可用", "The main workspace path is not usable"))?.join(format!("{name}-integrate-wt"));
     let integ_str = integ.to_str().ok_or(crate::lang::tr("集成工作区路径不是 UTF-8", "The integration workspace path is not UTF-8"))?.to_owned();
     report.integration = integ_str.clone();
+    // One kept from an earlier merge may hold files of the person's that Git ignores, such as settings for the checks.
     if trees.iter().any(|t| Path::new(&t.path) == integ) {
-        if !git(&integ, &["status", "--porcelain"])?.trim().is_empty() {
-            return Err(crate::trf!("集成工作区有未提交内容，先处理再合并：{integ_str}", "The integration workspace has uncommitted changes; deal with them before merging: {integ_str}"));
+        let changed = git(&integ, &["status", "--porcelain"])?;
+        if !changed.is_empty() {
+            let some = changed.lines().take(10).collect::<Vec<_>>().join("\n");
+            return Err(crate::trf!("集成工作区有未提交内容，先处理再合并：{integ_str}\n{some}", "The integration workspace has uncommitted changes; deal with them before merging: {integ_str}\n{some}"));
         }
-        git(&integ, &["checkout", "-q", "--detach", &start])?;
+        let files = go(&integ, &start)?;
+        if !files.is_empty() {
+            return Err(crate::trf!("集成工作区 {integ_str} 里有没提交的文件，{base_name} 现在也有它们：{}。先把它们从集成工作区移走，再重新合并。", "The integration workspace {integ_str} has files that are not committed, and {base_name} now has them too: {}. Move them out of the integration workspace, then merge again.", files.join(", ")));
+        }
     } else if integ.exists() {
         return Err(crate::trf!("集成工作区位置已被占用且不是本仓库的工作区：{integ_str}", "The integration workspace location is taken by something that is not a workspace of this repository: {integ_str}"));
     } else {
@@ -941,19 +1050,35 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
 
     for branch in candidates {
         let before = value(&integ, &["rev-parse", "HEAD"])?;
+        match trial(&integ, &before, &branch)? {
+            Trial::Fine => {}
+            Trial::Conflict(files, detail) => {
+                report.conflicts.push(Skipped { branch, files, detail });
+                continue;
+            }
+            Trial::Overwrite(files) => {
+                report.would_overwrite.push(Skipped { branch, files, ..Default::default() });
+                continue;
+            }
+        }
         let merged = git_output(&integ, &["merge", "--no-ff", "--no-edit", "-m", &format!("merge {branch}"), &branch])?;
         if !merged.status.success() {
-            let files = git(&integ, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
-            let _ = git(&integ, &["merge", "--abort"]);
-            git(&integ, &["reset", "-q", "--hard", &before])?;
-            report.conflicts.push(Skipped {
-                branch,
-                files: files.lines().map(str::to_owned).collect(),
-                detail: String::from_utf8_lossy(&merged.stdout).lines().last().unwrap_or("").to_owned(),
-            });
+            let files: Vec<String> = git(&integ, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default().lines().map(str::to_owned).collect();
+            // This keeps changes that are not committed. With such a change in its way Git does not begin, and there is nothing to undo.
+            if git(&integ, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
+                git(&integ, &["merge", "--abort"])?;
+            }
+            let said = String::from_utf8_lossy(if files.is_empty() { &merged.stderr } else { &merged.stdout }).into_owned();
+            let detail = if files.is_empty() { said.split_whitespace().collect::<Vec<_>>().join(" ") } else { said.lines().last().unwrap_or("").to_owned() };
+            report.conflicts.push(Skipped { branch, files, detail });
             continue;
         }
-        fold_changelog(&integ)?;
+        let files = fold_changelog(&integ)?;
+        if !files.is_empty() {
+            go_back(&integ, &before, &branch)?;
+            report.would_overwrite.push(Skipped { branch, files, ..Default::default() });
+            continue;
+        }
         let mut failed = None;
         for check in &args.checks {
             let out = Command::new("sh").args(["-c", check]).current_dir(&integ).stdin(Stdio::null()).output()
@@ -966,7 +1091,7 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
             }
         }
         if let Some(detail) = failed {
-            git(&integ, &["reset", "-q", "--hard", &before])?;
+            go_back(&integ, &before, &branch).map_err(|e| crate::trf!("检查未过\t{branch}\n{detail}\n{e}", "Check failed\t{branch}\n{detail}\n{e}"))?;
             report.check_failed.push(Skipped { branch, detail, ..Default::default() });
             continue;
         }
@@ -976,7 +1101,8 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
     report.head = value(&integ, &["rev-parse", "HEAD"])?;
     if report.head != start {
         let result = match trees.iter().find(|t| t.branch == base_name) {
-            Some(tree) => git(Path::new(&tree.path), &["merge", "--ff-only", "-q", &report.head]),
+            // Git would write over a file there that it ignores, without a word.
+            Some(tree) => git(Path::new(&tree.path), &["merge", "--ff-only", "--no-overwrite-ignore", "-q", &report.head]),
             None => git(cwd, &["update-ref", &format!("refs/heads/{base_name}"), &report.head, &start]),
         };
         match result {
@@ -993,10 +1119,13 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
         println!("{}", crate::trf!("已合并\t{b}", "Merged\t{b}"));
     }
     for s in &report.conflicts {
-        println!("{}", crate::trf!("冲突，跳过\t{}\t{}", "Conflict, skipped\t{}\t{}", s.branch, s.files.join(", ")));
+        println!("{}", crate::trf!("冲突，跳过\t{}\t{}", "Conflict, skipped\t{}\t{}", s.branch, if s.files.is_empty() { s.detail.clone() } else { s.files.join(", ") }));
     }
     for s in &report.check_failed {
         println!("{}", crate::trf!("检查未过，跳过\t{}\n{}", "Check failed, skipped\t{}\n{}", s.branch, s.detail));
+    }
+    for s in &report.would_overwrite {
+        println!("{}", crate::trf!("会盖掉集成工作区里没有提交的文件，跳过\t{}\t{}", "Would write over files in the integration workspace that are not committed, skipped\t{}\t{}", s.branch, s.files.join(", ")));
     }
     for s in &report.changed_after_ready {
         println!("{}", crate::trf!("标记后有新提交，跳过\t{}", "New commits after marking, skipped\t{}", s.branch));

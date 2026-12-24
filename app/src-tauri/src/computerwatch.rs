@@ -27,7 +27,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 // The relay's switch and record, and its grants: the CLI's own code, which it builds only on macOS, where computer use
 // runs. Elsewhere (CI compiles this crate on Linux, #476) these stand-ins answer as a Mac with no relay would: no
-// computer home of its own, a switch that is not stopped, no requests, and no answer to give.
+// computer home of its own, a switch that is not stopped, no requests, no answer to give, and nothing to withdraw.
 #[cfg(target_os = "macos")]
 use shifu::computer::{grants, record};
 
@@ -50,6 +50,9 @@ mod grants {
     pub fn list_requests(_dir: &Path, _now: SystemTime) -> Vec<Value> { Vec::new() }
     pub fn approve(_dir: &Path, _id: &str, _now: SystemTime) -> Result<Value, String> { Err(super::NO_RELAY.into()) }
     pub fn deny(_dir: &Path, _id: &str, _now: SystemTime) -> Result<Option<Value>, String> { Err(super::NO_RELAY.into()) }
+    pub enum Which { Before(u64) }
+    pub fn next_stop(_dir: &Path, last: u64) -> u64 { last + 1 }
+    pub fn revoke(_dir: &Path, which: Which, _now: SystemTime) -> Result<usize, String> { let Which::Before(_stop) = which; Ok(0) }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -313,8 +316,7 @@ pub fn write_control_seen(home: &Path, stopped: Option<bool>, overlay: Option<bo
         let was = control.get("stopped").and_then(Value::as_bool).unwrap_or(false);
         control.insert("stopped".into(), json!(stopped));
         if stopped {
-            let generation = control.get("stopGeneration").and_then(Value::as_u64).unwrap_or(0);
-            control.insert("stopGeneration".into(), json!(generation + 1));
+            control.insert("stopGeneration".into(), json!(grants::next_stop(home, generation)));
             if !was || control.get("stoppedAt").is_none_or(Value::is_null) {
                 control.insert("stoppedAt".into(), json!(rfc3339(now)));
             }
@@ -331,53 +333,6 @@ pub fn write_control_seen(home: &Path, stopped: Option<bool>, overlay: Option<bo
     let text = serde_json::to_string_pretty(&Value::Object(control.clone())).map_err(|e| e.to_string())? + "\n";
     shifu::app_session::write_atomic_private(&home.join("control.json"), &text)?;
     Ok(control)
-}
-
-/// Stop takes back for good every grant approved before it (PR D's `grants/*.json`, `generation` below `before`, the
-/// Stop's own `stopGeneration`): `revokedAt` is set on each that has none. Under `control.lock`, the lock approval
-/// takes, so a Resume and a fresh approval that came after this Stop are never swept by it.
-/// Returns how many it revoked; a file it cannot read or write is reported and the others are still done.
-pub fn revoke_grants(home: &Path, before: u64, now: SystemTime) -> (usize, Vec<String>) {
-    let dir = home.join("grants");
-    // The folder itself, never one a link points to: Stop rewrites only grants.
-    match fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return (0, vec![format!("{} is not a folder", dir.display())]),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, Vec::new()),
-        Err(e) => return (0, vec![format!("{}: {e}", dir.display())]),
-    }
-    let _lock = match ControlLock::take(home) {
-        Ok(lock) => lock,
-        Err(e) => return (0, vec![e]),
-    };
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) => return (0, vec![format!("{}: {e}", dir.display())]),
-    };
-    let (mut revoked, mut errors) = (0, Vec::new());
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "json") || entry.file_name().to_string_lossy().starts_with('.') { continue; }
-        let result = (|| {
-            let mut text = String::new();
-            open_regular(&path).and_then(|mut f| f.read_to_string(&mut text)).map_err(|e| e.to_string())?;
-            let Value::Object(mut grant) = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())? else {
-                return Err("not a JSON object".to_string());
-            };
-            if grant.get("revokedAt").is_some_and(|v| !v.is_null()) { return Ok(false); }
-            // Approved after this Stop (a Resume came between): not this Stop's to take back.
-            if grant.get("generation").and_then(Value::as_u64).is_some_and(|g| g >= before) { return Ok(false); }
-            grant.insert("revokedAt".into(), json!(rfc3339(now)));
-            let text = serde_json::to_string_pretty(&Value::Object(grant)).map_err(|e| e.to_string())? + "\n";
-            shifu::app_session::write_atomic_private(&path, &text).map(|_| true)
-        })();
-        match result {
-            Ok(true) => revoked += 1,
-            Ok(false) => {}
-            Err(e) => errors.push(format!("{}: {e}", path.display())),
-        }
-    }
-    (revoked, errors)
 }
 
 /// A screenshot's file name as the action record gives it: one plain name, no folder, nothing hidden.
@@ -552,11 +507,10 @@ fn stop_all(home: &Path) -> Result<Option<String>, String> {
     let now = SystemTime::now();
     let control = write_control(home, Some(true), None, now)?;
     let generation = control.get("stopGeneration").and_then(Value::as_u64).unwrap_or(u64::MAX);
-    let (_, errors) = revoke_grants(home, generation, now);
-    if errors.is_empty() { return Ok(None); }
-    for e in &errors { eprintln!("shifu-app: revoke grant: {e}"); }
-    Ok(Some(shifu::trf!("已停止，但有 {} 份批准没能收回，恢复前请检查：{}", "Stopped, but {} permissions could not be withdrawn; check them before resuming: {}",
-        errors.len(), errors.join("; "))))
+    // The sweep `shifu computer stop-all` makes: what was approved after a Resume since this Stop stays.
+    let Err(e) = grants::revoke(home, grants::Which::Before(generation), now) else { return Ok(None) };
+    eprintln!("shifu-app: revoke grants: {e}");
+    Ok(Some(shifu::trf!("已停止，但有批准没能收回，恢复前请检查：{e}", "Stopped, but some permissions could not be withdrawn; check them before resuming: {e}")))
 }
 
 /// Who a notification about the hotkey's Stop is from: a click on it opens the panel (`notify-jump`).
@@ -947,38 +901,67 @@ mod tests {
         assert_eq!(read_control(&home.0).0["stopped"], json!(true));
     }
 
+    /// A grant as an approval writes it, of the token whose hash is all `digit`.
+    fn grant(conversation: &str, digit: char, generation: u64) -> String {
+        json!({"v":1,"conversation":conversation,"apps":["com.apple.TextEdit"],"tokenSha256":digit.to_string().repeat(64),
+            "expiresAt":"2099-01-01T00:00:00Z","revokedAt":null,"generation":generation}).to_string()
+    }
+
+    #[test]
+    fn stop_takes_back_every_permission_and_leaves_what_is_none() {
+        let home = Home::new("grants");
+        let notes = [("notes.json", r#"{"keep":true}"#), ("list.json", r#"["a"]"#), ("draft.json", "{")];
+        for (name, text) in notes { home.write(&format!("grants/{name}"), text); }
+        home.write("grants/a.json", &grant("claude-1", 'a', 0));
+        assert_eq!(stop_all(&home.0).unwrap(), None);
+        let read = |name: &str| fs::read_to_string(home.0.join("grants").join(name)).unwrap();
+        let of = |name: &str| serde_json::from_str::<Value>(&read(name)).unwrap();
+        assert!(of("a.json")["revokedAt"].is_string() && of("a.json")["apps"] == json!(["com.apple.TextEdit"]));
+        for (name, text) in notes { assert_eq!(read(name), text, "{name}"); }
+        assert_eq!(read_control(&home.0).0["stopped"], json!(true));
+    }
+
+    #[test]
+    fn a_stop_that_replaces_a_damaged_or_lost_switch_ends_what_was_approved_before() {
+        // Approved after an earlier Stop and a Resume, so under number 1, which the new count comes by again.
+        for damage in [Some("{\"v\":1,\"stopped\":fal"), Some(r#"{"stopped":false,"stopGeneration":"x"}"#), None] {
+            let home = Home::new("damaged-switch");
+            home.write("control.json", r#"{"v":1,"stopped":false,"stopGeneration":1}"#);
+            home.write("grants/a.json", &grant("claude-1", 'a', 1));
+            match damage { Some(text) => home.write("control.json", text), None => fs::remove_file(home.0.join("control.json")).unwrap() }
+            assert_eq!(stop_all(&home.0).unwrap(), None);
+            let (control, error) = read_control(&home.0);
+            assert_eq!((error, &control["stopped"], &control["stopGeneration"]), (None, &json!(true), &json!(2)));
+            let text = fs::read_to_string(home.0.join("grants/a.json")).unwrap();
+            assert!(serde_json::from_str::<Value>(&text).unwrap()["revokedAt"].is_string(), "{text}");
+        }
+    }
+
     #[test]
     fn a_grant_that_cannot_be_taken_back_is_reported_and_stop_stays_on() {
-        let home = Home::new("stuck-grant");
-        home.write("grants/claude-1.json", r#"{"v":1,"conversation":"claude-1","revokedAt":null}"#);
-        home.write("grants/broken.json", "{");
-        let error = stop_all(&home.0).unwrap().expect("a note about broken.json");
-        assert!(error.contains("broken.json"), "{error}");
-        assert_eq!(read_control(&home.0).0["stopped"], json!(true));
-        // The others were still taken back.
-        let grant: Value = serde_json::from_str(&fs::read_to_string(home.0.join("grants/claude-1.json")).unwrap()).unwrap();
-        assert!(grant["revokedAt"].is_string());
-        // A grants folder that cannot be listed is not an empty one.
+        // A grants folder that cannot be listed is not an empty one; one that is a link elsewhere is not followed.
         let unlisted = Home::new("unlisted");
         fs::write(unlisted.0.join("grants"), "not a folder").unwrap();
-        assert_eq!(revoke_grants(&unlisted.0, 1, SystemTime::now()).1.len(), 1);
-        // A grants folder that is a link elsewhere is not followed: nothing there is rewritten.
         let linked = Home::new("linked-grants");
         let elsewhere = Home::new("elsewhere");
-        elsewhere.write("notes.json", r#"{"keep":true}"#);
+        elsewhere.write("a.json", &grant("claude-1", 'a', 0));
         std::os::unix::fs::symlink(&elsewhere.0, linked.0.join("grants")).unwrap();
-        assert_eq!(revoke_grants(&linked.0, 1, SystemTime::now()).1.len(), 1);
-        assert_eq!(fs::read_to_string(elsewhere.0.join("notes.json")).unwrap(), r#"{"keep":true}"#);
+        for home in [&unlisted, &linked] {
+            let error = stop_all(&home.0).unwrap().expect("a note about the folder");
+            assert!(error.contains("grants"), "{error}");
+            assert_eq!(read_control(&home.0).0["stopped"], json!(true));
+        }
+        assert_eq!(fs::read_to_string(elsewhere.0.join("a.json")).unwrap(), grant("claude-1", 'a', 0));
     }
 
     #[test]
     fn the_hotkey_tells_a_failed_stop_apart_from_one_that_missed_a_permission() {
         // Stop on, one permission stuck: the page hears `computer-stopped` with the note; no notification.
         let partly = Home::new("hotkey-partly");
-        partly.write("grants/broken.json", "{");
+        fs::write(partly.0.join("grants"), "not a folder").unwrap();
         let report = hotkey_stop(&partly.0);
         assert_eq!(report.event, "computer-stopped");
-        assert!(report.payload.contains("broken.json"), "{}", report.payload);
+        assert!(report.payload.contains("grants"), "{}", report.payload);
         assert_eq!(report.notice, None);
         assert_eq!(read_control(&partly.0).0["stopped"], json!(true));
         // All stopped: nothing to say.
@@ -1058,38 +1041,6 @@ mod tests {
         let mut sent = 0;
         relay.handle_then(click(1), |_| { sent += 1; Ok(clicked.clone()) }, |_, _| true).unwrap();
         assert_eq!(sent, 1);
-    }
-
-    #[test]
-    fn stop_revokes_every_grant_for_good() {
-        let home = Home::new("grants");
-        home.write("grants/claude-1.json", r#"{"v":1,"conversation":"claude-1","apps":["com.apple.TextEdit"],"revokedAt":null}"#);
-        home.write("grants/codex-2.json", r#"{"v":1,"conversation":"codex-2","revokedAt":"2026-12-01T00:00:00Z"}"#);
-        assert_eq!(stop_all(&home.0).unwrap(), None);
-        home.write("grants/bad.json", "nope");
-        let read = |name: &str| serde_json::from_str::<Value>(&fs::read_to_string(home.0.join("grants").join(name)).unwrap()).unwrap();
-        assert!(read("claude-1.json")["revokedAt"].is_string());
-        assert_eq!(read("claude-1.json")["apps"], json!(["com.apple.TextEdit"]));
-        assert_eq!(read("codex-2.json")["revokedAt"], json!("2026-12-01T00:00:00Z"));
-        assert!(read_control(&home.0).0["stopped"].as_bool().unwrap());
-        let (revoked, errors) = revoke_grants(&home.0, u64::MAX, SystemTime::now());
-        assert_eq!((revoked, errors.len()), (0, 1));
-    }
-
-    #[test]
-    fn a_stop_never_sweeps_a_grant_approved_after_it() {
-        let home = Home::new("late-grant");
-        // Approved at generation 0, before the Stop; and one approved after a Resume, at generation 1.
-        home.write("grants/old.json", r#"{"v":1,"conversation":"old","generation":0,"revokedAt":null}"#);
-        home.write("grants/fresh.json", r#"{"v":1,"conversation":"fresh","generation":1,"revokedAt":null}"#);
-        // The sweep of the Stop that made generation 1 (it set stopGeneration 1) runs late.
-        assert_eq!(revoke_grants(&home.0, 1, SystemTime::now()), (1, Vec::new()));
-        let read = |name: &str| serde_json::from_str::<Value>(&fs::read_to_string(home.0.join("grants").join(name)).unwrap()).unwrap();
-        assert!(read("old.json")["revokedAt"].is_string());
-        assert!(read("fresh.json")["revokedAt"].is_null());
-        // A grant with no generation is taken back.
-        home.write("grants/unknown.json", r#"{"v":1,"conversation":"unknown","revokedAt":null}"#);
-        assert_eq!(revoke_grants(&home.0, 1, SystemTime::now()).0, 1);
     }
 
     #[test]

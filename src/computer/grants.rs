@@ -144,11 +144,12 @@ fn parse_launch(path: &Path, value: &Value, now: SystemTime) -> Option<Launch> {
         title: value["title"].as_str().map(clean_reason).filter(|t| !t.is_empty()) })
 }
 
-/// Deletes launches too old or malformed, and those of conversation `of` (a home and a name).
+/// Deletes launches too old or malformed, and those of conversation `of` (a home and a name). A file that is not named
+/// as `launch_path` names it, or does not say when it was launched, is none, and not Shifu's to delete.
 fn prune_launches(dir: &Path, now: SystemTime, of: Option<(&Path, &str)>) {
     let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let of = of.map(|(home, name)| (canonical(home), name));
-    for (path, value) in json_files(&dir.join(LAUNCHES)) {
+    for (path, value) in json_files(&dir.join(LAUNCHES)).into_iter().filter(|(path, value)| is_hex(&stem(path), 64) && value["launchedAt"].is_string()) {
         let gone = match parse_launch(&path, &value, now) {
             None => true,
             Some(launch) => of.as_ref().is_some_and(|(home, name)| launch.conversation == *name && canonical(&launch.home) == *home),
@@ -196,12 +197,21 @@ pub fn env_token() -> Option<String> { std::env::var(ENV_TOKEN).ok().filter(|t| 
 fn grant_path(dir: &Path, hash: &str) -> PathBuf { dir.join(GRANTS).join(format!("{}.json", &hash[..32.min(hash.len())])) }
 
 /// A regular file's text, at most `FILE_LIMIT` bytes; no link is followed.
-fn read_small(path: &Path) -> Option<String> {
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
-    if !file.metadata().ok()?.is_file() { return None; }
-    let mut text = String::new();
-    file.take(FILE_LIMIT + 1).read_to_string(&mut text).ok()?;
-    (text.len() as u64 <= FILE_LIMIT).then_some(text)
+fn read_small(path: &Path) -> Option<String> { try_small(path).ok().flatten() }
+
+/// `read_small`, telling a file that cannot be read now (an error) from what is no such text at all (`None`): not there,
+/// a folder, a link, too big, not UTF-8.
+fn try_small(path: &Path) -> std::io::Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => return Ok(None),
+    }
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    if !file.metadata()?.is_file() { return Ok(None); }
+    let mut bytes = Vec::new();
+    file.take(FILE_LIMIT + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= FILE_LIMIT).then(|| String::from_utf8(bytes).ok()).flatten())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -333,7 +343,10 @@ fn request_id(now: SystemTime) -> Result<String, String> {
     Ok(format!("{ms:013}-{}", &new_token()?[..8]))
 }
 
-fn safe_id(id: &str) -> bool { (1..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-') }
+/// Whether `request_id` makes such an ID.
+pub(super) fn is_request_id(id: &str) -> bool {
+    id.split_once('-').is_some_and(|(ms, rest)| ms.len() >= 13 && ms.bytes().all(|b| b.is_ascii_digit()) && is_hex(rest, 8))
+}
 
 /// `90m` or `2h`, as `--for` and `--timeout` take it.
 pub fn human_duration(d: Duration) -> String {
@@ -364,7 +377,7 @@ pub fn request_with(dir: &Path, caller: &Caller, card: &Card, token: &str, task:
     let _lock = record::lock_control(dir)?;
     prune_requests(dir, now);
     // The same holder asking again: its earlier waiting request is withdrawn. Another holder's never is.
-    for (path, value) in json_files(&dir.join(REQUESTS)) {
+    for (path, value) in requests(dir) {
         if value["tokenSha256"] == hash.as_str() { let _ = fs::remove_file(&path); }
     }
     let id = request_id(now)?;
@@ -419,7 +432,7 @@ pub fn answer(dir: &Path, id: &str, token: &str, since: SystemTime, now: SystemT
             Err(refused) => naming(refused, id),
         });
     }
-    if json_files(&dir.join(REQUESTS)).iter().any(|(_, value)| value["tokenSha256"] == hash.as_str()) {
+    if requests(dir).iter().any(|(_, value)| value["tokenSha256"] == hash.as_str()) {
         return Some(wait_refusal(id, "grant_request_replaced", crate::trf!("申请 {id} 已被这个对话后来的一次申请替换；等那一次的答复",
             "Request {id} was replaced by a newer request from this conversation; wait for the answer to that one"), "wait_for_approval"));
     }
@@ -486,9 +499,15 @@ fn json_files(folder: &Path) -> Vec<(PathBuf, Value)> {
 
 fn stem(path: &Path) -> String { path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() }
 
+/// The request files: each is named by an ID as `request_id` makes them, and says that ID. Any other file there, a copy
+/// of one too, is not Shifu's to delete.
+fn requests(dir: &Path) -> Vec<(PathBuf, Value)> {
+    json_files(&dir.join(REQUESTS)).into_iter().filter(|(path, value)| is_request_id(&stem(path)) && value["id"] == stem(path).as_str()).collect()
+}
+
 /// A request as the person sees it, or `None` when it is malformed or too old.
 fn pending(path: &Path, value: &Value, now: SystemTime) -> Option<Value> {
-    let id = value["id"].as_str().filter(|id| safe_id(id) && *id == stem(path))?;
+    let id = value["id"].as_str().filter(|id| is_request_id(id) && *id == stem(path))?;
     let created = parse_time(value["createdAt"].as_str()?)?;
     if now.duration_since(created).is_ok_and(|age| age > REQUEST_LIFETIME) { return None; }
     let caller = value["caller"].as_str().filter(|k| safe_key(k))?;
@@ -508,7 +527,7 @@ fn pending(path: &Path, value: &Value, now: SystemTime) -> Option<Value> {
 
 /// Deletes requests nobody answered in time, and malformed ones.
 fn prune_requests(dir: &Path, now: SystemTime) {
-    for (path, value) in json_files(&dir.join(REQUESTS)) {
+    for (path, value) in requests(dir) {
         if pending(&path, &value, now).is_none() { let _ = fs::remove_file(&path); }
     }
 }
@@ -527,7 +546,7 @@ pub fn list_requests(dir: &Path, now: SystemTime) -> Vec<Value> {
 /// under `control.lock`) and replacing that token's earlier grant, then deletes the request. Returns the grant.
 /// Refused while Stop is on: Resume would otherwise bring the grant to life without the person seeing it.
 pub fn approve(dir: &Path, id: &str, now: SystemTime) -> Result<Value, String> {
-    if !safe_id(id) { return Err(crate::trf!("没有这个申请：{id}", "No such request: {id}")); }
+    if !is_request_id(id) { return Err(crate::trf!("没有这个申请：{id}", "No such request: {id}")); }
     // Under the lock before the request is read: a denial or a newer request from the same caller cannot slip in
     // between, so what is approved is what is still waiting.
     let _lock = record::lock_control(dir)?;
@@ -556,15 +575,25 @@ pub fn approve(dir: &Path, id: &str, now: SystemTime) -> Result<Value, String> {
 /// Turns request `id` down: it is deleted, and the agent keeps being refused. Returns the request as the person saw
 /// it, or `None` when there was nothing left to turn down (already answered, replaced or too old).
 pub fn deny(dir: &Path, id: &str, now: SystemTime) -> Result<Option<Value>, String> {
-    if !safe_id(id) { return Err(crate::trf!("没有这个申请：{id}", "No such request: {id}")); }
+    if !is_request_id(id) { return Err(crate::trf!("没有这个申请：{id}", "No such request: {id}")); }
     let _lock = record::lock_control(dir)?;
     let path = dir.join(REQUESTS).join(format!("{id}.json"));
-    let waiting = read_small(&path).and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|stored| pending(&path, &stored, now));
+    // Only a file that says it is this request.
+    let stored = read_small(&path).and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|stored| stored["id"] == id);
+    let Some(stored) = stored else { return Ok(None) };
+    let waiting = pending(&path, &stored, now);
     match fs::remove_file(&path) {
         Ok(()) => Ok(waiting),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// The number of a Stop made now, when the last one was number `last`: above it, and above the one every permission here was
+/// given under. The switch that counts them may have been lost or damaged (`last` is 0 then), and what was approved before
+/// must not hold again once the count is back at its number. Called under `control.lock`.
+pub fn next_stop(dir: &Path, last: u64) -> u64 {
+    json_files(&dir.join(GRANTS)).iter().filter_map(|(_, grant)| grant["generation"].as_u64()).fold(last, u64::max).saturating_add(1)
 }
 
 /// Which grants `revoke` takes back.
@@ -580,7 +609,23 @@ pub enum Which<'a> {
     Before(u64),
 }
 
-/// Sets `revokedAt` on each matching grant that has none. Anyone may: it only takes away. Returns how many.
+/// Takes a file whose content is not known out of the grants, unread and unchanged: `find` reads only `*.json`, and it
+/// becomes `<name>.json.withdrawn`, or `.withdrawn.2` and on. Nothing by such a name is replaced.
+fn put_away(path: &Path) -> std::io::Result<()> {
+    let mut n = 1;
+    loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(if n == 1 { ".withdrawn".to_string() } else { format!(".withdrawn.{n}") });
+        match fs::hard_link(path, &name) {
+            Ok(()) => return fs::remove_file(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Sets `revokedAt` on each matching grant that has none. A file there that is no grant (`parse_grant`, which `find` goes
+/// by too, whatever the file is called) is left as it is. Anyone may: it only takes away. Returns how many.
 pub fn revoke(dir: &Path, which: Which, now: SystemTime) -> Result<usize, String> {
     let folder = dir.join(GRANTS);
     let unconfirmed = |e: std::io::Error| crate::trf!("读不了授权目录（{e}），没能确认收回", "Cannot read the grants folder ({e}); revocation not confirmed");
@@ -601,21 +646,20 @@ pub fn revoke(dir: &Path, which: Which, now: SystemTime) -> Result<usize, String
     paths.sort();
     for path in paths {
         let file = stem(&path);
-        let Some(mut grant) = read_small(&path).and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(Value::is_object) else {
-            // Unreadable now, perhaps usable later: one that may be this sweep's is deleted; one whose owner cannot be
-            // told (a targeted revoke) is reported, not left as if done.
-            match which {
-                Which::All | Which::Before(_) => {
-                    if let Err(e) = fs::remove_file(&path) { errors.push(format!("{}: {e}", path.display())); } else { revoked += 1; }
+        let text = match try_small(&path) {
+            Ok(text) => text,
+            // Unreadable now, perhaps a grant again later: one that may be this sweep's is put away; one whose owner
+            // cannot be told (a targeted revoke) is reported, not left as if done.
+            Err(unread) => {
+                match which {
+                    Which::Token(hash) if hash.get(..32) != Some(file.as_str()) => {}
+                    Which::Conversation(_) => errors.push(crate::trf!("{} 读不了（{unread}），不知道是不是这个对话的", "{} cannot be read ({unread}); whether it is this conversation's is unknown", path.display())),
+                    _ => if let Err(e) = put_away(&path) { errors.push(format!("{}: {e}", path.display())); } else { revoked += 1; },
                 }
-                Which::Token(hash) if hash.get(..32) == Some(file.as_str()) => {
-                    if let Err(e) = fs::remove_file(&path) { errors.push(format!("{}: {e}", path.display())); } else { revoked += 1; }
-                }
-                Which::Token(_) => {}
-                Which::Conversation(_) => errors.push(crate::trf!("{} 读不了，不知道是不是这个对话的", "{} cannot be read; whether it is this conversation's is unknown", path.display())),
+                continue;
             }
-            continue;
         };
+        let Some(mut grant) = text.and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|value| parse_grant(value).is_some()) else { continue };
         let matches = match which {
             Which::All => true,
             Which::Before(n) => grant["generation"].as_u64().is_none_or(|g| g < n),

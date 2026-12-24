@@ -4103,6 +4103,12 @@ body.fullscreen.side-hidden .team-bar {
   color: var(--text-2);
 }
 
+/* A path: broken wherever the line ends. */
+.setup-kept {
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
 .setup-command {
   display: flex;
   align-items: center;

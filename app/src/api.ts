@@ -336,7 +336,8 @@ export interface SetupExtras {
 export const setupExtras = () => invoke<SetupExtras>("setup_extras");
 export const setupOpen = (what: "computer" | "notifications") => invoke<void>("setup_open", { what });
 /** Removes Shifu's own Node and the agents installed with it; the version removed, null when there was none. */
-export const setupNodeRemove = () => invoke<string | null>("setup_node_remove");
+/** Mirrors `node_runtime::Removed`: `kept` is what is left of it, because there may be files of the person's in it. */
+export const setupNodeRemove = () => invoke<{ version: string; kept: string[] } | null>("setup_node_remove");
 /** Whether terminal tab `agent`'s shell is back at its prompt (the typed command exited); null when the tab is gone. */
 export const setupTabIdle = (agent: string) => invoke<boolean | null>("setup_tab_idle", { agent });
 /** Which agent CLIs (and tmux) are installed here: file checks only, nothing is started. */

@@ -5,7 +5,7 @@
  *  checklist steps aside meanwhile and comes back by itself once the detection sees the result. Nothing runs
  *  without a click. Shown on the empty page and in the first-run guide until ready, and from the app menu any
  *  time. */
-import { type CliFound, type CliReport, type SetupExtras, type SetupTabAction, clipboardWrite, pathOpen, setupExtras, setupNodeRemove, setupOpen, setupTabIdle } from "./api";
+import { type CliFound, type CliReport, type SetupExtras, type SetupTabAction, clipboardWrite, pathOpen, pathReveal, setupExtras, setupNodeRemove, setupOpen, setupTabIdle } from "./api";
 import { getClis, onClisChange, refreshClis, splitAgents } from "./models";
 import { missingLine } from "./newpopover";
 import { reportError } from "./store";
@@ -295,8 +295,9 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
     opening = true;
     delete overlay.dataset.removeArmed;
     try {
-      await setupNodeRemove();
-      await refreshClis();
+      const kept = (await setupNodeRemove())?.kept ?? [];
+      // Only with the new report: the one before still has that Node.js, and painted meanwhile it would clear the list.
+      await refreshClis().finally(() => leftBehind.set(overlay, kept));
     } finally {
       opening = false;
     }
@@ -417,6 +418,18 @@ export function removeWarning(agents: string[]): string {
   return tr(`连同用它装的 ${names} 一起移除？`, `Remove it along with ${names}, installed with it?`);
 }
 
+/** What removing Shifu's Node left where it was, said in the checklist it was removed from. */
+const leftBehind = new WeakMap<HTMLElement, string[]>();
+
+/** Each path is shown in the Finder, not opened: it can be a program, and the folder it is in is a hidden one. */
+function keptNote(paths: string[]): HTMLElement {
+  const note = document.createElement("div");
+  note.className = "setup-detail";
+  note.append(tr("Node.js 已移除。这些还在，里面可能有你自己的文件，不需要就删掉：", "Node.js is removed. Still there, because there may be files of your own in it (delete what you do not need): "));
+  for (const path of paths) note.append(button(path, "link-btn setup-kept", () => pathReveal(path).catch(reportError)), " ");
+  return note;
+}
+
 /** A list of rows; buttons act and hide `overlay` while a terminal action runs. */
 export function rowsElement(items: CheckItem[], overlay: HTMLElement | null, repaint: () => void): HTMLUListElement {
   const list = document.createElement("ul");
@@ -430,6 +443,10 @@ export function checklistElement(report: CliReport, overlay: HTMLElement | null,
   const box = document.createElement("div");
   box.className = "setup-check";
   box.append(rowsElement(setupChecks(report, extras), overlay, repaint));
+  // Installed again, Node.js uses those folders: they are not for deleting any more.
+  if (overlay && report.node?.version) leftBehind.delete(overlay);
+  const kept = (overlay && leftBehind.get(overlay)) ?? [];
+  if (kept.length > 0) box.append(keptNote(kept));
   const line = agentsOf(report).some((a) => a.path !== null) ? missingLine(splitAgents(report).missing) : pageLinks(report);
   if (line) box.append(line);
   return box;

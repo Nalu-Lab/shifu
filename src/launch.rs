@@ -15,6 +15,11 @@ pub fn sh_word(s: &str) -> String {
     if plain { s.to_string() } else { sh_quote(s) }
 }
 
+/// The word `sh_word` wrote.
+pub(crate) fn unquote_word(word: &str) -> String {
+    word.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(word).replace("'\\''", "'")
+}
+
 /// tmux 双引号字符串（配置文件里用）。
 pub fn tmux_dq(s: &str) -> String {
     let mut out = String::from("\"");
@@ -118,26 +123,111 @@ pub(crate) const KIMI_EVENTS: [&str; 10] = [
 ];
 
 /// Kimi reads hooks only from its config file, `~/.kimi-code/config.toml`; the old kimi-cli also refused `/model`
-/// when started on a copy through `--config-file` . So Shifu's hooks live in the
-/// user's own file: `user` (may be empty) with any earlier Shifu hooks replaced by the current ones, their own
-/// hooks kept. `None` when the file already has exactly these. Outside Shifu the hooks do nothing (no SHIFU_ID).
+/// when started on a copy through `--config-file`. So Shifu's hooks live in the user's own file: `user` (may be empty)
+/// with the ones it lacks added and an earlier Shifu's replaced. Only the text of those hooks changes; the user's
+/// settings, hooks and comments stay as they wrote them. `None` when the file already has exactly these. Outside
+/// Shifu the hooks do nothing (no SHIFU_ID).
 pub fn kimi_config(user: &str, shifu: &str) -> Result<Option<String>, String> {
-    let mut table: toml::Table = user.parse().map_err(|e| crate::trf!("Kimi 的 config.toml 读不懂: {e}", "Cannot read Kimi's config.toml: {e}"))?;
-    let existing = match table.remove("hooks") {
-        Some(toml::Value::Array(own)) => own,
-        _ => Vec::new(),
+    let unread = |e: toml::de::Error| crate::trf!("Kimi 的 config.toml 读不懂: {e}", "Cannot read Kimi's config.toml: {e}");
+    let before: toml::Table = user.parse().map_err(unread)?;
+    let parsed = toml::de::DeTable::parse(user).map_err(unread)?;
+    let list = parsed.get_ref().get("hooks");
+    let (hooks, places) = match (before.get("hooks"), list.map(|list| list.get_ref())) {
+        (None, _) => (&[][..], None),
+        (Some(toml::Value::Array(hooks)), Some(toml::de::DeValue::Array(places))) => (&hooks[..], Some(places)),
+        _ => return Err(crate::lang::tr("Kimi 的 config.toml 里 hooks 不是列表，没有改动这个文件", "`hooks` in Kimi's config.toml is not a list; the file was left as it is").into()),
     };
-    let is_shifus = |h: &toml::Value| h.get("command").and_then(toml::Value::as_str).is_some_and(|c| c.contains(" hook kimi "));
-    let (old, mut hooks): (Vec<toml::Value>, Vec<toml::Value>) = existing.into_iter().partition(is_shifus);
-    let ours = kimi_hooks(shifu);
+    // `hooks = [ {…}, … ]`, or `[[hooks]]` blocks. A block's place is its header (the first one's is the list's too); it
+    // goes on to its last value.
+    let inline = list.zip(places).is_some_and(|(list, places)| places.first().is_none_or(|first| first.span() != list.span()));
+    let range = |place: &toml::Spanned<toml::de::DeValue>| {
+        let values = place.get_ref().as_table().filter(|_| !inline).into_iter().flat_map(|table| table.values());
+        place.span().start..values.map(|value| value.span().end).fold(place.span().end, usize::max)
+    };
     // Kimi writes its defaults back when it saves the file (`matcher = ""`, `timeout = 30`), so compare what matters.
     let key = |h: &toml::Value| ["event", "command", "matcher"].map(|k| h.get(k).and_then(toml::Value::as_str).unwrap_or("").to_string());
-    if old.iter().map(key).eq(ours.iter().map(key)) {
+    let mut missing = kimi_hooks(shifu);
+    let mut old = Vec::new();
+    let mut stay = Vec::new();
+    for (hook, place) in hooks.iter().zip(places.into_iter().flat_map(|places| places.iter())) {
+        match missing.iter().position(|ours| key(ours) == key(hook)) {
+            Some(n) => { missing.remove(n); }
+            None if is_kimi_hook(hook, shifu) => { old.push((hook, range(place))); continue; }
+            None => {}
+        }
+        stay.push(range(place).end);
+    }
+    if missing.is_empty() && old.is_empty() {
         return Ok(None);
     }
-    hooks.extend(ours);
-    table.insert("hooks".into(), hooks.into());
-    toml::to_string(&table).map(Some).map_err(|e| e.to_string())
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (hook, range) in old {
+        // The same event's hook takes its place; one with nothing to take it goes, with its comma.
+        if let Some(n) = missing.iter().position(|ours| ours.get("event") == hook.get("event")) {
+            stay.push(range.end);
+            edits.push((range, kimi_hook_text(&missing.remove(n), inline)));
+        } else {
+            if inline && let Some(comma) = comma_after(user, range.end) { edits.push((comma..comma + 1, String::new())); }
+            edits.push((range, String::new()));
+        }
+    }
+    let added: Vec<String> = missing.iter().map(|hook| kimi_hook_text(hook, inline)).collect();
+    if !added.is_empty() {
+        edits.push(match (inline, stay.into_iter().max(), list) {
+            (true, Some(end), _) => (end..end, format!(", {}", added.join(", "))),
+            (true, None, Some(list)) => (list.span().start + 1..list.span().start + 1, added.join(", ")),
+            _ => (user.len()..user.len(), format!("{}{}\n", if user.is_empty() { "" } else if user.ends_with('\n') { "\n" } else { "\n\n" }, added.join("\n\n"))),
+        });
+    }
+    edits.sort_by_key(|(range, _)| (range.start, range.end));
+    let mut text = user.to_string();
+    for (range, new) in edits.iter().rev() { text.replace_range(range.clone(), new); }
+    // Read again: every hook of Shifu's is there once, and nothing of the user's changed.
+    let theirs_and_ours = |mut table: toml::Table| {
+        let hooks = match table.remove("hooks") { Some(toml::Value::Array(hooks)) => hooks, _ => Vec::new() };
+        let (ours, theirs): (Vec<_>, Vec<_>) = hooks.into_iter().partition(|hook| is_kimi_hook(hook, shifu));
+        table.insert("hooks".into(), theirs.into());
+        let mut ours: Vec<_> = ours.iter().map(key).collect();
+        ours.sort();
+        (toml::to_string(&table).ok(), ours)
+    };
+    let mut wanted: Vec<_> = kimi_hooks(shifu).iter().map(key).collect();
+    wanted.sort();
+    match text.parse::<toml::Table>().map(theirs_and_ours) {
+        Ok((theirs, ours)) if theirs.is_some() && theirs == theirs_and_ours(before).0 && ours == wanted => Ok(Some(text)),
+        _ => Err(crate::lang::tr("没能把 Shifu 的 hooks 加进 Kimi 的 config.toml，没有改动这个文件", "Shifu's hooks could not be added to Kimi's config.toml; the file was left as it is").into()),
+    }
+}
+
+/// Whether `hook`, one in Kimi's config, is Shifu's, written by this copy (`shifu`) or by another: its command is no
+/// more than `<shifu> hook kimi <its event>`.
+pub(crate) fn is_kimi_hook(hook: &toml::Value, shifu: &str) -> bool {
+    let text = |key: &str| hook.get(key).and_then(toml::Value::as_str);
+    let (Some(event), Some(command)) = (text("event"), text("command")) else { return false };
+    let Some(word) = command.strip_suffix(&format!(" hook kimi {event}")) else { return false };
+    let path = unquote_word(word);
+    let name = std::path::Path::new(&path).file_name();
+    sh_word(&path) == word && name.is_some_and(|name| name == "shifu" || Some(name) == std::path::Path::new(shifu).file_name())
+}
+
+/// A hook as it is written into Kimi's config: a `[[hooks]]` block, or an item of `hooks = […]`.
+fn kimi_hook_text(hook: &toml::Value, inline: bool) -> String {
+    let pairs: Vec<String> = ["event", "command", "matcher"].iter()
+        .filter_map(|key| Some(format!("{key} = {}", toml_basic(hook.get(key)?.as_str()?)))).collect();
+    if inline { format!("{{ {} }}", pairs.join(", ")) } else { format!("[[hooks]]\n{}", pairs.join("\n")) }
+}
+
+/// Where the comma after a TOML array's item that ends at `end` is: only space and comments may come before it.
+fn comma_after(text: &str, end: usize) -> Option<usize> {
+    let mut at = end;
+    loop {
+        at += text[at..].len() - text[at..].trim_start().len();
+        match text[at..].chars().next()? {
+            ',' => return Some(at),
+            '#' => at += text[at..].find('\n')?,
+            _ => return None,
+        }
+    }
 }
 
 fn kimi_hooks(shifu: &str) -> Vec<toml::Value> {
@@ -1388,14 +1478,59 @@ model = "k3"
         assert!(kimi_config("not = [toml", "/opt/shifu").is_err());
         // Already in place: nothing to write. A moved shifu: its old hooks are replaced, the user's stays.
         assert_eq!(kimi_config(&text, "/opt/shifu").unwrap(), None);
-        let saved_by_kimi = text.replace("event = \"SessionStart\"", "event = \"SessionStart\"\nmatcher = \"\"\ntimeout = 30");
-        assert_ne!(saved_by_kimi, text);
+        let alone = kimi_config("", "/opt/shifu").unwrap().unwrap();
+        let saved_by_kimi = alone.replace("event = \"SessionStart\"", "event = \"SessionStart\"\nmatcher = \"\"\ntimeout = 30");
+        assert_ne!(saved_by_kimi, alone);
         assert_eq!(kimi_config(&saved_by_kimi, "/opt/shifu").unwrap(), None);
         let moved: toml::Table = kimi_config(&text, "/new/shifu").unwrap().unwrap().parse().unwrap();
         let hooks = moved["hooks"].as_array().unwrap();
         assert_eq!(hooks.len(), 11);
         assert_eq!(hooks[0]["command"].as_str(), Some("say done"));
         assert_eq!(hooks[1]["command"].as_str(), Some("/new/shifu hook kimi SessionStart"));
+    }
+
+    #[test]
+    fn kimi_config_changes_only_the_text_of_shifus_own_hooks() {
+        let blocks = "# My Kimi. [[hooks]] below are mine.\r\ndefault_model  =  \"k3\"   # the fast one\n\n[[hooks]] # first\nevent = \"Stop\"\n\
+            command = \"mytool hook kimi Stop\" # not Shifu's\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"nice /opt/shifu hook kimi Stop\"\n\n[models.\"k3\"]\nnotes = \"\"\"\n[[hooks]]\nin a text\"\"\"\nscale = nan\n\n# to do";
+        let ours = |text: &str| text.matches(" hook kimi ").count() - text.matches("mytool hook kimi ").count() - text.matches("nice /opt/shifu ").count();
+        // Blocks: the file as it was, and Shifu's after it. Nothing to add to a file that has them.
+        let added = kimi_config(blocks, "/opt/shifu").unwrap().unwrap();
+        assert!(added.starts_with(&format!("{blocks}\n\n[[hooks]]\nevent = \"SessionStart\"\n")) && added.ends_with('\n'), "{added}");
+        assert_eq!((ours(&added), kimi_config(&added, "/opt/shifu").unwrap()), (10, None));
+        assert_eq!(kimi_config("", "/opt/shifu").unwrap().unwrap(), added[blocks.len() + 2..]);
+        // A shifu that moved: only its path changes, also where the user wrote between its hooks.
+        let noted = added.replacen("\n[[hooks]]\nevent = \"Interrupt\"", "\n# Esc\n  [[hooks]]\nevent = \"Interrupt\"", 1);
+        assert_ne!(noted, added);
+        for (from, to) in [("/opt/shifu", "/new/shifu"), ("/opt/shifu", "'/my apps/shifu'")] {
+            let moved = kimi_config(&noted, to.trim_matches('\'')).unwrap().unwrap();
+            assert_eq!(moved, noted.replace(&format!("\"{from}"), &format!("\"{to}")));
+        }
+        // One it lacks is added at the end, one too many goes; the rest stays where it is.
+        let without = added.replacen("[[hooks]]\nevent = \"Stop\"\ncommand = \"/opt/shifu hook kimi Stop\"\n", "# mine\n", 1);
+        let again = kimi_config(&without, "/opt/shifu").unwrap().unwrap();
+        assert_eq!(again, format!("{without}\n[[hooks]]\nevent = \"Stop\"\ncommand = \"/opt/shifu hook kimi Stop\"\n"));
+        let twice = format!("{added}\n[[hooks]]\nevent = \"Stop\"\ncommand = \"/opt/shifu hook kimi Stop\" # twice\n\n[last]\nx = 1\n");
+        assert_eq!(kimi_config(&twice, "/opt/shifu").unwrap().unwrap(), format!("{added}\n # twice\n\n[last]\nx = 1\n"));
+
+        // `hooks = […]`: inside the list, after the user's last, before its comma and comment.
+        let list = "hooks = [\n  { event = \"Stop\", command = \"say done\" }, # mine, always\n]\n[a]\nb = 1 # c\n";
+        let added = kimi_config(list, "/opt/shifu").unwrap().unwrap();
+        let (head, tail) = list.split_once(", # mine").unwrap();
+        assert!(added.starts_with(&format!("{head}, {{ event = \"SessionStart\"")) && added.ends_with(&format!(", # mine{tail}")), "{added}");
+        assert_eq!((ours(&added), kimi_config(&added, "/opt/shifu").unwrap()), (10, None));
+        assert_eq!(kimi_config(&added, "/new/shifu").unwrap().unwrap(), added.replace("/opt/shifu", "/new/shifu"));
+        let twice = added.replacen("{ event = \"Stop\", command = \"say", "{ event = \"Stop\", command = \"/old/shifu hook kimi Stop\" } # a, b\n , { event = \"Stop\", command = \"say", 1);
+        assert_eq!(kimi_config(&twice, "/opt/shifu").unwrap().unwrap(), added.replacen("{ event = \"Stop\", command = \"say", " # a, b\n  { event = \"Stop\", command = \"say", 1));
+        for empty in ["hooks = []\n", "hooks = [ # none yet\n]\n"] {
+            let added = kimi_config(empty, "/opt/shifu").unwrap().unwrap();
+            assert!(ours(&added) == 10 && added.ends_with(&empty["hooks = [".len()..]), "{added}");
+        }
+        let last = "hooks = [{ event = \"Gone\", command = \"/old/shifu hook kimi Gone\" }]";
+        assert_eq!(ours(&kimi_config(last, "/opt/shifu").unwrap().unwrap()), 10);
+
+        // Not a list of hooks: said, and left alone.
+        for odd in ["hooks = 1\n", "[hooks]\nStop = \"say done\"\n"] { assert!(kimi_config(odd, "/opt/shifu").unwrap_err().contains("hooks"), "{odd}"); }
     }
 
     #[test]

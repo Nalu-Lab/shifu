@@ -45,6 +45,8 @@ async function start(browser, server, state) {
     const state = ${JSON.stringify({ clis, agents: [], ...state })};
     window.__calls = {};
     window.__seq = [];
+    const npm = state.clis.npm;
+    window.__installNode = () => { state.clis.node.version = "v24.11.0"; state.clis.npm = npm; };
     const copy = (v) => JSON.parse(JSON.stringify(v));
     const held = {};
     window.__hold = (cmd) => { held[cmd] ??= []; };
@@ -82,7 +84,7 @@ async function start(browser, server, state) {
           state.file.current = id;
           return { file: copy(state.file), agent };
         }
-        case "setup_node_remove": state.clis.node.version = null; state.clis.npm = null; return "v24.11.0";
+        case "setup_node_remove": state.clis.node.version = null; state.clis.npm = null; return { version: "v24.11.0", kept: state.kept ?? [] };
         case "setup_extras": return { browser: true, computer: "missing" };
         case "setup_tab_idle": return false;
         case "clis_detect": return copy(state.clis);
@@ -312,6 +314,35 @@ scene("an armed Remove for Shifu's Node.js stays armed when the checklist repain
   await nodeRow(page).getByRole("button", { name: "Install" }).waitFor({ timeout: 5000 });
   expect(await nodeRow(page).getByRole("button", { name: /Remove/ }).count()).toBe(0);
   expect(await calls(page, "setup_node_remove")).toBe(1);
+});
+
+scene("removing Shifu's Node.js says in the checklist what was left, and shows it in the Finder", { ...returning(), kept: ["/Users/me/.shifu/runtime/node-v24.11.0", "/Users/me/.shifu/runtime/npm-global"] }, async (page) => {
+  await openChecklist(page);
+  expect(await checklist(page).getByText("Still there").count()).toBe(0);
+  await nodeRow(page).getByRole("button", { name: "Remove…" }).click();
+  await hold(page, "clis_detect");
+  await nodeRow(page).getByRole("button", { name: "Confirm Remove" }).click();
+  await parked(page, "clis_detect");
+  // Painted once more from the old report before the new one is there: the permissions were looked at again.
+  const looks = await calls(page, "setup_extras");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect.poll(() => calls(page, "setup_extras")).toBeGreaterThan(looks);
+  await settle(page);
+  await unhold(page, "clis_detect");
+  await checklist(page).getByText("Still there").waitFor({ timeout: 5000 });
+  const paths = checklist(page).locator(".setup-kept");
+  expect(await paths.allTextContents()).toEqual(["/Users/me/.shifu/runtime/node-v24.11.0", "/Users/me/.shifu/runtime/npm-global"]);
+  // Whole, within the list's width.
+  expect(await paths.evaluateAll((all) => all.filter((el) => el.getBoundingClientRect().right > el.closest(".setup-check").getBoundingClientRect().right + 1).length)).toBe(0);
+  await paths.last().click();
+  expect([await calls(page, "path_reveal"), await calls(page, "path_open")]).toEqual([1, 0]);
+  // Installed again without closing the checklist: those folders are in use, and no longer offered for deleting.
+  await nodeRow(page).getByRole("button", { name: "Install" }).click();
+  await back(page).waitFor({ timeout: 5000 });
+  await page.evaluate("window.__installNode()");
+  // The checklist comes back by itself when it sees that.
+  await nodeRow(page).getByRole("button", { name: "Remove…" }).waitFor({ timeout: 10000 });
+  expect(await checklist(page).getByText("Still there").count()).toBe(0);
 });
 
 scene("the Welcome Guide's Skip is greyed while Start is still creating the task, and the guide is marked done once", fresh(), async (page) => {
