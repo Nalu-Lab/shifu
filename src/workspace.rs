@@ -764,6 +764,29 @@ fn landed(cwd: &Path, commit: &str, base: &str) -> Res<bool> {
     Ok(merged.lines().next() == Some(value(cwd, &["rev-parse", &format!("{base}^{{tree}}")])?.as_str()))
 }
 
+/// The files in `dir`, a clean workspace at the commit `before`, that Git ignores and that merging `branch` would write
+/// over. `git merge` does so without a word (`--no-overwrite-ignore` holds only for a fast-forward), so the result is
+/// checked out first, by the command that refuses, and taken back.
+fn in_the_way(dir: &Path, before: &str, branch: &str) -> Res<Vec<String>> {
+    let trial = git_output(dir, &["merge-tree", "--write-tree", before, branch])?;
+    // 1: with conflicts, which are in the tree as the merge would leave them.
+    if !matches!(trial.status.code(), Some(0 | 1)) {
+        return Err(crate::trf!("分不清合并会不会盖掉 {} 里被 git 忽略的文件（需要 Git 2.38 或更新）：{}", "Cannot tell whether the merge would write over files git ignores in {} (this needs Git 2.38 or later): {}",
+            dir.display(), String::from_utf8_lossy(&trial.stderr).lines().next().unwrap_or_default()));
+    }
+    let tree = String::from_utf8_lossy(&trial.stdout).lines().next().unwrap_or_default().to_owned();
+    let result = value(dir, &["commit-tree", &tree, "-p", before, "-m", "trial"])?;
+    let there = git_output(dir, &["checkout", "-q", "--no-overwrite-ignore", "--detach", &result])?;
+    git(dir, &["reset", "-q", "--hard", before])?;
+    if there.status.success() {
+        return Ok(Vec::new());
+    }
+    // Git names each on a line of its own, after a tab.
+    let said = String::from_utf8_lossy(&there.stderr).into_owned();
+    let files: Vec<String> = said.lines().filter_map(|line| line.strip_prefix('\t')).map(str::to_owned).collect();
+    if files.is_empty() { Err(said.trim().to_owned()) } else { Ok(files) }
+}
+
 /// Other workspaces still working (task note, not yet merged) whose scope overlaps `scope`.
 fn overlaps(cwd: &Path, base: &str, scope: &[String]) -> Res<Vec<(String, String, String)>> {
     let mut found = Vec::new();
@@ -889,6 +912,8 @@ struct MergeReport {
     conflicts: Vec<Skipped>,
     check_failed: Vec<Skipped>,
     changed_after_ready: Vec<Skipped>,
+    /// Skipped for the `files` in the integration workspace that Git ignores and the merge would write over.
+    would_overwrite: Vec<Skipped>,
     head: String,
     main_updated: bool,
     main_error: Option<String>,
@@ -940,11 +965,13 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
     let integ = primary.parent().ok_or(crate::lang::tr("主工作区路径不可用", "The main workspace path is not usable"))?.join(format!("{name}-integrate-wt"));
     let integ_str = integ.to_str().ok_or(crate::lang::tr("集成工作区路径不是 UTF-8", "The integration workspace path is not UTF-8"))?.to_owned();
     report.integration = integ_str.clone();
-    if trees.iter().any(|t| Path::new(&t.path) == integ) {
+    // One kept from an earlier merge may hold files of the person's that Git ignores, such as settings for the checks.
+    let kept = trees.iter().any(|t| Path::new(&t.path) == integ);
+    if kept {
         if !git(&integ, &["status", "--porcelain"])?.trim().is_empty() {
             return Err(crate::trf!("集成工作区有未提交内容，先处理再合并：{integ_str}", "The integration workspace has uncommitted changes; deal with them before merging: {integ_str}"));
         }
-        git(&integ, &["checkout", "-q", "--detach", &start])?;
+        git(&integ, &["checkout", "-q", "--no-overwrite-ignore", "--detach", &start])?;
     } else if integ.exists() {
         return Err(crate::trf!("集成工作区位置已被占用且不是本仓库的工作区：{integ_str}", "The integration workspace location is taken by something that is not a workspace of this repository: {integ_str}"));
     } else {
@@ -953,6 +980,11 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
 
     for branch in candidates {
         let before = value(&integ, &["rev-parse", "HEAD"])?;
+        let files = if kept { in_the_way(&integ, &before, &branch)? } else { Vec::new() };
+        if !files.is_empty() {
+            report.would_overwrite.push(Skipped { branch, files, ..Default::default() });
+            continue;
+        }
         let merged = git_output(&integ, &["merge", "--no-ff", "--no-edit", "-m", &format!("merge {branch}"), &branch])?;
         if !merged.status.success() {
             let files = git(&integ, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
@@ -1010,6 +1042,9 @@ fn merge(cwd: &Path, args: &Args) -> Res<()> {
     }
     for s in &report.check_failed {
         println!("{}", crate::trf!("检查未过，跳过\t{}\n{}", "Check failed, skipped\t{}\n{}", s.branch, s.detail));
+    }
+    for s in &report.would_overwrite {
+        println!("{}", crate::trf!("会盖掉集成工作区里被 git 忽略的文件，跳过\t{}\t{}", "Would write over files git ignores in the integration workspace, skipped\t{}\t{}", s.branch, s.files.join(", ")));
     }
     for s in &report.changed_after_ready {
         println!("{}", crate::trf!("标记后有新提交，跳过\t{}", "New commits after marking, skipped\t{}", s.branch));

@@ -69,6 +69,31 @@ esac
     fs::remove_dir_all(root).unwrap();
 }
 
+/// A copy of a record someone kept is no conversation: what is asked of its name is not done to the one it speaks of.
+#[test]
+fn a_copy_of_a_record_is_not_acted_on_as_the_conversation_it_names() {
+    let root = common::test_dir::root().join(format!("shifu-record-copy-{}", std::process::id()));
+    fs::create_dir_all(root.join("agents")).unwrap();
+    let tmux = root.join("tmux");
+    common::write_script_mode(&tmux, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SHIFU_HOME/called.txt\"\nexit 1\n", 0o700);
+    let record = serde_json::to_string(&json!({"name":"build", "kind":"claude", "command":"claude", "cwd":"/test/build",
+        "created_at":100, "status":"exited", "status_since":100, "window_id":"@1", "pane_id":"%1",
+        "session_id":"0a0a0a0a-0000-4000-8000-000000000001", "last_message":null})).unwrap();
+    let files = [root.join("agents/build.json"), root.join("agents/build-backup.json")];
+    for file in &files { fs::write(file, &record).unwrap(); }
+    for args in [&["act", "close", "build-backup", "@7"][..], &["act", "resume", "build-backup", "@7"], &["resume", "build-backup"],
+        &["tell", "build-backup", "--from", "test", "hello"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(args)
+            .env("HOME", &root).env("SHIFU_HOME", &root).env("SHIFU_SOCKET", "isolated-test").env("SHIFU_TMUX", &tmux).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("build-backup"), "{args:?}: {out:?}");
+        for file in &files { assert_eq!(fs::read_to_string(file).unwrap(), record, "{args:?}: {}", file.display()); }
+    }
+    let called = fs::read_to_string(root.join("called.txt")).unwrap_or_default();
+    assert!(!called.contains("kill") && !called.contains("new-") && !called.contains("respawn"), "{called}");
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn an_empty_status_report_does_not_launch_tmux() {
     let root = common::test_dir::root().join(format!("shifu-empty-status-{}", std::process::id()));

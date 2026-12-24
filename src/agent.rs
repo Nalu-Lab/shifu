@@ -597,13 +597,12 @@ pub fn release(reserved: &Agent) -> Res<()> {
     }
 }
 
-/// 文件不存在返回 `Ok(None)`。
+/// The record of the conversation `name`: `Ok(None)` when there is no such file, `Err` when the file is not its record
+/// (`parse_record`), so that nothing done to `name` is done to the conversation a copy speaks of.
 pub fn load(name: &str) -> Res<Option<Agent>> {
     let path = agent_path(name)?;
     match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map(Some)
-            .map_err(|e| crate::trf!("{} 格式不对: {e}", "{} is malformed: {e}", path.display())),
+        Ok(text) => parse_record(&path, &text).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(crate::trf!("读 {} 失败: {e}", "Reading {} failed: {e}", path.display())),
     }

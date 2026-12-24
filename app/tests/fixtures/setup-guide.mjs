@@ -82,7 +82,7 @@ async function start(browser, server, state) {
           state.file.current = id;
           return { file: copy(state.file), agent };
         }
-        case "setup_node_remove": state.clis.node.version = null; state.clis.npm = null; return "v24.11.0";
+        case "setup_node_remove": state.clis.node.version = null; state.clis.npm = null; return { version: "v24.11.0", kept: state.kept ?? [] };
         case "setup_extras": return { browser: true, computer: "missing" };
         case "setup_tab_idle": return false;
         case "clis_detect": return copy(state.clis);
@@ -312,6 +312,20 @@ scene("an armed Remove for Shifu's Node.js stays armed when the checklist repain
   await nodeRow(page).getByRole("button", { name: "Install" }).waitFor({ timeout: 5000 });
   expect(await nodeRow(page).getByRole("button", { name: /Remove/ }).count()).toBe(0);
   expect(await calls(page, "setup_node_remove")).toBe(1);
+});
+
+scene("removing Shifu's Node.js says in the checklist what was left, and opens it", { ...returning(), kept: ["/Users/me/.shifu/runtime/node-v24.11.0", "/Users/me/.shifu/runtime/npm-global"] }, async (page) => {
+  await openChecklist(page);
+  expect(await checklist(page).getByText("Still there").count()).toBe(0);
+  await nodeRow(page).getByRole("button", { name: "Remove…" }).click();
+  await nodeRow(page).getByRole("button", { name: "Confirm Remove" }).click();
+  await checklist(page).getByText("Still there").waitFor({ timeout: 5000 });
+  const paths = checklist(page).locator(".setup-kept");
+  expect(await paths.allTextContents()).toEqual(["/Users/me/.shifu/runtime/node-v24.11.0", "/Users/me/.shifu/runtime/npm-global"]);
+  // Whole, within the list's width.
+  expect(await paths.evaluateAll((all) => all.filter((el) => el.getBoundingClientRect().right > el.closest(".setup-check").getBoundingClientRect().right + 1).length)).toBe(0);
+  await paths.last().click();
+  expect(await calls(page, "path_open")).toBe(1);
 });
 
 scene("the Welcome Guide's Skip is greyed while Start is still creating the task, and the guide is marked done once", fresh(), async (page) => {

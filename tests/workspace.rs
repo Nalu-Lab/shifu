@@ -586,6 +586,56 @@ fn a_merge_does_not_write_over_a_file_git_ignores_in_the_main_checkout() {
 }
 
 #[test]
+fn a_merge_does_not_write_over_a_file_git_ignores_in_the_integration_workspace() {
+    let repo = Repo::new();
+    fs::write(repo.root.join(".gitignore"), "local.json\ncache\nsettings\n").unwrap();
+    commit_all(&repo.root, "ignore local settings");
+    let branch = |name: &str, files: &[&str]| {
+        let (tree, _) = repo.scoped(name, files[0]);
+        for file in files {
+            fs::create_dir_all(tree.join(file).parent().unwrap()).unwrap();
+            fs::write(tree.join(file), format!("from {name}\n")).unwrap();
+        }
+        git(&tree, &[&["add", "-f"][..], files].concat());
+        git(&tree, &["commit", "-q", "-m", name]);
+        tree
+    };
+    // This one will also conflict with the first: what it would write over is found all the same.
+    let conflicting = branch("conflicting", &["first.txt", "local.json"]);
+    ready(&branch("first", &["first.txt"]));
+    let kept = PathBuf::from(json(&repo.root, &["merge", "--json"])["integration"].as_str().unwrap());
+    // Kept there for the checks: a file, and a folder and a file where a branch has it the other way round.
+    fs::write(kept.join("local.json"), "mine\n").unwrap();
+    fs::create_dir(kept.join("cache")).unwrap();
+    fs::write(kept.join("cache/notes.md"), "mine\n").unwrap();
+    fs::write(kept.join("settings"), "mine\n").unwrap();
+    let mine = || ["local.json", "cache/notes.md", "settings"].map(|file| fs::read_to_string(kept.join(file)).unwrap());
+    ready(&conflicting);
+    for (name, files) in [("same-file", &["local.json", "a.txt"][..]), ("a-file-for-a-folder", &["cache"]),
+        ("a-folder-for-a-file", &["settings/one.json"]), ("beside", &["beside.txt"])] { ready(&branch(name, files)); }
+
+    let report = json(&repo.root, &["merge", "--json"]);
+    assert_eq!(mine(), ["mine\n"; 3]);
+    assert_eq!(report["merged"], serde_json::json!(["shifu/beside"]), "{report}");
+    let skipped = |branch: &str| report["would_overwrite"].as_array().unwrap().iter().find(|s| s["branch"] == branch).unwrap()["files"].clone();
+    for name in ["shifu/same-file", "shifu/conflicting"] { assert_eq!(skipped(name), serde_json::json!(["local.json"])); }
+    assert_eq!(skipped("shifu/a-file-for-a-folder"), serde_json::json!(["cache"]));
+    assert_eq!(skipped("shifu/a-folder-for-a-file"), serde_json::json!(["settings"]));
+    assert_eq!((report["would_overwrite"].as_array().unwrap().len(), &report["conflicts"], &report["main_updated"]), (4, &serde_json::json!([]), &Value::from(true)));
+    assert!(git(&kept, &["status", "--porcelain"]).is_empty());
+    let text = String::from_utf8(run(&repo.root, &["merge"]).stdout).unwrap();
+    assert!(text.contains("shifu/same-file\tlocal.json"), "{text}");
+
+    // Main itself has the file by now: the workspace is not moved to it.
+    fs::write(repo.root.join("local.json"), "main's\n").unwrap();
+    git(&repo.root, &["add", "-f", "local.json"]);
+    git(&repo.root, &["commit", "-q", "-m", "track local.json"]);
+    let out = run(&repo.root, &["merge"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("local.json"), "{out:?}");
+    assert_eq!(mine(), ["mine\n"; 3]);
+}
+
+#[test]
 fn merge_skips_conflicts_failed_checks_and_branches_changed_after_ready() {
     let repo = Repo::new();
     let (a, _) = repo.scoped("first", "src.txt");

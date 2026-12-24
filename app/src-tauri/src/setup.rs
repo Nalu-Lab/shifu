@@ -177,9 +177,10 @@ pub async fn setup_open(cfg: State<'_, Config>, what: String) -> Result<(), Stri
     .map_err(|e| e.to_string())?
 }
 
-/// Removes Shifu's own Node and the agents installed with it (`shifu node remove`); the page asks first.
+/// Removes Shifu's own Node and the agents installed with it (`shifu node remove`); the page asks first, and says what
+/// was left.
 #[tauri::command]
-pub async fn setup_node_remove() -> Result<Option<String>, String> {
+pub async fn setup_node_remove() -> Result<Option<shifu::node_runtime::Removed>, String> {
     tauri::async_runtime::spawn_blocking(|| shifu::node_runtime::remove(&shifu::node_runtime::Layout::current()))
         .await
         .map_err(|e| e.to_string())?

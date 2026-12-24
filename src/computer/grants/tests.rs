@@ -83,6 +83,30 @@ fn an_approved_grant_is_bound_to_the_stop_generation_and_a_stop_voids_it_for_goo
 }
 
 #[test]
+fn a_permission_does_not_hold_again_after_the_switch_was_damaged_or_lost() {
+    // What happened to `control.json` since the approval, and whether a Stop or a Resume mends it.
+    for (case, damage, stop) in [("damaged, then Stop", Some("{\"v\":1,\"sto"), true), ("damaged, then Resume", Some("{\"v\":1,\"sto"), false),
+        ("its count damaged, then Resume", Some(r#"{"stopped":true,"stopGeneration":"x"}"#), false), ("deleted, then Stop", None, true)] {
+        let dir = temp("damaged");
+        record::stop_all(&dir, noon()).unwrap();
+        record::resume(&dir, noon(), |_| Ok(())).unwrap();
+        let asked = request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap();
+        approve(&dir, &id_of(&asked), noon()).unwrap();
+        let held = || find(&dir, &[tk("a")], record::read_control(&dir).unwrap().generation, noon());
+        assert!(held().is_ok());
+        let switch = dir.join("control.json");
+        match damage { Some(text) => fs::write(&switch, text).unwrap(), None => fs::remove_file(&switch).unwrap() }
+        if stop { record::stop_all(&dir, noon()).unwrap(); }
+        for _ in 0..3 {
+            record::resume(&dir, noon(), |_| Ok(())).unwrap();
+            assert_eq!(held(), Err(Denial::Revoked), "{case}");
+            record::stop_all(&dir, noon()).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
 fn nothing_is_approved_while_stopped_and_answered_requests_are_gone() {
     let dir = temp("approve");
     let first = id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap());
@@ -106,12 +130,18 @@ fn nothing_is_approved_while_stopped_and_answered_requests_are_gone() {
     // A file that is not that request stays: another program's, or a copy of a request.
     let copied = id_of(&request(&dir, &me("c"), &tk("c"), None, &ask(&["com.apple.Notes"], false), noon()).unwrap());
     let copy = fs::read_to_string(dir.join(REQUESTS).join(format!("{copied}.json"))).unwrap();
+    let other = "1796634600123-0a1b2c3d";
     for text in ["{\"mine\":true}", "[1]", "not json", copy.as_str()] {
-        let file = dir.join(REQUESTS).join("abc.json");
+        let file = dir.join(REQUESTS).join(format!("{other}.json"));
         fs::write(&file, text).unwrap();
-        assert_eq!(deny(&dir, "abc", noon()).unwrap(), None);
+        assert_eq!(deny(&dir, other, noon()).unwrap(), None);
         assert_eq!(fs::read_to_string(&file).unwrap(), text);
     }
+    // Nor is one that says its own name, when that is no ID of Shifu's.
+    let file = dir.join(REQUESTS).join("abc.json");
+    fs::write(&file, r#"{"id":"abc"}"#).unwrap();
+    assert!(deny(&dir, "abc", noon()).is_err() && approve(&dir, "abc", noon()).is_err());
+    assert!(file.exists());
     let _ = fs::remove_dir_all(&dir);
 }
 

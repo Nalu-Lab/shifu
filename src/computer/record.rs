@@ -172,17 +172,19 @@ fn write_control(dir: &Path, stopped: bool, now: SystemTime, resuming: Option<u6
     let path = dir.join(CONTROL_FILE);
     // Keep what the desktop app wrote (overlay and anything newer).
     let mut control = stored_control(dir);
-    let generation = control["stopGeneration"].as_u64().unwrap_or(0);
+    let counted = control["stopGeneration"].as_u64();
+    let generation = counted.unwrap_or(0);
     let was_stopped = control["stopped"] == true;
     if resuming.is_some_and(|confirmed| confirmed != generation) {
         return Err(crate::lang::tr("确认期间又有人按了停止；没有恢复，需要本人再运行一次 shifu computer resume", "Someone stopped agents again while you were confirming; nothing was resumed. Run shifu computer resume again").into());
     }
     control["v"] = json!(1);
     if stopped {
-        control["stopGeneration"] = json!(generation + 1);
+        control["stopGeneration"] = json!(super::grants::next_stop(dir, generation));
         if !was_stopped || !control["stoppedAt"].is_string() { control["stoppedAt"] = json!(iso_time(now)); }
     } else {
-        control["stopGeneration"] = json!(generation);
+        // A switch whose count cannot be read counted as stopped: lifting that ends what was approved before, as a Stop does.
+        control["stopGeneration"] = json!(if counted.is_none() && path.exists() { super::grants::next_stop(dir, 0) } else { generation });
         control["stoppedAt"] = Value::Null;
     }
     control["stopped"] = json!(stopped);

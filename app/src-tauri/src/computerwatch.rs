@@ -27,7 +27,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 // The relay's switch and record, and its grants: the CLI's own code, which it builds only on macOS, where computer use
 // runs. Elsewhere (CI compiles this crate on Linux, #476) these stand-ins answer as a Mac with no relay would: no
-// computer home of its own, a switch that is not stopped, no requests, and no answer to give.
+// computer home of its own, a switch that is not stopped, no requests, no answer to give, and nothing to withdraw.
 #[cfg(target_os = "macos")]
 use shifu::computer::{grants, record};
 
@@ -50,6 +50,9 @@ mod grants {
     pub fn list_requests(_dir: &Path, _now: SystemTime) -> Vec<Value> { Vec::new() }
     pub fn approve(_dir: &Path, _id: &str, _now: SystemTime) -> Result<Value, String> { Err(super::NO_RELAY.into()) }
     pub fn deny(_dir: &Path, _id: &str, _now: SystemTime) -> Result<Option<Value>, String> { Err(super::NO_RELAY.into()) }
+    pub enum Which { Before(u64) }
+    pub fn next_stop(_dir: &Path, last: u64) -> u64 { last + 1 }
+    pub fn revoke(_dir: &Path, which: Which, _now: SystemTime) -> Result<usize, String> { let Which::Before(_stop) = which; Ok(0) }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -313,8 +316,7 @@ pub fn write_control_seen(home: &Path, stopped: Option<bool>, overlay: Option<bo
         let was = control.get("stopped").and_then(Value::as_bool).unwrap_or(false);
         control.insert("stopped".into(), json!(stopped));
         if stopped {
-            let generation = control.get("stopGeneration").and_then(Value::as_u64).unwrap_or(0);
-            control.insert("stopGeneration".into(), json!(generation + 1));
+            control.insert("stopGeneration".into(), json!(grants::next_stop(home, generation)));
             if !was || control.get("stoppedAt").is_none_or(Value::is_null) {
                 control.insert("stoppedAt".into(), json!(rfc3339(now)));
             }
@@ -911,15 +913,28 @@ mod tests {
         let notes = [("notes.json", r#"{"keep":true}"#), ("list.json", r#"["a"]"#), ("draft.json", "{")];
         for (name, text) in notes { home.write(&format!("grants/{name}"), text); }
         home.write("grants/a.json", &grant("claude-1", 'a', 0));
-        // Approved after this Stop (a Resume came between): not this Stop's to take back.
-        home.write("grants/b.json", &grant("codex-2", 'b', 1));
         assert_eq!(stop_all(&home.0).unwrap(), None);
         let read = |name: &str| fs::read_to_string(home.0.join("grants").join(name)).unwrap();
         let of = |name: &str| serde_json::from_str::<Value>(&read(name)).unwrap();
         assert!(of("a.json")["revokedAt"].is_string() && of("a.json")["apps"] == json!(["com.apple.TextEdit"]));
-        assert_eq!(read("b.json"), grant("codex-2", 'b', 1));
         for (name, text) in notes { assert_eq!(read(name), text, "{name}"); }
         assert_eq!(read_control(&home.0).0["stopped"], json!(true));
+    }
+
+    #[test]
+    fn a_stop_that_replaces_a_damaged_or_lost_switch_ends_what_was_approved_before() {
+        // Approved after an earlier Stop and a Resume, so under number 1, which the new count comes by again.
+        for damage in [Some("{\"v\":1,\"stopped\":fal"), Some(r#"{"stopped":false,"stopGeneration":"x"}"#), None] {
+            let home = Home::new("damaged-switch");
+            home.write("control.json", r#"{"v":1,"stopped":false,"stopGeneration":1}"#);
+            home.write("grants/a.json", &grant("claude-1", 'a', 1));
+            match damage { Some(text) => home.write("control.json", text), None => fs::remove_file(home.0.join("control.json")).unwrap() }
+            assert_eq!(stop_all(&home.0).unwrap(), None);
+            let (control, error) = read_control(&home.0);
+            assert_eq!((error, &control["stopped"], &control["stopGeneration"]), (None, &json!(true), &json!(2)));
+            let text = fs::read_to_string(home.0.join("grants/a.json")).unwrap();
+            assert!(serde_json::from_str::<Value>(&text).unwrap()["revokedAt"].is_string(), "{text}");
+        }
     }
 
     #[test]

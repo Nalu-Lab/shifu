@@ -348,8 +348,6 @@ pub(super) fn is_request_id(id: &str) -> bool {
     id.split_once('-').is_some_and(|(ms, rest)| ms.len() >= 13 && ms.bytes().all(|b| b.is_ascii_digit()) && is_hex(rest, 8))
 }
 
-fn safe_id(id: &str) -> bool { (1..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-') }
-
 /// `90m` or `2h`, as `--for` and `--timeout` take it.
 pub fn human_duration(d: Duration) -> String {
     let minutes = d.as_secs() / 60;
@@ -509,7 +507,7 @@ fn requests(dir: &Path) -> Vec<(PathBuf, Value)> {
 
 /// A request as the person sees it, or `None` when it is malformed or too old.
 fn pending(path: &Path, value: &Value, now: SystemTime) -> Option<Value> {
-    let id = value["id"].as_str().filter(|id| safe_id(id) && *id == stem(path))?;
+    let id = value["id"].as_str().filter(|id| is_request_id(id) && *id == stem(path))?;
     let created = parse_time(value["createdAt"].as_str()?)?;
     if now.duration_since(created).is_ok_and(|age| age > REQUEST_LIFETIME) { return None; }
     let caller = value["caller"].as_str().filter(|k| safe_key(k))?;
@@ -548,7 +546,7 @@ pub fn list_requests(dir: &Path, now: SystemTime) -> Vec<Value> {
 /// under `control.lock`) and replacing that token's earlier grant, then deletes the request. Returns the grant.
 /// Refused while Stop is on: Resume would otherwise bring the grant to life without the person seeing it.
 pub fn approve(dir: &Path, id: &str, now: SystemTime) -> Result<Value, String> {
-    if !safe_id(id) { return Err(crate::trf!("没有这个申请：{id}", "No such request: {id}")); }
+    if !is_request_id(id) { return Err(crate::trf!("没有这个申请：{id}", "No such request: {id}")); }
     // Under the lock before the request is read: a denial or a newer request from the same caller cannot slip in
     // between, so what is approved is what is still waiting.
     let _lock = record::lock_control(dir)?;
@@ -577,7 +575,7 @@ pub fn approve(dir: &Path, id: &str, now: SystemTime) -> Result<Value, String> {
 /// Turns request `id` down: it is deleted, and the agent keeps being refused. Returns the request as the person saw
 /// it, or `None` when there was nothing left to turn down (already answered, replaced or too old).
 pub fn deny(dir: &Path, id: &str, now: SystemTime) -> Result<Option<Value>, String> {
-    if !safe_id(id) { return Err(crate::trf!("没有这个申请：{id}", "No such request: {id}")); }
+    if !is_request_id(id) { return Err(crate::trf!("没有这个申请：{id}", "No such request: {id}")); }
     let _lock = record::lock_control(dir)?;
     let path = dir.join(REQUESTS).join(format!("{id}.json"));
     // Only a file that says it is this request.
@@ -589,6 +587,13 @@ pub fn deny(dir: &Path, id: &str, now: SystemTime) -> Result<Option<Value>, Stri
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// The number of a Stop made now, when the last one was number `last`: above it, and above the one every permission here was
+/// given under. The switch that counts them may have been lost or damaged (`last` is 0 then), and what was approved before
+/// must not hold again once the count is back at its number. Called under `control.lock`.
+pub fn next_stop(dir: &Path, last: u64) -> u64 {
+    json_files(&dir.join(GRANTS)).iter().filter_map(|(_, grant)| grant["generation"].as_u64()).fold(last, u64::max).saturating_add(1)
 }
 
 /// Which grants `revoke` takes back.
