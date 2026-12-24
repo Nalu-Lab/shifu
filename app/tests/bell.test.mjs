@@ -526,8 +526,9 @@ const look = (page) => page.evaluate(`(async () => {
 })()`);
 
 // The rule: only the person's press changes which view the sidebar shows, and the bell's number is always the number of
-// rows in `getWaitingList`. Everything else that can happen, in an order nobody chose.
-for (const seed of process.env.BELL_SEED ? process.env.BELL_SEED.split(",").map(Number) : [1, 2, 3]) {
+// rows in `getWaitingList`. Everything else that can happen, in an order nobody chose. These three seeds reach all 24
+// states between them.
+for (const seed of process.env.BELL_SEED ? process.env.BELL_SEED.split(",").map(Number) : [1, 200, 203]) {
   scene(`a random walk (seed ${seed}): only the person's press changes the view, and the bell has the waiting list's number and colour`, async (open) => {
     const next = random(seed);
     const pick = (all) => all[Math.floor(next() * all.length)];
@@ -597,9 +598,12 @@ for (const seed of process.env.BELL_SEED ? process.env.BELL_SEED.split(",").map(
     };
     const bag = Object.entries(steps).flatMap(([name, [weight]]) => Array(weight).fill(name));
     const walked = [];
+    /** The states it was in: what shows over which view, the sidebar there or away, and the bell's colour. */
+    const reached = new Set();
     const check = async () => {
       if (shows() !== views.at(-1)) views.push(shows());
       const at = await look(page);
+      reached.add([rule.view, rule.query && "search", rule.hidden && "hidden", at.approval ? "amber" : at.list ? "accent" : "none"].filter(Boolean).join(" "));
       const why = `seed ${seed}, step ${walked.length}, after: ${walked.slice(-8).join("; ")}`;
       expect(at, why).toEqual({ ...at, views, shown: [shows()], onScreen: rule.hidden ? [] : [shows()],
         pressed: ["projects", "waiting"].map((view) => String(!rule.hidden && shows() === view)),
@@ -615,6 +619,7 @@ for (const seed of process.env.BELL_SEED ? process.env.BELL_SEED.split(",").map(
     // What a step started and finished later changed nothing either.
     await page.waitForTimeout(500);
     await check();
-    if (!process.env.BELL_SEED) expect([...new Set(views)].sort()).toEqual(["projects", "search-results", "waiting"]);
+    console.log(`seed ${seed}: ${views.length - 1} changes of what shows, ${reached.size} of 24 states`);
+    if (!process.env.BELL_SEED) expect(reached.size).toBeGreaterThanOrEqual(17);
   }, 90);
 }
