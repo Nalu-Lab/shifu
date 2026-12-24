@@ -885,6 +885,13 @@ body.fullscreen.side-hidden .team-bar {
   padding-inline: 0;
 }
 
+/* Room for the reply field of the last row, which no row moves for. */
+.side-scroll.waiting::after {
+  content: "";
+  display: block;
+  height: 40px;
+}
+
 .project-row {
   display: flex;
   align-items: center;

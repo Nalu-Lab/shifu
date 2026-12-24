@@ -18,7 +18,7 @@ export const parts = [
   {
     "tests/sidebar-current-row.test.mjs": 55,
     // The rows of Waiting for you, from its pull request's run.
-    "tests/waiting-rows.test.mjs": 95,
+    "tests/waiting-rows.test.mjs": 110,
     // With #406's scenes. An estimate: 33 of the 39 took 105 in that pull request's run, by the measure of the rest of
     // this part, and the others are added in proportion to a run on a Mac.
     "tests/computer-watch.test.mjs": 115,

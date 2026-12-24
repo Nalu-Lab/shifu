@@ -492,9 +492,10 @@ class WaitingRow {
     this.reply.update(agent);
     this.notNow.update(agent);
     const leftover = this.ask.leftover;
-    // A question asked with options is answered by its own buttons, not by a plain reply that would not answer it.
-    const covered = (this.ask.answering || leftover !== null) && !this.reply.hasDraft && !this.reply.isSending;
-    this.reply.element.classList.toggle("covered", covered);
+    // A question asked with options is answered by its own buttons, not by a plain reply that would not answer it: of that
+    // only one typed before stays.
+    const options = this.ask.answering || leftover !== null, covered = options && !this.reply.hasDraft && !this.reply.isSending;
+    this.reply.element.classList.toggle("covered", options);
     this.reply.below.hidden = covered;
     // Its conversation can wait for something else in the same place: that counts as the rows moving, for a press that was
     // on its way to what was here.
