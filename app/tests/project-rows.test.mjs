@@ -70,13 +70,20 @@ const sample = (over) => ({
   ...over,
 });
 
-/** Loads main.ts with a backend that keeps `state` like the native one. */
 async function start(browser, server, state, { width = 1440, height = 900, scale = 1 } = {}) {
   const page = await browser.newPage({ deviceScaleFactor: scale });
   await page.setViewportSize({ width, height });
   // It runs on from now, and a scene moves it on: a reply counts as read a moment after it is in front.
   await page.clock.install({ time: Date.now() });
   await page.route("**/rows-fixture", (route) => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
+  return boot(page, server, state);
+}
+
+/** Shifu quits and starts again: what the window and the backend had saved is there. */
+const restart = async (page, server) => boot(page, server, { ...await page.evaluate("window.__state"), storage: {} });
+
+/** Loads main.ts with a backend that keeps `state` like the native one. */
+async function boot(page, server, state) {
   await page.goto(server.resolvedUrls.local[0] + "rows-fixture");
   await page.evaluate(`(async () => {
     const state = ${JSON.stringify(state)};
@@ -96,7 +103,11 @@ async function start(browser, server, state, { width = 1440, height = 900, scale
         case "app_name": return "Shifu";
         case "agents_list": return listed();
         // No finished turn was looked at yet (a first start takes them all for seen).
-        case "seen_load": return {};
+        case "seen_load": return state.seen ?? {};
+        case "seen_save": state.seen = args.seen; return null;
+        case "layout_load": return state.layouts?.[args.taskId] ?? null;
+        case "layout_save": (state.layouts ??= {})[args.taskId] = args.json; return null;
+        case "task_make_lead": (state.file.agent_order ??= {})[args.task] = args.names; return copy(state.file);
         case "tasks_load": return copy(state.file);
         case "task_set_current": state.file.current = args.id; return copy(state.file);
         case "task_rename": state.file.tasks.find((t) => t.id === args.id).name = args.name; return copy(state.file);
@@ -138,7 +149,7 @@ function scene(name, body, seconds = 30) {
     const server = await appServer();
     try {
       await server.listen();
-      await body((state, size) => start(browser, server, state, size));
+      await body((state, size) => start(browser, server, state, size), (page) => restart(page, server));
     } finally {
       await browser.close();
       await server.close();
@@ -224,7 +235,7 @@ scene("a row says what its conversation waits for or said last; the folder, the 
   const heights = async () => Object.fromEntries((await rows(page)).map((r) => [r.key, r.height]));
   expect(await heights()).toEqual({ "/w/shop": 25, ...Object.fromEntries(agents.map((a) => [a.name, a.name === "old" ? 25 : 38])) });
   const { title, label } = await rowOf(page, "login");
-  expect(title.split("\n")).toEqual(["Login redirect", "Lax or Strict?", "Needs reply: Open the conversation to answer the follow-up question.", "/w/shop/login  fix/login", "login"]);
+  expect(title.split("\n")).toEqual(["Login redirect", "Waiting for you", "Lax or Strict?", "Needs reply: Open the conversation to answer the follow-up question.", "/w/shop/login  fix/login", "login"]);
   expect(label).toBe(title.replaceAll("\n", ", "));
   expect((await rowOf(page, "old")).title).toContain("Refunds are down 4%.");
   expect((await rowOf(page, "late")).title).toContain("2 messages waiting 5m: it is working");
@@ -240,6 +251,9 @@ scene("a row says what its conversation waits for or said last; the folder, the 
   // It asks again.
   await becomes(page, "login", { wait_id: "w-login-2", status: "needs_reply" });
   expect((await said()).login).toBe("bold: Lax or Strict?");
+  // Bold is read out, and on hover.
+  expect(Object.fromEntries((await rows(page)).map((r) => [r.key, /^[^,]+, Waiting for you, /.test(r.label)])))
+    .toEqual({ "/w/shop": false, ...Object.fromEntries((await rows(page)).slice(1).map((r) => [r.key, r.bold])) });
 });
 
 const LONG = "Rewrite the whole onboarding so that a person who has never opened a terminal can start in under a minute";
@@ -253,7 +267,7 @@ scene("a row is as tall as the rule says whatever it holds, in the narrowest and
   ];
   const projects = { shop: [...alone(agents.slice(0, 5)), ["t-team", LONG, ["lead", "mate", "busy"], { mode: "team" }]], [`far-${"folder-".repeat(20)}`]: [["t-pair", LONG, ["folded", "other"]]] };
   const expected = { long: 38, unbroken: 38, chinese: 38, emoji: 38, old: 25, "t-team": 25, lead: 38, mate: 38, busy: 38, "t-pair": 38 };
-  for (const [sidebar, width, colours] of [[100, 180, {}], [100, 520, LIGHT], [120, 180, LIGHT], [120, 520, {}], [150, 248, {}]]) {
+  for (const [sidebar, width, colours] of [[100, 180, {}], [100, 520, LIGHT], [120, 180, LIGHT], [120, 520, {}], [150, 180, {}], [150, 248, {}]]) {
     const page = await open_({ agents, file: file("t-team", projects), fresh: { "t-emoji": 12, "t-pair": 3 }, storage: storage({ sidebar, width, ...colours }) }, { scale: 2 });
     await page.locator(".task-new:visible").first().waitFor();
     await taskRow(page, "t-team").locator(".task-disclosure").click();
@@ -358,6 +372,112 @@ scene("a folded task names who needs the person most, a folded project says how 
     await read(page);
     expect(places(await rows(page))).toEqual(before);
   }
+});
+
+const inFront = (page) => page.evaluate(`import("/src/store.ts").then((s) => s.getActiveAgent())`);
+const waiting = (page) => page.evaluate(`import("/src/store.ts").then((s) => s.getWaitingList().map((w) => w.agent.name))`);
+
+scene("a folded Simple task opens the conversation its second line names, once for a double click; a Team task opens its lead and says so", async (open_) => {
+  const state = () => ({ storage: storage(), agents: [
+    running("one", "Writer", 2 * MIN), asks("late", "Reader", 3 * MIN, "Which chapter?"), asks("early", "Editor", 20 * MIN, "British spelling?"),
+    running("lead", "Limiter", 5 * MIN), approval("ok", "Load test", MIN, "npm run load"), running("w1", "Night", 4 * MIN), agent("w2", "Day", MIN), agent("solo", "Alone", MIN),
+  ], file: file("t-solo", { shop: [["t-essay", "Essay", ["one", "late", "early"]], ["t-team", "Rate limiting", ["lead", "ok"], { mode: "team" }], ["t-quiet", "Shifts", ["w1", "w2"]]], desk: [["t-solo", "Alone", ["solo"]]] }) });
+  // Dragged so that a double click's second press lands on another one's row.
+  const dragged = () => { const all = state(); all.file.agent_order = { "t-essay": ["late", "one", "early"] }; return all; };
+  for (const press of ["click", "dblclick"]) for (const part of [".task-fold", ".task-name"]) {
+    const page = await open_(dragged());
+    await page.locator(".bell-count:visible").waitFor();
+    // The one that has waited longest, not the one that works or the newest question.
+    expect(await rowOf(page, "t-essay")).toMatchObject({ words: "Editor: British spelling?", label: expect.stringMatching(/^Essay, Waiting for you, Editor: British spelling\?/) });
+    expect((await rowOf(page, "t-quiet")).label).not.toContain("Waiting for you");
+    const { x, y, width, height } = await taskRow(page, "t-essay").locator(part).boundingBox();
+    const click = async (clickCount) => { await page.mouse.down({ clickCount }); await page.mouse.up({ clickCount }); };
+    await page.mouse.move(x + width / 2, y + height / 2);
+    await click(1);
+    await expect.poll(() => inFront(page)).toBe("early");
+    // A hand's second click comes once the rows are there, under the pointer.
+    await expect.poll(async () => (await rows(page)).map((r) => r.key)).toContain("late");
+    if (press === "dblclick") await click(2);
+    await page.waitForTimeout(200);
+    await read(page);
+    expect([await inFront(page), await waiting(page)], `${press} ${part}`).toEqual(["early", ["ok", "late"]]);
+    if (press === "dblclick") { await page.close(); continue; }
+    // Nobody of it waits: the one that works.
+    await taskRow(page, "t-quiet").locator(part).click();
+    await expect.poll(() => inFront(page)).toBe("w1");
+    // Team: the approval is named, the lead opens, and the row says so.
+    expect(await rowOf(page, "t-team")).toMatchObject({ words: "Load test: Run: npm run load", bold: true });
+    expect(await taskRow(page, "t-team").locator(".task-fold").getAttribute("title")).toBe("Load test: Run: npm run load. Click to open the lead, whose team bar shows what it waits for.");
+    await taskRow(page, "t-team").locator(part).click();
+    await expect.poll(() => inFront(page)).toBe("lead");
+    // No drawer comes over it a moment later.
+    await page.waitForTimeout(300);
+    expect([await inFront(page), await page.locator(".agent-drawer:visible").count(), await waiting(page)]).toEqual(["lead", 0, ["ok", "late"]]);
+    await page.close();
+  }
+}, 60);
+
+scene("a question marked unread where the person is stays so through a restart, and leaves once they open it again", async (open_, restart_) => {
+  let page = await open_({ storage: storage(), agents: [running("side", "Load test", 2 * MIN), asks("ask", "Login bug", 3 * MIN, "Lax or Strict?"), agent("solo", "Alone", MIN)],
+    file: file("t-pair", { shop: [["t-pair", "Pair", ["side", "ask"]], ["t-solo", "Alone", ["solo"]]] }) });
+  await expect.poll(() => inFront(page)).toBe("ask");
+  await open(page, "side");
+  await expect.poll(() => inFront(page)).toBe("side");
+  await open(page, "ask");
+  await expect.poll(() => waiting(page)).toEqual([]);
+  await read(page);
+  await page.locator('.projects .row[data-agent="ask"]').click({ button: "right" });
+  await page.getByText("Mark as Unread", { exact: true }).click();
+  await expect.poll(() => waiting(page)).toEqual(["ask"]);
+  await expect.poll(() => page.evaluate(`JSON.parse(window.__state.layouts?.["t-pair"] ?? "{}").panels`)).toMatchObject({ side: {}, ask: {} });
+  // Its tab is in front again, behind another on the way there; they look at it, and go elsewhere.
+  page = await restart_(page);
+  await expect.poll(() => inFront(page)).toBe("ask");
+  await read(page);
+  await open(page, "solo");
+  await read(page);
+  expect(await waiting(page)).toEqual(["ask"]);
+  // Going elsewhere ended the mark, and it still waits, also after the next start. Opened then, from its folded task, it
+  // leaves for good.
+  page = await restart_(page);
+  await taskRow(page, "t-pair").click();
+  await expect.poll(() => inFront(page)).toBe("ask");
+  await expect.poll(() => waiting(page)).toEqual([]);
+  await read(page);
+  page = await restart_(page);
+  await expect.poll(() => inFront(page)).toBe("ask");
+  await read(page);
+  expect(await waiting(page)).toEqual([]);
+});
+
+scene("a Not now that ended while the Mac slept is back in the number, the rows and the Dock badge once it is awake", async (open_) => {
+  const page = await open_({ storage: storage(), agents: [asks("ask", "Login bug", 3 * MIN, "Lax or Strict?", { snoozed_until: ago(-HOUR) }), agent("solo", "Alone", MIN)],
+    file: file("t-solo", { shop: [["t-ask", "Login bug", ["ask"]], ["t-solo", "Alone", ["solo"]]] }) });
+  const all = async () => ({ list: await waiting(page), bold: (await rowOf(page, "ask")).bold, bell: await page.locator(".bell-count:visible").allTextContents(),
+    dock: await page.evaluate("window.__calls.set_attention?.at(-1)?.count ?? 0") });
+  await read(page);
+  expect(await all()).toEqual({ list: [], bold: false, bell: [], dock: 0 });
+  // Timers stand still while it sleeps, and the clock goes on; no conversation changes.
+  await page.clock.setSystemTime(Date.now() + 2 * HOUR * 1000);
+  await page.clock.runFor(16_000);
+  expect(await all()).toEqual({ list: ["ask"], bold: true, bell: ["1"], dock: 1 });
+});
+
+scene("Make Lead moves that conversation to the top and no other, also when a reply was read since the rows were put in order", async (open_) => {
+  const page = await open_({ storage: storage(), agents: [running("lead", "Plan", 9 * MIN), done("fin", "Docs", 3 * MIN, "The guide is ready."), agent("idle", "Index", 2 * MIN), done("new", "Tests", MIN, "All pass."), agent("solo", "Alone", MIN)],
+    file: file("t-solo", { shop: [["t-crew", "Crew", ["lead", "fin", "idle", "new"], { mode: "team" }], ["t-solo", "Alone", ["solo"]]] }) });
+  await taskRow(page, "t-crew").locator(".task-disclosure").click();
+  const names = async () => (await rows(page)).map((r) => r.key).slice(2, 6);
+  const before = await names();
+  expect(before).toEqual(["lead", "fin", "new", "idle"]);
+  await open(page, "fin");
+  await expect.poll(() => inFront(page)).toBe("fin");
+  await read(page);
+  await expect.poll(async () => (await rowOf(page, "fin")).bold).toBe(false);
+  expect(await names()).toEqual(before);
+  await page.locator('.projects .row[data-agent="idle"]').click({ button: "right" });
+  await page.getByText("Make Lead", { exact: true }).click();
+  await expect.poll(names).toEqual(["idle", "lead", "fin", "new"]);
 });
 
 scene("opening a finished conversation of a task moves none of its rows, also once it counts as read", async (open_) => {

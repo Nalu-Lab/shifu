@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentView } from "./format";
 import { loadHideRead } from "./hideread";
-import { addPickedFolder, attentionCount, dismissWaitingFor, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initWaitingOpened, markUnread, onWaitingOpenedChange, receiveAgents, setActiveAgent, setAgents, setCovered, setHideRead, setTaskFile, setTaskPinned, setWindowFocused, subscribe } from "./store";
+import { addPickedFolder, attentionCount, dismissWaitingFor, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initUnreadHold, initWaitingOpened, markUnread, onWaitingOpenedChange, receiveAgents, setActiveAgent, setAgents, setCovered, setHideRead, setTaskFile, setTaskPinned, setWindowFocused, subscribe, windowRestored } from "./store";
 import { nextWaiting } from "./tasks";
 import type { WaitingSeen } from "./waitingseen";
 
@@ -133,6 +133,37 @@ describe("a question the person has seen leaves once they open another conversat
     // Its next question is a new one.
     now(asking("a", "next"));
     expect(listed()).toEqual(["a"]);
+  });
+
+  it("one marked unread where they were is so again after a restart, until they go elsewhere and come back", () => {
+    const kept: (string | null)[] = [];
+    now(asking("b"));
+    initUnreadHold("b", (name) => kept.push(name));
+    // The window puts its task back, with another tab in front on the way.
+    setActiveAgent("c");
+    pass(200);
+    setActiveAgent("b");
+    windowRestored();
+    pass(60_000);
+    expect(kept).toEqual([]);
+    opens.tab("c");
+    expect([listed(), kept]).toEqual([["b"], [null]]);
+    opens.tab("b");
+    pass(60_000);
+    opens.tab("c");
+    expect(listed()).toEqual([]);
+  });
+
+  it("a Not now that ended while the Mac slept is back within 15 seconds after it wakes", () => {
+    now(asking("b", "q-b", { snoozed_until: Date.now() / 1000 + 3600 }));
+    pass(60_000);
+    const told: string[][] = [];
+    const stop = subscribe(() => told.push(listed()));
+    // Timers stand still while it sleeps, and the clock goes on.
+    vi.setSystemTime(Date.now() + 2 * 3600_000);
+    pass(15_000);
+    stop();
+    expect(told.at(-1)).toEqual(["b"]);
   });
 
   it.each(each)("it stays when it came too late to be seen before they left, however long the next one takes to open (%s)", (_, open) => {

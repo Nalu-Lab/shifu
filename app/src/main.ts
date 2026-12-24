@@ -119,6 +119,7 @@ import {
   dismissWaitingFor,
   dropPickedFolder,
   getPickedFolders,
+  initUnreadHold,
   initWaitingOpened,
   markUnread,
   initPinnedTasks,
@@ -142,11 +143,13 @@ import {
   setTaskFile,
   setWindowFocused,
   subscribe,
+  windowRestored,
 } from "./store";
 import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
+const UNREAD_HOLD_KEY = "shifu.unread-in-front";
 /** Saved by an older or interrupted write, or absent: then nothing is pinned. */
 function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
   try {
@@ -198,6 +201,12 @@ async function main() {
   pauseAnimationsWhileAway();
   reportHidden((hidden) => void windowHiddenSet(hidden).catch(reportError));
   initWaitingOpened(loadWaitingSeen(localStorage));
+  initUnreadHold(localStorage.getItem(UNREAD_HOLD_KEY), (name) => {
+    try {
+      if (name === null) localStorage.removeItem(UNREAD_HOLD_KEY);
+      else localStorage.setItem(UNREAD_HOLD_KEY, name);
+    } catch (error) { reportError(error); }
+  });
   initPinnedTasks(loadPinnedTasks(localStorage), (ids) => {
     try { localStorage.setItem(PINNED_TASKS_KEY, JSON.stringify(ids)); } catch (error) { reportError(error); }
   });
@@ -930,7 +939,7 @@ async function main() {
     const task = taskOfAgent(getTasks(), name);
     if (!task) return;
     if (expected !== undefined && task.id !== expected) throw new Error(tr("这个对话已经不在这个任务里了", "That conversation is no longer in this task"));
-    await taskMakeLead(task.id, leadOrder(task, getAgents(), getAgentOrder()[task.id], name));
+    await taskMakeLead(task.id, leadOrder(task, getAgents(), sidebar.listed(task.id) ?? getAgentOrder()[task.id], name));
     await syncTasks();
   }
   const taskState = () => ({ tasks: getTasks(), agents: getAgents(), orders: getAgentOrder() });
@@ -1202,9 +1211,11 @@ async function main() {
   dockArea.append(drawer.element);
   dockArea.append(watch.panel);
   // A click or the keyboard landing anywhere in the dock outside the drawer (a tab header, the visible part of the
-  // terminal under it) chooses that window: the drawer goes, and that one is looked at and typed into.
+  // terminal under it) chooses that window: the drawer goes, and that one is looked at and typed into. The keyboard that
+  // comes to the tab under it while it opens is no choice (`settled`).
   const leaveDrawer = (e: Event) => {
-    if (drawer.showing && e.target instanceof Node && !drawer.element.contains(e.target)) drawer.close(false);
+    if (!drawer.showing || !(e.target instanceof Node) || drawer.element.contains(e.target)) return;
+    if (e.type === "pointerdown" || drawer.settled) drawer.close(false);
   };
   dockArea.addEventListener("pointerdown", leaveDrawer, true);
   dockArea.addEventListener("focusin", leaveDrawer, true);
@@ -1296,6 +1307,7 @@ async function main() {
   // sidebar: a task picked there in that moment keeps the view (#317).
   if (file.current && isLatestNav(startup)) await showTask(file.current);
   startupShown = true;
+  windowRestored();
   memoryBar.restored();
   // A restored role task: its folder's instructions are brought up to date before anything new starts there.
   // The task list changed on disk (#415): another Shifu command or a conversation may have written it, and the

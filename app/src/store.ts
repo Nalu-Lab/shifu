@@ -25,8 +25,12 @@ let windowFocused = true;
  *  its task's layout, whose front panel may be another conversation waiting for the user (Eddie 11-22). */
 const VIEW_SETTLE_MS = 1500;
 let viewSettled = false;
-/** Marked unread while in front: stays unread until the user switches away and back, or opens it again. */
+/** Marked unread while in front: stays unread until the user switches away and back, or opens it again. Closing Shifu is
+ *  neither, so it is saved: after a restart, for an update too, the same conversation is in front again. */
 let unreadHold: string | null = null;
+let saveUnreadHold: (name: string | null) => void = () => {};
+/** The window is putting the task that was on screen back: what comes to the front on the way is not the person's doing. */
+let restoring = false;
 let pinnedTasks: ReadonlySet<string> = new Set();
 let savePinned: (ids: string[]) => void = () => {};
 let settleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -138,6 +142,8 @@ function refresh(): void {
   wakeAtSnoozeEnd(now);
 }
 
+/** A timer stands still while the Mac sleeps and the clock goes on, so the clock is looked at this often. */
+const SNOOZE_LOOK_MS = 15_000;
 let snoozeTimer: ReturnType<typeof setTimeout> | undefined;
 let snoozeTimerAt = Infinity;
 /** Wakes the list when the next snooze's time comes: the backend's list does not change then. The conversation in
@@ -148,11 +154,17 @@ function wakeAtSnoozeEnd(now: number): void {
   clearTimeout(snoozeTimer);
   snoozeTimerAt = next;
   if (next === Infinity) return;
-  snoozeTimer = setTimeout(() => {
+  const look = () => {
+    const left = next * 1000 - Date.now();
+    if (left > 0) {
+      snoozeTimer = setTimeout(look, Math.min(left + 50, SNOOZE_LOOK_MS));
+      return;
+    }
     snoozeTimerAt = Infinity;
     settle();
     refresh();
-  }, Math.max(0, (next - now) * 1000) + 50);
+  };
+  look();
 }
 
 /** Must come before the first `setAgents`: what the user had seen when the app last ran. */
@@ -188,6 +200,25 @@ export function initWaitingOpened(initial: WaitingSeen): void {
   waitingOpened = initial;
 }
 
+/** The conversation that was marked unread in front when Shifu last ran, and where to save a change. It holds until
+ *  `windowRestored`, whatever panels the window shows until then. */
+export function initUnreadHold(name: string | null, save: (name: string | null) => void): void {
+  unreadHold = name;
+  saveUnreadHold = save;
+  restoring = true;
+}
+
+/** The task that was on screen is back: from now on another panel in front is the person's doing. */
+export function windowRestored(): void {
+  restoring = false;
+}
+
+function holdUnread(name: string | null): void {
+  if (name === unreadHold) return;
+  unreadHold = name;
+  saveUnreadHold(name);
+}
+
 /** Called only after a user-requested opening succeeded. Polling and active-panel restoration do not dismiss. With read
  *  questions hidden, the one they had read in the conversation they came from counts as opened too. A conversation opened
  *  where they cannot see it, under something that stays over it (`setCovered`) or in a window that is away, is in front
@@ -200,7 +231,7 @@ export function dismissWaitingFor(name: string): void {
   const agent = agents.find((a) => a.name === name);
   if (covered || !windowFocused || !agent || isSnoozed(agent, Date.now() / 1000)) return;
   // Opened again, it is no longer held unread.
-  if (name === unreadHold) unreadHold = null;
+  if (name === unreadHold) holdUnread(null);
   recordOpened(agent);
 }
 
@@ -219,7 +250,7 @@ export function markUnread(name: string): void {
   seen = restSeen;
   waitingOpened = restOpened;
   // One marked elsewhere leaves the one in front as it is.
-  if (name === activeAgent) unreadHold = name;
+  if (name === activeAgent) holdUnread(name);
   else if (name === lastRead?.name) lastRead = undefined;
   seenListeners.forEach((l) => l(seen));
   waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
@@ -267,7 +298,7 @@ export const onWaitingOpenedChange = (listener: (seen: WaitingSeen) => void) => 
 export function setActiveAgent(name: string | null): void {
   if (name !== activeAgent) {
     settle();
-    unreadHold = null;
+    if (!restoring) holdUnread(null);
   }
   activeAgent = name;
   refresh();
@@ -325,8 +356,7 @@ export function subscribe(l: Listener): () => void {
 export const onSeenChange = (l: (seen: Seen) => void) => seenListeners.add(l);
 /** Called when the number of rows in Waiting for you changes (#422), the Dock badge's number. */
 export const onAttentionChange = (l: (count: number) => void) => attentionListeners.add(l);
-/** How many rows Waiting for you lists now, seen ones included (#422): the number the Dock badge and the rail's
- *  sidebar button show (0 before the first list). */
+/** How many rows Waiting for you had, seen ones included (#422), when that was last told: the Dock badge's number. */
 export const attentionCount = () => Math.max(lastAttention, 0);
 
 /** Errors from backend commands show in the sidebar footer. */

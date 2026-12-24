@@ -270,6 +270,8 @@ describe("waitingFor", () => {
     expect(lastReply({ ...cut, waiting_for: "Merge it?" })).toBe("Deployed. Merge it?");
     // Finished, or a record from before the marker.
     for (const turn_done of [true, undefined]) expect(viewKey({ ...cut, turn_done })).toBe("asked");
+    // Recorded as a question: it goes by that, not by the marker.
+    expect(viewKey({ ...cut, wait_kind: "turn_question" })).toBe("asked");
   });
 });
 

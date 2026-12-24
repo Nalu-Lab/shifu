@@ -158,10 +158,10 @@ type Waits = Pick<AgentView, "status" | "mark"> & Said & { asleep?: boolean };
 export const lastReply = (agent: Said): string =>
   agent.turn_done === false && !agent.waiting_for ? "" : agent.last_message ?? "";
 
-/** A question tool's question is one however it is worded ("Pick a branch:"); a reply asks when it ends on a question
- *  mark. `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */
+/** A wait recorded as a question is one however it is worded ("Pick a branch:"). Else a reply asks when it ends on a
+ *  question mark. `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */
 const asks = (agent: Said): boolean =>
-  agent.wait_kind === "question_tool" || endsOnQuestion(agent.waiting_for && !agent.last_message?.trimEnd().endsWith(agent.waiting_for)
+  agent.wait_kind === "question_tool" || agent.wait_kind === "turn_question" || endsOnQuestion(agent.waiting_for && !agent.last_message?.trimEnd().endsWith(agent.waiting_for)
     ? agent.waiting_for : lastReply(agent) || agent.waiting_for || null);
 
 export function viewKey(agent: Waits): ViewKey {
