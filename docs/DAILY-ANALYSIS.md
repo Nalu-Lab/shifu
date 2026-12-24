@@ -1,6 +1,6 @@
 # 每日分析的自动触发
 
-侧栏先打开「每日分析」并选择 Agent。它应已完成登录和目录信任确认。自动触发使用现有会话，不创建新会话，也不处理批准窗口。
+侧栏先打开「每日分析」并选择 Agent；侧栏里没有时，先在「外观」勾选「显示团队模式和每日分析」，再到「我的 Bot」的「添加 Bot」里加上。它应已完成登录和目录信任确认。自动触发使用现有会话，不创建新会话，也不处理批准窗口。
 
 `shifu status` / `shifu tell` 能识别新 Codex 已停在空白欢迎输入框的情况；首次输入前没有 SessionStart 事件也可接收第一条指令。识别仅适用于已观察到的英文初始界面，其他界面继续保留“启动中”。桌面侧栏仍由原有状态事件更新。
 
@@ -25,7 +25,7 @@ python3 scripts/daily-analysis.py \
 
 ## English
 
-Open **每日分析** in the sidebar once and select an agent. Complete its login and folder trust steps. The scheduler uses that existing conversation; it does not create or resume sessions or answer approval prompts.
+Open **每日分析** (Daily Analysis) in the sidebar once and select an agent. If it is not there, turn on “Show Team mode and the daily analysis” in Appearance, then add it in My Bots, under Add Bots. Complete its login and folder trust steps. The scheduler uses that existing conversation; it does not create or resume sessions or answer approval prompts.
 
 The CLI recognizes a fresh Codex instance at its observed empty English welcome composer, even before its first SessionStart event. Unknown startup screens remain blocked. Desktop status continues to follow the existing hooks. The role's duties live in `~/.shifu/app/daily/CLAUDE.md` and `AGENTS.md` (the project manager's in `~/.shifu/app/pm`); edit them freely: Shifu leaves an edited file alone, and deleting it restores the default at the next start.
 
