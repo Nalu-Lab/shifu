@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { draggedWidth, holdRefits, keyedWidth, refitAfterSidebarDrag } from "./sidebarresize";
+import { draggedWidth, keyedWidth } from "./sidebarresize";
 
 describe("draggedWidth", () => {
   it("follows the pointer pixel by pixel", () => {
@@ -28,43 +28,6 @@ describe("keyedWidth", () => {
     expect(keyedWidth(301, "End")).toBe(520);
     expect(keyedWidth(301, "ArrowUp")).toBeNull();
     expect(keyedWidth(301, "a")).toBeNull();
-  });
-});
-
-describe("refits while the edge is dragged", () => {
-  it("run at once when nothing is dragged", () => {
-    const refit = vi.fn();
-    refitAfterSidebarDrag(refit);
-    expect(refit).toHaveBeenCalledTimes(1);
-  });
-
-  it("wait for the drag to end and then run once per terminal", () => {
-    const a = vi.fn();
-    const b = vi.fn();
-    const release = holdRefits();
-    for (let pixel = 0; pixel < 50; pixel++) {
-      refitAfterSidebarDrag(a);
-      refitAfterSidebarDrag(b);
-    }
-    expect(a).not.toHaveBeenCalled();
-    release();
-    expect(a).toHaveBeenCalledTimes(1);
-    expect(b).toHaveBeenCalledTimes(1);
-    // Released twice (pointerup, then lost capture) runs nothing again, and later refits are not held.
-    release();
-    refitAfterSidebarDrag(a);
-    expect(a).toHaveBeenCalledTimes(2);
-  });
-
-  it("wait for the last of two holds", () => {
-    const refit = vi.fn();
-    const first = holdRefits();
-    const second = holdRefits();
-    refitAfterSidebarDrag(refit);
-    first();
-    expect(refit).not.toHaveBeenCalled();
-    second();
-    expect(refit).toHaveBeenCalledTimes(1);
   });
 });
 

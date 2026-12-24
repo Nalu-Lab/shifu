@@ -9,6 +9,7 @@ import { showAppearancePopover } from "./appearance";
 import { loadHideRead } from "./hideread";
 import { sidebarSignoffs } from "./sidebarsignoffs";
 import { bindSidebarResize } from "./sidebarresize";
+import { holdRefitsWhileWindowResizes } from "./refits";
 import { checkForUpdates, startUpdateChecks, updateButton } from "./update";
 import { applyStoredTheme } from "./theme";
 import { ProgressPage } from "./progress";
@@ -831,6 +832,7 @@ async function main() {
   const limitsBar = new LimitsBar(() => setSidebarHidden(false));
   body.append(tools, sidebar.element, dock);
   bindSidebarResize(sidebar.element);
+  holdRefitsWhileWindowResizes();
   usage.append(limitsBar.element);
   /** The saved task is back on screen after startup (see `ready` below). */
   let startupShown = false;

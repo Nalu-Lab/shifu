@@ -1,5 +1,6 @@
 import { DEFAULT_SIZES, SIDEBAR_WIDTH_RANGE, clampSidebarWidth, getFontSizes, previewSidebarWidth, setFontSizes } from "./fontsize";
 import { tr } from "./i18n";
+import { holdRefits } from "./refits";
 
 /** The width a drag that started at `startX` on a sidebar `startWidth` wide gives at `x`: whole pixels, in range. */
 export const draggedWidth = (startWidth: number, startX: number, x: number): number =>
@@ -15,32 +16,6 @@ export function keyedWidth(width: number, key: string): number | null {
     case "End": return SIDEBAR_WIDTH_RANGE.max;
     default: return null;
   }
-}
-
-// While the edge is dragged the terminals keep their size: refitting at every pixel would resize each tmux client
-// as often, and the agents would redraw all through the drag. Their refits wait here and run once when it ends.
-let holds = 0;
-const waiting = new Set<() => void>();
-
-/** Runs `refit` now, or, while the sidebar's edge is being dragged, once when the drag ends. */
-export function refitAfterSidebarDrag(refit: () => void): void {
-  if (holds > 0) waiting.add(refit);
-  else refit();
-}
-
-/** Holds refits until the returned function is called (once; later calls do nothing). */
-export function holdRefits(): () => void {
-  holds += 1;
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    holds -= 1;
-    if (holds > 0) return;
-    const due = [...waiting];
-    waiting.clear();
-    due.forEach((refit) => refit());
-  };
 }
 
 /** Saves a new width the way 外观… does, then lets what is placed against the window's size follow. */
