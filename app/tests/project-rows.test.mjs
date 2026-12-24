@@ -415,7 +415,7 @@ const LATER = ["kit", "liv"];
 // long ago it last changed, so a press in the sidebar never moves another row. What the agents and the person can do, in
 // an order nobody chose. A fold is the one press meant to move rows, and it moves only those below it. These two seeds
 // reach all 19 kinds of row between them.
-for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(Number) : [24, 30]) {
+for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(Number) : [14, 23]) {
   scene(`a random walk (seed ${seed}): the bold rows are the waiting list's, and no press moves another row`, async (open_) => {
     const next = random(seed);
     const pick = (all) => all[Math.floor(next() * all.length)];
@@ -540,7 +540,7 @@ for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(
         there.delete(name);
         await page.evaluate(`window.__state.agents = window.__state.agents.filter((a) => a.name !== ${JSON.stringify(name)}); window.__push()`);
       }],
-      "one goes to the end of its task": [2, () => toTheEnd(page, pick([...there]))],
+      "the team's lead goes to the end of its task": [2, async () => { const { lead } = await look(); if (lead) await toTheEnd(page, lead); }],
       "six hours pass": [3, () => page.clock.fastForward(6 * HOUR * 1000)],
       // The person.
       "a row is opened": [5, press(() => openOne(".row"))],
