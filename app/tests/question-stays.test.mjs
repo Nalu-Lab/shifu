@@ -46,7 +46,7 @@ async function open(browser, server, now, hideRead) {
   await page.goto(server.resolvedUrls.local[0] + "question-stays-fixture");
   await page.evaluate(`(async () => {
     const state = ${JSON.stringify(sample)};
-    if (${!!hideRead}) localStorage.setItem("shifu.hideReadQuestions", "1");
+    if (${hideRead !== undefined}) localStorage.setItem("shifu.hideReadQuestions", ${JSON.stringify(hideRead ? "1" : "0")});
     const copy = (v) => JSON.parse(JSON.stringify(v));
     let seq = 0;
     const listed = () => ({ seq: ++seq, agents: copy(state.agents) });
@@ -96,7 +96,8 @@ async function open(browser, server, now, hideRead) {
   return page;
 }
 
-function scene(name, now, body, hideRead = false) {
+/** `hideRead`: the setting as it is stored; without it, as it is for someone who never touched it. */
+function scene(name, now, body, hideRead) {
   it.skipIf(!connector)(name, async () => {
     const browser = await createRequire(import.meta.url)(connector).connect();
     const server = await appServer();
@@ -211,7 +212,7 @@ scene("a later turn that ends on a question of its own: that is below the button
   // That wait over, the row is the next one alone.
   await does(page, waits("C", { ask: null, wait_kind: "turn_question", waiting_for: "And the notes?", last_message: "And the notes?" }));
   await expect.poll(lines).toEqual(["And the notes?"]);
-});
+}, false);
 
 for (const gone of ["answered in the drawer", "taken back"]) {
   scene(`text typed for a question that is then ${gone} stays under that question, and what its conversation says itself is below; an approval shows alone`, () => ended("A", "I asked you which one."), async (page) => {
@@ -242,7 +243,7 @@ for (const gone of ["answered in the drawer", "taken back"]) {
     await page.locator(".side-search-input").focus();
     await expect.poll(lines).toEqual([other]);
     await expect.poll(() => row(page).locator(".wait-reply-quick:visible").count()).toBeGreaterThan(0);
-  });
+  }, false);
 }
 
 scene("an approval that comes while a typed answer is on its way shows at once", () => ended("A", "I asked you which one."), async (page) => {

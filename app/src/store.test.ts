@@ -136,6 +136,8 @@ describe("a question the person has seen leaves once they open another conversat
     pass(60_000);
     now(asking("a"));
     pass(1499);
+    // The Mac's clock set an hour forward is no time before their eyes.
+    vi.setSystemTime(Date.now() + 3600_000);
     open("b");
     pass(60_000);
     open("c");
