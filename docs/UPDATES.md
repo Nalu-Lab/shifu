@@ -2,6 +2,20 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.36 preview · December 24, 2026
+
+- **Questions you have seen leave Waiting for you by themselves.** "Hide conversations I've read from Waiting for you" in Appearance is now on, unless you turned it off yourself. A question that came while you were already in its conversation used to stay until you clicked its row or its tab, or answered. Now, once you have seen it, it leaves the list, the Dock badge, ⌘J and the daily notification as you go on to another conversation. What you had no time to see stays: a question that came less than 1.5 seconds before you left, while the window was in the background, or while a page such as Progress, a remote Mac or the Setup Checklist covered it. One you marked as unread or put aside with Not now does not count as seen. Approvals always stay until you answer them.
+- Questions you opened before this update and have not answered are listed once more, and leave when you open them: the older version could not tell whether you had seen them.
+- **The sidebar starts with your projects.** Waiting for you is now behind a bell in the strip of icons at the left edge. The bell shows how many conversations wait for you, in amber when an approval is among them. Click it to see the list in place of the projects, and again to go back; nothing but your click changes which one shows.
+- Progress, the project manager, the daily analysis and your bots are now icons in the same strip, there with the sidebar hidden too: hover for the name, right-click for the same menu as before. To add a bot, click the animal at the top of the sidebar (My Bots).
+- **Team mode and the daily analysis are out of the way unless you use them.** A new switch in Appearance, "Show Team mode and the daily analysis", brings back Team Mode… in the Shifu menu, the mode choices for tasks, and the daily analysis among the bots you can add. After the update it is on if a task is in Team mode, new tasks start in it, or the daily analysis is in My Bots; otherwise it is off. What is already on stays, works and can be turned off, and nothing is deleted.
+- Fixed: a conversation you marked as unread while you were in it lost that mark when you marked another one too.
+- Known issue: if you rename a bot while the sidebar is hidden and the new name is refused, for example because it is too long, nothing says so and the old name comes back.
+- Only the app changed. The `shifu` command-line tool, inside the app or installed separately, does the same as in 0.4.35.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.35 preview · December 23, 2026
 
 - **Before you update: screenshots taken for computer use are now deleted after 7 days; they used to be kept forever.** The first clean-up after the update permanently removes the screenshots in `~/.shifu/computer/screenshots/` that are older than 7 days. Copy any you want to keep to another folder first; renaming or editing one where it is does not reliably keep it. The clean-up runs when the background process of computer use starts, and once a day while that keeps running. It deletes only files that carry the kind of name Shifu gives a screenshot and were last changed within a second after the time in that name. Nothing is deleted while `SHIFU_COMPUTER_HOME` is set.
@@ -538,6 +552,20 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.36 预发布 · 2026-12-24
+
+- **看过的提问会自己离开「在等你」。** 「外观」里的“看过的对话不再留在「在等你」里”现在默认打开，你自己关过的保持关着。以前，你正在一个对话里时来的提问，要点它的行或标签、或者回答才离开；现在你看过以后去别的对话，它就离开列表、Dock 角标、⌘J 和每天的通知。没来得及看的照样留着：来了不到 1.5 秒你就走了，来的时候窗口在后台，或者被「进度」、远程 Mac、「准备情况」这样的页面盖着。标为未读的和选了「稍后」的不算看过。等批准的始终留着，直到你回答。
+- 更新前打开过、还没回答的提问会再列一次，打开后就离开：旧版分不清你当时有没有看到它。
+- **侧栏直接从项目开始。** 「在等你」搬到左边图标栏新的铃铛后面。铃铛显示有几个对话在等你，其中有等批准的就是琥珀色。点一下，侧栏换成「在等你」，再点一下回到项目；只有你点才会换。
+- 进度、项目经理、每日分析和 Bot 现在是同一条图标栏里的图标，侧栏收起时也在：悬停看名字，右键菜单照旧。添加 Bot 改为点侧栏顶上的小动物（我的 Bot）。
+- **没在用的团队模式和每日分析不再摆出来。** 「外观」里新的开关“显示团队模式和每日分析”打开后，「Shifu」菜单里的「团队模式…」、任务的模式选项、添加 Bot 里的每日分析就都回来。更新后，有任务在用团队模式、新任务默认用它，或者「我的 Bot」里有每日分析的，这个开关是开着的，其他情况是关着的。已经在用的照常用，也能关掉；什么都没删。
+- 修复：把正在看的对话标为未读以后，再把别的也标为未读，它的标记会丢。
+- 已知问题：侧栏收起时给 Bot 改名，新名字不能用（比如太长）时没有提示，只是变回原来的名字。
+- 只有 App 变了。`shifu` 命令行，不管是 App 自带的还是另外安装的，和 0.4.35 一样。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.35 预发布 · 2026-12-23
 
