@@ -266,8 +266,7 @@ for r in json.load(sys.stdin):
 }
 
 # last_has <name> <text>: the conversation's last message (as Shifu's hooks recorded it) contains the text.
-# last_is <name> <text>: it is that text, or a sum with it as the result ("17 + 25 = 42"), give or take case, spaces
-# and a final full stop.
+# last_is <name> <text>: it is that text, give or take case, spaces and a final full stop.
 last_has() {
   shifu status --json 2>/dev/null | python3 -c '
 import json, sys
@@ -278,11 +277,11 @@ last_is() {
   shifu status --json 2>/dev/null | python3 -c '
 import json, sys
 norm = lambda t: " ".join((t or "").split()).rstrip(".").strip("`*").lower()
-want = norm(sys.argv[2])
-said = [norm(r.get("last_message")) for r in json.load(sys.stdin) if r["name"] == sys.argv[1]]
-sys.exit(0 if any(text == want or text.endswith("= " + want) for text in said) else 1)
+sys.exit(0 if any(r["name"] == sys.argv[1] and norm(r.get("last_message")) == norm(sys.argv[2]) for r in json.load(sys.stdin)) else 1)
 ' "$1" "$2"
 }
+# The answer to 17 + 25, with or without the question.
+says_42() { last_is "$1" 42 || last_is "$1" "17 + 25 = 42"; }
 
 # start <agent> <project> <extra words...>: starts a conversation, prints its name.
 start() {
@@ -506,7 +505,7 @@ if wants 2 || wants 3; then
     else
       wants 2 && tell "$claude" "What is 17 + 25? Reply with only the number."
       if ! wants 2; then :
-      elif wait_for "$turn_timeout" last_is "$claude" 42; then
+      elif wait_for "$turn_timeout" says_42 "$claude"; then
         save_screen "$claude" 2-claude-answer
         wants 2 && report 2 PASS "Claude ($claude_model) started and answered 42"
       else

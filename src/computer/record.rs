@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -454,18 +454,19 @@ impl Relay {
 
     fn actions(&self) -> PathBuf { self.dir.join("actions") }
 
-    /// Deletes record files and screenshots older than `RETENTION`, by the names Shifu gives them: any other file there
-    /// is someone else's, and `actions.lock` stays. Run when a relay starts.
+    /// Deletes days of the record and its screenshots older than `RETENTION`: files Shifu can tell it wrote (`is_day`,
+    /// `is_shot`), in folders of its own, not where a link leads. Anything else there is someone else's, and
+    /// `actions.lock` stays. Run when a relay starts.
     pub fn prune(&self) {
         let now = (self.clock)();
         let actions = self.actions();
-        for (folder, ours) in [(actions.join("shots"), is_shot as fn(&str) -> bool), (actions, is_day)] {
-            let Ok(entries) = fs::read_dir(&folder) else { continue };
+        for (folder, ours) in [(&actions, is_day as fn(&Path) -> bool), (&actions.join("shots"), is_shot)] {
+            if !fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) { return; }
+            let Ok(entries) = fs::read_dir(folder) else { continue };
             for entry in entries.flatten() {
-                if !entry.file_name().to_str().is_some_and(ours) { continue; }
                 let Ok(meta) = entry.metadata() else { continue };
                 let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > RETENTION);
-                if meta.is_file() && old { let _ = fs::remove_file(entry.path()); }
+                if meta.is_file() && old && ours(&entry.path()) { let _ = fs::remove_file(entry.path()); }
             }
         }
     }
@@ -746,23 +747,27 @@ fn extension(screenshot: &Value) -> Option<&'static str> {
     }
 }
 
-fn is_number(text: &str) -> bool { !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) }
-
-/// The name of a screenshot of an action, `<record_id>-before.png` (or `-after`, or `.jpg`), or the one `write_atomic`
-/// writes it under first, which a crash leaves: `.<name>.<process>.<n>.tmp`.
-fn is_shot(name: &str) -> bool {
+/// Whether the file is a screenshot of an action, by its name: `<record_id>-before.png` (or `-after`, or `.jpg`), or the
+/// one `write_atomic` writes it under first, which a crash leaves: `.<name>.<process>.<n>.tmp`.
+fn is_shot(path: &Path) -> bool {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
     let name = match name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")).map(|n| n.rsplitn(3, '.').collect::<Vec<_>>()).as_deref() {
-        Some([n, process, name]) if is_number(n) && is_number(process) => name,
+        Some([n, process, name]) if number(n) && number(process) => name,
         _ => name,
     };
     let Some((stem, "png" | "jpg")) = name.rsplit_once('.') else { return false };
-    matches!(stem.split('-').collect::<Vec<_>>()[..], [ms, process, n, "before" | "after"] if [ms, process, n].into_iter().all(is_number))
+    matches!(stem.split('-').collect::<Vec<_>>()[..], [ms, process, n, "before" | "after"]
+        if ms.len() >= 13 && [ms, process, n].into_iter().all(number))
 }
 
-/// The name of one day's record (`append`): `<year>-<month>-<day>.jsonl`.
-fn is_day(name: &str) -> bool {
-    let day = name.strip_suffix(".jsonl").map(|day| day.split('-').collect::<Vec<_>>());
-    matches!(day.as_deref(), Some([y, m, d]) if [(y, 4), (m, 2), (d, 2)].into_iter().all(|(part, len)| part.len() == len && is_number(part)))
+/// Whether the file is one day of the record: `<day>.jsonl`, beginning with an entry of that day (`append`).
+fn is_day(path: &Path) -> bool {
+    let Some(day) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".jsonl")) else { return false };
+    let mut line = String::new();
+    let read = File::open(path).and_then(|file| std::io::BufReader::new(file.take(1024 * 1024)).read_line(&mut line));
+    read.is_ok() && serde_json::from_str::<Value>(&line)
+        .is_ok_and(|entry| entry["v"] == 1 && entry["at"].as_str().and_then(|at| at.get(..10)) == Some(day))
 }
 
 fn write_shot(dir: &Path, name: &str, data: &str) -> Result<(), String> {

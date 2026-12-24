@@ -582,23 +582,39 @@ fn a_waited_request_replaced_lapsed_or_taken_back_says_which() {
 }
 
 #[test]
-fn what_is_not_named_as_a_launch_or_a_request_is_never_cleared_away() {
+fn a_file_that_is_no_launch_or_request_of_shifus_is_never_cleared_away() {
     let dir = temp("strays");
     register_launch(&dir, &tk("a"), &dir, "a", None, noon()).unwrap();
     let old = id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.Notes"], false), noon()).unwrap());
-    let file = |(folder, name): (&str, &str)| dir.join(folder).join(format!("{name}.json"));
-    let theirs = [(LAUNCHES, "notes"), (LAUNCHES, "abc"), (REQUESTS, "notes"), (REQUESTS, "2026-12-24"), (REQUESTS, "1798119972139-copy")].map(file);
-    // Malformed under a name of Shifu's own: those go.
-    let broken = [(LAUNCHES, "0".repeat(64).as_str()), (REQUESTS, "1798119972139-0000beef")].map(file);
-    for path in theirs.iter().chain(&broken) { fs::write(path, "{\"mine\":true}").unwrap(); }
+    let file = |folder: &str, name: &str| dir.join(folder).join(format!("{name}.json"));
+    let hash = sha256_hex(&tk("a"));
+    let read = |path: &Path| serde_json::from_str::<Value>(&fs::read_to_string(path).unwrap()).unwrap();
+    // Copies the person made of both, with a note in them, and files of their own under names like Shifu's.
+    let noted = |path: &Path| { let mut v = read(path); v["note"] = json!("mine"); v.to_string() };
+    let (launch, asked) = (noted(&file(LAUNCHES, &hash)), noted(&file(REQUESTS, &old)));
+    let mine = "{\"note\":\"mine\",\"id\":\"mine\"}".to_string();
+    let zeros = "0".repeat(64);
+    let theirs = [(LAUNCHES, "notes", &launch), (LAUNCHES, &zeros, &mine), (REQUESTS, "notes", &asked), (REQUESTS, "1798119972139-0000beef", &asked),
+        (REQUESTS, "1798119972139-0000f00d", &mine), (REQUESTS, "mine", &mine)].map(|(folder, name, text)| { let path = file(folder, name); fs::write(&path, text).unwrap(); path });
+    let kept = |when: &str| for path in &theirs { assert_eq!(read(path)["note"], "mine", "{when}: {}", path.display()); };
+    // The same conversation asks again: its own request is replaced, not the copies.
+    let next = id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.Notes"], false), noon()).unwrap());
+    assert!(!file(REQUESTS, &old).exists() && file(REQUESTS, &next).exists());
+    kept("asked again");
+    // It is launched again, closed, and much later another one asks: too old, and malformed ones of Shifu's, go.
+    fs::write(file(LAUNCHES, &"1".repeat(64)), "{\"v\":1,\"launchedAt\":\"?\"}").unwrap();
+    fs::write(file(REQUESTS, "1798119972139-0000cafe"), "{\"id\":\"1798119972139-0000cafe\"}").unwrap();
     let later = noon() + LAUNCH_LIFETIME + REQUEST_LIFETIME + Duration::from_secs(1);
     register_launch(&dir, &tk("b"), &dir, "b", None, later).unwrap();
     forget_launches(&dir, &dir, "b", later);
-    request(&dir, &me("c"), &tk("c"), None, &ask(&["com.apple.Notes"], false), later).unwrap();
-    for path in &theirs { assert_eq!(fs::read_to_string(path).unwrap(), "{\"mine\":true}", "{}", path.display()); }
-    for path in &broken { assert!(!path.exists(), "{}", path.display()); }
-    assert!(!file((REQUESTS, old.as_str())).exists(), "nobody answered it in time");
-    assert!(!file((LAUNCHES, sha256_hex(&tk("a")).as_str())).exists(), "too old");
+    let last = id_of(&request(&dir, &me("c"), &tk("c"), None, &ask(&["com.apple.Notes"], false), later).unwrap());
+    kept("much later");
+    let left = |folder: &str| { let mut all: Vec<String> = fs::read_dir(dir.join(folder)).unwrap().map(|e| stem(&e.unwrap().path())).collect(); all.sort(); all };
+    assert_eq!(left(LAUNCHES), [zeros.as_str(), "notes"]);
+    let mut requests = vec!["1798119972139-0000beef".to_string(), "1798119972139-0000f00d".into(), last, "mine".into(), "notes".into()];
+    requests.sort();
+    assert_eq!(left(REQUESTS), requests);
+    assert_eq!(list_requests(&dir, later).len(), 1, "a copy is no request");
     let _ = fs::remove_dir_all(&dir);
 }
 

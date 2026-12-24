@@ -641,8 +641,9 @@ fn running(pid: i32) -> bool {
 fn no_test_writes_straight_to_the_temporary_folder() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
     // The production code that names the temporary folder, and the checks that only ask whether a path is in it.
-    let allowed: [(&str, &str); 6] = [
+    let allowed: [(&str, &str); 7] = [
         ("tests/common/test_dir.rs", "std::env::temp_dir().join(PARENT)"),
+        ("src/node_runtime.rs", "temp: std::env::temp_dir(),"),
         ("src/computer/record.rs", "let temp = std::env::temp_dir();"),
         ("src/computer/record/tests.rs", "assert!(dir.starts_with(std::env::temp_dir())"),
         ("app/src-tauri/src/antigravity.rs", "let directory = std::env::temp_dir().join(format!(\"shifu-agy-{}-{stamp}\""),

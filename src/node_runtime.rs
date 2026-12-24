@@ -31,6 +31,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -92,11 +93,16 @@ impl Layout {
         self.root.join(format!("node-{version}"))
     }
 
-    /// The version the symlink points at (`v22.12.0`), when it points at a whole install.
+    /// The version the `node` link names, whether or not it is there. Shifu writes the link as `node-<version>`; one that
+    /// says anything else is not Shifu's.
+    fn linked(&self) -> Option<String> {
+        let version = fs::read_link(self.node_link()).ok()?.to_str()?.strip_prefix("node-")?.to_string();
+        parse_version(&version).map(|_| version)
+    }
+
+    /// The version in use (`v22.12.0`): the one the link names, when it is a whole install.
     pub fn version(&self) -> Option<String> {
-        let target = fs::read_link(self.node_link()).ok()?;
-        let version = target.file_name()?.to_str()?.strip_prefix("node-")?.to_string();
-        crate::clis::is_executable(&self.version_dir(&version).join("bin/node")).then_some(version)
+        self.linked().filter(|v| crate::clis::is_executable(&self.version_dir(v).join("bin/node")))
     }
 
     /// `node-<version>` holds a `bin/node` of its own (a regular, executable file) that runs and says it is that
@@ -112,19 +118,10 @@ impl Layout {
         self.version().filter(|v| self.runs(v))
     }
 
-    /// With no version in use: the one that is there in name only, its `node-<version>` folder without a `bin/node`
-    /// that can be run (an install cut short, a deleted or damaged file). The one the `node` link names, else the
-    /// newest folder. Read from the files alone (nothing is run), so the app can ask often.
+    /// The version the link names when it cannot be used: its folder has no `bin/node` that can be run (a deleted or
+    /// damaged file). Read from the files alone (nothing is run), so the app can ask often.
     pub fn broken(&self) -> Option<String> {
-        if self.version().is_some() {
-            return None;
-        }
-        let named = |name: &std::ffi::OsStr| name.to_str()?.strip_prefix("node-").filter(|v| parse_version(v).is_some()).map(str::to_string);
-        let linked = fs::read_link(self.node_link()).ok().and_then(|target| named(target.file_name()?));
-        linked.or_else(|| {
-            let found = fs::read_dir(&self.root).into_iter().flatten().flatten().filter_map(|e| named(&e.file_name()));
-            found.max_by_key(|v| parse_version(v))
-        })
+        self.linked().filter(|_| self.version().is_none())
     }
 
     /// `path` lies inside Shifu's runtime folder.
@@ -334,6 +331,8 @@ pub struct Options {
     pub platform: Platform,
     /// Free bytes required before downloading.
     pub min_free: u64,
+    /// This user's temporary folder (`staging`).
+    pub temp: PathBuf,
     /// Show curl's progress bar (on stderr, for a person watching the terminal).
     pub progress: bool,
 }
@@ -346,6 +345,7 @@ impl Options {
             checksums: Source::official(),
             platform: platform().ok_or(Failure::Unsupported)?,
             min_free: MIN_FREE,
+            temp: std::env::temp_dir(),
             progress,
         })
     }
@@ -544,53 +544,62 @@ fn node_says(node: &Path) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// `node` in the runtime folder is Shifu's to point at a version: not there yet, or the symlink Shifu made. A file
-/// or folder by that name is someone else's and is left as it is (`remove` leaves it too).
+/// `node` in the runtime folder is Shifu's to point at a version: not there yet, or the link Shifu made (`linked`).
+/// Anything else by that name is someone else's and is left as it is (`remove` leaves it too).
 fn link_is_free(layout: &Layout) -> Result<(), Failure> {
     let link = layout.node_link();
-    match fs::symlink_metadata(&link) {
-        Ok(m) if !m.file_type().is_symlink() => Err(Failure::Other(crate::trf!(
-            "{} 是文件或目录，不是 Shifu 建的链接；没有动它。把它移走后再试。",
-            "{} is a file or a folder, not the link Shifu makes; it was left alone. Move it away and try again.",
-            link.display()
-        ))),
-        _ => Ok(()),
+    if fs::symlink_metadata(&link).is_err() || layout.linked().is_some() {
+        return Ok(());
     }
+    Err(Failure::Other(crate::trf!(
+        "{} 不是 Shifu 建的链接；没有动它。把它移走后再试。",
+        "{} is not the link Shifu makes; it was left alone. Move it away and try again.",
+        link.display()
+    )))
 }
 
-/// Whether `path` is what a crashed run left behind: a staging folder with nothing in it but what `install_version`
-/// puts there, or its link before that was moved into place, each under a name Shifu gives. Anything else that begins
-/// with `.tmp-` is someone else's.
-fn is_leftover(path: &Path) -> bool {
-    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(".tmp-")) else { return false };
-    let Ok(kind) = fs::symlink_metadata(path).map(|m| m.file_type()) else { return false };
-    if let Some(process) = name.strip_prefix("link-") {
-        return kind.is_symlink() && number(process);
-    }
-    // `.tmp-<version>.<process>.<n>` (`stage::make`); up to 0.4.35 `.tmp-<process>-<version>`.
-    let named = match (name.split_once('-'), name.rsplitn(3, '.').collect::<Vec<_>>().as_slice()) {
-        (Some((process, version)), _) => number(process) && parse_version(version).is_some(),
-        (None, [n, process, version]) => number(n) && number(process) && parse_version(version).is_some(),
-        _ => false,
-    };
-    named && kind.is_dir() && fs::read_dir(path).is_ok_and(|mut all| all.all(|entry| {
-        entry.is_ok_and(|e| e.file_name().to_str().is_some_and(|n| {
-            matches!(n, "unpacked" | "replaced") || (n.starts_with("node-v") && n.ends_with(".tar.gz"))
-        }))
-    }))
+/// A new folder for one install, gone when that is done: in this user's temporary folder, which macOS empties, so a run
+/// cut short leaves nothing for Shifu to clear. A rename stays on one disk: from another one it is in the runtime folder.
+fn staging(layout: &Layout, opts: &Options) -> Result<Scratch, Failure> {
+    let disk = |dir: &Path| fs::metadata(dir).map(|m| m.dev()).ok();
+    let parent = if disk(&opts.temp) == disk(&layout.root) { &opts.temp } else { &layout.root };
+    crate::stage::make(parent, "shifu-node").map(Scratch).map_err(|e| io_failure("mkdir", e))
 }
 
-/// Removes what crashed runs left behind (`is_leftover`).
-fn clear_leftovers(layout: &Layout) {
-    for path in fs::read_dir(&layout.root).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| is_leftover(path)) {
-        let _ = if path.is_symlink() { fs::remove_file(&path) } else { fs::remove_dir_all(&path) };
+/// The file in a version's folder with the `contents` Shifu unpacked there.
+const UNPACKED: &str = ".shifu-unpacked";
+
+/// Everything in the folder `top` but that file, as one hash: each path, and when it was last touched. Nothing can be
+/// added, edited, renamed or taken away in there without changing it.
+fn contents(top: &Path) -> std::io::Result<String> {
+    use sha2::Digest;
+    fn add(top: &Path, dir: &Path, hash: &mut sha2::Sha256) -> std::io::Result<()> {
+        let mut paths = fs::read_dir(dir)?.map(|entry| entry.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        for path in paths.iter().filter(|path| **path != top.join(UNPACKED)) {
+            let meta = fs::symlink_metadata(path)?;
+            hash.update(format!("{:?} {} {}\n", path.strip_prefix(top).unwrap_or(path), meta.ctime(), meta.ctime_nsec()));
+            if meta.is_dir() { add(top, path, hash)?; }
+        }
+        Ok(())
     }
+    let mut hash = sha2::Sha256::new();
+    add(top, top, &mut hash)?;
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Installs `version` and points `node` at it (`install_version`). The version `node` named before goes when its folder
+/// still holds exactly what Shifu unpacked there; any other stays and is returned.
+fn switch_to(layout: &Layout, opts: &Options, version: &str) -> Result<Option<PathBuf>, Failure> {
+    let old = layout.linked().filter(|old| old != version).map(|old| layout.version_dir(&old));
+    install_version(layout, opts, version)?;
+    let ours = |dir: &Path| fs::read_to_string(dir.join(UNPACKED)).is_ok_and(|then| contents(dir).is_ok_and(|now| now == then));
+    Ok(old.filter(|dir| fs::symlink_metadata(dir).is_ok_and(|m| !m.is_dir() || !ours(dir) || fs::remove_dir_all(dir).is_err())))
 }
 
 /// Downloads, checks and unpacks Node `version` into `node-<version>`, then points `node` at it. The caller holds
 /// the lock. A version already unpacked whose `node` runs is not downloaded again; anything else by that name (a
-/// folder without a `bin/node` that runs) is replaced by the new download once that one is checked.
+/// folder without a `bin/node` that runs) makes room for the new download once that one is checked, and is kept.
 fn install_version(layout: &Layout, opts: &Options, version: &str) -> Result<(), Failure> {
     // `node-<version>` is replaced below: it must be a plain version, so the name stays inside the runtime folder.
     if parse_version(version).is_none() {
@@ -599,11 +608,11 @@ fn install_version(layout: &Layout, opts: &Options, version: &str) -> Result<(),
     // Before anything is downloaded: `node` must be free for the link made at the end.
     link_is_free(layout)?;
     let target = layout.version_dir(version);
+    let scratch = staging(layout, opts)?;
     if !layout.runs(version) {
         if free_bytes(&layout.root).is_some_and(|free| free < opts.min_free) {
             return Err(Failure::DiskFull);
         }
-        let scratch = Scratch(crate::stage::make(&layout.root, &format!(".tmp-{version}")).map_err(|e| io_failure("mkdir", e))?);
         let stem = format!("node-{version}-{}", opts.platform.dist);
         let file = format!("{stem}.tar.gz");
         let release = format!("{}/{version}", opts.source.base);
@@ -663,39 +672,24 @@ fn install_version(layout: &Layout, opts: &Options, version: &str) -> Result<(),
                 said.unwrap_or_default()
             )));
         }
-        // What is at `node-<version>` now is not a whole install: it is moved into the staging folder (the entry
-        // itself, a link is never followed) and deleted with it.
+        contents(&top).and_then(|unpacked| fs::write(top.join(UNPACKED), unpacked)).map_err(|e| io_failure(UNPACKED, e))?;
+        // What is at `node-<version>` now is not a whole install, or not one any more, and nobody knows by whose hand: it
+        // is moved (the entry itself, a link is never followed) into a new folder beside it and stays there.
         if fs::symlink_metadata(&target).is_ok() {
-            fs::rename(&target, scratch.0.join("replaced")).map_err(|e| io_failure("rename", e))?;
+            let aside = crate::stage::make(&layout.root, &format!("replaced-{version}")).map_err(|e| io_failure("mkdir", e))?;
+            fs::rename(&target, aside.join(format!("node-{version}"))).map_err(|e| io_failure("rename", e))?;
+            if opts.progress {
+                eprintln!("{}", crate::trf!("原来的 {} 不完整，移到了 {}。不需要就删掉。", "What was at {} is not a whole Node.js; it is now in {}. Delete it if you do not need it.", target.display(), aside.display()));
+            }
         }
         fs::rename(&top, &target).map_err(|e| io_failure("rename", e))?;
-        drop(scratch);
     }
     // Point `node` at it with one rename, so the PATH never sees a missing folder.
-    let link = layout.root.join(format!(".tmp-link-{}", std::process::id()));
+    let link = scratch.0.join("node");
     std::os::unix::fs::symlink(format!("node-{version}"), &link).map_err(|e| io_failure("symlink", e))?;
     // A rename would silently replace a file by that name.
-    link_is_free(layout).inspect_err(|_| {
-        let _ = fs::remove_file(&link);
-    })?;
-    fs::rename(&link, layout.node_link()).map_err(|e| {
-        let _ = fs::remove_file(&link);
-        io_failure("rename", e)
-    })
-}
-
-/// Other `node-v*` folders than `keep`'s.
-fn remove_other_versions(layout: &Layout, keep: &str) -> Vec<String> {
-    let mut removed = Vec::new();
-    for entry in fs::read_dir(&layout.root).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(v) = name.strip_prefix("node-").filter(|v| *v != keep && parse_version(v).is_some())
-            && fs::remove_dir_all(entry.path()).is_ok()
-        {
-            removed.push(v.to_string());
-        }
-    }
-    removed
+    link_is_free(layout)?;
+    fs::rename(&link, layout.node_link()).map_err(|e| io_failure("rename", e))
 }
 
 /// What `install` and `update` did.
@@ -704,6 +698,9 @@ pub struct Installed {
     pub version: String,
     /// The version it replaced, on an update.
     pub previous: Option<String>,
+    /// The folder of the version `node` named before, when it stays (`switch_to`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept: Option<PathBuf>,
     /// Something was downloaded or switched.
     pub changed: bool,
 }
@@ -712,41 +709,30 @@ pub struct Installed {
 /// offline). A broken one is replaced.
 pub fn install(layout: &Layout, opts: &Options) -> Result<Installed, Failure> {
     let _lock = lock_root(layout)?;
-    clear_leftovers(layout);
     if let Some(version) = layout.working() {
-        return Ok(Installed { version, previous: None, changed: false });
+        return Ok(Installed { version, previous: None, kept: None, changed: false });
     }
     let version = resolve_latest(opts)?;
-    install_version(layout, opts, &version)?;
-    remove_other_versions(layout, &version);
-    Ok(Installed { version, previous: None, changed: true })
+    let kept = switch_to(layout, opts, &version)?;
+    Ok(Installed { version, previous: None, kept, changed: true })
 }
 
-/// Moves to the newest LTS; the old version's folder goes once the new one is in use. Agents are kept.
+/// Moves to the newest LTS (`switch_to`). Agents are kept.
 pub fn update(layout: &Layout, opts: &Options) -> Result<Installed, Failure> {
     let _lock = lock_root(layout)?;
-    clear_leftovers(layout);
     // A version in use that no longer runs is downloaded again, even when it is the newest.
     let previous = layout.working();
     let version = resolve_latest(opts)?;
     if previous.as_deref() == Some(&version) {
-        return Ok(Installed { version, previous, changed: false });
+        return Ok(Installed { version, previous, kept: None, changed: false });
     }
-    install_version(layout, opts, &version)?;
-    remove_other_versions(layout, &version);
-    Ok(Installed { version, previous, changed: true })
+    let kept = switch_to(layout, opts, &version)?;
+    Ok(Installed { version, previous, kept, changed: true })
 }
 
-/// What Shifu makes in the runtime folder, and so may sweep away: `node-<version>` folders, `npm-global` and what a
-/// crashed run left (`is_leftover`). The `node` link is removed on its own, only while it is a symlink (Shifu never
-/// makes anything else there). Anything else is someone else's.
-fn shifu_made(path: &Path) -> bool {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    name == "npm-global" || name.strip_prefix("node-").is_some_and(|v| parse_version(v).is_some()) || is_leftover(path)
-}
-
-/// Removes Shifu's Node and the agents installed with it: only what Shifu made in `~/.shifu/runtime` (the folder
-/// itself too once empty). The lock file stays. Returns the version removed.
+/// Removes Shifu's Node and the agents installed with it: the `node` link when it is the one Shifu makes, the folder of
+/// the version it names, and `npm-global`. Anything else in `~/.shifu/runtime` stays; that folder goes once it is empty.
+/// The lock file stays. Returns the version removed.
 pub fn remove(layout: &Layout) -> Result<Option<String>, String> {
     layout.check()?;
     let _lock = layout.lock()?;
@@ -755,18 +741,15 @@ pub fn remove(layout: &Layout) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let version = layout.version();
+    let linked = layout.linked();
     // The link first, so nothing finds a half-removed Node.
-    if fs::symlink_metadata(layout.node_link()).is_ok_and(|m| m.file_type().is_symlink()) {
+    if linked.is_some() {
         fs::remove_file(layout.node_link()).map_err(|e| crate::trf!("删不掉 {}：{e}", "Cannot remove {}: {e}", layout.node_link().display()))?;
     }
-    for entry in fs::read_dir(&layout.root).map_err(|e| e.to_string())?.flatten() {
-        let path = entry.path();
-        if !shifu_made(&path) {
-            continue;
+    for path in linked.map(|v| layout.version_dir(&v)).into_iter().chain([layout.npm_prefix()]) {
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir_all(&path).map_err(|e| crate::trf!("删不掉 {}：{e}", "Cannot remove {}: {e}", path.display()))?;
         }
-        let kind = fs::symlink_metadata(&path).map(|m| m.file_type()).map_err(|e| e.to_string())?;
-        let gone = if kind.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
-        gone.map_err(|e| crate::trf!("删不掉 {}：{e}", "Cannot remove {}: {e}", path.display()))?;
     }
     let _ = fs::remove_dir(&layout.root);
     Ok(version)
@@ -882,6 +865,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         (None, true) => crate::trf!("Shifu 的 Node.js {} 装好了（{}）。", "Shifu's Node.js {} is installed ({}).", d.version, layout.root.display()),
                     };
                     eprintln!("{line}");
+                    if let Some(dir) = &d.kept {
+                        eprintln!("{}", crate::trf!("旧版本还在 {}：里面可能有你自己的文件。不需要就删掉。", "The old version is still at {}: there may be files of your own in it. Delete it if you do not need it.", dir.display()));
+                    }
                     Ok(())
                 }
                 Err(f) => fail(f),
@@ -895,6 +881,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 match removed {
                     Some(v) => println!("{}", crate::trf!("已删除 Shifu 的 Node.js {v} 和用它装的 Agent。", "Removed Shifu's Node.js {v} and the agents installed with it.")),
                     None => println!("{}", crate::lang::tr("Shifu 的 Node.js 没装，没有要删的。", "Shifu's Node.js is not installed; nothing to remove.")),
+                }
+                let left: Vec<String> = fs::read_dir(&layout.root).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                if !left.is_empty() {
+                    println!("{}", crate::trf!("{} 里还有别的，没有动：{}", "Left alone in {}: {}", layout.root.display(), left.join(", ")));
                 }
             }
             Ok(())
@@ -1013,7 +1003,7 @@ mod tests {
 
         fn options(&self) -> Options {
             let here = Source { base: self.base.clone() };
-            Options { source: here.clone(), checksums: here, platform: DARWIN_ARM64, min_free: 0, progress: false }
+            Options { source: here.clone(), checksums: here, platform: DARWIN_ARM64, min_free: 0, temp: crate::test_common::test_dir::root(), progress: false }
         }
     }
 
@@ -1055,7 +1045,7 @@ mod tests {
         fixture.release(&work, VERSION, None);
         let layout = Layout::for_home(work.join("home"));
         let got = install(&layout, &fixture.options()).unwrap();
-        assert_eq!(got, Installed { version: VERSION.into(), previous: None, changed: true });
+        assert_eq!(got, Installed { version: VERSION.into(), previous: None, kept: None, changed: true });
         assert_eq!(layout.version().as_deref(), Some(VERSION));
         assert!(crate::clis::is_executable(&layout.node_bin().join("node")));
         assert!(layout.node_link().join("LICENSE").is_file());
@@ -1081,11 +1071,13 @@ mod tests {
         let fixture = Fixture::start();
         fixture.release(&work, VERSION, Some(&"0".repeat(64)));
         let layout = Layout::for_home(work.join("home"));
-        let err = install(&layout, &fixture.options()).unwrap_err();
+        let staged = work.join("temp");
+        fs::create_dir_all(&staged).unwrap();
+        let err = install(&layout, &Options { temp: staged.clone(), ..fixture.options() }).unwrap_err();
         assert!(matches!(&err, Failure::Checksum { expected, .. } if expected == &"0".repeat(64)), "{err:?}");
         assert!(err.message().contains(DOWNLOAD_PAGE));
         assert_eq!(layout.version(), None);
-        assert!(entries(&layout.root).is_empty());
+        assert!(entries(&layout.root).is_empty() && entries(&staged).is_empty());
         fs::remove_dir_all(&work).unwrap();
     }
 
@@ -1097,21 +1089,24 @@ mod tests {
         let base = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
         drop(closed);
         let layout = Layout::for_home(work.join("home"));
-        let opts = Options { source: Source { base: base.clone() }, checksums: Source { base }, platform: DARWIN_ARM64, min_free: 0, progress: false };
+        let staged = work.join("temp");
+        fs::create_dir_all(&staged).unwrap();
+        let nothing = || assert!(entries(&layout.root).is_empty() && entries(&staged).is_empty());
+        let opts = Options { source: Source { base: base.clone() }, checksums: Source { base }, platform: DARWIN_ARM64, min_free: 0, temp: staged.clone(), progress: false };
         let err = install(&layout, &opts).unwrap_err();
         assert!(matches!(err, Failure::Offline(_)), "{err:?}");
         assert!(err.message().contains("nodejs.org/en/download"), "{}", err.message());
-        assert!(entries(&layout.root).is_empty());
+        nothing();
 
         let fixture = Fixture::start();
         fixture.release(&work, VERSION, None);
-        let full = Options { min_free: u64::MAX, ..fixture.options() };
+        let full = Options { min_free: u64::MAX, temp: staged.clone(), ..fixture.options() };
         assert_eq!(install(&layout, &full).unwrap_err(), Failure::DiskFull);
-        assert!(entries(&layout.root).is_empty());
+        nothing();
         // A release whose tarball is gone (404) is a failure too, with nothing left behind.
         fixture.files.lock().unwrap().retain(|k, _| !k.ends_with(".tar.gz"));
-        assert!(matches!(install(&layout, &fixture.options()).unwrap_err(), Failure::Other(_)));
-        assert!(entries(&layout.root).is_empty());
+        assert!(matches!(install(&layout, &Options { temp: staged.clone(), ..fixture.options() }).unwrap_err(), Failure::Other(_)));
+        nothing();
         // Only https, or http to this machine.
         let far = Options { checksums: Source { base: "http://example.com".into() }, ..fixture.options() };
         assert!(matches!(install(&layout, &far).unwrap_err(), Failure::Other(_)));
@@ -1119,24 +1114,55 @@ mod tests {
     }
 
     #[test]
-    fn leftovers_of_a_crashed_run_are_cleared_and_an_update_switches_versions() {
+    fn an_update_switches_versions_and_the_old_folder_goes_unless_something_in_it_was_changed() {
         let work = temp("update");
         let fixture = Fixture::start();
         fixture.release(&work, "v22.1.0", None);
         let layout = Layout::for_home(work.join("home"));
         install(&layout, &fixture.options()).unwrap();
-        // As 0.4.35 and this version name them, and a link that was about to be moved into place.
-        for left in [".tmp-123-v22.0.0/unpacked", ".tmp-v22.0.0.123.0/replaced/bin"] { fs::create_dir_all(layout.root.join(left)).unwrap(); }
-        fs::write(layout.root.join(".tmp-v22.0.0.123.0/node-v22.0.0-darwin-arm64.tar.gz"), "half").unwrap();
-        std::os::unix::fs::symlink("node-v22.0.0", layout.root.join(".tmp-link-123")).unwrap();
         fs::create_dir_all(layout.npm_bin()).unwrap();
         fs::write(layout.npm_bin().join("gemini"), "").unwrap();
         fixture.release(&work, "v22.2.0", None);
         let got = update(&layout, &fixture.options()).unwrap();
-        assert_eq!(got, Installed { version: "v22.2.0".into(), previous: Some("v22.1.0".into()), changed: true });
+        assert_eq!(got, Installed { version: "v22.2.0".into(), previous: Some("v22.1.0".into()), kept: None, changed: true });
         assert_eq!(entries(&layout.root), ["node", "node-v22.2.0", "npm-global"]);
         assert!(layout.npm_bin().join("gemini").exists(), "agents are kept");
         assert!(!update(&layout, &fixture.options()).unwrap().changed);
+
+        // A file added, one moved in beside `bin`, one edited and given its old time back, one taken away, a mode changed;
+        // a folder without the note, as Shifu 0.4.35 left it, one that is a link to a folder elsewhere, and a file edited
+        // further in.
+        let mine = work.join("mine");
+        fs::create_dir_all(mine.join("folder")).unwrap();
+        fs::write(mine.join("old.txt"), "mine").unwrap();
+        let changes: [(&str, &dyn Fn(&Path)); 8] = [
+            ("v22.3.0", &|dir| fs::write(dir.join("bin/mine"), "mine").unwrap()),
+            ("v22.4.0", &|dir| fs::rename(mine.join("old.txt"), dir.join("old.txt")).unwrap()),
+            ("v22.5.0", &|dir| {
+                let then = fs::metadata(dir.join("LICENSE")).unwrap().modified().unwrap();
+                fs::write(dir.join("LICENSE"), "my").unwrap();
+                fs::File::options().write(true).open(dir.join("LICENSE")).unwrap().set_modified(then).unwrap();
+            }),
+            ("v22.6.0", &|dir| fs::remove_file(dir.join("bin/npm")).unwrap()),
+            ("v22.7.0", &|dir| fs::set_permissions(dir.join("LICENSE"), fs::Permissions::from_mode(0o600)).unwrap()),
+            ("v22.8.0", &|dir| fs::remove_file(dir.join(UNPACKED)).unwrap()),
+            ("v22.9.0", &|dir| {
+                fs::rename(dir, mine.join("folder/node")).unwrap();
+                std::os::unix::fs::symlink(mine.join("folder/node"), dir).unwrap();
+            }),
+            ("v22.10.0", &|dir| fs::write(dir.join("bin/npm"), "mine").unwrap()),
+        ];
+        let mut stay = Vec::new();
+        for (next, change) in changes {
+            let dir = layout.version_dir(&layout.version().unwrap());
+            change(&dir);
+            fixture.release(&work, next, None);
+            assert_eq!(update(&layout, &fixture.options()).unwrap().kept.as_ref(), Some(&dir), "{next}");
+            stay.push(dir);
+        }
+        assert_eq!(fs::read_to_string(stay[0].join("bin/mine")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(stay[1].join("old.txt")).unwrap(), "mine");
+        assert!(stay.iter().all(|dir| dir.join("bin/node").is_file()));
         fs::remove_dir_all(&work).unwrap();
     }
 
@@ -1152,15 +1178,18 @@ mod tests {
             assert_eq!(node_says(&layout.node_bin().join("node")).as_deref(), Some(VERSION));
             assert!(layout.node_link().join("LICENSE").is_file());
         };
-        // An interrupted unpack: the folder is there, without bin/node.
+        // The folder is there and the link names it, without bin/node.
         fs::create_dir_all(dir.join("lib")).unwrap();
         fs::write(dir.join("lib/half"), "half").unwrap();
+        std::os::unix::fs::symlink(format!("node-{VERSION}"), layout.node_link()).unwrap();
         let s = status(&layout);
         assert_eq!((s.version, s.broken.as_deref()), (None, Some(VERSION)));
-        assert_eq!(install(&layout, &fixture.options()).unwrap(), Installed { version: VERSION.into(), previous: None, changed: true });
+        let replaced = |n: u32| format!("replaced-{VERSION}.{}.{n}", std::process::id());
+        assert_eq!(install(&layout, &fixture.options()).unwrap(), Installed { version: VERSION.into(), previous: None, kept: None, changed: true });
         whole(&layout);
         assert!(!dir.join("lib").exists(), "the broken folder was replaced, not merged into");
-        assert_eq!(entries(&layout.root), ["node", &format!("node-{VERSION}")]);
+        assert_eq!(entries(&layout.root), ["node", &format!("node-{VERSION}"), &replaced(0)]);
+        assert_eq!(fs::read_to_string(layout.root.join(replaced(0)).join(format!("node-{VERSION}/lib/half"))).unwrap(), "half", "and kept");
 
         // bin/node is gone, or is there and cannot be executed: broken, and the agents installed with it stay.
         fs::create_dir_all(layout.npm_bin()).unwrap();
@@ -1175,7 +1204,8 @@ mod tests {
             assert_eq!((s.version, s.broken.as_deref(), s.agents), (None, Some(VERSION), vec!["codex".to_string()]));
             assert!(verb(&layout, &fixture.options()).unwrap().changed);
             whole(&layout);
-            assert_eq!(entries(&layout.root), ["node", &format!("node-{VERSION}"), "npm-global"]);
+            assert_eq!(entries(&layout.root)[..3], ["node", &format!("node-{VERSION}"), "npm-global"]);
+            assert!(layout.root.join(replaced(i as u32 + 1)).join(format!("node-{VERSION}/LICENSE")).is_file());
             assert!(layout.npm_bin().join("codex").exists());
         }
 
@@ -1193,6 +1223,26 @@ mod tests {
     }
 
     #[test]
+    fn a_download_is_unpacked_in_the_temporary_folder_or_beside_the_result_when_that_is_on_another_disk() {
+        let work = temp("staging");
+        let fixture = Fixture::start();
+        fixture.release(&work, VERSION, None);
+        let layout = Layout::for_home(work.join("home"));
+        fs::create_dir_all(&layout.root).unwrap();
+        fs::create_dir_all(work.join("temp")).unwrap();
+        for (temp, parent) in [(work.join("temp"), work.join("temp")), ("/dev".into(), layout.root.clone()), (work.join("gone"), layout.root.clone())] {
+            let opts = Options { temp, ..fixture.options() };
+            assert_eq!(staging(&layout, &opts).unwrap().0.parent(), Some(parent.as_path()));
+            assert!(install(&layout, &opts).unwrap().changed);
+            assert_eq!((layout.version().as_deref(), entries(&work.join("temp"))), (Some(VERSION), vec![]));
+            assert_eq!(remove(&layout).unwrap().as_deref(), Some(VERSION));
+            assert!(!layout.root.exists());
+            fs::create_dir_all(&layout.root).unwrap();
+        }
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
     fn a_broken_folder_of_another_version_does_not_stop_the_newest_from_installing() {
         let work = temp("broken-other");
         let fixture = Fixture::start();
@@ -1202,9 +1252,10 @@ mod tests {
         fs::create_dir_all(layout.root.join("node-v22.1.0/bin")).unwrap();
         std::os::unix::fs::symlink("node-v22.1.0", layout.node_link()).unwrap();
         assert_eq!((layout.version(), layout.broken().as_deref()), (None, Some("v22.1.0")));
-        assert!(install(&layout, &fixture.options()).unwrap().changed);
+        let got = install(&layout, &fixture.options()).unwrap();
+        assert_eq!(got, Installed { version: "v22.2.0".into(), previous: None, kept: Some(layout.version_dir("v22.1.0")), changed: true });
         assert_eq!((layout.version().as_deref(), layout.broken()), (Some("v22.2.0"), None));
-        assert_eq!(entries(&layout.root), ["node", "node-v22.2.0"]);
+        assert_eq!(entries(&layout.root), ["node", "node-v22.1.0", "node-v22.2.0"]);
         fs::remove_dir_all(&work).unwrap();
     }
 
@@ -1223,6 +1274,8 @@ mod tests {
         assert!(install(&layout, &fixture.options()).unwrap().changed);
         assert!(fs::symlink_metadata(&dir).unwrap().file_type().is_dir(), "a real folder now");
         assert_eq!(entries(&elsewhere), ["precious"]);
+        let aside = layout.root.join(format!("replaced-{VERSION}.{}.0/node-{VERSION}", std::process::id()));
+        assert_eq!(fs::read_link(aside).unwrap(), elsewhere, "the link is kept");
         assert_eq!(layout.version().as_deref(), Some(VERSION));
         fs::remove_dir_all(&work).unwrap();
     }
@@ -1320,7 +1373,7 @@ mod tests {
 
     #[test]
     fn downloads_are_bounded_in_time_and_size() {
-        let opts = Options { source: Source::official(), checksums: Source::official(), platform: DARWIN_ARM64, min_free: 0, progress: false };
+        let opts = Options { source: Source::official(), checksums: Source::official(), platform: DARWIN_ARM64, min_free: 0, temp: crate::test_common::test_dir::root(), progress: false };
         let args = |cmd: Command| cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
         let after = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].parse::<u64>().unwrap());
         let tarball = args(download_command(&opts, "https://nodejs.org/dist/x.tar.gz", Path::new("/tmp/x")).unwrap());
@@ -1335,27 +1388,49 @@ mod tests {
         assert!(after(&text, "--max-filesize").is_some_and(|bytes| bytes <= 16 << 20), "{text:?}");
     }
 
+    /// What a person may have at `~/.shifu/runtime/node`: a folder, a file, a link to a Node of their own (elsewhere, or
+    /// beside it under a name that is no version of Shifu's).
+    fn somebodys_node(layout: &Layout, work: &Path, kind: &str) {
+        let own = work.join("own/node-v20.1.0");
+        fs::create_dir_all(own.join("bin")).unwrap();
+        fs::write(own.join("bin/mine"), "x").unwrap();
+        fs::create_dir_all(&layout.root).unwrap();
+        match kind {
+            "folder" => fs::rename(&own, layout.node_link()).unwrap(),
+            "file" => fs::write(layout.node_link(), "mine").unwrap(),
+            "link" => std::os::unix::fs::symlink(&own, layout.node_link()).unwrap(),
+            _ => std::os::unix::fs::symlink("node-lts", layout.node_link()).unwrap(),
+        }
+    }
+
+    /// It is as `somebodys_node` made it.
+    fn is_as_it_was(layout: &Layout, work: &Path, kind: &str) -> bool {
+        match kind {
+            "folder" => layout.node_link().join("bin/mine").is_file(),
+            "file" => fs::read_to_string(layout.node_link()).unwrap() == "mine",
+            "link" => fs::read_link(layout.node_link()).unwrap() == work.join("own/node-v20.1.0") && layout.node_link().join("bin/mine").is_file(),
+            _ => fs::read_link(layout.node_link()).unwrap() == Path::new("node-lts"),
+        }
+    }
+
+    const KINDS: [&str; 4] = ["folder", "file", "link", "link beside"];
+
     #[test]
-    fn a_file_or_folder_named_node_is_not_overwritten_by_install() {
-        for (i, folder) in [true, false].into_iter().enumerate() {
+    fn somebody_elses_node_is_not_overwritten_by_install() {
+        for (i, kind) in KINDS.into_iter().enumerate() {
             let work = temp(&format!("plain-node-install-{i}"));
             let fixture = Fixture::start();
             fixture.release(&work, VERSION, None);
             let layout = Layout::for_home(work.join("home"));
-            fs::create_dir_all(&layout.root).unwrap();
-            if folder {
-                fs::create_dir_all(layout.node_link().join("bin")).unwrap();
-                fs::write(layout.node_link().join("bin/mine"), "x").unwrap();
-            } else {
-                fs::write(layout.node_link(), "mine").unwrap();
-            }
+            somebodys_node(&layout, &work, kind);
             for verb in [install, update] {
                 let err = verb(&layout, &fixture.options()).unwrap_err();
                 assert!(matches!(&err, Failure::Other(m) if m.contains(&*layout.node_link().to_string_lossy())), "{err:?}");
                 assert_eq!(entries(&layout.root), ["node"], "nothing was unpacked beside it");
-                assert!(if folder { layout.node_link().join("bin/mine").is_file() } else { fs::read_to_string(layout.node_link()).unwrap() == "mine" });
+                assert!(is_as_it_was(&layout, &work, kind), "{kind}");
             }
             assert!(!fixture.hits.lock().unwrap().iter().any(|p| p.ends_with(".tar.gz")), "refused before the download");
+            assert_eq!((layout.version(), layout.broken()), (None, None), "{kind}");
             // Moved away, Shifu's Node installs.
             fs::rename(layout.node_link(), work.join("moved")).unwrap();
             assert!(install(&layout, &fixture.options()).unwrap().changed);
@@ -1441,30 +1516,32 @@ mod tests {
     }
 
     #[test]
-    fn what_only_looks_like_a_leftover_is_kept_by_install_update_and_remove() {
+    fn install_update_and_remove_leave_everything_that_is_not_shifus_node_or_its_agents() {
         let work = temp("theirs");
         let fixture = Fixture::start();
         fixture.release(&work, "v22.1.0", None);
         let layout = Layout::for_home(work.join("home"));
         let pid = std::process::id();
-        // Names of a person's own, and Shifu's names with something of theirs inside or in their place.
-        let folders = [".tmp-npm-backup".to_string(), ".tmp-".into(), ".tmp-1-backup".into(), ".tmp-v22.1.0".into(), ".tmp-v22.1.0.old.0".into(),
-            ".tmp-link-7".into(), ".tmp-9-v1.0.0".into(), format!(".tmp-v22.1.0.{pid}.0"), format!(".tmp-v22.2.0.{pid}.0")];
+        // Names of a person's own, a Node of theirs, and names Shifu gives: a run cut short, here and in 0.4.35.
+        let folders = [".tmp-npm-backup".to_string(), ".tmp-v22.1.0".into(), ".tmp-9-v1.0.0/unpacked".into(), format!(".tmp-v22.1.0.{pid}.0"),
+            format!(".tmp-v22.2.0.{pid}.0"), "node-v18.20.0".into(), "node-not-a-version".into(), "keep-me".into()];
         for folder in &folders {
             fs::create_dir_all(layout.root.join(folder)).unwrap();
             fs::write(layout.root.join(folder).join("notes.txt"), "mine").unwrap();
         }
-        fs::write(layout.root.join(".tmp-link-8"), "mine").unwrap();
-        fs::write(layout.root.join(".tmp-8-v1.0.0"), "mine").unwrap();
+        fs::write(layout.root.join("notes.txt"), "mine").unwrap();
+        std::os::unix::fs::symlink("node-v18.20.0", layout.root.join(".tmp-link-8")).unwrap();
         let kept = || {
             for folder in &folders { assert_eq!(fs::read_to_string(layout.root.join(folder).join("notes.txt")).unwrap(), "mine", "{folder}"); }
-            for file in [".tmp-link-8", ".tmp-8-v1.0.0"] { assert_eq!(fs::read_to_string(layout.root.join(file)).unwrap(), "mine", "{file}"); }
+            assert_eq!(fs::read_to_string(layout.root.join(".tmp-link-8/notes.txt")).unwrap(), "mine");
+            assert_eq!(fs::read_to_string(layout.root.join("notes.txt")).unwrap(), "mine");
         };
         install(&layout, &fixture.options()).unwrap();
         kept();
         fixture.release(&work, "v22.2.0", None);
-        update(&layout, &fixture.options()).unwrap();
+        assert_eq!(update(&layout, &fixture.options()).unwrap().kept, None);
         kept();
+        fs::create_dir_all(layout.npm_bin()).unwrap();
         assert_eq!(remove(&layout).unwrap().as_deref(), Some("v22.2.0"));
         kept();
         assert_eq!(entries(&layout.root).len(), folders.len() + 2, "nothing of Shifu's is left");
@@ -1472,38 +1549,38 @@ mod tests {
     }
 
     #[test]
-    fn remove_takes_only_what_shifu_made() {
+    fn remove_takes_shifus_node_the_agents_and_the_folder_when_nothing_else_is_in_it() {
         let work = temp("owned");
         let fixture = Fixture::start();
         fixture.release(&work, VERSION, None);
         let layout = Layout::for_home(work.join("home"));
         install(&layout, &fixture.options()).unwrap();
         fs::create_dir_all(layout.npm_bin()).unwrap();
-        fs::create_dir_all(layout.root.join(".tmp-9-v1.0.0")).unwrap();
-        fs::write(layout.root.join("notes.txt"), "mine").unwrap();
-        fs::create_dir_all(layout.root.join("keep-me")).unwrap();
-        fs::create_dir_all(layout.root.join("node-not-a-version")).unwrap();
+        // Broken since: it is Shifu's all the same, the link says so.
+        fs::remove_file(layout.node_bin().join("node")).unwrap();
+        assert_eq!(remove(&layout).unwrap(), None);
+        assert!(!layout.root.exists());
+        // A link in place of a folder is somebody's.
+        install(&layout, &fixture.options()).unwrap();
+        let elsewhere = work.join("elsewhere");
+        fs::create_dir_all(elsewhere.join("bin")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, layout.npm_prefix()).unwrap();
         assert_eq!(remove(&layout).unwrap().as_deref(), Some(VERSION));
-        assert_eq!(entries(&layout.root), ["keep-me", "node-not-a-version", "notes.txt"]);
+        assert_eq!((entries(&layout.root), entries(&elsewhere)), (vec!["npm-global".to_string()], vec!["bin".to_string()]));
         fs::remove_dir_all(&work).unwrap();
     }
 
     #[test]
-    fn an_ordinary_file_or_folder_named_node_is_never_removed() {
-        for (i, folder) in [true, false].into_iter().enumerate() {
+    fn somebody_elses_node_is_never_removed() {
+        for (i, kind) in KINDS.into_iter().enumerate() {
             let work = temp(&format!("plain-node-{i}"));
             let layout = Layout::for_home(work.join("home"));
             fs::create_dir_all(layout.npm_bin()).unwrap();
-            if folder {
-                fs::create_dir_all(layout.node_link().join("bin")).unwrap();
-                fs::write(layout.node_link().join("bin/mine"), "x").unwrap();
-            } else {
-                fs::write(layout.node_link(), "mine").unwrap();
-            }
+            somebodys_node(&layout, &work, kind);
             assert_eq!(remove(&layout).unwrap(), None);
             assert!(!layout.npm_prefix().exists());
             assert_eq!(entries(&layout.root), ["node"]);
-            assert!(if folder { layout.node_link().join("bin/mine").is_file() } else { layout.node_link().is_file() });
+            assert!(is_as_it_was(&layout, &work, kind), "{kind}");
             fs::remove_dir_all(&work).unwrap();
         }
     }

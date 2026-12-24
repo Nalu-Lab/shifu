@@ -144,12 +144,12 @@ fn parse_launch(path: &Path, value: &Value, now: SystemTime) -> Option<Launch> {
         title: value["title"].as_str().map(clean_reason).filter(|t| !t.is_empty()) })
 }
 
-/// Deletes launches too old or malformed, and those of conversation `of` (a home and a name). A launch is looked up by
-/// its name (`launch_path`): a file under any other is none, and not Shifu's to delete.
+/// Deletes launches too old or malformed, and those of conversation `of` (a home and a name). A file that is not named
+/// as `launch_path` names it, or does not say when it was launched, is none, and not Shifu's to delete.
 fn prune_launches(dir: &Path, now: SystemTime, of: Option<(&Path, &str)>) {
     let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let of = of.map(|(home, name)| (canonical(home), name));
-    for (path, value) in json_files(&dir.join(LAUNCHES)).into_iter().filter(|(path, _)| is_hex(&stem(path), 64)) {
+    for (path, value) in json_files(&dir.join(LAUNCHES)).into_iter().filter(|(path, value)| is_hex(&stem(path), 64) && value["launchedAt"].is_string()) {
         let gone = match parse_launch(&path, &value, now) {
             None => true,
             Some(launch) => of.as_ref().is_some_and(|(home, name)| launch.conversation == *name && canonical(&launch.home) == *home),
@@ -365,7 +365,7 @@ pub fn request_with(dir: &Path, caller: &Caller, card: &Card, token: &str, task:
     let _lock = record::lock_control(dir)?;
     prune_requests(dir, now);
     // The same holder asking again: its earlier waiting request is withdrawn. Another holder's never is.
-    for (path, value) in json_files(&dir.join(REQUESTS)) {
+    for (path, value) in requests(dir) {
         if value["tokenSha256"] == hash.as_str() { let _ = fs::remove_file(&path); }
     }
     let id = request_id(now)?;
@@ -487,6 +487,13 @@ fn json_files(folder: &Path) -> Vec<(PathBuf, Value)> {
 
 fn stem(path: &Path) -> String { path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() }
 
+/// The request files: each is named by an ID as `request_id` makes them, and says that ID. Any other file there, a copy
+/// of one too, is not Shifu's to delete.
+fn requests(dir: &Path) -> Vec<(PathBuf, Value)> {
+    let made = |id: &str| id.split_once('-').is_some_and(|(ms, rest)| ms.len() >= 13 && ms.bytes().all(|b| b.is_ascii_digit()) && is_hex(rest, 8));
+    json_files(&dir.join(REQUESTS)).into_iter().filter(|(path, value)| made(&stem(path)) && value["id"] == stem(path).as_str()).collect()
+}
+
 /// A request as the person sees it, or `None` when it is malformed or too old.
 fn pending(path: &Path, value: &Value, now: SystemTime) -> Option<Value> {
     let id = value["id"].as_str().filter(|id| safe_id(id) && *id == stem(path))?;
@@ -507,12 +514,10 @@ fn pending(path: &Path, value: &Value, now: SystemTime) -> Option<Value> {
         "reason":clean_reason(value["reason"].as_str().unwrap_or("")),"createdAt":value["createdAt"]}))
 }
 
-/// Deletes requests nobody answered in time, and malformed ones: files under a name `request_id` gives. Any other is
-/// not Shifu's to delete.
+/// Deletes requests nobody answered in time, and malformed ones.
 fn prune_requests(dir: &Path, now: SystemTime) {
-    let named = |id: &str| id.split_once('-').is_some_and(|(ms, rest)| ms.len() >= 13 && ms.bytes().all(|b| b.is_ascii_digit()) && is_hex(rest, 8));
-    for (path, value) in json_files(&dir.join(REQUESTS)) {
-        if named(&stem(&path)) && pending(&path, &value, now).is_none() { let _ = fs::remove_file(&path); }
+    for (path, value) in requests(dir) {
+        if pending(&path, &value, now).is_none() { let _ = fs::remove_file(&path); }
     }
 }
 

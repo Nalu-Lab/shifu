@@ -430,31 +430,67 @@ fn a_waiting_read_does_not_reach_its_foreground_fallback_after_a_stop() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// `path`, holding `text`, last modified at `time`.
+fn aged(path: PathBuf, text: &str, time: SystemTime) -> PathBuf {
+    fs::write(&path, text).unwrap();
+    File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+    path
+}
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
 #[test]
-fn files_older_than_fourteen_days_are_deleted_when_the_relay_starts() {
+fn what_shifu_recorded_is_deleted_after_fourteen_days_when_the_relay_starts_and_nothing_else() {
     let dir = temp("retention");
-    let shots = dir.join("actions/shots");
+    let (actions, shots) = (dir.join("actions"), dir.join("actions/shots"));
     fs::create_dir_all(&shots).unwrap();
-    let old = fixed_time() - Duration::from_secs(15 * 24 * 3600);
-    let recent = fixed_time() - Duration::from_secs(13 * 24 * 3600);
-    // As Shifu names them, a write that a crash cut short included.
+    let old = fixed_time() - 15 * DAY;
+    let recent = fixed_time() - 13 * DAY;
+    // The record writes its days itself: one begins with an action, one with an answer; the third is 13 days old.
+    let day = |time: SystemTime| actions.join(format!("{}.jsonl", &iso_time(time)[..10]));
+    let mut acting = relay(&dir);
+    acting.clock = Box::new(move || old);
+    let request = json!({"id":1,"method":"pressKey","params":{"app":"Fixture","session":"w","windowId":1,"key":"Return"}});
+    acting.handle_current(request, |_| Ok(action_response(1, json!({"state":"unverified"}), json!({}), b"x"))).unwrap();
+    for time in [old - DAY, recent] { answered(&dir, &json!({"id":"r","apps":["com.apple.Notes"]}), true, |_| None, time).unwrap(); }
+    for time in [old, old - DAY, recent] { File::options().write(true).open(day(time)).unwrap().set_modified(time).unwrap(); }
+    for shot in fs::read_dir(&shots).unwrap() { fs::remove_file(shot.unwrap().path()).unwrap(); }
+    // Its screenshots, and a write that a crash cut short.
     let id = record_id(old);
-    let (before, after, half) = (format!("{id}-before.jpg"), format!("{id}-after.png"), format!(".{id}-after.png.4711.0.tmp"));
-    let gone = [dir.join("actions/2026-11-22.jsonl"), shots.join(before), shots.join(&after), shots.join(half)];
-    // Someone else's, as old: only the name tells.
-    let theirs = ["mine.png", "old-after.png", "after.png", ".mine.png.1.0.tmp", ".hidden", &after.replace("after", "later"), &after.replace("png", "gif"),
-        &format!("{id}.png"), &format!("copy of {after}")].map(|name| shots.join(name));
-    let days = ["notes.jsonl", "2026-11-22 copy.jsonl", "2026-11-22.txt", "actions.lock", "26-11-22.jsonl"].map(|name| dir.join("actions").join(name));
-    let new = [dir.join("actions/2026-11-24.jsonl"), shots.join(format!("{}-after.png", record_id(recent)))];
-    let all = gone.iter().chain(&theirs).chain(&days).map(|p| (p, old)).chain(new.iter().map(|p| (p, recent)));
-    for (path, time) in all {
-        fs::write(path, b"x").unwrap();
-        File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
-    }
+    let gone = [format!("{id}-before.jpg"), format!("{id}-after.png"), format!(".{id}-after.png.4711.0.tmp")].map(|name| aged(shots.join(name), "x", old));
+    let new = aged(shots.join(format!("{}-after.png", record_id(recent))), "x", recent);
+    // Someone else's, as old: pictures that are only named alike, and records of their own under a day's name.
+    let later = format!("{id}-later.png");
+    let copy = format!("copy of {id}-after.png");
+    let theirs = ["2026-11-01-before.png", "2026-11-01-after.jpg", "mine.png", "after.png", ".mine.png.1.0.tmp", ".hidden", &later, &copy]
+        .map(|name| aged(shots.join(name), "x", old));
+    let entry = format!("{}\n", json!({"v":1,"id":"a","at":iso_time(old)}));
+    let records = [("2026-11-01.jsonl", "{\"level\":\"info\"}\n"), ("2026-11-02.jsonl", ""), ("2026-11-03.jsonl", "{\"v\":1,\"at\":\"2026-11-01T00:00:00.000Z\"}\n"),
+        ("2026-11-04.jsonl", "{\"at\":\"2026-11-04T00:00:00.000Z\"}\n"), ("notes.jsonl", &entry), ("actions.lock", "")]
+        .map(|(name, text)| aged(actions.join(name), text, old));
     relay(&dir).prune();
-    for path in &gone { assert!(!path.exists(), "{}", path.display()); }
-    for path in theirs.iter().chain(&days).chain(&new) { assert!(path.exists(), "{}", path.display()); }
+    for path in gone.iter().chain([&day(old), &day(old - DAY)]) { assert!(!path.exists(), "{}", path.display()); }
+    for path in theirs.iter().chain(&records).chain([&new, &day(recent)]) { assert!(path.exists(), "{}", path.display()); }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_clean_up_of_the_record_follows_no_link() {
+    // `actions`, then only `shots`, leads to a folder of someone's, whatever is in it.
+    for linked in ["actions", "actions/shots"] {
+        let dir = temp(&format!("retention-{}", linked.len()));
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir_all(elsewhere.join("shots")).unwrap();
+        fs::create_dir_all(dir.join(linked).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join(linked)).unwrap();
+        let old = fixed_time() - 15 * DAY;
+        let entry = format!("{}\n", json!({"v":1,"at":iso_time(old)}));
+        let shot = format!("{}-after.png", record_id(old));
+        let kept = [aged(elsewhere.join(format!("{}.jsonl", &iso_time(old)[..10])), &entry, old), aged(elsewhere.join(&shot), "x", old), aged(elsewhere.join("shots").join(&shot), "x", old)];
+        relay(&dir).prune();
+        for path in &kept { assert!(path.exists(), "{linked}: {}", path.display()); }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
