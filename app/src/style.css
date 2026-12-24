@@ -775,6 +775,7 @@ body.fullscreen.side-hidden .team-bar {
   --row: var(--bg-side);
   position: relative;
   contain: layout;
+  padding-bottom: 4px;
   background: var(--row);
   cursor: default;
 }
@@ -810,9 +811,10 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 /* Under the title: dot 8px, gap 6px. */
-.wait-body {
-  padding: 0 10px 4px 26px;
-  background: var(--row);
+.wait-words,
+.wait-turn,
+.wait-said {
+  padding: 0 10px 0 26px;
   font-size: 12px;
   line-height: 15px;
   color: var(--text-2);
@@ -5256,16 +5258,21 @@ body.fullscreen.side-hidden .team-bar {
 /* What can be pressed on a Waiting row. A finished turn's Continue, Reply… and Not now lie over the end of its last line of
    words, Not now over the line above that in a sidebar too narrow for the three. On every other row Not now lies over the
    age, never over a question or a command: a title so long that it leaves no room ends earlier then. They show once the
-   pointer has rested on the row a moment, so that a click on its way there opens the conversation and sends nothing, and
-   at once for the keyboard. They are there for Tab and a screen reader all along. */
+   pointer has rested on the row a moment, and take its press only when they have been there for 0.6 s, as long as rows that
+   moved take none (onetap.ts): until then it is meant for the words under them, and opens the conversation. For the keyboard
+   they come at once, and they are there for Tab and a screen reader all along. */
 .wait-actions { align-self: end; margin-left: -26px; display: flex; flex-wrap: wrap-reverse; justify-content: flex-end; font-size: 11px; }
-.wait-row:has(.s-needs_approval, .s-asked, .wait-reply-form, .ask-reply:not([hidden])) { --not-now-room: 44px; }
+.wait-row:has(.s-needs_approval, .s-asked, .wait-reply-form, .ask-reply:not([hidden])) { --not-now-room: 44px; --come: come-over-age; }
 .wait-row:has(.s-needs_approval, .s-asked, .wait-reply-form, .ask-reply:not([hidden])) .wait-snooze { position: absolute; top: 3px; right: 10px; line-height: 17px; }
 .wait-row .wait-age { min-width: 0; text-align: right; }
 .wait-row:is(:hover, :has(:focus-visible, [aria-expanded="true"])) .wait-age { min-width: var(--not-now-room, 0); transition: min-width 0s 0.15s; }
 .wait-reply:not(.asked), .wait-snooze { clip-path: inset(50%); }
 .wait-row:hover :is(.wait-reply:not(.asked), .wait-snooze) { clip-path: inset(0); transition: clip-path 0s 0.15s; }
 .wait-row:has(:focus-visible, [aria-expanded="true"]) :is(.wait-reply:not(.asked), .wait-snooze, .wait-age) { clip-path: none; transition: none; }
+.wait-row:is(:hover, :has(:focus-visible, [aria-expanded="true"])) :is(.wait-reply:not(.asked), .wait-snooze) { animation: var(--come, come) 0.6s step-end; }
+/* Two of the same: Not now that goes to its other place has come out anew. */
+@keyframes come { from { pointer-events: none; } }
+@keyframes come-over-age { from { pointer-events: none; } }
 /* A question's answers are under it, always in view. */
 .wait-actions:has(.ask-reply:not([hidden])), .wait-row:not(:has(.wait-reply-form)) .wait-actions:has(.asked) { grid-row: 2; margin: 0; justify-content: flex-start; padding: 4px 0 2px; }
 .wait-reply:not([hidden]), .wait-reply-form { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -5315,7 +5322,7 @@ body.fullscreen.side-hidden .team-bar {
 .wait-snooze-open { border: none; background: transparent; color: var(--text-2); padding: 0; font: inherit; }
 .wait-snooze-open:is(:hover, [aria-expanded="true"]) { color: var(--blue); }
 .wait-snooze-menu { position: absolute; right: 0; top: calc(100% + 2px); z-index: 20; display: flex; flex-direction: column; gap: 2px;
-  min-width: 140px; padding: 4px; overflow-y: auto; border: 0.5px solid var(--line-strong); border-radius: var(--radius); background: var(--bg-pop);
+  min-width: 140px; padding: 4px; overflow-y: auto; pointer-events: auto; border: 0.5px solid var(--line-strong); border-radius: var(--radius); background: var(--bg-pop);
   box-shadow: 0 4px 14px var(--shadow); }
 .wait-snooze-menu.up { top: auto; bottom: calc(100% + 2px); }
 .wait-snooze-menu[hidden] { display: none; }

@@ -22,7 +22,7 @@ import { RoleSaves } from "./roles";
 import { teamDailyOffered } from "./teamdaily";
 import { showRecord } from "./record";
 import { CurrentRowReveal } from "./sidebarreveal";
-import { MOVED, bindPress, noteMoved, takePress, watchOver, watchRows } from "./onetap";
+import { MOVED, bindPress, noteMoved, strayClick, takePress, watchOver, watchRows } from "./onetap";
 import { waitingKeys } from "./waitingseen";
 import { setText } from "./settext";
 import { isSnoozed } from "./snooze";
@@ -449,7 +449,7 @@ class WaitingRow {
       this.update(this.waiting, nowSecs());
       onDraft();
     });
-    const [head, body, words, buttons, said] = ["head", "body", "words", "actions", "said"].map((part) => el("div", `wait-${part}`));
+    const [head, words, buttons, said] = ["head", "words", "actions", "said"].map((part) => el("div", `wait-${part}`));
     head.append(this.dot, this.task, this.age);
     // In reading and Tab order: the answers, then Not now, then what a press said.
     buttons.append(this.ask.element, this.reply.element, this.notNow.element);
@@ -457,11 +457,9 @@ class WaitingRow {
     said.append(this.ask.feedback, this.reply.below, this.notNow.status);
     // The reply field's clicks and keys are its own.
     for (const kind of ["click", "keydown"]) said.addEventListener(kind, (e) => e.stopPropagation());
-    body.append(words, this.turn, said);
-    watchOver(body);
-    this.element.append(head, body);
-    // Once for a double click, as a row under the projects: its first click may have closed what lay over this one.
-    this.element.addEventListener("click", (e) => { if (e.detail < 2) actions.focusAgent(this.waiting.task.id, this.waiting.agent.name); });
+    this.element.append(head, words, said, this.turn);
+    watchOver(said);
+    this.element.addEventListener("click", (e) => { if (!strayClick(e, this.element)) actions.focusAgent(this.waiting.task.id, this.waiting.agent.name); });
   }
 
   /** It holds a reply or an answer typed and not sent. */

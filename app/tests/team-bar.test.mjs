@@ -1451,18 +1451,18 @@ const listed = (page) => waitRows(page).then((rows) => rows.map(([title]) => tit
 /** One-tap buttons take no press that begins within onetap.ts SETTLE_MS of their rows moving (#457): a scene that has
  *  just drawn or changed them waits past it before pressing. */
 const settle = (page) => page.waitForTimeout(700);
-/** Presses Not now, or Continue or Reply… of a finished turn, which show once the pointer has rested on their row a moment. */
-const pressQuiet = async (row, name) => {
+/** Presses Not now, or Continue or Reply… of a finished turn, which take a press once the pointer has rested on their row a moment. */
+const pressQuiet = async (row, name, rest = 650) => {
   const button = row.getByRole("button", { name, exact: true });
   await row.page().mouse.move(...centre(await button.boundingBox()));
-  await row.page().waitForTimeout(200);
+  await row.page().waitForTimeout(rest);
   await button.click();
 };
 /** What opens the field where a reply is typed: Reply…, or a question's No…, which fills in its start; gone while it is open. */
 const opener = (row) => row.locator(".wait-reply button:visible", { hasText: /^(Reply|No)…$/ });
 const openReply = async (row) => { await settle(row.page()); await pressQuiet(row, await opener(row).textContent()); };
-/** They show at once, as they do when the pointer has been there: for a press made as soon as the rows have moved. */
-const rested = (page) => page.addStyleTag({ content: ".wait-actions, .wait-snooze { transition: none !important; }" });
+/** They take a press at once, as they do when the pointer has been there: for one made as soon as the rows have moved. */
+const rested = (page) => page.addStyleTag({ content: ".wait-row * { transition: none !important; animation: none !important; }" });
 const centre = (box) => [box.x + box.width / 2, box.y + box.height / 2];
 
 scene("guarded reply sends the typed answer to the exact live wait once, even while delivery is pending", async (open) => {
@@ -2204,22 +2204,20 @@ scene("a Not now press goes through the one-tap binding: a list change under it,
 });
 
 scene("a times menu that closes because the wait changed lets no click through to the answer buttons it covered", async (open) => {
-  // At 10:00 three times are offered (This evening too): the menu reaches down over the next row's answers.
+  // At 10:00 three times are offered (This evening too): the menu reaches down over answers.
   const page = await open({ ...twoFinished(), clock: new Date(2026, 11, 16, 10, 0).getTime() });
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   await settle(page);
   const upper = waitRow(page, "Review release PR");
   await pressQuiet(upper, "Not now");
   await settle(page);
-  // Aimed at a time that lies over the rows' answer buttons; the wait is replaced just before the click, which closes
-  // the menu and shows what was under it. Not now ends its row, so its times lie over the next row's answers: the
-  // point is on one of them, under the menu.
+  // Aimed at a time that lies over an answer button, of its own row or the next; the wait is replaced just before the
+  // click, which closes the menu and shows what was under it.
   const menu = await upper.locator(".wait-snooze-menu").boundingBox();
   const inside = ([x, y]) => x > menu.x && x < menu.x + menu.width && y > menu.y && y < menu.y + menu.height;
-  const lower = waitRow(page, "Login bug");
   const covered = [];
-  for (const name of ["Yes, go ahead", "No…"]) {
-    const at = centre(await lower.getByRole("button", { name, exact: true }).boundingBox());
+  for (const row of [upper, waitRow(page, "Login bug")]) for (const name of ["Yes, go ahead", "No…"]) {
+    const at = centre(await row.getByRole("button", { name, exact: true }).boundingBox());
     if (inside(at)) covered.push([name, at]);
   }
   expect(covered.length).toBeGreaterThan(0);
@@ -2231,7 +2229,7 @@ scene("a times menu that closes because the wait changed lets no click through t
   await page.mouse.click(x, y);
   await page.waitForTimeout(300);
   expect(await replyCalls(page)).toHaveLength(0);
-  expect(await lower.locator(".wait-reply-form").count()).toBe(0);
+  expect(await page.locator(".wait-reply-form").count()).toBe(0);
   expect(await snoozeCalls(page)).toHaveLength(0);
 });
 
@@ -2829,7 +2827,7 @@ scene("a scroll that leaves Not now under the pointer does not refuse the next p
   const row = waitRow(page, "Review release PR");
   const notNow = row.getByRole("button", { name: "Not now", exact: true });
   // The row high in the list, with room to scroll back: its times open below it, in view.
-  const lift = await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 60);
+  const lift = await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".waiting").getBoundingClientRect().top - 10);
   await scrollTo(page, lift);
   await settle(page);
   const [x, y] = centre(await notNow.boundingBox());
@@ -3336,22 +3334,27 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   expect(await page.evaluate(`!!document.elementFromPoint(${sx}, ${sy})?.closest(".wait-snooze-status")`)).toBe(true);
   expect(await snoozeCalls(page)).toHaveLength(0);
 
-  // At the foot of a short sidebar the times open upwards; the message is in sight there too.
-  const low = await open(twoFinished());
-  await low.setViewportSize({ width: 1200, height: 480 });
-  await expect.poll(() => listed(low)).toEqual(["Review release PR", "Login bug"]);
-  const lowRow = waitRow(low, "Review release PR");
-  const lowNotNow = lowRow.getByRole("button", { name: "Not now", exact: true });
-  // The window just tall enough to show the button at the sidebar's foot.
-  const room = await lowNotNow.evaluate((b) => document.querySelector(".waiting").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
-  await low.setViewportSize({ width: 1200, height: Math.round(480 - room + 4) });
-  await settle(low);
+  // At the foot of a short sidebar the times open upwards; the message is in sight there too, over the row's own words and
+  // title. The window is just tall enough to show the row down to the first line of its words.
+  const atFoot = async (page, row) => {
+    await page.setViewportSize({ width: 1200, height: 480 });
+    await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+    const below = await row.locator(".wait-what").evaluate((e) => document.querySelector(".waiting").getBoundingClientRect().bottom - e.getBoundingClientRect().top - 19);
+    await page.setViewportSize({ width: 1200, height: Math.round(480 - below) });
+    await settle(page);
+  };
+  const three = twoFinished();
+  three.agents.push(agentView("qwen-r", "Smoke tests", "idle", "qwen"));
+  three.file.tasks[0].agents.push("qwen-r");
+  const low = await open(three);
+  const lowRow = waitRow(low, "Login bug");
+  await atFoot(low, lowRow);
   await pressQuiet(lowRow, "Not now");
   await expect.poll(() => lowRow.locator(".wait-snooze-menu").getAttribute("class")).toContain("up");
   await settle(low);
   await away(low);
-  await emitAgents(low, leaves("claude-s"));
-  await expect.poll(() => listed(low)).toEqual(["Review release PR"]);
+  await emitAgents(low, `(a) => a.name === "qwen-r" ? { ...a, status: "needs_reply", status_since: 30, turn_done: true, wait_kind: "turn_done", wait_id: "wait-Q", session_id: "session-Q", pane_id: "%9", last_message: "They pass." } : a`);
+  await expect.poll(() => listed(low)).toEqual(["Review release PR", "Login bug", "Smoke tests"]);
   await lowRow.getByRole("menuitem", { name: "In an hour" }).click();
   const lowStatus = lowRow.locator(".wait-snooze-status");
   await expect.poll(() => lowStatus.textContent()).toMatch(/list just changed\. nothing was sent/i);
@@ -3360,13 +3363,8 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
 
   // So is the backend's own refusal, when the wait changed before the list heard of it.
   const late = await open({ ...twoFinished(), snoozeError: "stale_wait" });
-  await late.setViewportSize({ width: 1200, height: 480 });
-  await expect.poll(() => listed(late)).toEqual(["Review release PR", "Login bug"]);
-  const lateRow = waitRow(late, "Review release PR");
-  const lateNotNow = lateRow.getByRole("button", { name: "Not now", exact: true });
-  const lateRoom = await lateNotNow.evaluate((b) => document.querySelector(".waiting").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
-  await late.setViewportSize({ width: 1200, height: Math.round(480 - lateRoom + 4) });
-  await settle(late);
+  const lateRow = waitRow(late, "Login bug");
+  await atFoot(late, lateRow);
   await pressQuiet(lateRow, "Not now");
   await expect.poll(() => lateRow.locator(".wait-snooze-menu").getAttribute("class")).toContain("up");
   await settle(late);
@@ -3390,13 +3388,15 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   await pressQuiet(failedRow, "Not now");
   await expect.poll(() => failedRow.locator(".wait-snooze-menu").isVisible()).toBe(true);
   await settle(failed);
-  const failedAt = await failedRow.locator(".wait-task").boundingBox();
+  // Not its width, as Not now leaves the age's place when the pointer goes.
+  const failedAt = async () => { const { x, y } = await failedRow.locator(".wait-task").boundingBox(); return { x, y }; };
+  const stood = await failedAt();
   await failedRow.getByRole("menuitem", { name: "In an hour" }).click();
   const failedStatus = failedRow.locator(".wait-snooze-status");
   await expect.poll(() => failedStatus.textContent()).toMatch(/could not snooze it/i);
   await expect.poll(() => failed.locator(".sidebar-error", { hasText: "disk full" }).isVisible()).toBe(true);
   await failed.waitForTimeout(100);
-  expect(await failedRow.locator(".wait-task").boundingBox()).toEqual(failedAt);
+  expect(await failedAt()).toEqual(stood);
 
   // So is Not now's own refusal, for a reply typed and not sent.
   const drafted = await open(twoFinished());
@@ -3406,7 +3406,7 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   await openReply(draftRow);
   await draftRow.getByRole("textbox", { name: "Reply text" }).fill("Build the beta first");
   // The window just tall enough for the field and the message under it, once they lie over the row's words.
-  const draftRoom = await draftRow.locator(".wait-body").evaluate((b) => document.querySelector(".waiting").getBoundingClientRect().bottom - b.getBoundingClientRect().top - 109);
+  const draftRoom = await draftRow.locator(".wait-words").evaluate((b) => document.querySelector(".waiting").getBoundingClientRect().bottom - b.getBoundingClientRect().top - 109);
   await drafted.setViewportSize({ width: 1200, height: Math.round(480 - draftRoom + 4) });
   await settle(drafted);
   await pressQuiet(draftRow, "Not now");
@@ -3418,17 +3418,12 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
 
   // And Not now's own refusal when the rows just moved.
   const moved = await open(twoFinished());
-  await moved.setViewportSize({ width: 1200, height: 480 });
-  await expect.poll(() => listed(moved)).toEqual(["Review release PR", "Login bug"]);
   const movedRow = waitRow(moved, "Review release PR");
-  const movedNotNow = movedRow.getByRole("button", { name: "Not now", exact: true });
-  const movedRoom = await movedNotNow.evaluate((b) => document.querySelector(".waiting").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
-  await moved.setViewportSize({ width: 1200, height: Math.round(480 - movedRoom + 4) });
-  await settle(moved);
+  await atFoot(moved, movedRow);
   await rested(moved);
   await emitAgents(moved, leaves("claude-s"));
   await expect.poll(() => listed(moved)).toEqual(["Review release PR"]);
-  await pressQuiet(movedRow, "Not now");
+  await pressQuiet(movedRow, "Not now", 0);
   const movedStatus = movedRow.locator(".wait-snooze-status");
   await expect.poll(() => movedStatus.textContent()).toMatch(/list just changed\. nothing was sent/i);
   expect(await movedRow.locator(".wait-snooze-menu").isVisible()).toBe(false);
@@ -3436,17 +3431,18 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   await expect.poll(async () => { const b = await movedStatus.boundingBox(); return b.y >= movedSide.y && b.y + b.height <= movedSide.y + movedSide.height + 1; }).toBe(true);
 });
 
-scene("a Waiting row's title shares its line with the dot and the age alone; Not now comes after the answers, also from the keyboard", async (open) => {
+scene("a Waiting row's title shares its line with the dot and the age alone, which Not now lies over; it comes after the answers, also from the keyboard", async (open) => {
   const page = await open(twoFinished());
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   const row = waitRow(page, "Review release PR");
   expect(await row.locator(".wait-head").getByRole("button").count()).toBe(0);
   // Reading and Tab order: the answers, then Not now.
   expect(await row.getByRole("button").allTextContents()).toEqual(["Yes, go ahead", "No…", "Not now"]);
-  const title = await row.locator(".wait-task").boundingBox();
-  const head = await row.locator(".wait-head").boundingBox();
-  const notNow = await row.getByRole("button", { name: "Not now", exact: true }).boundingBox();
-  expect(notNow.y).toBeGreaterThanOrEqual(title.y + title.height);
+  await row.hover();
+  await settle(page);
+  const [title, age, head, notNow] = await Promise.all([".wait-task", ".wait-age", ".wait-head", ".wait-snooze-open"].map((part) => row.locator(part).boundingBox()));
+  expect(notNow.x).toBeGreaterThanOrEqual(title.x + title.width);
+  expect(Math.abs(centre(notNow)[1] - centre(age)[1])).toBeLessThan(2);
   expect(title.width).toBeGreaterThan(head.width - 100);
   expect(await row.locator(".wait-task").evaluate((t) => t.scrollWidth <= t.clientWidth)).toBe(true);
   await shot(page, "waiting-title-line");
