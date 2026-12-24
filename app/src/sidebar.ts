@@ -675,6 +675,9 @@ class TaskView {
   private current = false;
   /** It has been the open task. */
   private opened = false;
+  /** Its conversations as its rows list them, and the states that order was worked out from. */
+  private placed: string[] = [];
+  private placedFor = "";
 
   constructor(private readonly actions: SidebarActions, task: Task, render: () => void) {
     this.task = task;
@@ -961,7 +964,13 @@ class TaskView {
     }
     this.disclosure.setAttribute("aria-label", disclosureLabel);
     this.agentBox.hidden = !expanded;
-    const open = !expanded ? [] : team ? leadFirst(task, agents, order) : inDraggedOrder(mine, order);
+    // Worked out anew when a conversation changes, not when its reply is read: opening one moves no other row.
+    const states = JSON.stringify([team, order, mine.map((a) => [a.name, a.status, a.status_since].join()).sort()]);
+    if (states !== this.placedFor) {
+      this.placedFor = states;
+      this.placed = (team ? leadFirst(task, agents, order) : inDraggedOrder(mine, order)).map((a) => a.name);
+    }
+    const open = expanded ? inDraggedOrder(mine, this.placed) : [];
     const rows = cached(this.rows, open.map((a) => a.name), (name) => new Row(name, this.actions, task.id));
     open.forEach((agent, i) => rows[i].update(agent, agent.name === ctx.activeAgent, ctx.now, agentLabel(agent), ctx.waits.get(agent.name), team && i === 0));
     syncChildren(this.agentBox, rows.map((r) => r.element));

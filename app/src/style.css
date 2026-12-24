@@ -1139,6 +1139,8 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 .row-lead[hidden] { display: none; }
+/* In a narrow sidebar it gives way before the age does. */
+.row .row-lead { flex-shrink: 1; overflow: hidden; }
 
 /* The task record button (#359): only while the task row is hovered or has focus inside it. Until then its room, 20px
    and a gap of 6px, is the name's. */

@@ -24,7 +24,7 @@ async function appServer() {
 }
 
 const agentView = (name, title, status = "running", kind = "claude", mark) => ({ name, kind, cwd: "/w/mine", dir_name: "w", branch: null, title,
-  status, status_since: 1, last_message: null, exited: status === "exited", mark });
+  status, status_since: Math.floor(Date.now() / 1000) - 600, last_message: null, exited: status === "exited", mark });
 const task = (id, name, created, agents, mode = "team") => ({ id, project: "/w/mine", name, auto_name: false, created_at: created, agents, ...(mode ? { mode } : {}) });
 const clis = { agents: ["claude", "codex", "kimi", "qwen"].map((kind) => ({ kind, name: kind, path: "/bin/" + kind, install_url: "https://example.com" })), tmux: "/bin/tmux", shell_read: true };
 
@@ -158,11 +158,19 @@ const agents = () => [
 ];
 const state = () => ({ agents: agents(), file: { current: "t-solo", tasks: [release, docs, solo] } });
 
-scene("a task of several folds to one line naming the lead's state and the others'", async (open) => {
+scene("a folded task of several names the conversation that needs the person, else the lead's state and the others'", async (open) => {
   const page = await open(state());
   const fold = taskEl(page, "t-release").locator(".task-fold");
-  await expect.poll(() => fold.getAttribute("aria-label")).toBe("Lead Release plan: Running  +3: 1 needs your approval, 1 idle, 1 stopped. Click to open the lead, or first a conversation that needs you.");
-  expect(await fold.locator(".task-fold-counts .dot").evaluateAll((dots) => dots.map((d) => d.className))).toEqual(["dot s-needs_approval", "dot s-idle", "dot s-parked"]);
+  const needs = "Review release PR: Needs your approval for an action";
+  await expect.poll(() => fold.innerText()).toBe(needs);
+  expect(await fold.getAttribute("aria-label")).toBe(needs);
+  // Approved: it goes back to work.
+  await page.evaluate(`(() => {
+    window.__state.agents.find((a) => a.name === "codex-r").status = "running";
+    return import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: 1e6, agents: window.__state.agents }));
+  })()`);
+  await expect.poll(() => fold.getAttribute("aria-label")).toBe("Lead Release plan: Running  +3: 1 running, 1 idle, 1 stopped. Click to open the lead, or first a conversation that needs you.");
+  expect(await fold.locator(".task-fold-counts .dot").evaluateAll((dots) => dots.map((d) => d.className))).toEqual(["dot s-running", "dot s-idle", "dot s-parked"]);
   expect(await taskEl(page, "t-docs").locator(".task-fold").textContent()).toBe("Idle+11");
   // Folded: none of its conversation rows are shown, and a task of one has no folded line.
   expect(await taskEl(page, "t-release").locator(".task-agents .row").count()).toBe(0);
@@ -226,13 +234,15 @@ const simple = () => {
 };
 const tabTitles = (page) => page.evaluate("[...document.querySelectorAll('.dv-tab')].map((t) => t.textContent)");
 
-scene("a task with no mode recorded is Simple: no fold, lead, team bar or drawer, every conversation a tab", async (open) => {
+scene("a task with no mode recorded is Simple: no lead, team bar or drawer, every conversation a tab", async (open) => {
   const page = await open(simple());
-  // Not folded; clicking it opens it unfolded, its rows in their dragged order with no Lead tag.
-  expect(await taskEl(page, "t-release").locator(".task-fold").isHidden()).toBe(true);
+  // Folded until it is opened, its second line names no lead; clicking it opens it unfolded, its rows in their dragged
+  // order with no Lead tag.
+  expect(await taskEl(page, "t-docs").locator(".task-fold").getAttribute("aria-label")).toBe("Docs outline: Idle  +1: 1 running");
   await taskEl(page, "t-release").locator(".task-row").click();
   const rows = taskEl(page, "t-release").locator(".task-agents .row");
   await expect.poll(() => rows.count()).toBe(4);
+  expect(await taskEl(page, "t-release").locator(".task-fold").isHidden()).toBe(true);
   expect(await taskEl(page, "t-release").locator(".row-lead:visible").count()).toBe(0);
   // Every conversation opens as a tab, as before #369, and there is no team bar or line about who waits.
   await expect.poll(() => tabTitles(page), { timeout: 5000 }).toHaveLength(4);
@@ -260,14 +270,14 @@ scene("a task with no mode recorded is Simple: no fold, lead, team bar or drawer
   expect(await rows.first().locator(".row-lead").isVisible()).toBe(true);
 });
 
-scene("a Simple task is unfolded while open and folds again once another opens", async (open) => {
+scene("a Simple task unfolds as it is opened, and opening another folds nothing", async (open) => {
   const page = await open(simple());
   const agentsOf = (id) => taskEl(page, id).locator(".task-agents");
   await taskEl(page, "t-release").locator(".task-row").click();
   await expect.poll(() => agentsOf("t-release").isVisible()).toBe(true);
   await taskEl(page, "t-docs").locator(".task-row").click();
   await expect.poll(() => agentsOf("t-docs").isVisible()).toBe(true);
-  expect(await agentsOf("t-release").isVisible()).toBe(false);
+  expect(await agentsOf("t-release").isVisible()).toBe(true);
 });
 
 scene("turning Team mode off moves a teammate open in the drawer to a tab of its own", async (open) => {
@@ -315,8 +325,9 @@ scene("once after updating, the Team mode pop-up turns Team back on with the sto
   expect(await page.evaluate("window.__state.file.agent_order")).toEqual({ "t-release": ["kimi-r", "claude-r", "codex-r", "qwen-r"], "t-docs": ["codex-d", "claude-d"] });
   expect(await page.evaluate("window.__calls.task_make_lead?.length ?? 0")).toBe(0);
   expect(await page.evaluate("window.__state.teamDefault")).toBeUndefined();
-  // Folded again, on the stored lead.
-  await expect.poll(() => taskEl(page, "t-release").locator(".task-fold").getAttribute("aria-label")).toMatch(/^Lead Changelog: /);
+  // Folded: the docs name their new lead, the release the one that needs the person.
+  await expect.poll(() => taskEl(page, "t-docs").locator(".task-fold").getAttribute("aria-label")).toMatch(/^Lead Docs examples: /);
+  expect(await taskEl(page, "t-release").locator(".task-fold").getAttribute("aria-label")).toMatch(/^Review release PR: /);
   // Next start: not again by itself.
   const again = await open({ ...simple(), introSeen: true });
   await expect.poll(() => again.evaluate("window.__calls.team_intro_seen_get?.length")).toBe(1);

@@ -276,14 +276,14 @@ scene("at the narrowest sidebar a long name keeps its room: the age on the right
     const row = page.locator('.task[data-task-id="t20"] .row-task');
     await shot(page, `narrow-${chinese ? "zh" : "en"}`);
     // The first line's right side is the age alone.
-    await expect.poll(() => row.locator(".row-head .row-state").textContent()).toBe(chinese ? "7 分钟" : "7m");
+    await expect.poll(() => row.locator(".row-head .row-age").textContent()).toBe(chinese ? "7 分钟" : "7m");
     // The name shows several words, not "U…".
     const shown = await row.locator(".row-name").evaluate((el) => el.getBoundingClientRect().width);
     expect(shown).toBeGreaterThan(45);
     // The state word starts the second line, then the title.
-    expect(await row.locator(".row-session").textContent()).toBe(chinese ? "停着 · Bump RN" : "Stopped · Bump RN");
+    expect(await row.locator(".row-words").textContent()).toBe(chinese ? "停着 · Bump RN" : "Stopped · Bump RN");
     // A title that nearly repeats the name is left out; the state word stays.
-    expect(await page.locator('.task[data-task-id="t1"] .row-session').textContent()).toBe(chinese ? "运行中" : "Running");
+    expect(await page.locator('.task[data-task-id="t1"] .row .row-words').textContent()).toBe(chinese ? "运行中" : "Running");
     // A team keeps its "+3" line.
     expect(await page.locator('.task[data-task-id="team"] .task-fold-plus').textContent()).toBe("+3");
   }

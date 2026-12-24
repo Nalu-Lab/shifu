@@ -519,7 +519,7 @@ scene("an update replaces nothing on screen, so a press it lands in keeps its ta
   expect(await page.locator(".limits").isVisible()).toBe(true);
   await expect.poll(() => replacedByUpdate(page, "claude-s")).toEqual([]);
   await openProjects(page);
-  const age = taskEl(page, "t-solo").locator(".row-state:visible").first();
+  const age = taskEl(page, "t-solo").locator(".row-age:visible").first();
   const before = await age.textContent();
   await expect.poll(() => replacedByUpdate(page, "claude-s")).toEqual([]);
   // The one thing that changed is drawn all the same.
