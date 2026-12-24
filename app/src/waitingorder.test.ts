@@ -117,6 +117,21 @@ describe("one line on what happened", () => {
     expect(row(long.slice(0, 200), { wait_kind: "question_tool" }).line).toBe(`…${long.slice(129, 200)}`);
   });
 
+  it("keeps the end of a result that asks there, with its choices behind it", () => {
+    const said = "The tests passed, the staging build is healthy, and all the migrations have been checked. Should I deploy? (yes/no)";
+    const row = (waiting_for: string) => waitingSummary(agent("a", { mark: "new", last_message: waiting_for, waiting_for }));
+    expect(row(said)).toEqual({ status: "new", line: `…${said.slice(-71).trimStart()}`, full: said });
+    // A question further in front does not count.
+    expect(row(`Why did it fail? ${said.replace("Should I deploy? (yes/no)", "It is deployed.")}`).line.startsWith("Why did it fail?")).toBe(true);
+  });
+
+  it("knows a question in quotes by the words before it, also when its line had Markdown marks", () => {
+    const quoted = "“Is `staging` the one to use?”";
+    for (const [last_message, status] of [[`请回答：\n${quoted}`, "asked"], [`For example:\n${quoted}`, "new"]] as const) {
+      expect(waitingSummary(agent("a", { mark: "new", last_message, waiting_for: quoted.replaceAll("`", "") })).status).toBe(status);
+    }
+  });
+
   it("never shows the middle of a line as its beginning: one of the hooks' limit keeps its end", () => {
     const said = `Do not deploy the build to production ${"or to the test machines ".repeat(60)}yet. Keep the earlier release.`;
     for (const limit of [200, 1000]) {
@@ -132,6 +147,7 @@ describe("one line on what happened", () => {
     const both = { ...approval("a", 1, "shell：bash -lc cargo test"), kind: "codex", pending_questions: ["选哪个分支？"] };
     expect(waitingSummary(both)).toEqual({ status: "needs_approval", line: "要运行：cargo test\n选哪个分支？", full: "要运行：cargo test\n选哪个分支？" });
     expect(waitingSummary({ ...both, pending_questions: [`${"前文".repeat(50)}选哪个分支？`] }).line).toBe(`要运行：cargo test\n…${"前文".repeat(50).slice(-65)}选哪个分支？`);
+    expect(waitingSummary({ ...both, pending_questions: [`${"前文".repeat(50)}选一个分支：`] }).line).toBe(`要运行：cargo test\n…${"前文".repeat(50).slice(-65)}选一个分支：`);
   });
 });
 

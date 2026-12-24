@@ -159,10 +159,13 @@ type Waits = Pick<AgentView, "status" | "mark"> & Said & { asleep?: boolean };
 /** The reply its last turn ended with; empty when that turn ended without one, or waits in a question tool: it has not ended. */
 export const lastReply = (agent: Said): string => agent.silent || agent.wait_kind === "question_tool" ? "" : agent.last_message ?? "";
 
+/** Whether the saved reply goes on to its closing line, which has no Markdown marks: then it says what came before it. */
+const savedWhole = (reply: string, closing: string): boolean => plainLine(reply.trimEnd().split("\n").pop() ?? "").endsWith(closing);
+
 /** A wait recorded as a question is one however it is worded ("Pick a branch:"). Else a reply asks when it ends on a
  *  question mark. `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */
 const asks = (agent: Said): boolean =>
-  agent.wait_kind === "question_tool" || agent.wait_kind === "turn_question" || endsOnQuestion(agent.waiting_for && !agent.last_message?.trimEnd().endsWith(agent.waiting_for)
+  agent.wait_kind === "question_tool" || agent.wait_kind === "turn_question" || endsOnQuestion(agent.waiting_for && !savedWhole(agent.last_message ?? "", agent.waiting_for)
     ? agent.waiting_for : lastReply(agent) || agent.waiting_for || null);
 
 export function viewKey(agent: Waits): ViewKey {
@@ -235,7 +238,7 @@ export function cutInFront(agent: Pick<AgentView, "status" | "waiting_for" | "wa
 }
 
 /** One line of at most `max` characters, whitespace collapsed. A command, a path or a result is cut at its end; a
- *  question keeps its end ("…要我现在合并吗？"). */
+ *  question keeps its end ("…要我现在合并吗？"), and so does a result that has one there ("… Deploy it? (yes/no)"). */
 export function clip(text: string, max: number, keep: "start" | "end"): string {
   const flat = text.replace(/\s+/g, " ").trim();
   const chars = [...flat];
