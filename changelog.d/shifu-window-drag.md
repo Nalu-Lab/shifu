@@ -1,2 +1,0 @@
-- 拖动窗口边缘时，Shifu 不再卡住或在窗口边上留出一条空白。拖动时终端先保持原来的大小，松开或停住后再一次调整到位；以前每挪一步，每个打开的对话都会重画一遍。
-- Dragging the window's edge no longer freezes Shifu or leaves a blank strip beside the page. The terminals keep their size while you drag and take the new one once, when you let go or pause. Before, every open conversation was drawn again at each step.
