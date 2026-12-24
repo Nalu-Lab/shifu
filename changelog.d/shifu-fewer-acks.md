@@ -1,2 +1,0 @@
-- 对话在后台干活时，Shifu 更省电：终端输出的回执改为每秒一次（或每 64 KiB 一次），不再每次刷新都回一次。大量输出照常不会卡住。
-- Shifu uses less CPU while conversations work: the page confirms terminal output about once a second, or every 64 KiB, instead of once for every redraw. Large output flows as before.
