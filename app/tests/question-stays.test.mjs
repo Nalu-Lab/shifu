@@ -73,8 +73,10 @@ async function open(browser, server, now, hideRead) {
           return { phase: "queued", input: "answer-1" };
         }
         case "ask_answer_status": return "queued";
+        case "agent_resume": (window.__resumed ??= []).push(args.name); return null;
         case "task_add_agent": {
-          state.agents.push({ ...state.agents[0], name: "claude-added", title: "Added", session_id: "s-added", status: "running", ask: null });
+          // Its command has ended by the time the list is read.
+          state.agents.push({ ...state.agents[0], name: "claude-added", title: "Added", session_id: "s-added", status: "exited", exited: true });
           state.file.tasks.find((t) => t.id === args.id).agents.push("claude-added");
           return { file: copy(state.file), agent: "claude-added" };
         }
@@ -362,13 +364,24 @@ scene("questions that ⌘J opens under the Setup Checklist stay listed; without 
   await expect.poll(() => listed(page)).toEqual(["Login bug"]);
 });
 
-scene("a question the person has read leaves as they add a conversation with ⌘T", quiet, async (page) => {
+scene("a question the person has read leaves as they add a conversation with ⌘T, or reopen a tab with ⇧⌘T; a command that has ended is not run again", quiet, async (page) => {
   const said = "Which branch?";
-  await does(page, view("claude-lead", "Release plan", { status: "needs_reply", status_since: ago(5), pane_id: "%9", wait_id: "Q", wait_kind: "turn_question", turn_done: true, waiting_for: said, last_message: said }));
-  await page.waitForTimeout(2000);
-  expect(await listed(page)).toEqual(["Login bug", "Changelog", "Release plan"]);
+  const both = ["Login bug", "Changelog"];
+  const leadAsks = async (wait_id) => {
+    await does(page, view("claude-lead", "Release plan", { status: "needs_reply", status_since: ago(5), pane_id: "%9", wait_id, wait_kind: "turn_question", turn_done: true, waiting_for: said, last_message: said }));
+    await page.waitForTimeout(2000);
+    expect(await listed(page)).toEqual([...both, "Release plan"]);
+  };
+  await leadAsks("Q");
   await menu(page, "new");
   await page.locator(".add-pop .agent-item").first().click();
   await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-added");
-  await expect.poll(() => listed(page)).toEqual(["Login bug", "Changelog"]);
+  await expect.poll(() => listed(page)).toEqual(both);
+  await menu(page, "close");
+  await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-lead");
+  await leadAsks("R");
+  await menu(page, "reopen-closed");
+  await expect.poll(() => front(page), { timeout: 5000 }).toBe("claude-added");
+  await expect.poll(() => listed(page)).toEqual(both);
+  expect(await page.evaluate("window.__resumed ?? []")).toEqual([]);
 });

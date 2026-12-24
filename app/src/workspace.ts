@@ -497,13 +497,16 @@ export class Workspace {
     return true;
   }
 
-  /** Restore one tab without replacing any layout changes made after it was closed. */
-  async reopenClosed(): Promise<void> {
+  /** Restore one tab, or those closed together, without replacing any layout changes made after. Says which came last. */
+  async reopenClosed(): Promise<string | undefined> {
     const first = await this.reopenOne();
-    if (first?.batch === undefined) return;
-    while (this.closed.at(-1)?.batch === first.batch) {
-      if (!(await this.reopenOne())) return;
+    let last = first;
+    while (first?.batch !== undefined && this.closed.at(-1)?.batch === first.batch) {
+      const next = await this.reopenOne();
+      if (!next) break;
+      last = next;
     }
+    return last?.options.id;
   }
 
   /** Reopens the latest closed tab that can be, and says which; null when none could. */

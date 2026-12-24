@@ -156,15 +156,18 @@ describe("a question the person has seen leaves once they open another conversat
     expect(listed()).toEqual(["a"]);
   });
 
-  it.each(each)("one they open under a page that stays over it is still listed, and leaves once it was in front of them and they went on (%s)", (_, open) => {
+  it.each(each.flatMap(([way, open]) => [
+    [way, "under a page that stays over it", open, (on: boolean) => setCovered(on)],
+    [way, "as the window goes to the background", open, (on: boolean) => setWindowFocused(!on)],
+  ] as const))("one they open where they cannot see it is still listed, and leaves once it was in front of them and they went on (%s, %s)", (_way, _where, open, hide) => {
     now(asking("b"), asking("c"));
-    setCovered(true);
+    hide(true);
     open("b");
     pass(5000);
     open("c");
     pass(5000);
     expect([listed().sort(), attentionCount()]).toEqual([["b", "c"], 2]);
-    setCovered(false);
+    hide(false);
     pass(1500);
     expect(listed().sort()).toEqual(["b", "c"]);
     open("a");
@@ -396,7 +399,7 @@ describe("a question the person has seen leaves once they open another conversat
         this.movedOn += before - this.listed().length;
       }
       this.saw = "";
-      if (!this.covered && !this.aside(name)) {
+      if (this.focused && !this.covered && !this.aside(name)) {
         if (this.held === name) this.held = null;
         [this.waits.get(name)?.id ?? "", ...this.questions(name)].forEach((id) => this.over.add(id));
       }
@@ -440,7 +443,7 @@ describe("a question the person has seen leaves once they open another conversat
 
   it("holds whatever happens in whatever order: no question they have seen is listed once they moved on, and none they have not is missing", () => {
     let movedOn = 0;
-    let underCover = 0;
+    let unseen = 0;
     const reached: Record<string, number> = {};
     for (let seed = 1; seed <= 40; seed++) {
       let state = seed;
@@ -496,13 +499,13 @@ describe("a question the person has seen leaves once they open another conversat
           count("the person");
           // The page that covers the conversations goes as one is opened (Progress), or stays over it (a guide).
           if (rule.covered && below(2)) cover(false);
-          if (rule.covered && rule.listed().includes(name)) underCover++;
+          if ((rule.covered || !rule.focused) && rule.listed().includes(name)) unseen++;
           if (way === "other task") { front(null); wait(100 * below(20)); front(other); wait(100 * below(20)); }
           if (way === "drawer over another") front(other);
           if (way.startsWith("drawer")) opened(name);
           front(name);
           if (!way.startsWith("drawer")) opened(name);
-          return `${name} (${way}${rule.covered ? ", under a page" : ""})`;
+          return `${name} (${way}${rule.covered ? ", under a page" : ""}${rule.focused ? "" : ", window away"})`;
         },
         "an agent brings forward": () => { const name = one([...NAMES, null]); count("an agent"); front(name); return String(name); },
         "the window comes and goes": () => { const focused = !rule.focused; setWindowFocused(focused); rule.set({ focused }); return focused ? "in front" : "away"; },
@@ -545,7 +548,7 @@ describe("a question the person has seen leaves once they open another conversat
     }
     // The walk does reach what it is for: whoever moves the view on, from each of these, and more than a few times.
     expect(movedOn).toBeGreaterThan(200);
-    expect(underCover).toBeGreaterThan(50);
+    expect(unseen).toBeGreaterThan(50);
     const states = ["nothing", "approval", "turn", "marked unread", "put aside", "question, seen", "question, too short", "question, covered", "question, window away"];
     expect(Object.keys(reached).sort()).toEqual(["an agent", "the person"].flatMap((who) => states.map((state) => `${who}: ${state}`)).sort());
     expect(Math.min(...Object.values(reached)), JSON.stringify(reached)).toBeGreaterThan(5);

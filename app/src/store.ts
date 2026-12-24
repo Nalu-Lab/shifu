@@ -189,15 +189,16 @@ export function initWaitingOpened(initial: WaitingSeen): void {
 }
 
 /** Called only after a user-requested opening succeeded. Polling and active-panel restoration do not dismiss. With read
- *  questions hidden, the one they had read in the conversation they came from counts as opened too. Opened under something
- *  that still lies over it (`setCovered`), a conversation has not been seen: it is in front, and no more. */
+ *  questions hidden, the one they had read in the conversation they came from counts as opened too. A conversation opened
+ *  where they cannot see it, under something that stays over it (`setCovered`) or in a window that is away, is in front
+ *  and no more. */
 export function dismissWaitingFor(name: string): void {
   // The drawer says what was opened before the panel in front changes.
   noteRead();
   if (hideRead && lastRead && lastRead.name !== name) recordOpened(lastRead, findAgent(lastRead.name));
   lastRead = undefined;
   const agent = agents.find((a) => a.name === name);
-  if (covered || !agent || isSnoozed(agent, Date.now() / 1000)) return;
+  if (covered || !windowFocused || !agent || isSnoozed(agent, Date.now() / 1000)) return;
   // Opened again, it is no longer held unread.
   if (name === unreadHold) unreadHold = null;
   recordOpened(agent);

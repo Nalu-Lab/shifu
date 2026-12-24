@@ -311,6 +311,11 @@ async function main() {
     dismissWaitingFor(name);
     resumeExited(name);
   };
+  /** The person added this conversation or brought back its tab. Nothing is started for it: one whose command ended at
+   *  once is not run again. */
+  const wentOnTo = (name?: string) => {
+    if (name && getActiveAgent() === name) dismissWaitingFor(name);
+  };
   /** Conversations whose resume, retry or restart was asked for and is not answered yet. */
   const relaunching = new Set<string>();
   /** Starts the process of a conversation whose process is gone, when the user chose it: its row in the sidebar, its
@@ -410,12 +415,10 @@ async function main() {
       const here = getCurrentId();
       if (here) void persistCurrent(here);
     }
-    if (agent) await openLaunched(nav, taskId, agent, place);
-  };
-  /** Opens the tab of the conversation that request `nav` started; in front, the person has gone on to it. */
-  const openLaunched = async (nav: number, taskId: string, agent: string, place?: Place) => {
+    if (!agent) return;
     const focus = () => isLatestNav(nav);
-    if (await placeTab(taskId, agent, focus, place) && focus() && workspace.activeAgent() === agent) openedByUser(agent);
+    const opened = await placeTab(taskId, agent, focus, place);
+    if (opened && focus() && workspace.activeAgent() === agent) openedByUser(agent);
   };
   /** Tasks whose delete is under way, with what has to wait for its outcome: the conversation clicked in it while
    *  its dock was empty, and the tabs of conversations that finished starting in it. If the delete fails they are
@@ -532,7 +535,8 @@ async function main() {
     await syncTasks();
     // Every conversation that started gets its tab in its task, also the earlier of two started in a row and one
     // whose task the user left meanwhile; only the latest request's tab comes to the front (#317).
-    await openLaunched(nav, id, agent, { group, direction });
+    await placeTab(id, agent, () => isLatestNav(nav), { group, direction });
+    wentOnTo(agent);
   };
 
   /** Which agent each pinned role is (its model is remembered per agent, like everywhere else). Asked the first
@@ -998,7 +1002,7 @@ async function main() {
   const reopenClosed = () => {
     hideUndo();
     hideProgress();
-    reopening = reopening.then(() => workspace.reopenClosed()).catch(reportError);
+    reopening = reopening.then(() => workspace.reopenClosed()).then(wentOnTo).catch(reportError);
   };
   undoButton.addEventListener("click", reopenClosed);
 
