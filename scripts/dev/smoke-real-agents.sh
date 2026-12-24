@@ -266,7 +266,8 @@ for r in json.load(sys.stdin):
 }
 
 # last_has <name> <text>: the conversation's last message (as Shifu's hooks recorded it) contains the text.
-# last_is <name> <text>: it is that text, give or take case, spaces and a final full stop.
+# last_is <name> <text>: it is that text, or a sum with it as the result ("17 + 25 = 42"), give or take case, spaces
+# and a final full stop.
 last_has() {
   shifu status --json 2>/dev/null | python3 -c '
 import json, sys
@@ -277,7 +278,9 @@ last_is() {
   shifu status --json 2>/dev/null | python3 -c '
 import json, sys
 norm = lambda t: " ".join((t or "").split()).rstrip(".").strip("`*").lower()
-sys.exit(0 if any(r["name"] == sys.argv[1] and norm(r.get("last_message")) == norm(sys.argv[2]) for r in json.load(sys.stdin)) else 1)
+want = norm(sys.argv[2])
+said = [norm(r.get("last_message")) for r in json.load(sys.stdin) if r["name"] == sys.argv[1]]
+sys.exit(0 if any(text == want or text.endswith("= " + want) for text in said) else 1)
 ' "$1" "$2"
 }
 
@@ -317,14 +320,18 @@ turn_over() { s_=$(row "$1" 'r["status"]'); [ "$s_" = idle ] || [ "$s_" = needs_
 # The question Claude itself asks before a folder's first conversation ("Is this a project you created or one you
 # trust?", default "No, exit") belongs to Claude, not Shifu: it is answered here once, in this private tmux, with
 # "Yes, I trust this folder", and named in the summary.
+# Claude drops keys in the first fifth of a second after it draws the question, so Enter waits until the pointer is
+# seen on Yes: on "No, exit" it would end the conversation.
 claude_ready() {
   name=$1
   if [ ! -e "$t/trusted-$name" ] && screen "$name" | grep -Fq "Yes, I trust this folder"; then
-    : > "$t/trusted-$name"
-    echo "Answered Claude's own folder-trust question (Yes) for $(row "$name" 'r["cwd"]')" >> "$log/notes.txt"
-    "$(tmux_bin)" -L "$SHIFU_SOCKET" send-keys -t "$(pane_of "$name")" Down
-    sleep 0.5
-    "$(tmux_bin)" -L "$SHIFU_SOCKET" send-keys -t "$(pane_of "$name")" Enter
+    if screen "$name" | grep -Eq "❯ *Yes, I trust this folder"; then
+      : > "$t/trusted-$name"
+      echo "Answered Claude's own folder-trust question (Yes) for $(row "$name" 'r["cwd"]')" >> "$log/notes.txt"
+      "$(tmux_bin)" -L "$SHIFU_SOCKET" send-keys -t "$(pane_of "$name")" Enter
+    else
+      "$(tmux_bin)" -L "$SHIFU_SOCKET" send-keys -t "$(pane_of "$name")" Down
+    fi
     return 1
   fi
   [ "$(row "$name" 'r["status"]')" = exited ] && return 2

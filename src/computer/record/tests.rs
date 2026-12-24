@@ -437,18 +437,23 @@ fn files_older_than_fourteen_days_are_deleted_when_the_relay_starts() {
     fs::create_dir_all(&shots).unwrap();
     let old = fixed_time() - Duration::from_secs(15 * 24 * 3600);
     let recent = fixed_time() - Duration::from_secs(13 * 24 * 3600);
-    for (path, time) in [(dir.join("actions/2026-11-22.jsonl"), old), (dir.join("actions/2026-11-24.jsonl"), recent),
-        (shots.join("old-after.png"), old), (shots.join("new-after.png"), recent), (dir.join("actions/actions.lock"), old)] {
-        fs::write(&path, b"x").unwrap();
-        File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+    // As Shifu names them, a write that a crash cut short included.
+    let id = record_id(old);
+    let (before, after, half) = (format!("{id}-before.jpg"), format!("{id}-after.png"), format!(".{id}-after.png.4711.0.tmp"));
+    let gone = [dir.join("actions/2026-11-22.jsonl"), shots.join(before), shots.join(&after), shots.join(half)];
+    // Someone else's, as old: only the name tells.
+    let theirs = ["mine.png", "old-after.png", "after.png", ".mine.png.1.0.tmp", ".hidden", &after.replace("after", "later"), &after.replace("png", "gif"),
+        &format!("{id}.png"), &format!("copy of {after}")].map(|name| shots.join(name));
+    let days = ["notes.jsonl", "2026-11-22 copy.jsonl", "2026-11-22.txt", "actions.lock", "26-11-22.jsonl"].map(|name| dir.join("actions").join(name));
+    let new = [dir.join("actions/2026-11-24.jsonl"), shots.join(format!("{}-after.png", record_id(recent)))];
+    let all = gone.iter().chain(&theirs).chain(&days).map(|p| (p, old)).chain(new.iter().map(|p| (p, recent)));
+    for (path, time) in all {
+        fs::write(path, b"x").unwrap();
+        File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
     }
     relay(&dir).prune();
-    let left = |p: &Path| p.exists();
-    assert!(!left(&dir.join("actions/2026-11-22.jsonl")));
-    assert!(left(&dir.join("actions/2026-11-24.jsonl")));
-    assert!(!left(&shots.join("old-after.png")));
-    assert!(left(&shots.join("new-after.png")));
-    assert!(left(&dir.join("actions/actions.lock")), "the lock file is never pruned");
+    for path in &gone { assert!(!path.exists(), "{}", path.display()); }
+    for path in theirs.iter().chain(&days).chain(&new) { assert!(path.exists(), "{}", path.display()); }
     let _ = fs::remove_dir_all(&dir);
 }
 

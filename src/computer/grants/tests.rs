@@ -582,6 +582,27 @@ fn a_waited_request_replaced_lapsed_or_taken_back_says_which() {
 }
 
 #[test]
+fn what_is_not_named_as_a_launch_or_a_request_is_never_cleared_away() {
+    let dir = temp("strays");
+    register_launch(&dir, &tk("a"), &dir, "a", None, noon()).unwrap();
+    let old = id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.Notes"], false), noon()).unwrap());
+    let file = |(folder, name): (&str, &str)| dir.join(folder).join(format!("{name}.json"));
+    let theirs = [(LAUNCHES, "notes"), (LAUNCHES, "abc"), (REQUESTS, "notes"), (REQUESTS, "2026-12-24"), (REQUESTS, "1798119972139-copy")].map(file);
+    // Malformed under a name of Shifu's own: those go.
+    let broken = [(LAUNCHES, "0".repeat(64).as_str()), (REQUESTS, "1798119972139-0000beef")].map(file);
+    for path in theirs.iter().chain(&broken) { fs::write(path, "{\"mine\":true}").unwrap(); }
+    let later = noon() + LAUNCH_LIFETIME + REQUEST_LIFETIME + Duration::from_secs(1);
+    register_launch(&dir, &tk("b"), &dir, "b", None, later).unwrap();
+    forget_launches(&dir, &dir, "b", later);
+    request(&dir, &me("c"), &tk("c"), None, &ask(&["com.apple.Notes"], false), later).unwrap();
+    for path in &theirs { assert_eq!(fs::read_to_string(path).unwrap(), "{\"mine\":true}", "{}", path.display()); }
+    for path in &broken { assert!(!path.exists(), "{}", path.display()); }
+    assert!(!file((REQUESTS, old.as_str())).exists(), "nobody answered it in time");
+    assert!(!file((LAUNCHES, sha256_hex(&tk("a")).as_str())).exists(), "too old");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_request_withdrawn_for_a_newer_one_is_not_read_as_denied_in_between() {
     let dir = temp("answer-between");
     let token = tk("a");

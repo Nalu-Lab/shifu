@@ -558,13 +558,33 @@ fn link_is_free(layout: &Layout) -> Result<(), Failure> {
     }
 }
 
-/// Temporary folders a crashed run left behind.
+/// Whether `path` is what a crashed run left behind: a staging folder with nothing in it but what `install_version`
+/// puts there, or its link before that was moved into place, each under a name Shifu gives. Anything else that begins
+/// with `.tmp-` is someone else's.
+fn is_leftover(path: &Path) -> bool {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(".tmp-")) else { return false };
+    let Ok(kind) = fs::symlink_metadata(path).map(|m| m.file_type()) else { return false };
+    if let Some(process) = name.strip_prefix("link-") {
+        return kind.is_symlink() && number(process);
+    }
+    // `.tmp-<version>.<process>.<n>` (`stage::make`); up to 0.4.35 `.tmp-<process>-<version>`.
+    let named = match (name.split_once('-'), name.rsplitn(3, '.').collect::<Vec<_>>().as_slice()) {
+        (Some((process, version)), _) => number(process) && parse_version(version).is_some(),
+        (None, [n, process, version]) => number(n) && number(process) && parse_version(version).is_some(),
+        _ => false,
+    };
+    named && kind.is_dir() && fs::read_dir(path).is_ok_and(|mut all| all.all(|entry| {
+        entry.is_ok_and(|e| e.file_name().to_str().is_some_and(|n| {
+            matches!(n, "unpacked" | "replaced") || (n.starts_with("node-v") && n.ends_with(".tar.gz"))
+        }))
+    }))
+}
+
+/// Removes what crashed runs left behind (`is_leftover`).
 fn clear_leftovers(layout: &Layout) {
-    for entry in fs::read_dir(&layout.root).into_iter().flatten().flatten() {
-        if entry.file_name().to_string_lossy().starts_with(".tmp-") {
-            let path = entry.path();
-            let _ = if path.is_dir() && !path.is_symlink() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
-        }
+    for path in fs::read_dir(&layout.root).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| is_leftover(path)) {
+        let _ = if path.is_symlink() { fs::remove_file(&path) } else { fs::remove_dir_all(&path) };
     }
 }
 
@@ -583,8 +603,7 @@ fn install_version(layout: &Layout, opts: &Options, version: &str) -> Result<(),
         if free_bytes(&layout.root).is_some_and(|free| free < opts.min_free) {
             return Err(Failure::DiskFull);
         }
-        let scratch = Scratch(layout.root.join(format!(".tmp-{}-{version}", std::process::id())));
-        fs::create_dir_all(&scratch.0).map_err(|e| io_failure("mkdir", e))?;
+        let scratch = Scratch(crate::stage::make(&layout.root, &format!(".tmp-{version}")).map_err(|e| io_failure("mkdir", e))?);
         let stem = format!("node-{version}-{}", opts.platform.dist);
         let file = format!("{stem}.tar.gz");
         let release = format!("{}/{version}", opts.source.base);
@@ -654,7 +673,6 @@ fn install_version(layout: &Layout, opts: &Options, version: &str) -> Result<(),
     }
     // Point `node` at it with one rename, so the PATH never sees a missing folder.
     let link = layout.root.join(format!(".tmp-link-{}", std::process::id()));
-    let _ = fs::remove_file(&link);
     std::os::unix::fs::symlink(format!("node-{version}"), &link).map_err(|e| io_failure("symlink", e))?;
     // A rename would silently replace a file by that name.
     link_is_free(layout).inspect_err(|_| {
@@ -719,11 +737,12 @@ pub fn update(layout: &Layout, opts: &Options) -> Result<Installed, Failure> {
     Ok(Installed { version, previous, changed: true })
 }
 
-/// What Shifu makes in the runtime folder, and so may sweep away: `node-<version>` folders, `npm-global` and
-/// `.tmp-*` staging. The `node` link is removed on its own, only while it is a symlink (Shifu never makes anything
-/// else there). Anything else is someone else's.
-fn shifu_made(name: &str) -> bool {
-    name == "npm-global" || name.starts_with(".tmp-") || name.strip_prefix("node-").is_some_and(|v| parse_version(v).is_some())
+/// What Shifu makes in the runtime folder, and so may sweep away: `node-<version>` folders, `npm-global` and what a
+/// crashed run left (`is_leftover`). The `node` link is removed on its own, only while it is a symlink (Shifu never
+/// makes anything else there). Anything else is someone else's.
+fn shifu_made(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    name == "npm-global" || name.strip_prefix("node-").is_some_and(|v| parse_version(v).is_some()) || is_leftover(path)
 }
 
 /// Removes Shifu's Node and the agents installed with it: only what Shifu made in `~/.shifu/runtime` (the folder
@@ -741,11 +760,10 @@ pub fn remove(layout: &Layout) -> Result<Option<String>, String> {
         fs::remove_file(layout.node_link()).map_err(|e| crate::trf!("删不掉 {}：{e}", "Cannot remove {}: {e}", layout.node_link().display()))?;
     }
     for entry in fs::read_dir(&layout.root).map_err(|e| e.to_string())?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !shifu_made(&name) {
+        let path = entry.path();
+        if !shifu_made(&path) {
             continue;
         }
-        let path = entry.path();
         let kind = fs::symlink_metadata(&path).map(|m| m.file_type()).map_err(|e| e.to_string())?;
         let gone = if kind.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
         gone.map_err(|e| crate::trf!("删不掉 {}：{e}", "Cannot remove {}: {e}", path.display()))?;
@@ -1107,7 +1125,10 @@ mod tests {
         fixture.release(&work, "v22.1.0", None);
         let layout = Layout::for_home(work.join("home"));
         install(&layout, &fixture.options()).unwrap();
-        fs::create_dir_all(layout.root.join(".tmp-123-v22.0.0/unpacked")).unwrap();
+        // As 0.4.35 and this version name them, and a link that was about to be moved into place.
+        for left in [".tmp-123-v22.0.0/unpacked", ".tmp-v22.0.0.123.0/replaced/bin"] { fs::create_dir_all(layout.root.join(left)).unwrap(); }
+        fs::write(layout.root.join(".tmp-v22.0.0.123.0/node-v22.0.0-darwin-arm64.tar.gz"), "half").unwrap();
+        std::os::unix::fs::symlink("node-v22.0.0", layout.root.join(".tmp-link-123")).unwrap();
         fs::create_dir_all(layout.npm_bin()).unwrap();
         fs::write(layout.npm_bin().join("gemini"), "").unwrap();
         fixture.release(&work, "v22.2.0", None);
@@ -1417,6 +1438,37 @@ mod tests {
         assert_eq!(with_managed(full, "/Users/e"), full);
         // `PATH=''` is one empty entry, the current folder too: it is kept.
         assert_eq!(with_managed("", "/Users/e"), ":/Users/e/.shifu/runtime/npm-global/bin:/Users/e/.shifu/runtime/node/bin");
+    }
+
+    #[test]
+    fn what_only_looks_like_a_leftover_is_kept_by_install_update_and_remove() {
+        let work = temp("theirs");
+        let fixture = Fixture::start();
+        fixture.release(&work, "v22.1.0", None);
+        let layout = Layout::for_home(work.join("home"));
+        let pid = std::process::id();
+        // Names of a person's own, and Shifu's names with something of theirs inside or in their place.
+        let folders = [".tmp-npm-backup".to_string(), ".tmp-".into(), ".tmp-1-backup".into(), ".tmp-v22.1.0".into(), ".tmp-v22.1.0.old.0".into(),
+            ".tmp-link-7".into(), ".tmp-9-v1.0.0".into(), format!(".tmp-v22.1.0.{pid}.0"), format!(".tmp-v22.2.0.{pid}.0")];
+        for folder in &folders {
+            fs::create_dir_all(layout.root.join(folder)).unwrap();
+            fs::write(layout.root.join(folder).join("notes.txt"), "mine").unwrap();
+        }
+        fs::write(layout.root.join(".tmp-link-8"), "mine").unwrap();
+        fs::write(layout.root.join(".tmp-8-v1.0.0"), "mine").unwrap();
+        let kept = || {
+            for folder in &folders { assert_eq!(fs::read_to_string(layout.root.join(folder).join("notes.txt")).unwrap(), "mine", "{folder}"); }
+            for file in [".tmp-link-8", ".tmp-8-v1.0.0"] { assert_eq!(fs::read_to_string(layout.root.join(file)).unwrap(), "mine", "{file}"); }
+        };
+        install(&layout, &fixture.options()).unwrap();
+        kept();
+        fixture.release(&work, "v22.2.0", None);
+        update(&layout, &fixture.options()).unwrap();
+        kept();
+        assert_eq!(remove(&layout).unwrap().as_deref(), Some("v22.2.0"));
+        kept();
+        assert_eq!(entries(&layout.root).len(), folders.len() + 2, "nothing of Shifu's is left");
+        fs::remove_dir_all(&work).unwrap();
     }
 
     #[test]

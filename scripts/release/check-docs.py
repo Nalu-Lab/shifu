@@ -111,7 +111,7 @@ def check_package_guides():
     def block(rel):
         found = re.findall(r"^( *)shasum -a 256 -c SHA256SUMS && \(\n(.*?)^\1\)$", read(rel), re.M | re.S)
         return [re.sub(r"\s+#.*", "", line).strip() for line in found[0][1].splitlines()] if len(found) == 1 else None
-    web = '"$HOME/.cargo/bin/web"'
+    web = ".cargo/bin/web"  # in any spelling: a command beside the block would change how often it is named
     want = block("docs/INSTALL.md")
     for rel in ["docs/INSTALL.md", "docs/INSTALL.zh-CN.md", "scripts/release/INSTALL.en.md", "scripts/release/INSTALL.zh-CN.md"]:
         if not want or want[0] != "set -e" or block(rel) != want or read(rel).count(web) != "\n".join(want).count(web):

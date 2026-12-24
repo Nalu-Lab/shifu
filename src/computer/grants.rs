@@ -144,11 +144,12 @@ fn parse_launch(path: &Path, value: &Value, now: SystemTime) -> Option<Launch> {
         title: value["title"].as_str().map(clean_reason).filter(|t| !t.is_empty()) })
 }
 
-/// Deletes launches too old or malformed, and those of conversation `of` (a home and a name).
+/// Deletes launches too old or malformed, and those of conversation `of` (a home and a name). A launch is looked up by
+/// its name (`launch_path`): a file under any other is none, and not Shifu's to delete.
 fn prune_launches(dir: &Path, now: SystemTime, of: Option<(&Path, &str)>) {
     let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let of = of.map(|(home, name)| (canonical(home), name));
-    for (path, value) in json_files(&dir.join(LAUNCHES)) {
+    for (path, value) in json_files(&dir.join(LAUNCHES)).into_iter().filter(|(path, _)| is_hex(&stem(path), 64)) {
         let gone = match parse_launch(&path, &value, now) {
             None => true,
             Some(launch) => of.as_ref().is_some_and(|(home, name)| launch.conversation == *name && canonical(&launch.home) == *home),
@@ -506,10 +507,12 @@ fn pending(path: &Path, value: &Value, now: SystemTime) -> Option<Value> {
         "reason":clean_reason(value["reason"].as_str().unwrap_or("")),"createdAt":value["createdAt"]}))
 }
 
-/// Deletes requests nobody answered in time, and malformed ones.
+/// Deletes requests nobody answered in time, and malformed ones: files under a name `request_id` gives. Any other is
+/// not Shifu's to delete.
 fn prune_requests(dir: &Path, now: SystemTime) {
+    let named = |id: &str| id.split_once('-').is_some_and(|(ms, rest)| ms.len() >= 13 && ms.bytes().all(|b| b.is_ascii_digit()) && is_hex(rest, 8));
     for (path, value) in json_files(&dir.join(REQUESTS)) {
-        if pending(&path, &value, now).is_none() { let _ = fs::remove_file(&path); }
+        if named(&stem(&path)) && pending(&path, &value, now).is_none() { let _ = fs::remove_file(&path); }
     }
 }
 
