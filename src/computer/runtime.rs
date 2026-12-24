@@ -143,12 +143,11 @@ fn open_helper(app: &Path, args: &[&std::ffi::OsStr]) -> Command {
 fn permission_status(app: &Path) -> Result<Value, String> {
     let home = home()?;
     private_dir(&home)?;
-    let path = home.join(format!("permission-status-{}.json", std::process::id()));
-    let _ = fs::remove_file(&path);
+    let folder = RunFolder::new(&home)?;
+    let path = folder.0.join("permission-status.json");
     let status = open_helper(app, &[std::ffi::OsStr::new("--permission-status-file"), path.as_os_str()])
         .stdin(Stdio::null()).stdout(Stdio::null()).status().map_err(|e| e.to_string())?;
     let text = fs::read_to_string(&path);
-    let _ = fs::remove_file(&path);
     if !status.success() { return Err(crate::lang::tr("辅助程序没能报告权限状态", "The helper could not report its permission status").into()); }
     serde_json::from_str(&text.map_err(|e| crate::trf!("无法读取辅助程序权限状态：{e}", "Cannot read the helper's permission status: {e}"))?).map_err(|e| crate::trf!("无法读取辅助程序权限状态：{e}", "Cannot read the helper's permission status: {e}"))
 }
@@ -396,7 +395,26 @@ struct Native {
     stream: UnixStream,
     child: Child,
     token: String,
-    directory: PathBuf,
+    _folder: RunFolder,
+}
+
+/// The folder of one run of the helper, made for it and private. The files made in it go with it, by name, and the
+/// folder if nothing else is in it.
+struct RunFolder(PathBuf);
+
+impl RunFolder {
+    const FILES: [&str; 3] = ["provider.sock", "token", "permission-status.json"];
+
+    fn new(home: &Path) -> Result<Self, String> {
+        crate::stage::make(home, "run").map(Self).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for RunFolder {
+    fn drop(&mut self) {
+        for name in Self::FILES { let _ = fs::remove_file(self.0.join(name)); }
+        let _ = fs::remove_dir(&self.0);
+    }
 }
 
 fn read_request(reader: impl Read) -> Result<Value, String> {
@@ -410,22 +428,15 @@ fn read_request(reader: impl Read) -> Result<Value, String> {
     Ok(request)
 }
 
-/// Removes a run's folder: the two files made for it, by name, and the folder if nothing else is in it.
-fn clear_run(directory: &Path) {
-    for name in ["provider.sock", "token"] { let _ = fs::remove_file(directory.join(name)); }
-    let _ = fs::remove_dir(directory);
-}
-
 impl Native {
     fn start(home: &Path) -> Result<Self, String> {
-        let directory = home.join(format!("run-{}", std::process::id()));
-        private_dir(&directory)?;
+        let folder = RunFolder::new(home)?;
         let mut random = [0u8; 32];
         File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)).map_err(|e| e.to_string())?;
         let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let token_path = directory.join("token");
+        let token_path = folder.0.join("token");
         private_file(&token_path).and_then(|mut f| f.write_all(token.as_bytes())).map_err(|e| e.to_string())?;
-        let socket = directory.join("provider.sock");
+        let socket = folder.0.join("provider.sock");
         let binary = helper()?;
         let app = binary.parent().and_then(Path::parent).and_then(Path::parent).ok_or(crate::lang::tr("辅助程序不在 .app 中", "The helper is not inside an .app"))?;
         let owner = std::process::id().to_string();
@@ -445,11 +456,10 @@ impl Native {
         };
         let _ = fs::remove_file(&token_path);
         match connected {
-            Ok(stream) => Ok(Self { stream, child, token, directory }),
+            Ok(stream) => Ok(Self { stream, child, token, _folder: folder }),
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                clear_run(&directory);
                 Err(e)
             }
         }
@@ -466,7 +476,6 @@ impl Drop for Native {
         }
         if matches!(self.child.try_wait(), Ok(None)) { let _ = self.child.kill(); }
         let _ = self.child.wait();
-        clear_run(&self.directory);
     }
 }
 
@@ -818,18 +827,23 @@ mod tests {
     }
 
     #[test]
-    fn a_runs_folder_goes_without_other_files() {
-        let home = std::env::temp_dir().join(format!("shifu-run-folder-test-{}", std::process::id()));
-        for (run, extra) in [("run-1", None), ("run-2", Some("shot.png"))] {
-            let folder = home.join(run);
-            fs::create_dir_all(&folder).unwrap();
-            for name in ["provider.sock", "token"].into_iter().chain(extra) { fs::write(folder.join(name), "x").unwrap(); }
-            clear_run(&folder);
-            let left: Vec<_> = fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
-            assert_eq!(left, Vec::from_iter(extra), "{run}");
-            assert_eq!(folder.exists(), extra.is_some(), "{run}");
+    fn a_runs_folder_is_new_and_takes_only_its_own_files_along() {
+        let home = crate::test_common::test_dir::TestDir::new("computer-run-folder");
+        // Left by an earlier process with this id, or somebody else's.
+        let there = home.path().join(format!("run.{}.0", std::process::id()));
+        fs::create_dir(&there).unwrap();
+        fs::write(there.join("provider.sock"), "mine").unwrap();
+        for extra in [None, Some("shot.png")] {
+            let folder = RunFolder::new(home.path()).unwrap();
+            let path = folder.0.clone();
+            assert_ne!(path, there);
+            for name in RunFolder::FILES.into_iter().chain(extra) { fs::write(path.join(name), "x").unwrap(); }
+            drop(folder);
+            let left: Vec<_> = fs::read_dir(&path).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+            assert_eq!(left, Vec::from_iter(extra));
+            assert_eq!(path.exists(), extra.is_some());
         }
-        fs::remove_dir_all(&home).unwrap();
+        assert_eq!(fs::read(there.join("provider.sock")).unwrap(), b"mine");
     }
 
     #[test]
