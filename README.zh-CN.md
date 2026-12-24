@@ -18,8 +18,8 @@
   <a href="README.md">English</a>
 </p>
 
-<p align="center"><img src="docs/images/shifu-workspace-zh.png" width="960" alt="Shifu 演示会话：侧栏「在等你」里有一个 Codex 批准请求和一个 Claude 的提问；Claude Code、Kimi 和 Codex 在同一个任务里分屏工作。"></p>
-<p align="center"><sub>Shifu 0.4.6 的演示会话：项目、终端内容和状态都是布置出来的。</sub></p>
+<p align="center"><img src="docs/images/shifu-workspace-zh.png" width="960" alt="Shifu 演示会话：侧栏在每个项目下列出对话和各自的状态，琥珀色的铃铛显示有几个在等你；Claude Code、Kimi 和 Codex 在同一个任务里分屏工作。"></p>
+<p align="center"><sub>Shifu 自己的界面，演示会话：项目、终端内容和状态都是布置出来的。</sub></p>
 
 ## 为什么用 Shifu
 
@@ -270,7 +270,7 @@ cd app && npm run tauri dev                          # 开发模式
 
 开发构建缓存默认按 8 GiB / 3 天回收，详见[构建缓存说明](docs/BUILD-CACHE.md)。
 
-开发时设 `SHIFU_APP_HOME`、`SHIFU_APP_SOCKET`，测试数据就不会和正在用的混在一起。README 截图由 `python3 site/tools/readme_shot.py zh|en` 生成：在已安装 App 的隔离副本里布置演示会话。
+开发时设 `SHIFU_APP_HOME`、`SHIFU_APP_SOCKET`，测试数据就不会和正在用的混在一起。这里和网站上的侧栏图片由 `node scripts/dev/pictures.mjs` 生成：画的是 App 自己的页面，里面是布置出来的演示会话，不开窗口。
 
 </details>
 

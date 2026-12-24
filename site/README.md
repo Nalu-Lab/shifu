@@ -14,9 +14,9 @@ site/
 ├── main.js           语言偏好记忆、复制安装指令、长代码折叠、复制按钮、滚动淡入；不加载也能正常阅读（安装指令默认展开）
 ├── README.md         本文件
 └── assets/           图片与图标（每张截图都有 -zh / -en 两版，尺寸相同）
-    ├── main-*.webp       首屏：主窗口（桌面）
+    ├── main-*.webp       主窗口，不含底部栏（现在没有页面用到）
     ├── approval-*.webp   Codex 请求批准 git push（桌面「在等你」右图；手机首屏）
-    ├── waiting-*.webp    侧栏到「在等你」为止（桌面）
+    ├── waiting-*.webp    点开铃铛后的图标栏和侧栏（桌面）
     ├── waitlist-*.webp   只有「在等你」列表（手机）
     ├── pane-*.webp       一个 Claude Code 终端（「真终端」）
     ├── newtask-*.webp    新建任务弹窗连同周围（桌面）
@@ -28,12 +28,12 @@ site/
 
 ### 改内容、发新版
 
-1. 改 `src/index.html`（文字、结构）或 `tools/build.py` 顶部的 `RELEASE`（版本号、Release 标签）和 `DEMO`（视频、截图是哪个版本录的）。
+1. 改 `src/index.html`（文字、结构）或 `tools/build.py` 顶部的 `RELEASE`（版本号、Release 标签）和 `DEMO`（视频，以及终端和新建任务的截图，是哪个版本录的）。
 2. **安装步骤不在这里改。**「让 Agent 帮你装」的安装指令、「手动安装」的步骤和「装之前要知道」里的权限说明，都由 `build.py` 从 `docs/INSTALL.zh-CN.md` / `docs/INSTALL.md` 读出来生成（方式 A 的 `text` 代码块、方式 B 的编号列表、`<!-- permission-mode -->` 标记之间的一段）。改安装说明就改这两份文档，再重新生成。安装指令里写明了 Release 标签和网址，必须等于 `RELEASE["tag"]`，否则构建和 `check-docs.py` 都失败；发新版时一起改文档和 README 里的这一句。
 3. 运行 `python3 site/tools/build.py`（只用 Python 标准库），重新生成 `index.html` 和 `en/index.html`。
 4. 运行 `python3 scripts/release/check-docs.py`，确认版本、下载链接、安装步骤、生成页面和演示说明一致。两张生成的页面一起提交。托管时不需要构建步骤。
 
-演示脚注由 `build.py` 的 `DEMO_NOTE` 生成：`DEMO["version"]` 和 `RELEASE["version"]` 不同时写「录制于 0.4.2 …；当前下载是 0.4.3」；重录后把 `DEMO["version"]` 改成发布版本，自动换成「用 Shifu {版本} 在演示项目里录制。是否出现批准请求，取决于各 Agent 的权限设置。」。`DEMO["overlays"]` 为真时再加一句「通知横幅和按键提示是后期叠加的示意」。
+演示脚注由 `build.py` 的 `DEMO_NOTE` 生成：`DEMO["version"]` 和 `RELEASE["version"]` 不同时写「录制于 0.4.2 …；当前下载是 0.4.3」，并说明侧栏的图由当前源码画出（它们不写版本，见「截图怎么来的」）；重录后把 `DEMO["version"]` 改成发布版本，自动换成「用 Shifu {版本} 在演示项目里录制。是否出现批准请求，取决于各 Agent 的权限设置。」。`DEMO["overlays"]` 为真时再加一句「通知横幅和按键提示是后期叠加的示意」。
 
 ### 发布前的一致性检查
 
@@ -64,12 +64,25 @@ site/
 - **左上角品牌名**：非正式 bundle 的实例会自称「Shifu 测试」，合成时用同一版本早先截图里的「Shifu」小块盖住，除此之外画面未改动。
 - 底部用量栏（本机真实额度）被裁掉。
 - 重做：`site/tools/video/` 里的脚本（需要先按「截图怎么来的」编出 App 和 CLI）：`run4.py zh|en` 布置并录制，`overlays.cjs` 画叠加层，`compose4.py zh|en` 合成，`encode4.sh` 输出 MP4（H.264、yuv420p、faststart）/ WebM / poster。脚本里的临时路径按自己的环境改。
-- **用 0.4.3 重录还没做**，原因：演示实例是一个真实的 macOS 窗口，WebView 只在窗口服务器上有可见窗口时才渲染，`screencapture -l` 也只截屏幕上的窗口；启动时还会短暂抢焦点（脚本随后切回）。所以录制要在一个可以被占用的图形会话里做：另一个 macOS 用户的登录会话、虚拟机或备用 Mac，或者本人不用电脑的时候。另外需要：给运行脚本的终端「屏幕录制」权限；`demo4.py` 用 `~/.cargo/bin/shifu computer list-windows` 找窗口 id（要电脑操作组件和权限）；把 `stage4.py` 里写死的两条复制路径改成 0.4.3 下载包里的 `Shifu.app/Contents/MacOS/shifu-app` 和 `bin/shifu`（保留独立的 `SHIFU_APP_HOME`、`shifu-app-demo` socket 和 `invalid.shifu-site-demo` bundle id）；ffmpeg 和 Playwright（叠加层、编码）；同版本的截图也要重拍（见下一节）。重录后把 `tools/build.py` 的 `DEMO["version"]` 改成 0.4.3。
+- **用 0.4.3 重录还没做**，原因：演示实例是一个真实的 macOS 窗口，WebView 只在窗口服务器上有可见窗口时才渲染，`screencapture -l` 也只截屏幕上的窗口；启动时还会短暂抢焦点（脚本随后切回）。所以录制要在一个可以被占用的图形会话里做：另一个 macOS 用户的登录会话、虚拟机或备用 Mac，或者本人不用电脑的时候。另外需要：给运行脚本的终端「屏幕录制」权限；`demo4.py` 用 `~/.cargo/bin/shifu computer list-windows` 找窗口 id（要电脑操作组件和权限）；把 `stage4.py` 里写死的两条复制路径改成 0.4.3 下载包里的 `Shifu.app/Contents/MacOS/shifu-app` 和 `bin/shifu`（保留独立的 `SHIFU_APP_HOME`、`shifu-app-demo` socket 和 `invalid.shifu-site-demo` bundle id）；ffmpeg 和 Playwright（叠加层、编码）；同版本的终端和新建任务截图也要重拍（见下一节）。重录后把 `tools/build.py` 的 `DEMO["version"]` 改成 0.4.3。
 - 页面：`<video autoplay muted loop playsinline preload="metadata">`，桌面和手机各有 `media` 限定的源；`prefers-reduced-motion` 时不自动播放，停在 poster 上并显示「播放演示」按钮。
 
 ### 截图怎么来的
 
-截图来自本分支（0.4.2 + Gemini CLI，提交 4620d85）编出来的 App，在一个与真实 Shifu 完全隔离的演示环境里拍：
+**侧栏的图**：网站的 `main-*`、`waiting-*`、`waitlist-*`，和 README 的 `docs/images/shifu-workspace-*.png`，由一条命令从当前源码画出。侧栏改了就重跑一次，每张看过再提交：
+
+```bash
+node scripts/dev/pictures.mjs
+```
+
+- 画的是 App 自己的页面（`app/index.html` 和 `app/src/main.ts`），用无窗口的 WebKit，和安装的 App 是同一个引擎。后端是脚本里的替身；项目、对话和终端文字也写在脚本里，中英文各一份。不开窗口，不运行 Agent，不读这台 Mac 上 Shifu 的数据。
+- 窗口左上角的三个按钮和圆角平时由 macOS 画，页面里没有，脚本按 `tauri.conf.json` 的 `trafficLightPosition` 补上；其余每个像素都是 App 画的。
+- 两张「在等你」的图里，做完的对话放得下几个就放几个，不会切断一行。
+- 同一份源码跑两次，得到的文件完全相同。
+- 需要一台 Mac（用它的字体）、在 `app/` 和 `web/` 里运行过 `npm ci`、Playwright 的 WebKit 和 `cwebp`；缺哪一样，脚本会说怎么装。
+- `node scripts/dev/pictures.mjs <app 目录> <输出目录>` 画另一个工作区的源码，或先写到别处看看。
+
+**其余截图**：`approval-*`、`pane-*`、`newtask-*`、`popover-*` 还是旧的，来自当时的分支（0.4.2 + Gemini CLI，提交 4620d85）编出来的 App，在一个与真实 Shifu 完全隔离的演示环境里拍：
 
 - `SHIFU_APP_HOME=/tmp/demo/home`、`SHIFU_APP_SOCKET=shifu-app-demo`、`SHIFU_APP_SHIFU` 指向同一分支编出的 CLI；不碰 `~/.shifu/app`、真实 tmux socket、`~/.cargo/bin/shifu` 或 `~/Applications/Shifu.app`。
 - 可执行文件复制到 bundle 之外运行：这样窗口名仍是「Shifu」，WebView 的 localStorage 也落在独立目录（`~/Library/WebKit/shifu-demo`），不会读写真实 App 的置顶、已读等状态。
@@ -108,7 +121,7 @@ site/
 - **统一缩放。** 所有产品截图都按首屏截图的缩放比例显示：一张宽 N 像素的裁图显示为 N ×（首屏宽度 / 1200）。CSS 里是 `.scaled { width: calc(var(--w) / 1200 * min(1120px, 100vw - 2 * var(--pad))) }`，`--w` 写在每张图上。桌面上实测所有截图都是 0.933 倍。
 - **手机用紧凑裁图。** 390px 宽时不再缩小整个窗口，而是用 `<picture>` + `media="(max-width: 600px)"` 换成只含一个元素的裁图：首屏是 Codex 请求批准的终端，「在等你」只有等待列表，「真终端」是一个终端，新建任务只有弹窗。各张显示宽度不超过原图，文字可读。
 - **页面长度。** 第三轮把功能收成三大块 + 一个紧凑网格，去掉两张框图和结尾下载区，FAQ 留 6 条。高度：桌面中文 10134 → 6295 px，英文 10633 → 6607 px；手机中文 13851 → 7840 px，英文 15363 → 8755 px。
-- **如实。** 首屏脚注说明全站截图都是演示数据，英文页还说明 App 自己的界面文字是中文。没有编造数字、用户评价或价格。
+- **如实。** 首屏脚注说明全站画面都是演示数据，哪些录制于旧版本，哪些由当前源码画出。没有编造数字、用户评价或价格。
 - **无障碍。** 跳到正文链接、所有交互元素有可见焦点框、安装页签按 WAI-ARIA tabs 模式实现（左右方向键切换）、装饰元素 `aria-hidden`、示意图有文字描述。`prefers-reduced-motion` 下关闭所有动画和淡入。
 - **性能。** 无框架、无外部请求、无统计脚本。首屏图 `fetchpriority="high"` 并 preload，其余图片 `loading="lazy"`；所有图片写了宽高，实测 CLS 为 0。
 - **没用 docs/images 里的旧截图和 shifu-workflow.gif。** 它们来自较早版本；全部改用当前版本的新截图。
@@ -137,7 +150,7 @@ cd site && python3 -m http.server 62200 --bind 127.0.0.1
 
 - 分享预览图 `og.png` 是仓库原图，左下角写的是旧地址 `github.com/Longado/shifu`（目前会跳转到 Nalu-Lab/shifu）。需要时重新导出一张。
 - 「还有这些」网格里的功能（通知、进度页、远程、电脑操作等）没有截图，只有一两行说明和文档链接。
-- 截图是 1x 分辨率（拍摄机器是 1080p 外接屏，窗口 1200×800），在 Retina 屏上略软；换 Retina 屏重拍会更清晰。
+- 截图是 1x 分辨率，在 Retina 屏上略软：侧栏的图沿用原来的像素尺寸；其余的拍摄于 1080p 外接屏（窗口 1200×800），换 Retina 屏重拍会更清晰。
 - Gemini CLI 在演示里作为普通命令显示，侧栏没有它的图标，这和当前源码的实际表现一致。
 - 没有浅色模式、没有站内搜索、没有独立的文档页（文档链接都指向 GitHub 上的 docs/）。
 - 没有 sitemap / robots.txt。

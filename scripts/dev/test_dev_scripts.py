@@ -1,6 +1,7 @@
 """Tests for scripts/dev/clippy.sh: it pins an exact Rust release, and CI runs it inside the CLI job. And the desktop
 app's Rust (app/src-tauri) is compiled by a job that runs on pull requests, and the browser check runs in parallel
-parts behind the one check name the ruleset requires. And scripts/dev/scenes.sh, which runs those scenes in WebKit.
+parts behind the one check name the ruleset requires. And scripts/dev/scenes.sh, which runs those scenes in WebKit, and
+scripts/dev/pictures.mjs, which makes the pictures of the sidebar in the README and on the website.
 Run: python3 scripts/dev/test_dev_scripts.py"""
 
 import os
@@ -222,6 +223,93 @@ esac
             self.assertNotEqual(r.returncode, 0, how)
             self.assertIn(says, r.stderr)
             self.assertEqual(npm, [], how)
+
+
+NOTE = """import { appendFileSync } from "node:fs";
+const note = (line) => appendFileSync(process.env.CALLS, line + "\\n");
+"""
+FAKE_VITE = NOTE + """export const createServer = async () => (note("server"),
+  { listen: async () => {}, resolvedUrls: { local: ["http://127.0.0.1:1/"] }, close: async () => note("server closed") });
+"""
+FAKE_PLAYWRIGHT = NOTE + """export const webkit = { executablePath: () => process.env.WEBKIT, launch: async ({ headless }) => {
+  note(`browser headless=${headless} ${process.env.PWDEBUG ?? ""}${process.env.DEBUG_FILE ?? ""}`);
+  return { newPage: async () => { throw new Error("staged failure"); }, close: async () => note("browser closed") };
+} };
+"""
+
+
+class SidebarPictures(unittest.TestCase):
+    """pictures.mjs in a small copy of the tree, with stand-ins for Vite, Playwright and cwebp that write down what they
+    were asked; and the pictures it made, against the pages that show them."""
+
+    def run_it(self, without=None, platform="darwin"):
+        tmp = Path(tempfile.mkdtemp(prefix="pictures-test.")).resolve()
+        self.addCleanup(shutil.rmtree, tmp)
+        files = {
+            "scripts/dev/pictures.mjs": (DEV / "pictures.mjs").read_text(),
+            "app/index.html": "",
+            "app/node_modules/vite/package.json": '{"type": "module"}',
+            "app/node_modules/vite/dist/node/index.js": FAKE_VITE,
+            "web/node_modules/playwright-core/index.mjs": FAKE_PLAYWRIGHT,
+            "webkit": "",
+            "bin/cwebp": "#!/bin/sh\n",
+        }
+        for name, text in files.items():
+            if name != without:
+                (tmp / name).parent.mkdir(parents=True, exist_ok=True)
+                (tmp / name).write_text(text)
+        if without != "bin/cwebp":
+            (tmp / "bin" / "cwebp").chmod(0o755)
+        (tmp / "temporary").mkdir()
+        (tmp / "calls").touch()
+        env = {"PATH": f"{tmp}/bin", "HOME": str(tmp), "TMPDIR": str(tmp / "temporary"), "CALLS": str(tmp / "calls"),
+               "WEBKIT": str(tmp / "webkit"), "PWDEBUG": "1", "DEBUG_FILE": str(tmp / "log")}
+        on = f"data:text/javascript,Object.defineProperty(process,'platform',{{value:'{platform}'}})"
+        r = subprocess.run([shutil.which("node"), "--import", on, str(tmp / "scripts" / "dev" / "pictures.mjs")],
+                           capture_output=True, text=True, env=env)
+        # It leaves nothing in the temporary folder, and writes no picture when it fails.
+        self.assertEqual(os.listdir(tmp / "temporary"), [])
+        self.assertFalse((tmp / "docs").exists() or (tmp / "site").exists())
+        return r, (tmp / "calls").read_text().splitlines()
+
+    def test_a_failure_ends_the_browser_and_the_server_and_no_window_opens(self):
+        r, calls = self.run_it()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("staged failure", r.stderr)
+        # Nothing of PWDEBUG and DEBUG_FILE reaches Playwright: the first would open a window all the same.
+        self.assertEqual(calls, ["server", "browser headless=true ", "browser closed", "server closed"])
+
+    def test_when_something_is_missing_it_says_so_and_starts_nothing(self):
+        for how, says in ((dict(platform="linux"), "run it on a Mac"),
+                          (dict(without="app/node_modules/vite/dist/node/index.js"), "app first"),
+                          (dict(without="web/node_modules/playwright-core/index.mjs"), "web first"),
+                          (dict(without="webkit"), "npx playwright-core install --no-remove webkit"),
+                          (dict(without="bin/cwebp"), "brew install webp")):
+            r, calls = self.run_it(**how)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn(says, r.stderr)
+            self.assertEqual(calls, [], how)
+
+    def test_the_pictures_have_the_sizes_the_script_and_the_pages_say(self):
+        def size(path):
+            data = path.read_bytes()
+            if path.suffix == ".png":
+                return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+            self.assertEqual(data[12:16], b"VP8L", f"{path.name} is not lossless WebP, as the script writes it")
+            bits = int.from_bytes(data[21:25], "little")
+            return (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1
+
+        made = re.findall(r'"((?:docs/images|site/assets)/[a-z-]+-\{L\}\.(?:png|webp))": \(.*?\) => \[.*, (\d+), (\d+)\]',
+                          (DEV / "pictures.mjs").read_text())
+        self.assertEqual(len(made), 4, made)
+        for lang, page in (("zh", "site/index.html"), ("en", "site/en/index.html")):
+            html = (ROOT / page).read_text()
+            for name, width, height in made:
+                path = ROOT / name.replace("{L}", lang)
+                self.assertEqual(size(path), (int(width), int(height)), path)
+                # Where the page shows it, it reserves that room.
+                for tag in re.findall(rf'<[^<>]*/{re.escape(path.name)}"[^<>]*>', html):
+                    self.assertIn(f' width="{width}" height="{height}"', tag)
 
 
 if __name__ == "__main__":

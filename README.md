@@ -18,8 +18,8 @@
   <a href="README.zh-CN.md">中文</a>
 </p>
 
-<p align="center"><img src="docs/images/shifu-workspace-en.png" width="960" alt="Shifu with demo sessions: the sidebar's “Waiting for you” lists a Codex approval and a question from Claude; Claude Code, Kimi and Codex work on one task in split terminals."></p>
-<p align="center"><sub>Shifu 0.4.6 with demo sessions: the projects, terminal output and states are staged.</sub></p>
+<p align="center"><img src="docs/images/shifu-workspace-en.png" width="960" alt="Shifu with demo sessions: the sidebar lists the conversations under their projects, each with its state, and an amber bell counts those that wait for you; Claude Code, Kimi and Codex work on one task in split terminals."></p>
+<p align="center"><sub>Shifu's own interface with demo sessions: the projects, terminal output and states are staged.</sub></p>
 
 ## Why Shifu
 
@@ -270,7 +270,7 @@ cd app && npm run tauri dev                          # dev mode
 
 Developer build caches default to 8 GiB / 3 idle days; see [build-cache documentation](docs/BUILD-CACHE.md).
 
-Set `SHIFU_APP_HOME` and `SHIFU_APP_SOCKET` while developing so test data stays apart from the agents you are using. The README screenshots come from `python3 site/tools/readme_shot.py en|zh`, which stages demo sessions in an isolated copy of the installed app.
+Set `SHIFU_APP_HOME` and `SHIFU_APP_SOCKET` while developing so test data stays apart from the agents you are using. The pictures of the sidebar, here and on the website, come from `node scripts/dev/pictures.mjs`, which draws the app's own page with staged sessions and opens no window.
 
 </details>
 
