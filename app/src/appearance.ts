@@ -103,7 +103,7 @@ export function showAppearancePopover(anchor: HTMLElement, signoffs: ReturnType<
   const hideRow = switchRow(tr("看过的对话不再留在「在等你」里", "Hide conversations I've read from Waiting for you"), getHideRead(), chooseHideRead);
   const hideNote = document.createElement("div");
   hideNote.className = "theme-note";
-  hideNote.textContent = tr("打开过的提问离开列表，对话有新内容时再出现。等批准的始终留着。", "A question leaves once you have opened it, and comes back when the conversation has something new. Approvals always stay.");
+  hideNote.textContent = tr("看过的提问离开列表，对话有新内容时再出现。等批准的始终留着。", "A question leaves once you have read it, and comes back when the conversation has something new. Approvals always stay.");
 
   const foot = document.createElement("div");
   foot.className = "pop-foot";
