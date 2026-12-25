@@ -340,8 +340,8 @@ class RemoteView {
     this.resize(); this.reply.focus();
   }
   get drafts(): Draft[] {
-    const text = this.reply.value.trim();
-    return text ? [{ field: "remote", of: `${this.name}/${this.selected?.name ?? ""}`, label: tr(`远程 Mac「${this.name}」`, `the remote Mac “${this.name}”`), text }] : [];
+    const text = this.reply.value;
+    return text.trim() ? [{ field: "remote", of: `${this.name}/${this.selected?.name ?? ""}`, label: tr(`远程 Mac「${this.name}」`, `the remote Mac “${this.name}”`), text }] : [];
   }
   close(): boolean {
     if (this.creating && !confirm(tr("远端正在创建会话，断开后结果可能未确认，继续吗？", "The remote is creating a conversation; if you disconnect, the result may stay unconfirmed. Continue?"))) return false;

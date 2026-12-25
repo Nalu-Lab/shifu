@@ -2538,7 +2538,8 @@ scene("a kept editor emptied and typed in again, with new lists in between, is s
   }
 });
 
-const drafts = (page) => page.evaluate(`import("/src/store.ts").then((s) => [...new Set(s.drafts().map((d) => d.of))])`);
+/** The conversations with a text in one of their fields; a text that moved to a notice is looked for there. */
+const drafts = (page) => page.evaluate(`import("/src/store.ts").then((s) => [...new Set(s.drafts().filter((d) => d.field !== "notice").map((d) => d.of))])`);
 /** The three fields a text is typed in, each with its call, where it is and where it says what became of the text. */
 const typedFields = {
   "the sidebar's Reply": { cmd: "reply_to_wait", poll: "wait_reply_status", error: "replyError", status: "replyStatus", over: {}, name: "Reply text",
