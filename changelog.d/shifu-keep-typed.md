@@ -1,0 +1,2 @@
+- 写了还没发送的回复和没保存的任务目标，Shifu 关闭以后（更新、⌘Q 或意外退出）不再不见：下次打开时放在侧栏的一条通知里，写着是给哪个对话的，要你自己关掉，不会自动发送（#600）。
+- A reply that was typed and not sent, or a task's goal that was not saved, is no longer gone once Shifu has closed (for an update, with ⌘Q or by a crash): the next start shows it in a notice in the sidebar that says which conversation it was for and stays until you close it. It is never sent by itself (#600).

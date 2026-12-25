@@ -238,8 +238,9 @@ function showAvailable(check: UpdateCheck): void {
     bar.hidden = true;
     const row = document.createElement("div");
     row.className = "update-actions";
-    // The restart drops what is typed and not sent, so the card names it before anything is installed, and "Update Anyway"
-    // is for the drafts it named and no other, in this one attempt. A double click, or Enter held down, does not answer.
+    // The restart moves what is typed and not sent to a notice (keptdrafts.ts), where it can only be copied from, so the
+    // card names it before anything is installed, and "Update Anyway" is for the drafts it named and no other, in this one
+    // attempt. A double click, or Enter held down, does not answer.
     let named = new Set<string>();
     const go = button(tr("更新并重启", "Update and Restart"), true, (click) => {
       const typed = drafts();
@@ -248,8 +249,8 @@ function showAvailable(check: UpdateCheck): void {
       status.hidden = false;
       status.classList.add("error");
       const names = draftNames(typed);
-      status.textContent = tr(`写了还没发送或保存：${names}。重启后这些字就没有了。先发送、保存或复制，再更新。`,
-        `Typed and not sent or saved yet: ${names}. The restart loses it. Send, save or copy it first.`);
+      status.textContent = tr(`写了还没发送或保存：${names}。最好先发送或保存。现在就更新的话，重启后这些字在侧栏的通知里。`,
+        `Typed and not sent or saved yet: ${names}. Best send or save it first. If you update now, it is in a sidebar notice after the restart.`);
       go.textContent = tr("仍要更新", "Update Anyway");
     });
     go.addEventListener("keydown", (e) => { if (e.repeat) e.preventDefault(); });

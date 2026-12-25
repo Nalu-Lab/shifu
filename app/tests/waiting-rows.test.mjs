@@ -1302,6 +1302,44 @@ scene("Update and Restart first names the replies typed in the rows and not sent
   await expect.poll(() => calls(page, "update_install")).toHaveLength(1);
 });
 
+scene("what was typed and not sent is in a notice after a restart, until the person closes it; what was sent or erased is not (#600)", async (open) => {
+  const kept = (page) => page.evaluate("localStorage.getItem('shifu.unsentDrafts')");
+  const notices = (page) => page.locator(".sidebar-error > span").allTextContents();
+  const restart = async (page) => {
+    const storage = { "shifu.unsentDrafts": await kept(page) };
+    await page.close();
+    return open(sample(), { storage });
+  };
+  const type = async (page, title, text) => {
+    await button(page, title, "No…").hover();
+    await settle(page);
+    await click(page);
+    await row(page, title).locator(".wait-reply-form input").fill(text);
+  };
+  let page = await open(sample());
+  await type(page, "Fix login redirect", "No, wait for CI");
+  await type(page, "Push notifications", "No, only errors");
+  await expect.poll(() => kept(page)).toContain("wait for CI");
+  await expect.poll(() => kept(page)).toContain("only errors");
+  // Sent, and erased: neither is told as unsent.
+  await row(page, "Push notifications").locator(".wait-reply-form input").press("Enter");
+  await expect.poll(() => kept(page)).not.toContain("only errors");
+  const told = "Not sent or saved when Shifu closed (Fix login redirect): No, wait for CI";
+  for (let i = 0; i < 2; i++) {
+    page = await restart(page);
+    // The second time it is the notice that was open, as it was.
+    await expect.poll(() => notices(page)).toEqual([told]);
+    await page.waitForTimeout(700);
+    expect(JSON.parse(await kept(page))).toEqual([told]);
+    expect(await calls(page, "reply_to_wait")).toEqual([]);
+  }
+  await type(page, "Fix login redirect", "x");
+  await expect.poll(async () => JSON.parse(await kept(page)).length).toBe(2);
+  await row(page, "Fix login redirect").locator(".wait-reply-form input").fill("");
+  await page.locator(".sidebar-error-close").click();
+  await expect.poll(() => kept(page)).toBeNull();
+});
+
 scene("what became of an answer is told also once its row has gone from under the pointer", async (open) => {
   const ask = { id: "ask-1", question: "Which channel should the build go to?", options: ["Stable", "Beta"] };
   const page = await open([asks("release", "Release 0.5", HOUR, "Built both.", { ask }), ...sample()], { outcome: "written" });

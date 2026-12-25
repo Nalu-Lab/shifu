@@ -267,7 +267,7 @@ it.skipIf(!connector)("asks before the restart drops what was typed and not sent
     await types(page, ["reply", "claude-1", "修复登录", "可以"], ["drawer", "claude-1", "修复登录", "先等等"], ["remote", "加州 Mac/x", "加州 Mac", "跑测试"]);
     await page.locator("nav button").click();
     await go.click();
-    expect(await status.textContent()).toBe("写了还没发送或保存：修复登录（2 处）、加州 Mac。重启后这些字就没有了。先发送、保存或复制，再更新。");
+    expect(await status.textContent()).toBe("写了还没发送或保存：修复登录（2 处）、加州 Mac。最好先发送或保存。现在就更新的话，重启后这些字在侧栏的通知里。");
     expect(await go.textContent()).toBe("仍要更新");
     // Not named, though the name is the same: other text in the same place, the same text in another, another thing.
     for (const other of [["reply", "claude-1", "修复登录", "先跑测试"], ["drawer", "claude-1", "修复登录", "先跑测试"], ["drawer", "claude-2", "修复登录", "先跑测试"]]) {
@@ -275,7 +275,7 @@ it.skipIf(!connector)("asks before the restart drops what was typed and not sent
       await types(page, other);
       await page.locator("nav button").click();
       await go.click();
-      expect([await installs(), await status.textContent()]).toEqual([0, "写了还没发送或保存：修复登录。重启后这些字就没有了。先发送、保存或复制，再更新。"]);
+      expect([await installs(), await status.textContent()]).toEqual([0, "写了还没发送或保存：修复登录。最好先发送或保存。现在就更新的话，重启后这些字在侧栏的通知里。"]);
     }
     await go.click();
     expect([await installs(), await status.textContent()]).toEqual([1, "正在连接…"]);
