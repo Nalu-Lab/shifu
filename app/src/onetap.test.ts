@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MOVED, SETTLE_MS, bindPress, noteMoved, resetPresses, takePress } from "./onetap";
+import { MOVED, SETTLE_MS, bindPress, lookIn, noteMoved, resetPresses, takePress } from "./onetap";
 
-/** A button with listeners, in a list that knows what it contains. */
+/** A button with listeners, in a row of its own with parts of some height, in a list that knows what it contains. */
 class FakeButton {
+  readonly row = { children: [{ height: "17px" }, { height: "0px" }] };
+  closest() { return this.row; }
   private readonly listeners = new Map<string, ((e: unknown) => void)[]>();
   addEventListener(type: string, fn: (e: unknown) => void): void { this.listeners.set(type, [...this.listeners.get(type) ?? [], fn]); }
   fire(type: string, event: Record<string, unknown> = {}): void { for (const fn of this.listeners.get(type) ?? []) fn(event); }
@@ -18,8 +20,12 @@ describe("a one-tap press is bound to the button and the wait it began on (#457)
     resetPresses();
     clock = 10_000;
     vi.spyOn(performance, "now").mockImplementation(() => clock);
+    vi.stubGlobal("getComputedStyle", (part: unknown) => part);
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
 
   function rows() {
     const upper = new FakeButton(), lower = new FakeButton();
@@ -62,6 +68,20 @@ describe("a one-tap press is bound to the button and the wait it began on (#457)
     clock += 200;
     upper.fire("pointerdown");
     expect(takePress(asEl(upper), tap)).toBe("wait-A");
+  });
+
+  it("what moves inside a row, up to the click itself, takes nothing from the buttons of the other rows", () => {
+    const { upper, lower } = rows();
+    const press = (button: FakeButton) => { button.fire("pointerdown"); return takePress(asEl(button), tap); };
+    lookIn(upper.row as unknown as Element);
+    lookIn(lower.row as unknown as Element);
+    clock += SETTLE_MS;
+    upper.row.children[1].height = "30px";
+    expect([press(upper), press(lower)]).toEqual([MOVED, "wait-S"]);
+    clock += SETTLE_MS - 1;
+    expect(press(upper)).toBe(MOVED);
+    clock += 1;
+    expect(press(upper)).toBe("wait-A");
   });
 
   it("a wait that changed under the press is given back for its owner to refuse in its own words", () => {

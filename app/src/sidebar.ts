@@ -13,7 +13,7 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, findAgent, isWindowFocused, onError, reportError, subscribe } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, findAgent, isWindowFocused, markRead, onError, reportError, reportNotice, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -22,7 +22,8 @@ import { RoleSaves } from "./roles";
 import { teamDailyOffered } from "./teamdaily";
 import { showRecord } from "./record";
 import { CurrentRowReveal } from "./sidebarreveal";
-import { watchRows } from "./onetap";
+import { MOVED, bindPress, lookIn, noteMoved, takePress, watchRows } from "./onetap";
+import { waitingKeys } from "./waitingseen";
 import { setText } from "./settext";
 import { isSnoozed } from "./snooze";
 import { whileShown } from "./visibility";
@@ -43,13 +44,11 @@ import {
   leadFirst,
   rowKey,
   rowSaid,
-  WAITING_GROUPS,
   type Waiting,
   type SignoffRow,
   signoffHint,
   signoffText,
   SIGNOFFS_SHOWN,
-  type WaitingGroup,
   inWaitingOrder,
   taskOfAgent,
   waitingGroup,
@@ -420,88 +419,58 @@ class Row {
   }
 }
 
-/** The Waiting rows by their element, for `metaRoom`. */
-const waitingRowOf = new WeakMap<Element, WaitingRow>();
-/** Looks again where each Waiting row puts its mark and age when the row or its action line changes size: the sidebar
- *  resized, the answers or Not now shown or gone, an age a digit longer. Before the frame is drawn. */
-const metaRoom = typeof ResizeObserver === "undefined" ? null : new ResizeObserver((entries) => {
-  for (const row of new Set(entries.map((e) => waitingRowOf.get(e.target)))) row?.placeMeta();
-});
+/** The least height for a row as high as it is now. The hair more keeps it from being rounded down: onetap.ts would take that
+ *  for rows that moved, and refuse a press. */
+const heldHeight = (row: HTMLElement): string => `${parseFloat(getComputedStyle(row).height) + 0.004}px`;
 
-/** "在等你": one agent that needs the user, in whatever task it is. */
+/** "在等你": one agent that needs the user, in whatever task it is: its name and age, up to two lines of its words, and
+ *  what can be pressed there. style.css says where each part lies. */
 class WaitingRow {
-  private readonly reply: WaitReply;
   readonly element = el("div", "wait-row");
   private readonly dot = el("span", "dot");
   private readonly task = el("span", "wait-task");
-  private readonly kind = el("span", "row-mark-box");
-  /** Its question waits while it works. */
-  private readonly working = el("span", "wait-working", statusLabel("running"));
   private readonly age = el("span", "wait-age");
-  private readonly ageNow = el("span", "wait-age-now");
-  /** The widest age, unseen: on the action line the age keeps its width as it counts up, so nothing beside it moves
-   *  under the pointer (Send or Open a minute after "just now"). */
-  private readonly ageRoom = el("span", "wait-age-room");
-  /** The mark and the age (#495): before Not now at the end of the action line, so the title has the first line to
-   *  itself; beside the title when Not now is not shown, or when they do not fit beside it without a new line. */
-  private readonly meta = el("span", "wait-meta");
-  private readonly head = el("div", "wait-head");
-  private readonly actionLine = el("div", "wait-actions");
-  /** Not now, and the mark and the age when they are on the action line: kept together at its end. */
-  private readonly end = el("span", "wait-end");
-  /** What decided the mark and the age's width and whether they can go before Not now, when they were last placed. */
-  private placedFor = "";
   private readonly what = el("div", "wait-what");
   /** What its conversation says itself, below a question and its buttons, which do not answer it, and which stay where
    *  they are when it comes. */
   private readonly turn = el("div", "wait-turn");
   /** The question to the person that the row showed last: its lines, and its whole text. */
   private asked: { lines: string[]; full: string } = { lines: [], full: "" };
+  /** The wait it showed last, and the waits its buttons answered. */
+  private shown: (string | null)[] = [];
 
+  private readonly reply: WaitReply;
   /** A `shifu ask --you` question's buttons (decision queue step 4); the row's line already says the question. */
   private readonly ask: AskReply;
-  /** "Not now" (decision queue step 5): last on the row's action line, after the answer buttons and Reply…, so the
-   *  title does not share its line with it. Opening its times does not move the rows. */
-  private readonly notNow = new NotNow(() => this.hasDraft || this.sending, () => this.ask.draftHidden && !this.reply.hasDraft);
+  /** "Not now" (decision queue step 5). */
+  readonly notNow = new NotNow(() => this.hasDraft || this.sending, () => this.ask.draftHidden && !this.reply.hasDraft);
 
   /** `onDraft`: text typed in it was sent or cancelled, or is a draft again. */
   constructor(actions: SidebarActions, private waiting: Waiting, onDraft: () => void) {
     this.reply = new WaitReply(onDraft);
-    this.ageRoom.setAttribute("aria-hidden", "true");
-    this.age.append(this.ageNow, this.ageRoom);
-    this.meta.append(this.working, this.kind, this.age);
-    this.head.append(this.dot, this.task, this.meta);
     this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false, () => {
       // The lines go by what the panel still shows of a question that has left.
       this.update(this.waiting, nowSecs());
       onDraft();
     });
-    // One line of actions, in reading and Tab order: the answers, then Not now, then what a press said.
-    this.end.append(this.notNow.element);
-    this.actionLine.append(this.ask.element, this.reply.element, this.end, this.notNow.status);
-    this.element.append(this.head, this.what, this.actionLine, this.turn);
-    this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
-    waitingRowOf.set(this.element, this);
-    waitingRowOf.set(this.actionLine, this);
-    metaRoom?.observe(this.element);
-    metaRoom?.observe(this.actionLine);
-  }
-
-  /** The mark and the age go before Not now when that gives the action line no new line (they then wrap with Not now,
-   *  onto a line it has to itself) and they and Not now fit in its width, else beside the title: no row is taller or
-   *  wider for them. */
-  placeMeta(): void {
-    let down = false;
-    if (!this.notNow.element.hidden && this.element.isConnected) {
-      if (this.meta.parentElement !== this.end) this.end.prepend(this.meta);
-      const there = this.actionLine.getBoundingClientRect();
-      const [from, to] = [this.meta.getBoundingClientRect().left, this.notNow.element.getBoundingClientRect().right];
-      this.meta.style.display = "none";
-      const without = this.actionLine.getBoundingClientRect().height;
-      this.meta.style.display = "";
-      down = without > 0 && there.height <= without + 0.5 && from >= there.left - 0.5 && to <= there.right + 0.5;
+    const [head, words, buttons, said] = ["head", "words", "actions", "said"].map((part) => el("div", `wait-${part}`));
+    head.append(this.dot, this.task, this.age);
+    // In reading and Tab order: the answers, then Not now, then what a press said.
+    buttons.append(this.ask.element, this.reply.element, this.notNow.element);
+    words.append(this.what, buttons);
+    said.append(this.ask.feedback, this.reply.below, this.notNow.status);
+    // The reply field's clicks and keys are its own.
+    for (const kind of ["click", "keydown"]) said.addEventListener(kind, (e) => e.stopPropagation());
+    this.element.append(head, words, said, this.turn);
+    if (typeof ResizeObserver !== "undefined") {
+      const sizes = new ResizeObserver(() => {
+        // What a press opened or said goes again: a row that is held (`render`) stays as high as it was with it.
+        if (this.element.style.minHeight) this.element.style.minHeight = heldHeight(this.element);
+        lookIn(this.element);
+      });
+      for (const part of [head, words, said, this.turn]) sizes.observe(part);
     }
-    if (!down && this.meta.parentElement !== this.head) this.head.append(this.meta);
+    this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
   }
 
   /** It holds a reply or an answer typed and not sent. */
@@ -514,8 +483,8 @@ class WaitingRow {
     return this.reply.isSending || this.ask.isSending;
   }
 
-  /** The row once its conversation left the list, for the text typed in it: as the conversation is now, or as last
-   *  seen, and not to be reached, when it is in no list at all. */
+  /** The row kept for its text once its conversation left the list: as the conversation is now, or as last seen, and
+   *  not to be reached, when it is in no list at all. */
   kept(): Waiting {
     const { agent, task } = this.waiting;
     return { agent: findAgent(agent.name) ?? { ...agent, exited: true }, task: taskOfAgent(getTasks(), agent.name) ?? task, kept: true };
@@ -527,48 +496,51 @@ class WaitingRow {
     return !!this.waiting.kept && field instanceof HTMLInputElement && !field.disabled && this.element.contains(field);
   }
 
-  /** The row left the list for good. */
-  dispose(): void {
-    metaRoom?.unobserve(this.element);
-    metaRoom?.unobserve(this.actionLine);
+  /** Only its place is left. Back in it, it counts as come (`update`). */
+  leave(): void {
+    this.notNow.close();
+    this.shown = [];
   }
 
   update(waiting: Waiting, now: number): void {
     this.waiting = waiting;
-    this.ask.update(waiting.agent);
-    this.reply.update(waiting.agent);
-    this.notNow.update(waiting.agent);
+    const { agent } = waiting;
+    this.ask.update(agent);
+    this.reply.update(agent);
+    this.notNow.update(agent);
     const leftover = this.ask.leftover;
-    // A question asked with options is answered by its own buttons, not by a plain Reply that would not answer it.
-    this.reply.element.classList.toggle("covered", (this.ask.answering || leftover !== null) && !this.reply.hasDraft && !this.reply.isSending);
-    const { status, line, full } = waitingSummary(waiting.agent, now);
+    // A question asked with options is answered by its own buttons, not by a plain reply that would not answer it: of that
+    // only one typed before stays.
+    const options = this.ask.answering || leftover !== null, covered = options && !this.reply.hasDraft && !this.reply.isSending;
+    this.reply.element.classList.toggle("covered", options);
+    this.reply.below.hidden = covered;
+    // Its conversation can wait for something else in the same place: that counts as the rows moving, for a press that was
+    // on its way to what was here.
+    const shown = [waitingKeys(agent).state, this.ask.identity, covered ? null : this.reply.identity];
+    const list = this.element.parentElement;
+    if (list && shown.some((wait) => wait && !this.shown.includes(wait))) noteMoved(list);
+    this.shown = shown;
+    const { status, line, full } = waitingSummary(agent, now);
+    // Bold while it waits, as its conversation's row under the projects.
+    this.element.classList.toggle("needs-you", !waiting.kept);
     this.dot.className = `dot s-${status}`;
-    setText(this.task, agentLabel(waiting.agent));
-    paintMark(this.kind, waiting.agent);
+    setText(this.task, agentLabel(agent));
     // A background question can arrive long after the agent entered its current state.
-    this.age.hidden = status === "asked" && !!waiting.agent.pending_questions?.length;
-    setText(this.ageNow, ageText(now - waitSince(waiting.agent)));
-    this.working.hidden = waiting.agent.status !== "running" || !shownAsk(waiting.agent);
-    const room = tr("00 分钟", "just now");
-    setText(this.ageRoom, room);
-    // Not now shown or gone, the age shown or hidden, another mark: placed again now, as the sizes `metaRoom` watches
-    // may not change (Not now gone and back before the next frame, or the action line as wide as before).
-    const placedFor = [this.notNow.element.hidden, this.age.hidden, this.kind.dataset.kind, room].join("|");
-    if (placedFor !== this.placedFor) {
-      this.placedFor = placedFor;
-      this.placeMeta();
-    }
+    this.age.hidden = status === "asked" && !!agent.pending_questions?.length;
+    setText(this.age, ageText(now - waitSince(agent)));
     // As long as anything of a question stands here, its buttons, the answer just given or text typed for it, that
     // question is above it, and what the conversation says itself is below: above, it would look like what they are for.
     // On the wait an answer went to nothing changes; text can stay long after, beside whatever the conversation says.
-    const lines = waiting.agent.ask_seen ? line.split("\n") : [line];
-    if (shownAsk(waiting.agent)) this.asked = { lines, full: full.split("\n")[0] };
+    const lines = agent.ask_seen ? line.split("\n") : [line];
+    if (shownAsk(agent)) this.asked = { lines, full: full.split("\n")[0] };
     const [what = "", turn = ""] = leftover === "answer" ? this.asked.lines : leftover === "draft" ? [this.asked.lines[0], line] : lines;
-    setText(this.what, what);
-    this.what.hidden = !what;
+    // Never without a line: a finished row's buttons lie over its end.
+    setText(this.what, what || statusLabel(status));
     setText(this.turn, turn);
     this.turn.hidden = !turn;
-    this.element.title = [`${statusLabel(status)}  ${waiting.agent.name}`, leftover && this.asked.full, full].filter(Boolean).join("\n");
+    // A question can wait while its conversation works.
+    const works = agent.status === "running" && status !== "running" ? statusLabel("running") : "";
+    tell(this.element, agentLabel(agent), [statusLabel(status), works].filter(Boolean).join(tr("，", ", ")), leftover ? this.asked.full : "", full, agent.name);
   }
 }
 
@@ -1111,7 +1083,6 @@ export class Sidebar {
   /** Each bot button's held-messages mark and what it says, by the bot's folder. */
   private readonly botHeld = new Map<string, { mark: HeldMark; name: string; purpose: string }>();
   private bots: readonly ResidentBot[] = [];
-  private readonly waitingLabel = el("div", "side-label", tr("在等你", "Waiting for you"));
   private readonly waitingNone = el("div", "search-empty", tr("没有事在等你", "Nothing is waiting for you"));
   // One of these three shows at a time. Each scrolls by itself, so it is found again where it was left.
   private readonly waitingBox = el("div", "side-scroll waiting");
@@ -1123,7 +1094,12 @@ export class Sidebar {
   private nextErrorId = 0;
   private readonly noticeBox = el("div", "sidebar-error");
   private readonly waitingRows = new Map<string, WaitingRow>();
-  /** The pointer is over Waiting for you, where everything below a row moves up when that one leaves. */
+  /** The two headings in 在等你, over approvals and questions, and over finished turns, each with its rows, and the sign-offs, as
+   *  they were when the list was last free to move (`render`). A heading without rows is not there. */
+  private readonly groups = [tr("需要你", "Needs you"), tr("做完了", "Finished")]
+    .map((title) => ({ heading: el("div", "wait-group", title), rows: [] as WaitingRow[] }));
+  private signoffs: readonly SignoffRow[] = [];
+  /** The pointer is over Waiting for you. */
   private pointed = false;
   private readonly signoffViews = new Map<string, SignoffRowView>();
   private readonly signoffLabel = el("div", "wait-group", tr("等你签字", "Awaiting your sign-off"));
@@ -1132,10 +1108,7 @@ export class Sidebar {
   /** "Show all N" / "Show fewer" under the sign-off rows, when there are more than `SIGNOFFS_SHOWN`. */
   private readonly signoffMore = el("button", "signoff-more");
   private signoffsAll = false;
-  /** One quiet heading per urgency group in 在等你 (等你批准, 待回复, 做完了), shown when the group has rows. */
-  private readonly waitingGroupLabels = new Map<WaitingGroup, HTMLElement>(
-    WAITING_GROUPS.map(({ key, label }) => [key, el("div", "wait-group", label)]),
-  );
+  private readonly readAll = el("button", "wait-read-all", tr("全部标为已读", "Mark all read"));
   private readonly projectViews = new Map<string, ProjectView>();
   private readonly collapsed = new Set<string>();
   private activeName: string | null = null;
@@ -1218,8 +1191,34 @@ export class Sidebar {
     watchRows(this.waitingBox, [this.waitingBox]);
     addDraftSource(() => [...this.waitingRows].filter(([, row]) => row.hasDraft).map(([name]) => name));
     this.waitingBox.addEventListener("focusout", this.draftMoved);
-    this.waitingBox.addEventListener("pointerenter", () => { this.pointed = true; });
-    this.waitingBox.addEventListener("pointerleave", () => { this.pointed = false; this.draftMoved(); });
+    this.waitingBox.addEventListener("pointerenter", () => { this.pointed = true; this.render(); });
+    this.waitingBox.addEventListener("pointerleave", () => { this.pointed = false; this.render(); });
+    // The second click of a double click is for what the first went down on, a button or else a row: not for what lay under
+    // that, or has come out over it since (style.css `.wait-actions`). A first click that only brought the window to the front
+    // is not known here.
+    const on = (e: Event) => (e.target as Element).closest("button, .wait-row");
+    let first: Element | null | undefined;
+    document.addEventListener("mousedown", (e) => { if (e.detail < 2) first = on(e); }, true);
+    window.addEventListener("blur", () => { first = undefined; });
+    this.waitingBox.addEventListener("click", (e) => {
+      if (e.detail < 2 || first === undefined || first === on(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
+    // Bound, as a row's own press is (onetap.ts), to the finished turns that were on screen when it began: to their names
+    // and waits, as a title can change under it.
+    const finished = () => JSON.stringify(this.finishedTurns(), ["name", "kind", "session_id", "status", "status_since", "wait_id", "wait_kind", "turn_done", "waiting_for", "last_message"]);
+    this.readAll.type = "button";
+    this.groups[1].heading.append(this.readAll);
+    bindPress(this.readAll, finished);
+    this.readAll.addEventListener("click", (e) => {
+      const keyboard = document.activeElement === this.readAll;
+      const pressed = takePress(this.readAll, e);
+      if (pressed === MOVED) return reportNotice(tr("列表刚刚变了，没有标记", "The list just changed. Nothing was marked read."));
+      markRead(JSON.parse(pressed ?? finished()));
+      // The button goes with the rows, which would leave the keyboard nowhere.
+      if (keyboard && !this.finishedTurns().length) this.bell.focus();
+    });
     this.reveal = new CurrentRowReveal(this.projectBox, (id) => {
       const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
       // A role's or a resident bot's task has no row here.
@@ -1554,9 +1553,12 @@ export class Sidebar {
 
   /** A row that is only kept goes once nothing keeps it: its text was sent or cancelled, or left empty, or the pointer
    *  and the keyboard have left. */
-  private readonly draftMoved = () => void setTimeout(() => {
-    if (this.shownWaiting().length !== this.waitingRows.size) this.render();
-  });
+  private readonly draftMoved = () => void setTimeout(() => this.render());
+
+  /** The pointer is over Waiting for you, in the window in front. */
+  private get pointing(): boolean {
+    return this.pointed && isWindowFocused();
+  }
 
   /** The rows of Waiting for you: `getWaitingList`, and any row that left it while it holds text not sent, whatever
    *  took it off. A question that is hidden as it was read keeps its row too, so that reading moves nothing under the
@@ -1568,11 +1570,16 @@ export class Sidebar {
     const off = [...this.waitingRows].filter(([name]) => !list.some((w) => w.agent.name === name));
     if (!off.length) return list;
     const focused = document.activeElement;
-    const held = (this.pointed && isWindowFocused()) || (this.waitingBox.contains(focused) && focused!.matches("input, :focus-visible"));
+    const held = this.pointing || (this.waitingBox.contains(focused) && focused!.matches("input, :focus-visible"));
     const read = held ? getWaitingList(false) : [];
     const kept = off.flatMap(([name, row]) => read.find((w) => w.agent.name === name)
       ?? (row.hasDraft || row.sending || row.retyping ? row.kept() : []));
     return kept.length ? inWaitingOrder([...list, ...kept]) : list;
+  }
+
+  /** The finished turns that have a row under "Finished", for Mark all read. */
+  private finishedTurns(): AgentView[] {
+    return getWaitingList().map((w) => w.agent).filter((agent) => waitingGroup(agent) === "new" && this.groups[1].rows.includes(this.waitingRows.get(agent.name)!));
   }
 
   /** Which view shows (none with the sidebar hidden or during a search), and how many conversations wait: the Dock
@@ -1607,6 +1614,12 @@ export class Sidebar {
     this.results.hidden = this.showing !== "results";
     this.waitingBox.hidden = this.showing !== "waiting";
     this.projectBox.hidden = this.showing !== "projects";
+    this.pointed &&= !this.waitingBox.hidden;
+    // Nothing in Waiting for you moves up while the pointer is over it: until it leaves, a row that goes leaves its place
+    // empty, no other comes, and none gets smaller. One that now asks something longer grows, and one that opens a field or
+    // says something, so that it never lies over the next: the rows below move down then, and take no press for a moment
+    // (onetap.ts). Unless everything in it is gone, but for a row being pressed.
+    const held = this.pointing && (this.signoffs.length > 0 || waiting.some((w) => this.waitingRows.has(w.agent.name)) || !!this.waitingBox.querySelector(".wait-row:active"));
     this.pinned.pm.element.hidden = !this.shownRoles.has("pm");
     this.pinned.daily.element.hidden = this.pinned.daily.dir === null || !this.shownRoles.has("daily");
     for (const role of ROLES) this.pinned[role].update(getCurrentId());
@@ -1622,33 +1635,34 @@ export class Sidebar {
     this.iconReveal.rendered(getCurrentId());
     // Folded again once no more than SIGNOFFS_SHOWN are left (none while they are hidden in Appearance), also while a
     // search hides the list.
-    const allSignoffs = getSignoffRows();
-    if (allSignoffs.length <= SIGNOFFS_SHOWN) this.signoffsAll = false;
+    if (!held) this.signoffs = getSignoffRows();
+    if (this.signoffs.length <= SIGNOFFS_SHOWN) this.signoffsAll = false;
     if (this.showing === "results") {
       this.renderResults(findAgents(this.query, getTasks(), getAgents(), this.hits));
       return;
     }
     const ctx: Ctx = { now: nowSecs(), currentId: getCurrentId(), activeAgent: this.activeName, fresh: this.fresh,
       waits: new Map(listed.map((w) => [w.agent.name, w])) };
-    const gone = [...this.waitingRows.values()];
-    const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.actions, waiting.find((w) => w.agent.name === name)!, this.draftMoved));
-    for (const row of gone) if (!rows.includes(row)) row.dispose();
-    waiting.forEach((w, i) => rows[i].update(w, ctx.now));
-    const signoffs = this.signoffsAll ? allSignoffs : allSignoffs.slice(0, SIGNOFFS_SHOWN);
+    if (!held) {
+      const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.actions, waiting.find((w) => w.agent.name === name)!, this.draftMoved));
+      this.groups.forEach((group, finished) => { group.rows = rows.filter((_, i) => (waitingGroup(waiting[i].agent) === "new") === !!finished); });
+    }
+    for (const [name, row] of this.waitingRows) {
+      const shown = waiting.find((w) => w.agent.name === name);
+      row.element.classList.toggle("gone", !shown);
+      if (shown) row.update(shown, ctx.now);
+      else row.leave();
+    }
+    for (const { heading, rows } of this.groups) heading.classList.toggle("gone", rows.every((row) => row.element.matches(".gone")));
+    const signoffs = this.signoffsAll ? this.signoffs : this.signoffs.slice(0, SIGNOFFS_SHOWN);
     const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.actions, signoffs.find((s) => s.task.id === id)!));
     signoffs.forEach((s, i) => signoffViews[i].update(s, ctx.now));
-    // The label stays first; each group's heading comes before its rows, which are already in group order.
-    const children: HTMLElement[] = [waiting.length || allSignoffs.length ? this.waitingLabel : this.waitingNone];
-    let group: WaitingGroup | null = null;
-    waiting.forEach((w, i) => {
-      const next = waitingGroup(w.agent);
-      if (next !== group) children.push(this.waitingGroupLabels.get((group = next))!);
-      children.push(rows[i].element);
-    });
+    const children: HTMLElement[] = this.groups.flatMap(({ heading, rows }) => rows.length ? [heading, ...rows.map((row) => row.element)] : []);
+    if (!children.length && !signoffs.length) children.push(this.waitingNone);
     // Read-only, after everything that can be answered here.
     if (signoffs.length) children.push(this.signoffLabel, this.signoffHow, ...signoffViews.map((v) => v.element));
-    if (allSignoffs.length > SIGNOFFS_SHOWN) {
-      const more = this.signoffsAll ? tr("收起", "Show fewer") : tr(`显示全部 ${allSignoffs.length} 个`, `Show all ${allSignoffs.length}`);
+    if (this.signoffs.length > SIGNOFFS_SHOWN) {
+      const more = this.signoffsAll ? tr("收起", "Show fewer") : tr(`显示全部 ${this.signoffs.length} 个`, `Show all ${this.signoffs.length}`);
       setText(this.signoffMore, more);
       this.signoffMore.setAttribute("aria-expanded", String(this.signoffsAll));
       children.push(this.signoffMore);
@@ -1657,6 +1671,10 @@ export class Sidebar {
     const typing = this.waitingBox.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
     syncChildren(this.waitingBox, children);
     if (typing?.isConnected && document.activeElement !== typing) typing.focus({ preventScroll: true });
+    // The least height a row has, the most it had so far, read from all before it is set on one.
+    const rows = [...this.waitingRows.values()].map((row) => row.element);
+    const heights = rows.map((row) => this.pointing ? heldHeight(row) : "");
+    rows.forEach((row, i) => { row.style.minHeight = heights[i]; });
 
     const projects = this.shownProjects();
     const views = cached(this.projectViews, projects.map((p) => p.path), (path) =>
@@ -1706,7 +1724,9 @@ export class Sidebar {
   private showError(message: string, keep?: boolean): void {
     const id = ++this.nextErrorId;
     this.errors = withNotice(this.errors, message, id, keep);
-    if (!keep) window.setTimeout(() => this.dropError(id), ERROR_SHOW_MS);
+    // Not while the pointer is over Waiting for you: scrolled to its end, it would move into the room this one leaves.
+    const drop = () => void (this.pointing ? window.setTimeout(drop, ERROR_SHOW_MS) : this.dropError(id));
+    if (!keep) window.setTimeout(drop, ERROR_SHOW_MS);
     this.renderErrors();
   }
 

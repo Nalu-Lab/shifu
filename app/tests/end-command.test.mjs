@@ -417,7 +417,9 @@ for (const first of ["agents", "tasks"]) {
     await expect.poll(() => page.evaluate("!!document.activeElement?.closest('.agent-drawer .xterm')"), { timeout: 5000 }).toBe(true);
     await page.locator(".agent-drawer-top").getByRole("textbox", { name: "Other answer" }).fill("the third one");
     await other.fill("the second one");
-    await row("Helper").getByRole("button", { name: "Reply…" }).click();
+    // It takes no press right after its rows were drawn (#457).
+    await page.waitForTimeout(700);
+    await row("Helper").getByRole("button", { name: "No…" }).click();
     await reply.fill("the first");
 
     for (const name of ["claude-helper", "claude-second", "claude-third"]) await page.evaluate(`window.__endOutside('${name}', '${first}')`);
@@ -432,6 +434,8 @@ for (const first of ["agents", "tasks"]) {
     await other.press("Enter");
     expect(await row("Second").locator(".ask-status").textContent()).toMatch(/draft is kept/i);
     expect([await other.inputValue(), await page.evaluate("window.__sent")]).toEqual(["the second one", []]);
+    // Its field lies over the next row again once the keyboard is in it.
+    await reply.click();
     await row("Helper").getByRole("button", { name: "Cancel", exact: true }).click();
     await other.fill("");
     await other.blur();

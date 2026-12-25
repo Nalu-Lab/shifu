@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentView } from "./format";
 import { loadHideRead } from "./hideread";
 import { currentlyNeeding, nextNotices } from "./notify";
-import { addPickedFolder, attentionCount, dismissWaitingFor, dropPickedFolder, findAgent, getAgents, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initUnreadHold, initWaitingOpened, markUnread, onWaitingOpenedChange, receiveAgents, setActiveAgent, setAgents, setCovered, setHideRead, setTaskFile, setTaskPinned, setWindowFocused, subscribe, windowRestored } from "./store";
+import { addPickedFolder, attentionCount, dismissWaitingFor, dropPickedFolder, findAgent, getAgents, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initUnreadHold, initWaitingOpened, markRead, markUnread, onSeenChange, onWaitingOpenedChange, receiveAgents, setActiveAgent, setAgents, setCovered, setHideRead, setTaskFile, setTaskPinned, setWindowFocused, subscribe, windowRestored } from "./store";
 import { nextWaiting } from "./tasks";
 import type { WaitingSeen } from "./waitingseen";
 
@@ -100,6 +100,114 @@ describe("which conversation counts as seen", () => {
     setActiveAgent("b");
     vi.advanceTimersByTime(5000);
     expect(findAgent("b")?.mark).toBe("parked");
+  });
+});
+
+describe("Mark all read", () => {
+  const waits = (name: string, wait_id: string, over: Partial<AgentView> = {}): AgentView => ({ ...agent(name), kind: "claude", session_id: `s-${name}`, wait_id, wait_kind: "turn_done", ...over } as AgentView);
+  const listed = () => getWaitingList().map((w) => w.agent.wait_id);
+
+  it("puts the finished turns it was shown away as their opening would, and tells everything that shows them once", () => {
+    vi.useFakeTimers();
+    let stop = () => {};
+    try {
+      setWindowFocused(true);
+      setCovered(false);
+      // Whatever a test before this one had in front is forgotten.
+      setActiveAgent(null);
+      dismissWaitingFor("nobody");
+      initSeen({});
+      initWaitingOpened({});
+      setHideRead(true);
+      setTaskFile({ current: null, tasks: [{ id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a", "b", "c", "d", "e", "f"] }] });
+      const question = waits("d", "D", { wait_kind: "turn_question", last_message: "Which branch?" });
+      const rest = [question, waits("e", "E", { status: "needs_approval", wait_kind: "approval", waiting_for: "Bash：git push" })];
+      setAgents([waits("a", "A"), waits("b", "B"), waits("c", "C"), ...rest]);
+      // The question is in front and read, which alone does not put it away (#583).
+      setActiveAgent("d");
+      vi.advanceTimersByTime(5000);
+      const shown = getWaitingList().map((w) => w.agent).filter((a) => a.wait_kind === "turn_done");
+      expect(shown.map((a) => a.wait_id)).toEqual(["A", "B", "C"]);
+      // Between the press and what it does, one goes on to another turn and a new one ends.
+      setAgents([waits("a", "A"), waits("b", "B2", { status_since: 200 }), waits("c", "C"), ...rest, waits("f", "F", { status_since: 201 })]);
+      const told: unknown[] = [];
+      let saved: WaitingSeen = {};
+      stop = subscribe(() => told.push([listed(), attentionCount()]));
+      onWaitingOpenedChange((next) => { saved = next; });
+      const looked: string[][] = [];
+      onSeenChange((next) => looked.push(Object.keys(next)));
+      markRead(shown);
+      expect(told).toEqual([[["E", "D", "B2", "F"], 4]]);
+      expect(Object.entries(saved).map(([name, { keys }]) => [name, keys])).toEqual([["a", ["needs_reply:wait:A"]], ["b", ["needs_reply:wait:B"]], ["c", ["needs_reply:wait:C"]]]);
+      // Nor do they count as new anywhere else; what was said since does.
+      expect(looked).toEqual([["d", "a", "b", "c"]]);
+      expect(["a", "b", "c", "f"].map((name) => findAgent(name)?.mark)).toEqual(["parked", "new", "parked", "new"]);
+      markRead(shown);
+      expect(told).toHaveLength(1);
+      // A click records the same for its row. It also means that the person goes on, which lets the question they read go.
+      const { a } = saved;
+      dismissWaitingFor("a");
+      expect([saved.a === a, listed()]).toEqual([true, ["E", "B2", "F"]]);
+    } finally {
+      stop();
+      setActiveAgent(null);
+      dismissWaitingFor("nobody");
+      vi.useRealTimers();
+    }
+  });
+
+  it("brings back no Codex question that was read before, asked while its conversation worked and still open as it finished", () => {
+    initSeen({});
+    initWaitingOpened({});
+    setHideRead(true);
+    setWindowFocused(true);
+    setCovered(false);
+    setActiveAgent(null);
+    setTaskFile({ current: null, tasks: [{ id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a"] }] });
+    const asks = { kind: "codex", pending_questions: ["Which branch?", "Which tag?"], pending_question_ids: ["q:0", "q:1"] } as const;
+    const works = waits("a", "A", { status: "running", wait_id: null, wait_kind: null, ...asks } as unknown as Partial<AgentView>);
+    setAgents([works]);
+    dismissWaitingFor("a");
+    expect(listed()).toEqual([]);
+    setAgents([waits("a", "A", { ...asks, status_since: 200 } as unknown as Partial<AgentView>)]);
+    const finished = getWaitingList().map((w) => w.agent);
+    expect(finished.map((a) => [a.wait_id, a.pending_questions])).toEqual([["A", []]]);
+    markRead(finished);
+    expect([listed(), attentionCount()]).toEqual([[], 0]);
+    // One that is asked later is new all the same.
+    setAgents([waits("a", "A", { ...asks, pending_questions: ["Which tag?", "Now?"], pending_question_ids: ["q:1", "q:2"], status_since: 200 } as unknown as Partial<AgentView>)]);
+    expect(getWaitingList().map((w) => w.agent.pending_questions)).toEqual([["Now?"]]);
+  });
+
+  it("ends the mark set by hand on the conversation in front, as a click on its row does", () => {
+    vi.useFakeTimers();
+    const saved: (string | null)[] = [];
+    try {
+      initUnreadHold(null, (name) => saved.push(name));
+      windowRestored();
+      setWindowFocused(true);
+      setActiveAgent("a");
+      setAgents([waits("a", "A")]);
+      vi.advanceTimersByTime(5000);
+      expect(listed()).toEqual([]);
+      markUnread("a");
+      expect(listed()).toEqual(["A"]);
+      const shown = getWaitingList().map((w) => w.agent);
+      // Another turn took the place of the one that was listed as the button was pressed: that one stays, and the mark.
+      setAgents([waits("a", "A1", { status_since: 200 })]);
+      markRead(shown);
+      expect([saved, listed()]).toEqual([["a"], ["A1"]]);
+      markRead(getWaitingList().map((w) => w.agent));
+      // Also after a restart: what it says next is read in front of the person again.
+      expect(saved).toEqual(["a", null]);
+      setAgents([waits("a", "A2", { status_since: 300 })]);
+      expect(listed()).toEqual([]);
+    } finally {
+      initUnreadHold(null, () => {});
+      windowRestored();
+      setActiveAgent(null);
+      vi.useRealTimers();
+    }
   });
 });
 

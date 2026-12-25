@@ -740,7 +740,7 @@ scene("Stop always stops, and only a press that began on Resume resumes (#552)",
   await sent();
   // Presses let go elsewhere, on this button and on a one-tap reply, leave the next click of an assistive tool alone.
   await openBell(page);
-  for (const pressed of [button, page.locator(".waiting .wait-reply-quick button").first()]) {
+  for (const pressed of [button, page.locator(".waiting .wait-reply button:visible").first()]) {
     await pressed.focus();
     await page.keyboard.down("Space");
     await page.locator(".watch-close").focus();

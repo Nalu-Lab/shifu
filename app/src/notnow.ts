@@ -1,14 +1,13 @@
-/** "Not now" on a Waiting row (decision queue step 5): a small button at the end of the row's action line (after its
- *  answer buttons and Reply…, so the title has the first line) opens the times of snooze.ts over the rows (it does not
- *  change the row's height, so the list does not move under the pointer); a time puts the wait the row showed aside
- *  until then. Every press, the button's and each time's, is bound to the wait under the pointer when it began
- *  (onetap.ts), like the row's other buttons. Under the times, a finished turn that asks nothing has "Done, let it
- *  rest" (#542), which ends its wait instead of putting it off. A press refused closes the times, so what the row says is not under
- *  them. */
+/** "Not now" on a Waiting row (decision queue step 5): a small button after the row's answers opens the times of
+ *  snooze.ts over the rows (it changes no row's height and scrolls nothing, so the list does not move under the
+ *  pointer); a time puts the wait the row showed aside until then. Every press, the button's and each time's, is bound
+ *  to the wait under the pointer when it began (onetap.ts), like the row's other buttons. Under the times, a finished
+ *  turn that asks nothing has "Done, let it rest" (#542), which ends its wait instead of putting it off. A press
+ *  refused closes the times, so what the row says is not under them. */
 import { agentsList, restWait, snoozeWait } from "./api";
 import { type AgentView, displayKey } from "./format";
 import { tr } from "./i18n";
-import { MOVED, bindPress, movedText, noteMovedAround, overRows, takePress } from "./onetap";
+import { MOVED, bindPress, movedText, noteMovedAround, takePress } from "./onetap";
 import { snoozeChoices, snoozeIdentity } from "./snooze";
 import { getAgents, receiveAgents, reportError } from "./store";
 
@@ -26,7 +25,7 @@ export const canRest = (agent: AgentView): boolean =>
 
 export class NotNow {
   readonly element = document.createElement("span");
-  /** What a press said; under the row's action line, empty most of the time. */
+  /** What a press said: the row places it. Empty most of the time. */
   readonly status = document.createElement("div");
   private readonly open = document.createElement("button");
   private readonly menu = document.createElement("div");
@@ -67,6 +66,8 @@ export class NotNow {
       if (this.menu.hidden) this.show(); else this.close();
     });
     this.element.append(this.open, this.menu);
+    // Its times scroll in a very low window, which puts another one under the pointer.
+    this.menu.addEventListener("scroll", () => noteMovedAround(this.menu), { passive: true });
     // Keyboard focus that moves on past the times closes them, so it never rests on a button they cover (the next
     // row's answers lie under them). Focus that goes nowhere (a press on something that takes no focus) leaves them
     // open: the outside press closes them, and a press on a time is a pick.
@@ -98,7 +99,7 @@ export class NotNow {
   private draftHeld(): boolean {
     if (!this.hasDraft()) return false;
     this.close();
-    this.reveal(draftFirst(this.hidden()));
+    this.say(draftFirst(this.hidden()));
     return true;
   }
 
@@ -109,7 +110,7 @@ export class NotNow {
   /** Whether the row still shows the wait a press began on (null: a click with no press, onetap.ts). */
   private sameWait(pressed: string | null, text = changed()): boolean {
     if (pressed === null || pressed === this.identity) return true;
-    this.reveal(text);
+    this.say(text);
     return false;
   }
 
@@ -132,31 +133,21 @@ export class NotNow {
     }
     this.menu.classList.remove("up");
     this.menu.hidden = false;
-    overRows(this.menu, true);
     // Anchored at Not now's right edge, the times would run past the row's left edge in a narrow sidebar with large
-    // text: there they are as wide as the room the row leaves them, and their labels wrap. Set in the row's own
-    // (unzoomed) pixels; the sidebar's text size zooms what is drawn.
-    for (const k of ["boxSizing", "minWidth", "maxWidth"] as const) this.menu.style[k] = "";
+    // text: there they are as wide as the room the row leaves them, and their labels wrap. At the foot of the list they
+    // open upwards. With too little room on either side they take the larger one and scroll in it: bringing them into
+    // view would move the rows. Measured as drawn, set in the row's own (unzoomed) pixels.
+    this.menu.removeAttribute("style");
     const row = this.element.closest<HTMLElement>(".wait-row");
-    if (row) {
-      const [r, m] = [row.getBoundingClientRect(), this.menu.getBoundingClientRect()];
-      if (m.left < r.left && r.width > 0) {
-        const room = `${(m.right - r.left) * (row.offsetWidth / r.width)}px`;
-        Object.assign(this.menu.style, { boxSizing: "border-box", minWidth: room, maxWidth: room });
-      }
-    }
-    // At the foot of the list the times open upwards, so they are not cut off by the bottom of the sidebar. Sizes as
-    // drawn on screen (the sidebar's text size zooms them). With room on neither side, they open downwards, where the
-    // list can scroll to them, and are brought into view.
     const box = this.element.closest(".side-scroll")?.getBoundingClientRect();
-    if (box) {
-      const menu = this.menu.getBoundingClientRect();
-      if (menu.bottom > box.bottom) {
-        // Upwards it would end as far above the button as it now starts below it.
-        const top = this.element.getBoundingClientRect().top - (menu.top - this.element.getBoundingClientRect().bottom) - menu.height;
-        if (top >= box.top) this.menu.classList.add("up");
-        else this.menu.scrollIntoView?.({ block: "nearest" });
-      }
+    if (row?.offsetWidth && box) {
+      const [r, b, m] = [row, this.element, this.menu].map((e) => e.getBoundingClientRect());
+      const px = (drawn: number) => `${drawn * (row.offsetWidth / r.width)}px`;
+      if (m.left < r.left) this.menu.style.minWidth = this.menu.style.maxWidth = px(m.right - r.left);
+      const [above, below] = [b.top - box.top, box.bottom - b.bottom].map((room) => room - (m.top - b.bottom));
+      const up = this.menu.getBoundingClientRect().height > below && above > below;
+      this.menu.classList.toggle("up", up);
+      this.menu.style.maxHeight = px(up ? above : below);
     }
     this.open.setAttribute("aria-expanded", "true");
     document.addEventListener("pointerdown", this.outside, true);
@@ -189,20 +180,12 @@ export class NotNow {
     const focused = this.menu.contains(document.activeElement);
     this.close();
     if (focused) this.open.focus();
-    this.reveal(text);
-  }
-
-  /** Says what became of a time picked. Under the button, it may be below the bottom of the sidebar (the times opened
-   *  upwards there), so it is brought into view. */
-  private reveal(text: string): void {
     this.say(text);
-    this.status.scrollIntoView?.({ block: "nearest" });
   }
 
-  private close(): void {
+  close(): void {
     // Closing shows the rows the menu covered: a click aimed at the menu must not land on an answer under it (#457).
     if (!this.menu.hidden) noteMovedAround(this.element);
-    overRows(this.menu, false);
     this.menu.hidden = true;
     this.open.setAttribute("aria-expanded", "false");
     document.removeEventListener("pointerdown", this.outside, true);
@@ -221,13 +204,12 @@ export class NotNow {
       await call(agent.name, agent.wait_id);
       receiveAgents(await agentsList());
     } catch (e) {
-      // The error's footer first: it takes room from the list, and the row's message is brought into view after it.
       if (String(e) !== "stale_wait") reportError(e);
       if (String(e) === "stale_wait") {
         // Said even when the replacement has come already, and kept when it comes just after.
         if (identity === this.identity) this.refused = identity;
-        this.reveal(stale());
-      } else if (identity === this.identity) this.reveal(failed);
+        this.say(stale());
+      } else if (identity === this.identity) this.say(failed);
     } finally {
       this.busy = false;
     }

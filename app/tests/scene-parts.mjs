@@ -16,11 +16,12 @@ import { fileURLToPath } from "node:url";
 
 export const parts = [
   {
-    "tests/sidebar-current-row.test.mjs": 76,
+    // The rows of Waiting for you: 110 in its pull request's run, and an estimate for the scene of 50 s on a Mac that came
+    // after it.
+    "tests/waiting-rows.test.mjs": 160,
     // With #406's scenes. An estimate: 33 of the 39 took 105 in that pull request's run, by the measure of the rest of
     // this part, and the others are added in proportion to a run on a Mac.
     "tests/computer-watch.test.mjs": 115,
-    "tests/preview-sandbox.test.mjs": 31,
     "tests/task-record.test.mjs": 3,
     "tests/large-drop.test.mjs": 2,
     "tests/composition-wrap.test.mjs": 2,
@@ -31,17 +32,19 @@ export const parts = [
   {
     "tests/sidebar-resize.test.mjs": 137,
     "tests/codex-title-real-bytes.test.mjs": 130,
+    "tests/since-looked.test.mjs": 9,
   },
   {
     "tests/team-bar.test.mjs": 281,
   },
   {
+    "tests/sidebar-current-row.test.mjs": 55,
+    "tests/preview-sandbox.test.mjs": 31,
     "tests/task-lead.test.mjs": 20,
     "tests/sleep-idle.test.mjs": 15,
     "tests/idle-animations.test.mjs": 11,
     // The switch for Team mode and the daily analysis, from its pull request's run.
     "tests/team-daily-switch.test.mjs": 15,
-    "tests/since-looked.test.mjs": 9,
     "tests/image-beside.test.mjs": 5,
     "tests/guide-recorded.test.mjs": 5,
     // New with #548: nineteen of its scenes took 57 s on CI, and the other three take 6 s on a Mac.

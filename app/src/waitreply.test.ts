@@ -103,11 +103,11 @@ describe("one-tap answers (decision queue step 2)", () => {
     }
   });
 
-  it("sends Yes and Continue at once, and opens No and Stop for a reason", () => {
-    const answers = QUICK();
-    expect(answers.filter((a) => a.send).map((a) => a.send)).toEqual([tr("好，就这么做", "Yes, go ahead"), tr("继续", "Continue")]);
-    expect(answers.filter((a) => a.prefill).map((a) => a.prefill)).toEqual([tr("不，", "No, "), tr("停下，", "Stop, ")]);
-    expect(answers.every((a) => !!a.send !== !!a.prefill)).toBe(true);
+  it("a question has Yes, sent at once, and No, which opens for a reason; any other turn has Continue, sent at once, and Reply, which opens empty", () => {
+    const answers = (asked: boolean) => QUICK().filter((a) => a.asked === asked).map(({ label, send, prefill }) => [label, send ?? null, prefill ?? null]);
+    expect(answers(true)).toEqual([[tr("好，就这么做", "Yes, go ahead"), tr("好，就这么做", "Yes, go ahead"), null], [tr("不…", "No…"), null, tr("不，", "No, ")]]);
+    expect(answers(false)).toEqual([[tr("继续", "Continue"), tr("继续", "Continue"), null], [tr("回复…", "Reply…"), null, ""]]);
+    expect([readyToSend("no", ""), readyToSend("  ", "")]).toEqual([true, false]);
     expect(readyToSend("No, ", "No, ")).toBe(false);
     expect(readyToSend("  No,  ", "No, ")).toBe(false);
     expect(readyToSend("No, the tests fail first", "No, ")).toBe(true);
@@ -133,8 +133,8 @@ describe("one-tap answers (decision queue step 2)", () => {
   type Tapper = { tap(text: string, pressed?: string | null): void; feedback: { textContent: string }; staleTap: boolean; identity: string | null; agent: AgentView };
   function row(shown: AgentView): Tapper {
     const view = Object.create(WaitReply.prototype) as Record<string, unknown>;
-    Object.assign(view, { form: null, button: { disabled: false }, quickButtons: [], identity: replyIdentity(shown),
-      agent: shown, element: { isConnected: true }, feedback: { textContent: "" }, epoch: 1, staleTap: false, outstanding: new Set() });
+    Object.assign(view, { form: null, reserved: false, quickButtons: new Map(), identity: replyIdentity(shown),
+      agent: shown, element: { isConnected: true, closest: () => null }, feedback: { textContent: "", replaceChildren(words: { textContent: string }) { this.textContent = words.textContent; } }, epoch: 1, staleTap: false, outstanding: new Set() });
     return view as unknown as Tapper;
   }
 
@@ -164,11 +164,12 @@ describe("one-tap answers (decision queue step 2)", () => {
     expect(view.feedback.textContent).toBe(tr("等待内容已变化，没有发送", "The wait changed. Nothing was sent."));
   });
 
-  it("sends the tapped text to the exact wait the row shows", () => {
+  it("sends the tapped text to the exact wait the row shows", async () => {
     vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockResolvedValue("queued" as never);
     const kept = new Map<string, string>();
     vi.stubGlobal("localStorage", { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => kept.set(k, v), removeItem: (k: string) => kept.delete(k) });
+    vi.stubGlobal("document", { createElement: () => ({}) });
     try {
       live.agents = [finished];
       const view = row(finished);
@@ -180,6 +181,8 @@ describe("one-tap answers (decision queue step 2)", () => {
       // A second tap on the same wait is refused by the reservation.
       view.tap("Continue");
       expect(invoke).toHaveBeenCalledTimes(1);
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(view.feedback.textContent).toBe(tr("回复已排队", "Reply queued"));
     } finally {
       vi.unstubAllGlobals();
       vi.mocked(invoke).mockReset();

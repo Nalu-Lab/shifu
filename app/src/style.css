@@ -417,10 +417,15 @@ button {
   font-variant-numeric: tabular-nums;
 }
 
+/* Above the bell, not on it: two and three digits leave it in sight too, and stay inside the strip. */
 .bell-count {
   position: absolute;
-  top: -4px;
-  right: -3px;
+  top: -6px;
+  right: -4px;
+  min-width: 14px;
+  padding: 0 3px;
+  font-size: 10px;
+  line-height: 14px;
   pointer-events: none;
 }
 
@@ -738,77 +743,118 @@ body.fullscreen.side-hidden .team-bar {
   padding: 0 6px 8px;
 }
 
-.side-label {
-  padding: 6px 10px 4px;
-  font-size: 12px;
-  color: var(--text-3);
-}
-
-/* 在等你's urgency groups (等你批准, 待回复, 做完了): quieter than the section label above them. */
+/* Waiting for you: "Needs you" over approvals and questions, "Finished" over the rest, with Mark all read. */
 .wait-group {
-  padding: 4px 10px 0;
-  font-size: 11px;
-  color: var(--text-3);
-  opacity: 0.8;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 25px;
+  padding: 0 5px 0 10px;
+  color: var(--text-2);
 }
 
-.wait-row {
-  padding: 6px 10px;
+.wait-read-all {
+  padding: 1px 5px;
+  border: none;
   border-radius: var(--radius);
+  background: none;
+  color: var(--blue);
+  font-size: 11px;
+}
+
+.wait-read-all:hover {
+  background: var(--bg-hover);
+}
+
+/* Nothing of a row lies over another one, but for its Not now times. While the pointer is over the list a row only ever grows
+   (`min-height`, sidebar.ts `render`). */
+.wait-row {
+  --row: var(--bg-side);
+  position: relative;
+  padding-bottom: 4px;
+  background: var(--row);
   cursor: default;
-  transition: background var(--ease);
 }
 
 .wait-row:hover {
-  background: var(--bg-hover);
+  --row: var(--bg-hover);
 }
 
 .wait-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  padding: 3px 10px 0 12px;
+  line-height: 17px;
 }
 
-/* What it waits for, under the name: dot 8px + gap 8px. Two lines at most; the rest is in the tooltip. Below a question
-   that was read and its buttons, what its conversation's turn ended with since. */
+/* Off the list while the pointer is over it: only its place stays, once a press on it has ended. A heading goes with the
+   last of its rows. */
+.wait-row.gone:not(:active),
+.wait-group.gone {
+  visibility: hidden;
+}
+
+/* While the pointer is over it the browser does not scroll it either, to make up for what changed above the rows in sight:
+   WebKit can do that as late as at the next press. */
+.waiting:hover {
+  overflow-anchor: none;
+}
+
+/* Under the title: dot 8px, gap 6px. */
+.wait-words,
+.wait-turn,
+.wait-said {
+  padding: 0 10px 0 26px;
+  font-size: 12px;
+  line-height: 15px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+/* Its words, with the buttons of a finished row over the end of them: as high as the higher of the two, so that nothing
+   moves when they show. */
+.wait-words {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.wait-words > * {
+  grid-area: 1 / 1;
+}
+
+/* What it waits for: two lines at most, the rest is in the tooltip, but all of a question. Below a question that was read
+   and its buttons, what its conversation's turn ended with since. */
 .wait-what,
 .wait-turn {
-  margin-top: 2px;
-  padding-left: 16px;
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--text-2);
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
-  overflow-wrap: anywhere;
+}
+
+.wait-row:has(.s-asked, .ask-reply:not([hidden])) .wait-what {
+  -webkit-line-clamp: none;
 }
 
 .wait-turn {
-  margin-top: 6px;
-  color: var(--text-3);
+  padding-top: 6px;
 }
 
-.wait-what[hidden],
-.wait-turn[hidden] {
-  display: none;
+/* What a press said, and the reply field it opened: in sight also at the foot of the list, over the row's own words. */
+.wait-said {
+  position: sticky;
+  bottom: 0;
+  background: var(--row);
 }
 
-.wait-task {
-  flex: 1;
-  min-width: 0;
+.wait-row:not(:has(.wait-reply-form)) .quiet {
+  position: absolute;
+  width: 1px;
+  height: 1px;
   overflow: hidden;
-  text-overflow: ellipsis;
+  clip-path: inset(50%);
   white-space: nowrap;
-}
-
-/* The mark and the age, beside a Waiting row's title or before its Not now. */
-.wait-meta {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
 }
 
 /* The agent's mark beside its name: which program does the work, at a glance. */
@@ -822,28 +868,17 @@ body.fullscreen.side-hidden .team-bar {
   height: 14px;
 }
 
-.wait-age {
-  flex: none;
-  font-size: 12px;
-  color: var(--text-2);
-}
-
-.wait-working {
-  flex: none;
-  font-size: 12px;
-  color: var(--text-3);
-}
-
-.wait-age {
-  min-width: 36px;
-  text-align: right;
-  color: var(--text-3);
-}
-
-/* The projects' list, from edge to edge. A row's height is set here and by `.two-line` alone, so nothing in it (a mark, a
-   long name, the field it is renamed in) moves the rows below it. */
-.side-scroll.projects {
+/* Both lists run from edge to edge. A row's height under the projects is set here and by `.two-line` alone, so nothing in
+   it (a mark, a long name, the field it is renamed in) moves the rows below it. */
+.side-scroll:is(.projects, .waiting) {
   padding-inline: 0;
+}
+
+/* Room for the reply field of the last row under its title: at the end of the list, opening it scrolls nothing. */
+.waiting::after {
+  content: "";
+  display: block;
+  height: 40px;
 }
 
 .project-row {
@@ -927,7 +962,7 @@ body.fullscreen.side-hidden .team-bar {
   line-height: 17px;
 }
 
-:is(.task-name, .row-name) {
+:is(.task-name, .row-name, .wait-task) {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -959,7 +994,7 @@ body.fullscreen.side-hidden .team-bar {
   height: 12px;
 }
 
-.row-age {
+:is(.row-age, .wait-age) {
   flex: none;
   font-size: 12px;
   color: var(--text-2);
@@ -977,11 +1012,11 @@ body.fullscreen.side-hidden .team-bar {
   white-space: nowrap;
 }
 
-.needs-you :is(.task-name, .row-name) {
+.needs-you :is(.task-name, .row-name, .wait-task) {
   font-weight: 700;
 }
 
-.needs-you .row-words {
+.needs-you :is(.row-words, .wait-what) {
   color: var(--text);
 }
 
@@ -5216,26 +5251,38 @@ body.fullscreen.side-hidden .team-bar {
   vertical-align: 1px;
 }
 
-.wait-reply { margin: 4px 0 0 16px; font-size: 12px; }
-.wait-reply[hidden] { display: none; }
-.wait-reply button { border: 1px solid var(--line-strong); color: var(--text); background: transparent; padding: 3px 6px; border-radius: var(--radius); }
-.wait-reply button:hover:enabled { background: var(--bg-active); }
-.wait-reply .wait-reply-open { color: var(--blue); border: none; padding-left: 0; }
-.wait-reply:has(form) .wait-reply-open { display: none; }
-/* One-tap answers (decision queue step 2): small and quiet beside "Reply…", gone while the Reply box is open. */
-.wait-reply-quick { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-right: 6px; vertical-align: middle; }
-.wait-reply-quick[hidden], .wait-reply:has(form) .wait-reply-quick { display: none; }
-.wait-reply-quick button { padding: 1px 6px; font-size: 11px; color: var(--text-2); border-color: var(--line); }
-.wait-reply-quick button:hover:enabled { color: var(--text); }
-.wait-reply button[type="submit"]:enabled { color: var(--blue); }
-.wait-reply button:disabled { opacity: 0.55; }
-.wait-reply-form { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+/* What can be pressed on a Waiting row. A finished turn's Continue, Reply… and Not now lie over the end of its last line of
+   words, Not now over the line above that in a sidebar too narrow for the three. On every other row Not now lies over the
+   age, never over a question or a command: a title so long that it leaves no room ends earlier then. They show once the
+   pointer has rested on the row a moment, and take its press only when they have been there for 0.6 s, as long as rows that
+   moved take none (onetap.ts): until then it is meant for the words under them, and opens the conversation. For the keyboard
+   they come at once, and they are there for Tab and a screen reader all along. */
+.wait-actions { align-self: end; margin-left: -26px; display: flex; flex-wrap: wrap-reverse; justify-content: flex-end; font-size: 11px; }
+.wait-row:has(.s-needs_approval, .s-asked, .wait-reply-form, .ask-reply:not([hidden])) { --not-now-room: 44px; --come: come-over-age; }
+.wait-row:has(.s-needs_approval, .s-asked, .wait-reply-form, .ask-reply:not([hidden])) .wait-snooze { position: absolute; top: 3px; right: 10px; line-height: 17px; }
+.wait-row .wait-age { min-width: 0; text-align: right; }
+.wait-row:is(:hover, :has(:focus-visible, [aria-expanded="true"])) .wait-age { min-width: var(--not-now-room, 0); transition: min-width 0s 0.15s; }
+.wait-reply:not(.asked), .wait-snooze { clip-path: inset(50%); }
+.wait-row:hover :is(.wait-reply:not(.asked), .wait-snooze) { clip-path: inset(0); transition: clip-path 0s 0.15s; }
+.wait-row:has(:focus-visible, [aria-expanded="true"]) :is(.wait-reply:not(.asked), .wait-snooze, .wait-age) { clip-path: none; transition: none; }
+.wait-row:is(:hover, :has(:focus-visible, [aria-expanded="true"])) :is(.wait-reply:not(.asked), .wait-snooze) { animation: var(--come, come) 0.6s step-end; }
+/* Two of the same: Not now that goes to its other place has come out anew. */
+@keyframes come { from { pointer-events: none; } }
+@keyframes come-over-age { from { pointer-events: none; } }
+/* A question's answers are under it, always in view. */
+.wait-actions:has(.ask-reply:not([hidden])), .wait-row:not(:has(.wait-reply-form)) .wait-actions:has(.asked) { grid-row: 2; margin: 0; justify-content: flex-start; padding: 4px 0 2px; }
+.wait-reply:not([hidden]), .wait-reply-form { display: flex; flex-wrap: wrap; gap: 4px; }
+.wait-reply.covered, .wait-row:has(.wait-reply-form) .wait-reply { display: none; }
+.wait-row :is(.asked, .wait-reply-form) button { border: 1px solid var(--line-strong); color: var(--text); background: transparent; padding: 1px 5px; border-radius: 8px; line-height: 16px; }
+.wait-row :is(.asked, .wait-reply-form) button:hover:enabled { background: var(--bg-active); }
+.wait-reply:not(.asked) { gap: 8px; margin-right: -8px; padding-right: 8px; }
+.wait-reply:not(.asked) button { padding: 0; border: none; background: none; color: var(--blue); }
+.wait-row .wait-reply-form button[type="submit"]:enabled { color: var(--blue); }
+.wait-row :is(.wait-reply, .wait-reply-form) button:disabled { opacity: 0.55; }
+.wait-reply-form { padding: 4px 0 2px; }
 .wait-reply-form input { flex: 1 1 100%; min-width: 0; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 5px; }
-.wait-reply-status { color: var(--text-2); overflow-wrap: anywhere; }
-.wait-reply-status:empty { display: none; }
-.wait-reply.covered { display: none; }
 /* A shifu ask --you question (decision queue step 4): its options as buttons, a free-text answer, Open. */
-.ask-reply { margin: 4px 0 0 16px; font-size: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.ask-reply { font-size: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
 .ask-reply[hidden], .ask-reply [hidden] { display: none; }
 .ask-question { flex: 1 1 100%; min-width: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .ask-options { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; max-width: 100%; }
@@ -5246,6 +5293,9 @@ body.fullscreen.side-hidden .team-bar {
 .ask-reply.ask-answered :is(.ask-option, .ask-other input, .ask-other button):disabled { opacity: 0.35; border-style: dashed; cursor: default; }
 .ask-reply.ask-answered .ask-option.ask-chosen:disabled { opacity: 1; border-style: solid; background: var(--bg-active); }
 .ask-option.ask-chosen::before { content: "\2713\00a0"; }
+/* The mark takes no room in a row: it could need another line, and the rows below would move. Nor does it reach out of the row,
+   whose edge is 10 px away. */
+.wait-row .ask-chosen { padding-inline: 5px; margin-right: -0.8em; }
 .ask-option { max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ask-more { color: var(--text-2); font-size: 11px; align-self: center; }
 .ask-other { display: flex; gap: 4px; flex: 1 1 12em; min-width: 0; }
@@ -5254,45 +5304,22 @@ body.fullscreen.side-hidden .team-bar {
 .ask-reply .ask-open { color: var(--blue); border: none; padding-left: 2px; }
 .ask-status { flex: 1 1 100%; color: var(--text-2); overflow-wrap: anywhere; }
 .ask-status:empty { display: none; }
-.agent-drawer-top > .ask-reply { margin: 0; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.agent-drawer-top > .ask-reply { padding: 6px 8px; border-bottom: 1px solid var(--line); }
 /* The tab in front's question, hidden from Waiting for you as it was read: one line under its terminal. */
 .tab-ask { display: flex; flex: none; gap: 8px; align-items: center; padding: 4px 8px; border-top: 1px solid var(--line); }
 .tab-ask[hidden] { display: none; }
 .tab-ask > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tab-ask > button { flex: none; }
 
-/* A Waiting row's action line: its answer buttons and Reply… (or a question's options, Other… and Open), then
-   "Not now" at the end, then what a press said. The two answer panels lend it their parts, so everything flows on
-   as few lines as fit; it takes no room when nothing in it shows. */
-.wait-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0 0 16px; min-width: 0; font-size: 12px; }
-.wait-actions:not(:has(> :not([hidden], .covered, :empty, .wait-end), > .wait-end > :not([hidden]))) { display: none; }
-.wait-actions > .ask-reply:not([hidden]), .wait-actions > .wait-reply:not([hidden]):not(.covered) { display: contents; }
-.wait-actions .wait-reply-quick { margin-right: 2px; }
-/* Not now, and before it the agent's mark and the age when they fit there (#495, sidebar.ts placeMeta): together at
-   the line's end. The negative margins keep the 14 px mark from making the line taller than Not now. */
-.wait-end { flex: none; display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
-.wait-end:not(:has(> :not([hidden]))) { display: none; }
-.wait-end > .wait-meta { gap: 4px; margin: -2px 0; }
-/* There the age is as wide as its widest form ("just now"), so counting up moves nothing beside it. */
-.wait-end .wait-age { min-width: 0; }
-.wait-end .wait-age:not([hidden]) { display: inline-grid; justify-items: end; }
-.wait-end .wait-age > * { grid-area: 1 / 1; }
-.wait-age-room { visibility: hidden; }
-.wait-head .wait-age-room { display: none; }
-.wait-actions .wait-reply-form { flex: 1 1 100%; min-width: 0; margin-top: 0; }
-/* Other… keeps one size (.ask-other), empty, focused or holding a draft: a row that changed size as one typed would
-   refuse the Send pressed right after (onetap.ts). Open and Not now follow it, on the next line when they do not fit. */
-.wait-actions :is(.wait-reply-status, .ask-status, .wait-snooze-status) { order: 1; flex: 1 1 100%; padding-left: 0; }
-
-/* "Not now" (decision queue step 5): a quiet button at the end of the row's action line; its times open over the rows
-   below (above, at the foot of the list), so the row keeps its height and nothing moves under the pointer (onetap.ts).
-   In a narrow sidebar with large text they are made no wider than the row allows (notnow.ts). */
-.wait-snooze { position: relative; flex: none; margin-left: auto; font-size: 11px; }
-.wait-snooze[hidden] { display: none; }
-.wait-snooze-open { border: none; background: transparent; color: var(--text-3); padding: 0 2px; font: inherit; }
-.wait-row:hover .wait-snooze-open, .wait-snooze-open:focus-visible, .wait-snooze-open[aria-expanded="true"] { color: var(--blue); }
+/* "Not now" (decision queue step 5): its times open over the rows below (above, at the foot of the list), so the row keeps
+   its height and nothing moves under the pointer (onetap.ts). In a narrow sidebar with large text they are made no wider
+   than the row allows, and in a very low one they scroll (notnow.ts). */
+.wait-snooze { position: relative; flex: none; }
+.wait-snooze, .wait-reply:not(.asked) { padding-left: 8px; background: linear-gradient(90deg, transparent, var(--row) 4px); }
+.wait-snooze-open { border: none; background: transparent; color: var(--text-2); padding: 0; font: inherit; }
+.wait-snooze-open:is(:hover, [aria-expanded="true"]) { color: var(--blue); }
 .wait-snooze-menu { position: absolute; right: 0; top: calc(100% + 2px); z-index: 20; display: flex; flex-direction: column; gap: 2px;
-  min-width: 140px; padding: 4px; border: 0.5px solid var(--line-strong); border-radius: var(--radius); background: var(--bg-pop);
+  min-width: 140px; padding: 4px; overflow-y: auto; pointer-events: auto; border: 0.5px solid var(--line-strong); border-radius: var(--radius); background: var(--bg-pop);
   box-shadow: 0 4px 14px var(--shadow); }
 .wait-snooze-menu.up { top: auto; bottom: calc(100% + 2px); }
 .wait-snooze-menu[hidden] { display: none; }
@@ -5301,15 +5328,12 @@ body.fullscreen.side-hidden .team-bar {
 /* "Done, let it rest" ends the wait, where the times above it put it off. */
 .wait-snooze-choice.wait-rest:not(:first-child) { margin-top: 4px; }
 .wait-snooze-choice.wait-rest:not(:first-child)::before { content: ""; display: block; margin: -6px -8px 5px; border-top: 0.5px solid var(--line-strong); }
-.wait-snooze-status { padding-left: 16px; font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
-.wait-snooze-status:empty { display: none; }
 
 /* A task awaiting the master's sign-off: read-only, signed in the person's own terminal (src/sign.rs). */
 .dot.s-signoff { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-3); border-radius: 2px; }
 /* One line each: the task, then who signed and what they checked, both cut short (whole in the tooltip). */
-.signoff-row { padding-top: 3px; padding-bottom: 3px; container-type: inline-size; }
+.signoff-row { padding-bottom: 3px; container-type: inline-size; }
 .signoff-row .wait-task { flex: 0 1 auto; max-width: 45%; min-width: 3em; }
-.signoff-row .wait-age { min-width: 0; }
 .signoff-what { flex: 1 1 0; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-3); }
 /* Too narrow for both on one line (a narrow sidebar, or large sidebar text): two lines, the task and Open, then who
    signed and the age under the task (the empty ::after ends the first line). */
@@ -5317,7 +5341,7 @@ body.fullscreen.side-hidden .team-bar {
   .signoff-row .wait-head { flex-wrap: wrap; row-gap: 0; }
   .signoff-row .wait-head::after { content: ""; order: 1; flex-basis: 100%; }
   .signoff-row .wait-task { flex: 1 1 0; max-width: none; min-width: 0; }
-  .signoff-what { order: 2; padding-left: 16px; min-width: 0; }
+  .signoff-what { order: 2; padding-left: 14px; min-width: 0; }
   .signoff-row .wait-age { order: 3; }
 }
 .signoff-open { flex: none; border: none; background: transparent; color: var(--blue); padding: 0 2px; font: inherit; font-size: 11px; }
