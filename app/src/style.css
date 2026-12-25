@@ -2621,6 +2621,8 @@ body.fullscreen.side-hidden .team-bar {
 
 .sidebar-errors .sidebar-error {
   display: flex;
+  /* The list of them scrolls: a long one leaves the others whole. */
+  flex: none;
   align-items: flex-start;
   gap: 6px;
   margin-bottom: 0;
@@ -2630,6 +2632,8 @@ body.fullscreen.side-hidden .team-bar {
 .sidebar-errors .sidebar-error > span {
   flex: 1;
   min-width: 0;
+  /* Words of the person's keep their lines, also when they are copied out. */
+  white-space: pre-wrap;
 }
 
 .sidebar-error-close {

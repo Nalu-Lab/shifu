@@ -1340,6 +1340,20 @@ scene("what was typed and not sent is in a notice after a restart, until the per
   await expect.poll(() => kept(page)).toBeNull();
 });
 
+scene("a long goal in a notice keeps its lines and hides no other notice", async (open) => {
+  const reply = "Not sent or saved when Shifu closed (Fix login redirect): No, wait for CI", goal = ["# Goal", ...Array.from({ length: 40 }, (_, i) => `- [ ] step ${i + 1}`)].join("\n");
+  const page = await open(sample(), { storage: { "shifu.unsentDrafts": JSON.stringify([reply, goal]) } });
+  const [short, long] = [0, 1].map((i) => page.locator(".sidebar-errors .sidebar-error").nth(i));
+  await long.waitFor();
+  await shot(page, "kept-notices");
+  for (const notice of [short, long]) expect(await notice.evaluate((e) => e.scrollHeight - e.clientHeight)).toBe(0);
+  const list = await page.locator(".sidebar-errors").evaluate((e) => { const { top, bottom } = e.getBoundingClientRect(); return { top, bottom, scrolls: e.scrollHeight > e.clientHeight }; });
+  const { top, bottom } = await box(short);
+  expect([top >= list.top, bottom <= list.bottom, list.scrolls]).toEqual([true, true, true]);
+  // As it is copied.
+  expect(await long.locator("span").evaluate((e) => { getSelection().selectAllChildren(e); return getSelection().toString(); })).toBe(goal);
+});
+
 scene("what became of an answer is told also once its row has gone from under the pointer", async (open) => {
   const ask = { id: "ask-1", question: "Which channel should the build go to?", options: ["Stable", "Beta"] };
   const page = await open([asks("release", "Release 0.5", HOUR, "Built both.", { ask }), ...sample()], { outcome: "written" });
