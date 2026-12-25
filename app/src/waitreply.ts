@@ -105,6 +105,8 @@ interface Typed {
   /** The wait it was opened for (`replyIdentity`). */
   identity: string;
   input: HTMLInputElement;
+  /** What the field opened with: not the person's words. */
+  prefill: string;
   send: HTMLButtonElement;
   cancel: HTMLButtonElement;
   close: () => void;
@@ -213,6 +215,12 @@ export class WaitReply {
     return !this.isSending && !!this.typed?.input.value.trim();
   }
 
+  /** The words typed in it and not sent; "" when it holds only what it opened with. */
+  get draftText(): string {
+    const text = this.hasDraft ? this.typed!.input.value.trim() : "";
+    return text === this.typed?.prefill.trim() ? "" : text;
+  }
+
   /** A typed reply is on its way: its call has not returned, so its text may be a draft again. */
   get isSending(): boolean {
     return !!this.typed?.sending;
@@ -300,7 +308,7 @@ export class WaitReply {
       // The row may have been kept for this text alone (sidebar.ts).
       this.onDraft();
     };
-    const typed: Typed = { identity, input, send, cancel, close, redraw, sending: false, blocked: null };
+    const typed: Typed = { identity, input, prefill, send, cancel, close, redraw, sending: false, blocked: null };
     // As every one-tap button they take no press just after the list moved or scrolled, or after they went to another place
     // on the screen, where the field was, say (onetap.ts): that press sends nothing and keeps the draft. Also when its
     // conversation goes on under the press: they are bound to the wait of the text.

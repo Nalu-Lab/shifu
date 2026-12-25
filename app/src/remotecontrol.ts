@@ -9,11 +9,11 @@ import { specOf } from "./models";
 import { markFor, vendorIcon } from "./vendoricons";
 import { remoteAgents, remoteTaskGroups, remoteStatus, type RemoteAgent as Agent } from "./remoteagents";
 import { tr } from "./i18n";
-import { addDraftSource } from "./store";
+import { addDraftSource, type Draft } from "./store";
 
 const button = (text: string) => Object.assign(document.createElement("button"), {type: "button", className: "btn", textContent: text});
 let active: RemoteView | null = null;
-addDraftSource(() => active?.unsent ?? []);
+addDraftSource(() => active?.drafts ?? []);
 
 class RemoteView {
   private root = document.createElement("section");
@@ -339,8 +339,10 @@ class RemoteView {
     this.anchor.setAttribute("aria-label", this.anchor.title); this.anchor.setAttribute("aria-expanded", "true");
     this.resize(); this.reply.focus();
   }
-  /** Its name while a reply is typed and not sent. */
-  get unsent(): string[] { return this.reply.value.trim() ? [this.name] : []; }
+  get drafts(): Draft[] {
+    const text = this.reply.value.trim();
+    return text ? [{ field: "remote", of: `${this.name}/${this.selected?.name ?? ""}`, label: tr(`远程 Mac「${this.name}」`, `the remote Mac “${this.name}”`), text }] : [];
+  }
   close(): boolean {
     if (this.creating && !confirm(tr("远端正在创建会话，断开后结果可能未确认，继续吗？", "The remote is creating a conversation; if you disconnect, the result may stay unconfirmed. Continue?"))) return false;
     if (!this.creating && this.reply.value && !confirm(tr(`断开“${this.name}”会清空未发送的回复，继续吗？`, `Disconnecting "${this.name}" clears your unsent reply. Continue?`))) return false;

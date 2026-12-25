@@ -1,7 +1,7 @@
 /** 进度页: every project with a GOALS.md checklist, how much of it is done, and which agents work there now. */
 import { taskGoalAssign, taskGoalSave, taskGoalTell, type GoalNotification } from "./api";
 import { type AgentView, agentLabel, statusLabel, viewKey, sortAgents } from "./format";
-import { getAgentOrder, reportError } from "./store";
+import { type Draft, getAgentOrder, reportError } from "./store";
 import { inDraggedOrder, projectName, type Task, taskAgents, taskLabel } from "./tasks";
 import { tr } from "./i18n";
 
@@ -55,8 +55,6 @@ export interface TaskGoal {
 }
 
 export const GOAL_TEMPLATE = "# 终点\n\n\n# 重点\n\n\n# 清单\n\n\n# 记录\n\n";
-/** What the editor of a task's goal starts with. */
-const startOf = (text: string): string => (text.trim() ? text : GOAL_TEMPLATE);
 
 /** Return only complete notes appended to the shared file while the editor kept its original notes section. */
 export function appendedTaskNotes(base: string, disk: string, ...drafts: string[]): string | undefined {
@@ -284,7 +282,7 @@ export class ProgressPage {
   private readonly open = new Set<string>();
   private taskGoals: Record<string, TaskGoal> = {};
   /** The task whose file is being edited on the page. */
-  private editing: { id: string; form: HTMLFormElement } | null = null;
+  private editing: { id: string; form: HTMLFormElement; area: HTMLTextAreaElement; /** What it opened with, or last saved. */ clean: string } | null = null;
   /** The last thing a 让会话起草／告诉会话／交给 click did, per task. */
   private readonly told = new Map<string, string>();
   private readonly pendingActions = new Set<string>();
@@ -304,13 +302,11 @@ export class ProgressPage {
     this.element.hidden = true;
   }
 
-  /** The task whose goal is being edited and differs from its file. */
-  get unsaved(): string[] {
-    const { id, form } = this.editing ?? {}, area = form?.querySelector<HTMLTextAreaElement>(".goal-editor-text");
-    // A text field has no \r\n.
-    if (!id || !area || area.value === startOf(this.taskGoals[id]?.text ?? "").replace(/\r\n?/g, "\n")) return [];
-    const task = this.tasks().find((t) => t.id === id);
-    return [task ? taskLabel(task, this.agents) : id];
+  /** The goal being edited, once something was typed in it. That a conversation writes to its file meanwhile is no typing. */
+  get drafts(): Draft[] {
+    if (!this.editing || this.editing.area.value === this.editing.clean) return [];
+    const { id, area } = this.editing, task = this.tasks().find((t) => t.id === id), name = task ? taskLabel(task, this.agents) : id;
+    return [{ field: "goal", of: id, label: tr(`「${name}」的目标`, `the goal of “${name}”`), text: area.value }];
   }
 
   setTaskGoals(goals: Record<string, TaskGoal>): void {
@@ -560,7 +556,9 @@ export class ProgressPage {
       bar.append(b);
     };
     button(isWritten ? tr("编辑", "Edit") : tr("自己写", "Write It Myself"), () => {
-      this.editing = { id, form: this.editor(id, this.taskGoals[id]?.text ?? "") };
+      const { form, area } = this.editor(id, this.taskGoals[id]?.text ?? "");
+      // As the field has it: without \r\n.
+      this.editing = { id, form, area, clean: area.value };
       this.render();
     });
     const key = `tell:${id}`;
@@ -574,10 +572,10 @@ export class ProgressPage {
     return bar;
   }
 
-  private editor(id: string, text: string): HTMLFormElement {
+  private editor(id: string, text: string): { form: HTMLFormElement; area: HTMLTextAreaElement } {
     const form = el("form", "goal-editor") as HTMLFormElement;
     const area = el("textarea", "goal-editor-text") as HTMLTextAreaElement;
-    area.value = startOf(text);
+    area.value = text.trim() ? text : GOAL_TEMPLATE;
     area.rows = 12;
     area.spellcheck = false;
     const save = el("button", "goal-action primary", tr("保存", "Save")) as HTMLButtonElement;
@@ -622,6 +620,7 @@ export class ProgressPage {
         expected = goal.text;
         if (saved) {
           if (area.value === submitted) { done(); return; }
+          this.editing.clean = submitted;
           conflict.replaceChildren(el("div", "goal-conflict-note", tr("上一版已保存。可以继续编辑，再保存刚输入的内容。", "The previous version was saved. Keep editing, then save what you just typed.")));
         } else {
           const now = el("textarea", "goal-editor-text") as HTMLTextAreaElement;
@@ -644,6 +643,6 @@ export class ProgressPage {
     bar.append(save, cancel);
     form.append(area, conflict, bar);
     queueMicrotask(() => area.focus());
-    return form;
+    return { form, area };
   }
 }

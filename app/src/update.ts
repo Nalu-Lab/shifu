@@ -2,9 +2,8 @@
  *  in settings.json turns it off) and 「检查更新…」 in the Shifu menu. Text follows the system language (i18n.ts). */
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { agentLabel } from "./format";
 import { isChinese, tr } from "./i18n";
-import { conversationsWithDrafts, findAgent } from "./store";
+import { drafts, type Draft } from "./store";
 
 export interface UpdateCheck {
   status: "available" | "latest" | "skipped" | "unsupported";
@@ -208,11 +207,15 @@ function showMessage(text: string, ...actions: HTMLButtonElement[]): void {
 
 const okButton = (): HTMLButtonElement => button(tr("好", "OK"), true, closeCard);
 
-/** What was typed in the window and is neither sent nor saved, by the name of where it goes. The restart drops it. */
-const unsent = (): string => [...conversationsWithDrafts()].map((name) => {
-  const agent = findAgent(name);
-  return agent ? agentLabel(agent) : name;
-}).join(tr("、", ", "));
+/** One draft: this text in this place. Another place may have the same name, and the same place other text later. */
+const draftKey = ({ field, of, text }: Draft): string => JSON.stringify([field, of, text]);
+
+/** Where they are, each name once, with how many when there are more. */
+function draftNames(list: readonly Draft[]): string {
+  const count = new Map<string, number>();
+  for (const { label } of list) count.set(label, (count.get(label) ?? 0) + 1);
+  return [...count].map(([label, n]) => n > 1 ? tr(`${label}（${n} 处）`, `${label} (${n})`) : label).join(tr("、", ", "));
+}
 
 function showAvailable(check: UpdateCheck): void {
   availableVersion = check.version;
@@ -235,22 +238,26 @@ function showAvailable(check: UpdateCheck): void {
     bar.hidden = true;
     const row = document.createElement("div");
     row.className = "update-actions";
-    // Asked before anything is installed, and again when other text was typed since. A double click does not answer it.
-    let told = "";
+    // The restart drops what is typed and not sent, so the card names it before anything is installed, and "Update Anyway"
+    // is for the drafts it named and no other, in this one attempt. A double click, or Enter held down, does not answer.
+    let named = new Set<string>();
     const go = button(tr("更新并重启", "Update and Restart"), true, (click) => {
-      const typed = unsent();
-      if (!typed || (typed === told && click.detail < 2)) { void install(); return; }
-      told = typed;
+      const typed = drafts();
+      if (!typed.length || (click.detail < 2 && typed.every((d) => named.has(draftKey(d))))) { void install(); return; }
+      named = new Set(typed.map(draftKey));
       status.hidden = false;
       status.classList.add("error");
-      status.textContent = tr(`写了还没发送或保存：${typed}。重启后这些字就没有了。先发送、保存或复制，再更新。`,
-        `Typed and not sent or saved yet: ${typed}. The restart loses it. Send, save or copy it first.`);
+      const names = draftNames(typed);
+      status.textContent = tr(`写了还没发送或保存：${names}。重启后这些字就没有了。先发送、保存或复制，再更新。`,
+        `Typed and not sent or saved yet: ${names}. The restart loses it. Send, save or copy it first.`);
       go.textContent = tr("仍要更新", "Update Anyway");
     });
+    go.addEventListener("keydown", (e) => { if (e.repeat) e.preventDefault(); });
     row.append(go);
     body.append(safe, bar, status, row);
 
     const install = async () => {
+      named.clear();
       installing = true;
       paintEntry();
       row.hidden = true;

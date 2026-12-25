@@ -1285,7 +1285,19 @@ scene("Update and Restart first names the replies typed in the rows and not sent
   await shot(page, "update-drafts");
   expect(await calls(page, "update_install")).toEqual([]);
   for (const field of fields) expect(await field.inputValue()).toBe("wait for CI");
-  for (const field of fields) await field.fill("");
+  // Another question takes the field: the words are in a notice alone, which the restart would drop as well.
+  await fields[1].fill("");
+  await becomes(page, "release", { ask: { ...ask, id: "ask-2", question: "Tag it now?" } });
+  const notice = page.locator(".sidebar-error", { hasText: "wait for CI" });
+  await notice.waitFor();
+  await go.click();
+  expect(await page.locator(".update-status").textContent()).toContain("or saved yet: the reply quoted in a sidebar notice.");
+  expect(await calls(page, "update_install")).toEqual([]);
+  await page.locator(".update-collapse").click();
+  await notice.locator(".sidebar-error-close").click();
+  // A field that holds only what "No…" put in it holds nothing typed.
+  await fields[1].fill("No, ");
+  await page.locator(".update-button").click();
   await go.click();
   await expect.poll(() => calls(page, "update_install")).toHaveLength(1);
 });

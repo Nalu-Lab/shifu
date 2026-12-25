@@ -7,7 +7,7 @@ import { currentlyNeeding, oldWaits, staleNotices } from "./notify";
 import type { Task } from "./tasks";
 import { waitingList } from "./tasks";
 import { recordWaitingOpened } from "./waitingseen";
-import { addDraftSource, attentionCount, conversationsWithDrafts, findAgent, getAgents, getWaitingList, initSeen, initWaitingOpened, setActiveAgent, setAgents, setTaskFile } from "./store";
+import { addDraftSource, attentionCount, drafts, findAgent, getAgents, getWaitingList, initSeen, initWaitingOpened, setActiveAgent, setAgents, setTaskFile } from "./store";
 
 const agent = (name: string, overrides: Partial<AgentView> = {}): AgentView => ({
   name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title: name, status: "needs_reply", status_since: 100,
@@ -69,13 +69,15 @@ describe("Done, let it rest", () => {
     expect(rows({ snoozed_until: 2000 })).toEqual(seen);
   });
 
-  it("tells which conversations hold an unsent draft, from every place one is typed; a draft lists no wait", () => {
-    const typed = ["a"];
+  it("tells every unsent draft, from every place one is typed; a draft lists no wait", () => {
+    const draft = (field: string, of: string) => ({ field, of, label: of, text: "later" });
+    const typed = [draft("reply", "a")];
     addDraftSource(() => typed);
-    addDraftSource(() => ["a", "c"]);
-    expect([...conversationsWithDrafts()]).toEqual(["a", "c"]);
-    typed.push("b");
-    expect([...conversationsWithDrafts()]).toEqual(["a", "b", "c"]);
+    addDraftSource(() => [draft("drawer", "a"), draft("drawer", "c")]);
+    const held = () => drafts().map((d) => `${d.field} ${d.of}`);
+    expect(held()).toEqual(["reply a", "drawer a", "drawer c"]);
+    typed.push(draft("reply", "b"));
+    expect(held()).toEqual(["reply a", "reply b", "drawer a", "drawer c"]);
     // Kept in the sidebar for its text alone, it is not waiting: the badge, ⌘J and the nudge read this list.
     setAgents([agent("a", { rested: true })]);
     expect(getWaitingList()).toEqual([]);
