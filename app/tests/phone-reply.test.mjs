@@ -31,12 +31,13 @@ function scene(name, body, timeout = 30000) {
       await page.setViewportSize({ width: 390, height: 844 });
       const agent = (name, title) => ({ name, title, kind: "claude", task: "Release", status: "idle", cwd: "/w/mine" });
       // `lines`: every connection to a terminal the page asked for; one comes up while `reachable`. `got`: the replies
-      // the page sent, each confirmed while `confirms`.
-      const mac = { signedIn: true, reachable: true, confirms: true, lines: [], got: [] };
+      // the page sent, each confirmed while `confirms`. `slow`: signing out is answered only once this is over.
+      const mac = { signedIn: true, reachable: true, confirms: true, slow: null, lines: [], got: [] };
       await page.route("**/api/agents", (route) => (mac.signedIn
         ? route.fulfill({ json: [agent("claude-helper", "Helper"), agent("claude-second", "Second")] })
         : route.fulfill({ status: 401, body: "" })));
-      await page.route("**/api/log{in,out}", (route) => { mac.signedIn = route.request().url().endsWith("in"); return route.fulfill({ json: {} }); });
+      await page.route("**/api/login", (route) => { mac.signedIn = true; return route.fulfill({ json: {} }); });
+      await page.route("**/api/logout", async (route) => { await mac.slow; mac.signedIn = false; return route.fulfill({ json: {} }); });
       await page.routeWebSocket(/\/api\/terminal\//, (line) => {
         mac.lines.push(line);
         line.onMessage((text) => {
@@ -56,10 +57,31 @@ function scene(name, body, timeout = 30000) {
       const open = async (title) => { await list(); await page.locator(".session-row", { hasText: title }).click(); };
       const shows = (text) => expect.poll(() => page.locator("#connection").textContent(), { timeout: 5000 }).toBe(text);
       const typed = () => page.locator("#reply").inputValue();
+      // A list asked for before signing out can still arrive after it and show itself until the next one is refused.
+      const signIn = () => expect.poll(async () => {
+        if (!mac.signedIn && await page.locator("#login-view").isVisible()) {
+          await page.locator("#access-code").fill("123456", { timeout: 500 }).catch(() => {});
+          await page.locator("#login-form button").click({ timeout: 500 }).catch(() => {});
+        }
+        return mac.signedIn && await page.locator("#workspace").isVisible();
+      }, { timeout: 10000 }).toBe(true);
+      /** Presses "sign out" with the answer held back, runs `meanwhile` once a yes or an empty field lets it go on, then
+       *  lets the answer come. Says whether the page signed out. */
+      const signOut = async (meanwhile = () => {}) => {
+        await list();
+        const before = asked.length;
+        let answer; mac.slow = new Promise((resolve) => { answer = resolve; });
+        await page.locator("#logout").click();
+        const goes = asked.length === before || asked.yes;
+        if (goes) await meanwhile();
+        answer(); mac.slow = null;
+        if (goes) await expect.poll(() => mac.signedIn).toBe(false);
+        return goes;
+      };
       await open("Helper");
       await shows("已连接");
       await page.locator("#reply").fill("half a reply");
-      await body({ page, mac, asked, list, open, shows, typed });
+      await body({ page, mac, asked, open, shows, typed, signIn, signOut });
     } finally {
       await browser.close();
       await server.close();
@@ -110,25 +132,34 @@ scene("text typed on the phone is cleared for another conversation, or one that 
   expect(asked.length).toBe(3);
 });
 
-scene("signing out on the phone asks before it clears typed text", async ({ page, asked, list, typed }) => {
-  await list();
-  await page.locator("#logout").click();
-  expect([asked.length, await typed(), await page.locator("#login-view").isVisible()]).toEqual([1, "half a reply", false]);
+scene("signing out on the phone asks before it clears typed text", async ({ page, asked, signOut, typed }) => {
+  expect([await signOut(), asked.length, await typed(), await page.locator("#login-view").isVisible()]).toEqual([false, 1, "half a reply", false]);
   asked.yes = true;
-  await page.locator("#logout").click();
+  expect(await signOut()).toBe(true);
   await expect.poll(() => page.locator("#login-view").isVisible()).toBe(true);
   expect([asked.length, await typed()]).toEqual([2, ""]);
 });
 
+scene("text typed while signing out is still on its way is there after signing in again", async ({ page, asked, open, shows, signIn, signOut, typed }) => {
+  asked.yes = true;
+  await signOut(async () => { await open("Helper"); await page.locator("#reply").fill("a new reply"); });
+  await expect.poll(() => page.locator("#login-view").isVisible()).toBe(true);
+  expect([asked.length, await typed()]).toEqual([1, "a new reply"]);
+  await signIn();
+  await shows("已连接");
+  expect([asked.length, await typed(), await page.locator("#reply").isVisible()]).toEqual([1, "a new reply", true]);
+});
+
 // The rule itself, over steps in any order. The seed is printed with a failure; PHONE_SEED runs one again.
-scene("typed text goes only when it is sent or given up, whatever happens in between", async ({ page, mac, asked, list, open, typed }) => {
+scene("typed text goes only when it is sent or given up, whatever happens in between", async ({ page, mac, asked, open, typed, signIn, signOut }) => {
   const seed = Number(process.env.PHONE_SEED) || Math.floor(Math.random() * 2 ** 31);
   let state = seed;
   const random = (n) => { state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff; return (state >>> 8) % n; };
-  let text = "half a reply", words = 0;
-  const done = {}, trail = [];
+  let text = "half a reply", words = 0, sent = 0;
+  const trail = [];
+  const type = async () => { text += ` w${++words}`; await page.locator("#reply").fill(text); };
   const steps = {
-    type: async () => { text += ` w${++words}`; await page.locator("#reply").fill(text); },
+    type,
     drop: () => mac.lines.at(-1).close(),
     away: () => { mac.reachable = !mac.reachable; },
     end: async () => { mac.lines.at(-1).send(JSON.stringify({ type: "ended" })); await mac.lines.at(-1).close(); },
@@ -141,40 +172,28 @@ scene("typed text goes only when it is sent or given up, whatever happens in bet
       await page.locator("#send").click({ timeout: 500 }).catch(() => {});
       await page.waitForTimeout(30);
       if (mac.got.length === before) return;
+      sent += 1;
       expect(mac.got.at(-1)).toBe(text);
       if (mac.confirms) text = "";
     },
-    signOut: async () => {
-      await list();
-      const before = asked.length;
-      await page.locator("#logout").click();
-      if (asked.length > before && !asked.yes) return;
-      await expect.poll(() => mac.signedIn).toBe(false);
-      // A list asked for before signing out can still arrive after it and show itself until the next one is refused.
-      await expect.poll(async () => {
-        if (!mac.signedIn && await page.locator("#login-view").isVisible()) {
-          await page.locator("#access-code").fill("123456", { timeout: 500 }).catch(() => {});
-          await page.locator("#login-form button").click({ timeout: 500 }).catch(() => {});
-        }
-        return mac.signedIn && await page.locator("#workspace").isVisible();
-      }, { timeout: 10000 }).toBe(true);
+    signOut: async () => { if (await signOut()) { text = ""; await signIn(); } },
+    signOutAndType: async () => {
+      if (await signOut(async () => { text = ""; await open("Helper"); if (!(await page.locator("#reply").isVisible())) return; await type(); })) await signIn();
     },
   };
   const names = Object.keys(steps);
+  // First each kind of step, and a question answered both ways; then any of them.
+  const first = ["type", "second", "second+", "type", "send", "drop", "helper", "type", "away", "drop", "helper", "away", "helper", "signOut", "signOut+", "helper", "type", "signOutAndType+", "end", "helper+"];
   for (let i = 0; i < 90; i++) {
-    let name = names[random(names.length)];
+    let [name, yes] = first[i] ? [first[i].replace("+", ""), first[i].endsWith("+")] : [names[random(names.length)], random(3) === 0];
     // The field is on screen only with a conversation open.
     if ((name === "type" || name === "send") && !(await page.locator("#reply").isVisible())) name = "helper";
-    asked.yes = random(3) === 0;
+    asked.yes = yes;
     const before = asked.length;
-    trail.push(name + (asked.yes ? "+" : ""));
+    trail.push(name + (yes ? "+" : ""));
     await steps[name]();
-    if (asked.length > before && asked.yes) { text = ""; done.givenUp = (done.givenUp ?? 0) + 1; }
-    if (asked.length > before && !asked.yes) done.kept = (done.kept ?? 0) + 1;
+    if (asked.length > before && yes && (name === "helper" || name === "second")) text = "";
     await page.waitForTimeout(20);
-    expect(await typed(), `seed ${seed}, after ${trail.join(" ")}`).toBe(text);
-    done[name] = (done[name] ?? 0) + 1;
+    expect([await typed(), mac.got.length], `seed ${seed}, after ${trail.join(" ")}`).toEqual([text, sent]);
   }
-  // It went where it can go wrong.
-  for (const name of [...names, "givenUp", "kept"]) expect(done[name], `seed ${seed}: ${name} never came up`).toBeGreaterThan(0);
 }, 90000);

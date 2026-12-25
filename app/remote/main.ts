@@ -160,10 +160,14 @@ loginForm.onsubmit = async event => {
 };
 el("logout").onclick = async () => {
   if (!mayClearReply()) return;
+  // Cleared now, for what the person said yes to: the answer can take long, and what is typed until then is new.
+  reply.value = ""; controls();
   try {
     if (cloudHost) forgetCloud();
     else { const response = await fetch("/api/logout", { method: "POST" }); if (!response.ok) throw new Error(); }
-    loginScreen(); selected = null; reply.value = ""; setNotice(""); workspace.classList.remove("has-terminal"); pane.hidden = true;
+    loginScreen();
+    // Something typed since stays with its conversation, as when the session runs out.
+    if (!reply.value.trim()) {selected = null; setNotice(""); workspace.classList.remove("has-terminal"); pane.hidden = true;}
   } catch {listError.textContent = "退出未完成，请连接电脑后重试。"; listError.hidden = false;}
 };
 el("back").onclick = () => {workspace.classList.remove("has-terminal");};
