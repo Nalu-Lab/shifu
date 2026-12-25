@@ -39,7 +39,8 @@ the same set of edits, for the new version.
 - If `main` moves before the release is merged, the pull request is rebased and its new head reviewed again; say so
   in your report if you see new commits.
 - Draft the release-page notes in the file your brief names: Chinese first, a `---` line, then English, in the
-  shape of the previous release's notes.
+  shape of the previous release's notes. Carry over from those what a person must do before or after updating, worded
+  "from <version> or earlier", and nothing else (docs/RELEASING.md, step 3).
 
 ## Report (your last message, short)
 

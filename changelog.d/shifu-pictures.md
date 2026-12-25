@@ -1,2 +1,0 @@
-- README 和网站上的侧栏图片换成了现在的样子，中英文各用自己的语言。以后侧栏再改，一条命令 `node scripts/dev/pictures.mjs` 就从 App 的源码重新画出全部图片，不开窗口。网站的脚注写明哪些画面录制于旧版本。App 本身没有变化。
-- The pictures of the sidebar in the README and on the website show it as it is now, each in its own language. When the sidebar changes again, one command, `node scripts/dev/pictures.mjs`, draws all of them from the app's source, without opening a window. The website's footnote says which pictures were recorded with an older version. Nothing in the app changes.
