@@ -9,7 +9,7 @@ import { specOf } from "./models";
 import { markFor, vendorIcon } from "./vendoricons";
 import { remoteAgents, remoteTaskGroups, remoteStatus, type RemoteAgent as Agent } from "./remoteagents";
 import { tr } from "./i18n";
-import { leaveInNotice } from "./keptdrafts";
+import { leaveInNotice, saveDrafts } from "./keptdrafts";
 import { addDraftSource, type Draft } from "./store";
 
 const button = (text: string) => Object.assign(document.createElement("button"), {type: "button", className: "btn", textContent: text});
@@ -224,7 +224,7 @@ class RemoteView {
       }
       else if (message.type === "sent" && this.pending && this.pending.id === message.id) {
         if (this.reply.value === this.pending.text) this.reply.value = "";
-        this.pending = null; clearTimeout(this.ackTimer); this.noticeText(""); this.controls();
+        this.pending = null; clearTimeout(this.ackTimer); this.noticeText(""); this.controls(); saveDrafts();
       } else if (message.type === "error" || message.type === "ended") {
         this.ended = true; this.ready = false; this.noticeText(message.message || tr("远端会话已结束", "The remote conversation ended")); this.controls();
       }

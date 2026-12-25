@@ -1303,10 +1303,10 @@ scene("Update and Restart first names the replies typed in the rows and not sent
 });
 
 scene("what was typed and not sent is in a notice after a restart, until the person closes it; what was sent or erased is not (#600)", async (open) => {
-  const kept = (page) => page.evaluate("localStorage.getItem('shifu.unsentDrafts')");
+  const kept = (page) => page.evaluate("Object.keys(localStorage).filter((key) => key.startsWith('shifu.unsentDrafts')).map((key) => localStorage[key])[0] ?? null");
   const notices = (page) => page.locator(".sidebar-error > span").allTextContents();
   const restart = async (page) => {
-    const storage = { "shifu.unsentDrafts": await kept(page) };
+    const storage = { "shifu.unsentDrafts:the last window": await kept(page) };
     await page.close();
     return open(sample(), { storage });
   };
@@ -1352,14 +1352,14 @@ scene("what was typed and not sent is in a notice after a restart, until the per
   await expect.poll(async () => (await notices(page)).join()).toContain("use Lax");
   await type(page, "Fix login redirect", "x");
   await expect.poll(async () => JSON.parse(await kept(page)).length).toBe(2);
-  await row(page, "Fix login redirect").locator(".wait-reply-form input").fill("");
+  await row(page, "Fix login redirect").locator(".wait-reply-form input").press("Escape");
   await page.locator(".sidebar-error-close").click();
   await expect.poll(() => kept(page)).toBeNull();
 });
 
 scene("a long goal in a notice keeps its lines and hides no other notice, nor an error that comes later", async (open) => {
   const reply = "Not sent or saved (Fix login redirect): No, wait for CI", goal = ["# Goal", ...Array.from({ length: 40 }, (_, i) => `- [ ] step ${i + 1}`)].join("\n");
-  const page = await open(sample(), { storage: { "shifu.unsentDrafts": JSON.stringify([goal, reply, `${reply} as well`, `${reply}, then tag it`]) } });
+  const page = await open(sample(), { storage: { "shifu.unsentDrafts:the last window": JSON.stringify([goal, reply, `${reply} as well`, `${reply}, then tag it`]) } });
   const notice = (i) => page.locator(".sidebar-errors .sidebar-error").nth(i);
   await notice(3).waitFor();
   await shot(page, "kept-notices");

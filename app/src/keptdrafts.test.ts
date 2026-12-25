@@ -4,9 +4,9 @@ const listeners = new Map<string, (e: unknown) => void>();
 const reply = (text: string) => ({ field: "reply", of: "a", label: "Login", text });
 
 /** A fresh window over `store`, with its notices and the drafts in it. */
-async function start(store: Map<string, string>, setItem = (key: string, value: string) => void store.set(key, value)) {
-  // The window before it has ended.
-  vi.clearAllTimers();
+async function start(store: Map<string, string>, setItem = (key: string, value: string) => void store.set(key, value), ended = true) {
+  // The window before it has ended, unless a second copy of the app is started.
+  if (ended) vi.clearAllTimers();
   vi.resetModules();
   listeners.clear();
   const { addDraftSource, onError } = await import("./store");
@@ -16,7 +16,8 @@ async function start(store: Map<string, string>, setItem = (key: string, value: 
   addDraftSource(() => typed);
   addDraftSource(() => notices.map((text, i) => ({ field: "notice", of: String(i), label: "a notice", text })));
   expect(saveDrafts()).toBe(false);
-  keepDrafts({ getItem: (key) => store.get(key) ?? null, setItem, removeItem: (key) => void store.delete(key) });
+  keepDrafts({ get length() { return store.size; }, key: (i) => [...store.keys()][i] ?? null,
+    getItem: (key) => store.get(key) ?? null, setItem, removeItem: (key) => void store.delete(key) });
   return { typed, notices, errors, leaveInNotice, saveDrafts };
 }
 /** An event in the window, and what is done once the fields have taken it: no time goes by. */
@@ -103,4 +104,41 @@ it("says once, and to who asks, that it cannot write; and starts over whatever i
   expect(errors[0]).toContain("full");
   typed.length = 0;
   expect(saveDrafts()).toBe(true);
+});
+
+it("keeps what each of two copies of the app holds, whatever the other sends, erases or takes over", async () => {
+  const store = new Map<string, string>(), all = () => [...store.values()].join();
+  const a = await start(store);
+  a.typed.push(reply("from a"));
+  happens("input");
+  const b = await start(store, undefined, false);
+  // It was there when b started: b shows it, and a, where it is still typed, writes it down again.
+  expect(b.notices.join()).toContain("from a");
+  b.notices.length = 0;
+  b.typed.push(reply("from b"));
+  happens("input");
+  // Both at once, whoever wrote last.
+  for (const copy of [a, b, a]) {
+    expect(copy.saveDrafts()).toBe(true);
+    expect([all().includes("from a"), all().includes("from b")]).toEqual([true, true]);
+  }
+  b.typed.length = 0;
+  happens("input");
+  expect(a.saveDrafts()).toBe(true);
+  expect(all()).toContain("from a");
+  expect(all()).not.toContain("from b");
+  expect((await start(store)).notices.join()).toContain("from a");
+  expect(store.size).toBe(1);
+});
+
+it("writes what fits when one text is too long, and does not tell what was sent since", async () => {
+  const store = new Map<string, string>();
+  const { typed, saveDrafts, errors } = await start(store, (key, value) => { if (value.length > 200) throw new Error("full"); store.set(key, value); });
+  typed.push(reply("sent soon"), reply("stays"));
+  expect(saveDrafts()).toBe(true);
+  typed.shift();
+  typed.push(reply("x".repeat(300)));
+  expect([saveDrafts(), errors.length]).toEqual([false, 1]);
+  expect([...store.values()].join()).toContain("stays");
+  expect([...store.values()].join()).not.toContain("sent soon");
 });
