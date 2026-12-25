@@ -7,7 +7,7 @@
 //        and site/assets/ of this repository, or of the folder given, to look at them first.
 // Needs a Mac (the pictures are drawn with its fonts), npm ci in app/ and web/, Playwright's WebKit, and cwebp.
 import { execFileSync } from "node:child_process";
-import { accessSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -228,11 +228,22 @@ const framed = async (page, png, [x, y, width, height]) => Buffer.from(await pag
   return canvas.toDataURL("image/png").split(",")[1];
 }, { png: png.toString("base64"), x, y, width, height }), "base64");
 
+/** Puts a picture at `path` in one step. What is there, a link to a file elsewhere too, is replaced and never written through. */
+const put = (path, picture) => {
+  mkdirSync(dirname(path), { recursive: true });
+  const beside = mkdtempSync(join(dirname(path), ".pictures-"));
+  try {
+    writeFileSync(join(beside, "new"), picture);
+    renameSync(join(beside, "new"), path);
+  } finally { rmSync(beside, { recursive: true, force: true }); }
+};
+
 const quit = (why) => { console.error(`pictures.mjs: ${why}`); process.exit(2); };
 if (process.platform !== "darwin") quit("run it on a Mac: the pictures are drawn with its fonts");
 const vite = await import(pathToFileURL(join(app, "node_modules/vite/dist/node/index.js")).href).catch(() => quit(`run npm ci in ${app} first`));
-// Playwright takes these from the shell: the first opens a window in spite of `headless`, the second is a file it empties.
-delete process.env.PWDEBUG;
+// Playwright takes these from the shell: the first opens a window in spite of `headless` (where it is not set, npm's settings
+// can say so), the second is a file it empties.
+process.env.PWDEBUG = "0";
 delete process.env.DEBUG_FILE;
 const web = join(root, "web");
 const { webkit } = await import(pathToFileURL(join(web, "node_modules/playwright-core/index.mjs")).href).catch(() => quit(`run npm ci in ${web} first`));
@@ -289,10 +300,9 @@ try {
         const png = await still(page);
         if (errors.length) throw errors[0];
         for (const [file, part] of parts) {
-          const picture = await framed(page, png, part), path = join(out, file);
-          mkdirSync(dirname(path), { recursive: true });
-          if (path.endsWith(".png")) writeFileSync(path, picture);
-          else execFileSync("cwebp", ["-quiet", "-lossless", "-z", "9", "-o", path, "--", "-"], { input: picture });
+          const picture = await framed(page, png, part);
+          put(join(out, file), file.endsWith(".png") ? picture
+            : execFileSync("cwebp", ["-quiet", "-lossless", "-z", "9", "-o", "-", "--", "-"], { input: picture }));
           console.log(file);
         }
         drawn = true;
