@@ -76,6 +76,7 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
       window.reports = []; window.focusReports = []; window.drags = []; window.opened = []; window.sentTo = []; window.attached = 0; window.written = [];
       window.lookup = { delay: window.T.delay, labels: window.T.labels, asked: 0 };
       mockIPC(async (cmd, args) => {
+        if (cmd === "file_link_hostname") return "Work-Mac.local";
         if (cmd === "codex_file_link_labels") {
           window.lookup.asked++;
           await new Promise(resolve => setTimeout(resolve, window.lookup.delay));
@@ -210,6 +211,20 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
 }
 
 const scene = (name, options, fn) => it.skipIf(!connector)(name, () => realScene(options, fn), 30000);
+
+// Codex sends an OSC 8 target with the local hostname even for a Markdown link to an absolute path.
+// No transcript match here: the click must reach Shifu through xterm's hyperlink handler.
+scene("an OSC 8 title naming this Mac opens its file without sending the click to Codex", {
+  bytes: Buffer.from(`\x1b[?1004h\x1b[?1000h\x1b[?1006h\x1b[4m\x1b]8;;file://work-mac.local${encodeURI(PATH)}\x1b\\${TITLE}\x1b[0m\x1b]8;;\x1b\\`),
+  labels: [],
+}, async ({ page, locate, arrive, click, shown, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 2, at.row);
+  await page.locator(".xterm-screen.xterm-cursor-pointer").waitFor();
+  await click();
+  await shown();
+  expect(await reports()).toEqual([]);
+});
 
 scene("a click on the title opens Shifu's menu, and View in Shifu opens the file; Codex is told nothing", { bytes: REPLY1, labels: LABELS1 }, async ({ locate, arrive, click, shown, reports }) => {
   const at = await locate(TITLE);

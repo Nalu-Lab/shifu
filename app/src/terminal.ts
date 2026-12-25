@@ -4,7 +4,7 @@ import { Terminal } from "@xterm/xterm";
 import type { IBufferCellPosition, ILink } from "@xterm/xterm";
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview";
 import { attachErrorText } from "./attacherror";
-import { type CodexFileLink, agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropPaths, dropSave, pathOpen, pathOpenWith, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
+import { type CodexFileLink, agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropPaths, dropSave, fileLinkHostname, pathOpen, pathOpenWith, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
 import { TerminalInput } from "./terminalinput";
 import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
@@ -799,7 +799,9 @@ export class TerminalPanel implements IContentRenderer {
 
   /** OSC 8 labels in Codex/Claude output use the same file menu as visible paths, rather than window.open. */
   private async openHyperlink(e: MouseEvent, uri: string): Promise<void> {
-    const link = parseLinkTarget(uri, true);
+    let link = parseLinkTarget(uri, true);
+    // Only a rejected file URL needs the Mac's name. Web links and already-local paths need no extra IPC.
+    if (!link && uri.startsWith("file://")) link = parseLinkTarget(uri, true, await fileLinkHostname());
     if (!link) return;
     if (link.kind === "url") return pathOpen(link.target);
     return this.resolvePathMenu(e, link.target, findAgent(this.name)?.cwd ?? "", link.line);

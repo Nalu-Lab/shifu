@@ -83,6 +83,14 @@ describe("findLinks", () => {
     for (const target of ["javascript:alert(1)", "data:text/html,test", "file://other-host/w/a.md", "vscode://file/w/a.md"])
       expect(parseLinkTarget(target, true)).toBeNull();
   });
+
+  it("requires a known, matching hostname for a named file URL", () => {
+    const uri = "file://build-mac.local/w/report%20v2.pdf";
+    expect(parseLinkTarget(uri, true)).toBeNull();
+    expect(parseLinkTarget(uri, true, "")).toBeNull();
+    expect(parseLinkTarget(uri, true, "Build-Mac.local")).toEqual({ kind: "path", target: "/w/report v2.pdf" });
+    expect(parseLinkTarget("file://build-mac.local@elsewhere/w/report.pdf", true, "Build-Mac.local")).toBeNull();
+  });
 });
 
 /** A 108-column screen as tmux draws it (no row is marked wrapped); 汉字 take two cells. */

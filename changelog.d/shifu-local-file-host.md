@@ -1,0 +1,2 @@
+- 在 Codex 回复里点击本地文件标题时，即使链接带有这台 Mac 的主机名，也能打开文件菜单了。
+- Clicking a local file title in a Codex reply now opens the file menu even when the link includes this Mac's hostname.

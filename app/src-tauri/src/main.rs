@@ -774,6 +774,12 @@ async fn path_reveal(path: String) -> Result<(), String> {
     off_main(move || session::reveal(&path)).await?
 }
 
+/// Codex can put this Mac's hostname in an OSC 8 file URL. The first lookup may run `hostname`.
+#[tauri::command]
+async fn file_link_hostname() -> Result<&'static str, String> {
+    off_main(shifu::topic::hostname).await
+}
+
 /// Which of the paths written in a terminal exist; relative ones are taken from the agent's directory.
 #[tauri::command]
 fn paths_resolve(paths: Vec<String>, cwd: String) -> Vec<Option<files::Resolved>> {
@@ -1337,6 +1343,7 @@ fn main() {
             task_goal_tell,
             task_goal_assign,
             path_reveal,
+            file_link_hostname,
             paths_resolve,
             path_open,
             path_open_with,
