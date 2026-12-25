@@ -1,0 +1,2 @@
+- 手机网页上还没发送的回复不会再被直接清空。以前连接断开、正在重连时，再点开同一个对话，输入框里的字就没了，也不提示；现在会留着。退出登录（或“忘记此设备”）前，如果还有没发送的字，也会先问一句。需要更新 App；如果用自己的中继服务器打开手机网页，中继服务器上的网页也要更新。
+- The phone page no longer clears a reply that was typed and not sent. Before, when the connection had dropped and the page was reconnecting, opening the same conversation again emptied the field without a word; now the text stays. Signing out (or "Forget this device") asks first when there is unsent text. Needs the app updated; if you open the phone page through a relay server of your own, the page on that server needs updating too.

@@ -33,6 +33,8 @@ export const parts = [
     "tests/sidebar-resize.test.mjs": 137,
     "tests/codex-title-real-bytes.test.mjs": 130,
     "tests/since-looked.test.mjs": 9,
+    // The phone page's reply field (#602), an estimate from a Mac.
+    "tests/phone-reply.test.mjs": 15,
   },
   {
     "tests/team-bar.test.mjs": 281,
