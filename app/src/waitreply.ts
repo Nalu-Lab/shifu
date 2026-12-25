@@ -294,9 +294,11 @@ export class WaitReply {
     const typed: Typed = { identity, input, send, cancel, close, redraw, sending: false, blocked: null };
     // A menu over the form (another row's times) that goes as a press begins, because its wait was replaced or its
     // row left the list, shows Send or Cancel under a click aimed at the menu: that press sends nothing and keeps the
-    // draft (#457). Only that counts, not the row's own height changing as one types.
-    bindPress(send, () => this.identity);
-    bindPress(cancel, () => this.identity);
+    // draft (#457). So does one just after they went to another place on the screen, where the field was, say (onetap.ts
+    // `watchOver`). Only that counts, not the row's own height changing as one types, and also when its conversation goes on
+    // under the press: they are bound to the wait of the text.
+    bindPress(send, () => identity);
+    bindPress(cancel, () => identity);
     send.addEventListener("click", (e) => {
       if (takePress(send, e, true) !== MOVED) return;
       // The submit this click would make is not made.

@@ -1188,8 +1188,9 @@ export class Sidebar {
       e.preventDefault();
       e.stopPropagation();
     }, true);
-    // Bound, as a row's own press is (onetap.ts), to the finished turns that were on screen when it began.
-    const finished = () => JSON.stringify(this.finishedTurns());
+    // Bound, as a row's own press is (onetap.ts), to the finished turns that were on screen when it began: to their names
+    // and waits, as a title can change under it.
+    const finished = () => JSON.stringify(this.finishedTurns(), ["name", "kind", "session_id", "status", "status_since", "wait_id", "wait_kind", "turn_done", "waiting_for", "last_message"]);
     this.readAll.type = "button";
     this.groups[1].heading.append(this.readAll);
     bindPress(this.readAll, finished);

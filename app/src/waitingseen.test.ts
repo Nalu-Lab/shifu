@@ -137,6 +137,20 @@ describe("previously opened states", () => {
     expect(unseenWaitingAgent(partial, refreshed)).toBeNull();
   });
 
+  it("a row that shows a finished turn alone, as its questions were read, leaves these read; one that is not asked any more is forgotten", () => {
+    const ask = { id: "K", question: "Merge?", options: [], at: 1 } as unknown as AgentView["ask"];
+    const works = agent("a", { status: "running", ask, pending_questions: [], pending_question_ids: [] });
+    const now = agent("a", { status: "needs_reply", wait_id: "f", wait_kind: "turn_done", last_message: "Done.", ask, pending_questions: ["Which branch?", "Which tag?"], pending_question_ids: ["q:0", "q:1"] });
+    const read = recordWaitingOpened(recordWaitingOpened({}, works), { ...now, status: "running" });
+    const row = unseenWaitingAgent(now, read)!;
+    expect([row.pending_questions, row.ask]).toEqual([[], null]);
+    const opened = recordWaitingOpened(read, row, false, now);
+    expect(opened.a.keys.sort()).toEqual(["needs_reply:wait:f", "read:ask:K", "read:question:q:0", "read:question:q:1"]);
+    expect(unseenWaitingAgent(now, opened)).toBeNull();
+    const later = { ...now, pending_questions: ["Which tag?"], pending_question_ids: ["q:1"] };
+    expect(recordWaitingOpened(read, unseenWaitingAgent(later, read)!, false, later).a.keys.sort()).toEqual(["needs_reply:wait:f", "read:ask:K", "read:question:q:1"]);
+  });
+
   it("a conversation recorded as it was a while ago keeps the turn recorded since, if it still shows that one, in the same session", () => {
     const ask = { id: "K", question: "Merge?", options: [], at: 1 } as unknown as AgentView["ask"];
     const before = agent("a", { ask });

@@ -7,8 +7,9 @@
  *  - the rows moved after the press began (a row came, went, was reordered or changed height, or the list scrolled;
  *    the one exception: a scroll that left Not now under the pointer, still for the same wait, does not count for Not
  *    now and its times, see `scrolled`);
- *  - the press began within `SETTLE_MS` of such a move, or of something going that lay over this button (`watchOver`):
- *    the person aimed at what was there a moment before.
+ *  - the press began within `SETTLE_MS` of such a move, or of something going that lay over this button, or of this
+ *    button, Send or Cancel, going to another place on the screen (`watchOver`): the person aimed at what was there a
+ *    moment before.
  *  A click from the keyboard is bound to the focused button's own Space or Enter; a click with no press at all
  *  (assistive technology) is left to the owner's own check of its wait. */
 import { tr } from "./i18n";
@@ -49,9 +50,13 @@ const lists = new Map<Element, number>();
 /** When what lay over the rows of each watched list last went and showed them: a menu closing (`noteMovedAround`)
  *  or leaving the list, open, with its row (`overRows`). */
 const uncovered = new Map<Element, number>();
-/** When what lay over a one-tap button last went, and a look at each row where something lies now, to find out (`watchOver`). */
+/** When a one-tap button last came to be where something else was (`watchOver`): what lay over it went, or it is Send or
+ *  Cancel and stood elsewhere on the screen (`stood`). And a look at each row where something lies now, to find out: at each
+ *  scroll and pointer event, and whenever rows come, go or change height, or the list does. */
 const bared = new WeakMap<Element, number>();
+const stood = new WeakMap<Element, DOMRect>();
 const looks = new Set<() => void>();
+const lookOver = () => { for (const look of looks) look(); };
 /** What lies open over the rows now, held by a row of the list (`overRows`). */
 const over = new Set<Element>();
 const owners = new WeakMap<Element, () => string | null>();
@@ -126,7 +131,7 @@ function targetAt(list: Element, hit: EventTarget | null): Element | null {
 function scrolled(list: Element): void {
   // What lies over the rows is looked at too (`watchOver`): a scroll moves it, and a tap can be over before the browser tells
   // of a new size, at its next frame.
-  for (const look of looks) look();
+  lookOver();
   const watch = scrollers.get(list);
   if (watch) {
     const seen = offsets(watch.boxes);
@@ -186,7 +191,7 @@ export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []
   listen();
   lists.set(list, now());
   if (typeof MutationObserver === "undefined" || typeof ResizeObserver === "undefined") return;
-  const sizes = new ResizeObserver(() => noteMoved(list));
+  const sizes = new ResizeObserver(() => { noteMoved(list); lookOver(); });
   scrollers.set(list, { boxes: around, seen: offsets(around) });
   for (const other of around) {
     sizes.observe(other);
@@ -199,6 +204,7 @@ export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []
   };
   new MutationObserver((changes) => {
     noteMoved(list);
+    lookOver();
     // A row that left or moved with its menu open: what the menu covered is uncovered. A row reordered is taken out
     // and put back, so its menu is still followed while it stays in the list.
     for (const change of changes) for (const gone of Array.from(change.removedNodes)) {
@@ -214,7 +220,9 @@ export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []
 
 /** Watches `said`, the part of a row where what a press opened or said lies, also over the row's own buttons and over the
  *  rows below: where it no longer does, a press was aimed at it a moment ago, and the buttons it covered take none. The
- *  others do: what an answer's row said goes with that row while the person presses the next one. */
+ *  others do: what an answer's row said goes with that row while the person presses the next one. Its own buttons, Send and
+ *  Cancel, take none where they have only just come from another place on the screen: at the foot of the list a message under
+ *  them, or a notice under the list, puts them where the field was. */
 export function watchOver(said: HTMLElement): void {
   if (typeof ResizeObserver === "undefined") return;
   const row = said.parentElement!;
@@ -226,10 +234,20 @@ export function watchOver(said: HTMLElement): void {
     [from, to] = [lies.top - top, lies.bottom - top];
     if (lies.height) looks.add(look);
     else looks.delete(look);
-    if (lies.height >= end - start) return;
+    for (const button of Array.from(said.querySelectorAll("button"))) {
+      const at = button.getBoundingClientRect(), was = stood.get(button);
+      if (!at.height) stood.delete(button);
+      else if (!was || Math.hypot(at.left - was.left, at.top - was.top) > 1) {
+        // One that has only come was nowhere else.
+        if (was) bared.set(button, now());
+        stood.set(button, at);
+      }
+    }
+    // Nothing lay there, or what did is still covered. Half a pixel is none: the sums above are not exact.
+    if (start === end || (lies.top <= start + 0.5 && lies.bottom >= end - 0.5)) return;
     for (const button of Array.from(listOf(row)?.querySelectorAll("button") ?? [])) {
       const at = button.getBoundingClientRect();
-      if (at.bottom > start && at.top < end && !said.contains(button)) bared.set(button, now());
+      if (at.bottom > start && at.top < end && !(at.bottom > lies.top && at.top < lies.bottom) && !said.contains(button)) bared.set(button, now());
     }
   };
   const sizes = new ResizeObserver(look);
@@ -264,9 +282,8 @@ export function bindPress(button: HTMLElement, identity: () => string | null, sp
 
 /** At `button`'s `click`: the wait the press showed when it began, null when there was no press, or `MOVED` when the
  *  press began elsewhere or the rows moved under it. The owner compares the wait with the one it shows now.
- *  `uncoveredOnly`: of the rows' moves, only what lay over them going counts (`uncovered`), for a button whose own
- *  row changes height as one types in it and which the rows' moves did not guard before (a reply draft's Send and
- *  Cancel). */
+ *  `uncoveredOnly`: of the rows' moves, only what lay over them going counts (`uncovered`), and the button's own
+ *  (`watchOver`), for one whose own row changes height as one types in it (a reply draft's Send and Cancel). */
 export function takePress(button: HTMLElement, click: { detail?: number }, uncoveredOnly = false): Pressed {
   // A click from the keyboard (Space or Enter on a focused button, Enter in a form) or from assistive technology
   // has no click count; a pointer's has.

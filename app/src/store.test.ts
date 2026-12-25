@@ -156,6 +156,29 @@ describe("Mark all read", () => {
     }
   });
 
+  it("brings back no Codex question that was read before, asked while its conversation worked and still open as it finished", () => {
+    initSeen({});
+    initWaitingOpened({});
+    setHideRead(true);
+    setWindowFocused(true);
+    setCovered(false);
+    setActiveAgent(null);
+    setTaskFile({ current: null, tasks: [{ id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a"] }] });
+    const asks = { kind: "codex", pending_questions: ["Which branch?", "Which tag?"], pending_question_ids: ["q:0", "q:1"] } as const;
+    const works = waits("a", "A", { status: "running", wait_id: null, wait_kind: null, ...asks } as unknown as Partial<AgentView>);
+    setAgents([works]);
+    dismissWaitingFor("a");
+    expect(listed()).toEqual([]);
+    setAgents([waits("a", "A", { ...asks, status_since: 200 } as unknown as Partial<AgentView>)]);
+    const finished = getWaitingList().map((w) => w.agent);
+    expect(finished.map((a) => [a.wait_id, a.pending_questions])).toEqual([["A", []]]);
+    markRead(finished);
+    expect([listed(), attentionCount()]).toEqual([[], 0]);
+    // One that is asked later is new all the same.
+    setAgents([waits("a", "A", { ...asks, pending_questions: ["Which tag?", "Now?"], pending_question_ids: ["q:1", "q:2"], status_since: 200 } as unknown as Partial<AgentView>)]);
+    expect(getWaitingList().map((w) => w.agent.pending_questions)).toEqual([["Now?"]]);
+  });
+
   it("ends the mark set by hand on the conversation in front, as a click on its row does", () => {
     vi.useFakeTimers();
     const saved: (string | null)[] = [];
@@ -169,6 +192,11 @@ describe("Mark all read", () => {
       expect(listed()).toEqual([]);
       markUnread("a");
       expect(listed()).toEqual(["A"]);
+      const shown = getWaitingList().map((w) => w.agent);
+      // Another turn took the place of the one that was listed as the button was pressed: that one stays, and the mark.
+      setAgents([waits("a", "A1", { status_since: 200 })]);
+      markRead(shown);
+      expect([saved, listed()]).toEqual([["a"], ["A1"]]);
       markRead(getWaitingList().map((w) => w.agent));
       // Also after a restart: what it says next is read in front of the person again.
       expect(saved).toEqual(["a", null]);

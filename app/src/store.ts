@@ -238,7 +238,7 @@ export function dismissWaitingFor(name: string): void {
 /** "Mark all read": these finished turns count as opened and as seen, as a click on each would have it, all in one go. One
  *  that has moved on since is left as it is now: what it says since was not read. */
 export function markRead(turns: readonly AgentView[]): void {
-  if (turns.some(({ name }) => name === unreadHold)) holdUnread(null);
+  if (turns.some((turn) => turn.name === unreadHold && turn.wait_id === findAgent(turn.name)?.wait_id)) holdUnread(null);
   seen = turns.reduce((all, { name }) => recordViewed(all, turns, name, true), seen);
   seenListeners.forEach((l) => l(seen));
   recordOpened(turns);

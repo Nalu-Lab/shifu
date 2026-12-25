@@ -201,17 +201,20 @@ const random = (seed) => () => {
 
 /** Notes, frame by frame, while the pointer is over the list of the window in front: every row that got smaller, every
  *  heading and row in sight that changed its place by anything else than what rows above it grew, and a scroll of the list that
- *  is not the person's own, by the wheel or a key (Tab goes to a button, typing to its field): `window.__moved`. With none of
+ *  is not the person's own, by the wheel, a key (Tab goes to a button, typing to its field) or a press in a field that is
+ *  partly out of sight, which the browser then shows whole: `window.__moved`. With none of
  *  its rows left it is another list. Also when a row last grew: `window.__grew`. And of the last press (`window.__press`): how
  *  long before it a row had grown, a reply field or a message had lain at its very point, and Continue, Reply… or Not now had
- *  come out there; whether a field or a message had lain anywhere on its button until a moment ago; that button; and whether
- *  it, or else the row, is what the first press of the last double click was on. */
+ *  come out there; whether a field or a message had lain anywhere on its button until a moment ago; that button; how long
+ *  before it that button, if it is Send or Cancel of a reply field, had come from another place on the screen (at most, and at
+ *  least), and the list had changed its height; and whether the button, or else the row, is what the first press of the last
+ *  double click was on. */
 const watchPlaces = (page) => page.evaluate(`(() => {
   window.__moved = [];
   window.__scrolls = [];
   window.__grew = -1e9;
-  let base = null, own = 0, front = true, down = 0, point = [0, 0], lain = -1e9, left = [], first = null, looked = 0, grew = -1e9;
-  const lay = new Map(), out = new Map();
+  let base = null, own = 0, front = true, down = 0, point = [0, 0], lain = -1e9, left = [], first = null, looked = 0, grew = -1e9, high = 0, sized = -1e9;
+  const lay = new Map(), out = new Map(), stand = new Map();
   /** What has changed since the last look did so after that: on a busy machine a frame can be long. */
   const covers = () => {
     const now = performance.now(), before = looked, hit = document.elementFromPoint(...point);
@@ -225,26 +228,39 @@ const watchPlaces = (page) => page.evaluate(`(() => {
     left = left.filter(({ at }) => now - at < 640);
     for (const said of document.querySelectorAll(".waiting .wait-said")) {
       const is = said.getBoundingClientRect(), was = lay.get(said);
-      if (is.height < was?.height) left.push({ at: now, top: was.top, bottom: was.bottom });
+      if (is.top > was?.top || is.bottom < was?.bottom) left.push({ at: now, top: was.top, bottom: was.bottom });
       lay.set(said, is);
     }
+    for (const b of document.querySelectorAll(".waiting .wait-said button")) {
+      const { left: x, top: y, height } = b.getBoundingClientRect(), was = stand.get(b);
+      if (!height) stand.delete(b);
+      else if (!was) stand.set(b, { x, y, after: -1e9, by: -1e9 });
+      else if (Math.hypot(x - was.x, y - was.y) > 1) stand.set(b, { x, y, after: before, by: now });
+    }
+    const { height } = document.querySelector(".waiting").getBoundingClientRect();
+    if (Math.abs(height - high) > 0.1) [high, sized] = [height, now];
     return hit;
   };
   document.addEventListener("pointermove", (e) => { if (e.clientX !== point[0] || e.clientY !== point[1]) lain = -1e9; point = [e.clientX, e.clientY]; }, true);
   let on = null;
+  const slid = () => { const was = stand.get(on); return was ? [down - was.after, down - was.by] : null; };
   document.addEventListener("pointerdown", () => {
     const hit = covers(), pressed = hit?.closest("button") ?? null, button = pressed?.getBoundingClientRect();
     on = pressed ?? hit?.closest(".wait-row") ?? null;
     down = performance.now();
+    if (hit?.tagName === "INPUT") {
+      const [field, list] = [hit, document.querySelector(".waiting")].map((e) => e.getBoundingClientRect());
+      if (field.top < list.top || field.bottom > list.bottom) own = down + 400;
+    }
     const there = [...out.values()].find(({ is }) => is.left <= point[0] && is.right >= point[0] && is.top <= point[1] && is.bottom >= point[1]);
     window.__press = { grew: down - grew, lain: hit?.closest(".wait-said") ? 1e9 : down - lain, out: there ? down - there.since : 1e9, near: !!button && left.some(({ top, bottom }) => button.bottom > top && button.top < bottom),
-      button: pressed && (pressed.title || pressed.textContent) };
+      button: pressed && (pressed.title || pressed.textContent), slid: slid(), sized: down - sized };
   }, true);
   document.addEventListener("mousedown", (e) => {
     if (e.detail < 2) first = on;
     window.__press.same = on === first;
   }, true);
-  document.addEventListener("pointerup", () => { window.__press.grew = down - grew; }, true);
+  document.addEventListener("pointerup", () => { Object.assign(window.__press, { grew: down - grew, slid: slid() }); }, true);
   for (const kind of ["wheel", "keydown", "input"]) document.addEventListener(kind, () => { own = performance.now() + 400; }, { capture: true, passive: true });
   window.addEventListener("blur", () => { front = false; base = null; });
   window.addEventListener("focus", () => { front = true; });
@@ -471,6 +487,16 @@ scene("Mark all read puts away the finished rows that were on screen at the pres
   await page.mouse.up();
   await expect.poll(() => page.locator(".sidebar").innerText()).toContain("The list just changed. Nothing was marked read.");
   expect(await number(page)).toBe("3");
+  await settle(page);
+  // Also when a title changes under it: that is no other wait.
+  await page.locator(".sidebar-error-close").first().evaluate((close) => close.click());
+  await settle(page);
+  await becomes(page, "deps", { wait_id: "w-deps-2" });
+  await page.mouse.down();
+  await becomes(page, "next", { title: "Next result, merged" });
+  await page.mouse.up();
+  await expect.poll(() => page.locator(".sidebar").innerText()).toContain("The list just changed. Nothing was marked read.");
+  expect(await number(page)).toBe("3");
   await away(page);
   await readAll(page).focus();
   await page.keyboard.press("Enter");
@@ -682,6 +708,147 @@ scene("where a reply field or a message lay a moment ago a press sends nothing: 
   }
 }, 60);
 
+scene("Send and Cancel take no press for 0.6 s after they went to another place on the screen, as when a message under the field or a notice under the list puts them where the field was: the draft stays, and the row says so", async (open) => {
+  const words = "wait for the review", last = done("last", "Last", MIN, "Done.");
+  const button_ = (page, name) => row(page, "Last").locator(".wait-reply-form").getByRole("button", { name, exact: true });
+  const field = (page) => row(page, "Last").locator(".wait-reply-form input");
+  /** The pointer on the last row of a list that is scrolled to its end. */
+  const atFoot = async (kind, last, height = 420) => {
+    const page = await open([...Array.from({ length: 9 }, (_, i) => kind(`n${i}`, `Result ${i + 1}`, HOUR - i, "The guide is ready to read.")), last], { height });
+    await page.evaluate(`document.addEventListener("pointerdown", () => { window.__down = performance.now(); }, true)`);
+    await page.locator(".waiting").evaluate((list) => { list.scrollTop = 1e6; });
+    await row(page, "Last").hover();
+    return page;
+  };
+  /** And a draft in its reply field. */
+  const drafted = async (height) => {
+    const page = await atFoot(done, last, height);
+    await page.waitForTimeout(100);
+    await rested(page, "Last", "Reply…");
+    await page.keyboard.type(words);
+    return page;
+  };
+  const goesOn = (page) => works(page, "last"), isBack = (page) => becomes(page, "last", last);
+  const told = (page) => page.evaluate(`import("/src/store.ts").then((m) => m.reportError("The relay did not answer."))`);
+  const closed = (page) => page.evaluate(`document.querySelector(".sidebar-error-close").click()`);
+  const nothing = async () => {};
+  /** What stands in the field, what was sent and opened, and whether the row says that the list just changed. */
+  const all = async (page) => [await field(page).evaluateAll((all) => all.map((e) => e.value)), await outcome(page), (await row(page, "Last").innerText()).includes(REFUSED)];
+  const kept = [[words], [[], []], true];
+  // What was so before, what puts the two elsewhere, what takes that back, and when the pointer goes down after it. What goes on
+  // takes no reply, so Send is off then.
+  const cases = [
+    ["its conversation goes on", nothing, goesOn, isBack, ["Cancel"], [0, 90, 300, 550]],
+    ["its conversation is back at the turn", goesOn, isBack, goesOn, ["Send", "Cancel"], [90]],
+    ["a notice comes", nothing, told, closed, ["Send", "Cancel"], [0, 90, 300, 550]],
+    ["a notice goes", told, closed, told, ["Send", "Cancel"], [90]],
+  ];
+  for (const [what, first, moves, back, names, times] of cases) {
+    let page = await drafted();
+    await first(page);
+    await drawn(page);
+    // Where each will be, on what is there now: the field, when it goes up.
+    const was = await box(field(page)), points = {};
+    await moves(page);
+    await drawn(page);
+    for (const name of names) {
+      const is = await box(button_(page, name)), top = Math.max(is.top, was.top), bottom = Math.min(is.bottom, was.bottom);
+      points[name] = [(is.left + is.right) / 2, top < bottom ? (top + bottom) / 2 : (is.top + is.bottom) / 2];
+      if ([goesOn, told].includes(moves)) expect([what, name, bottom - top > 4]).toEqual([what, name, true]);
+    }
+    const again = async (name) => {
+      await back(page);
+      await field(page).evaluate((e) => e.dispatchEvent(new Event("input")));
+      await page.mouse.move(...points[name]);
+      await settle(page);
+      const under = await at(page, ...points[name]);
+      expect([what, name, under.field, under.button === name]).toEqual([what, name, [goesOn, told].includes(moves), false]);
+    };
+    for (const name of names) for (const after of times) {
+      await again(name);
+      const start = await page.evaluate("performance.now()"), began = Date.now();
+      await moves(page);
+      await page.waitForTimeout(Math.max(0, after - (Date.now() - began)));
+      await click(page);
+      await page.waitForTimeout(60);
+      // On a busy machine the press can come later than it was meant to.
+      if (await page.evaluate("window.__down") - start < 595) expect([what, name, after, ...await all(page)]).toEqual([what, name, after, ...kept]);
+    }
+    // A moment later the first press counts, also of a pointer that only comes then: when they went is known by itself, not from
+    // the pointer.
+    for (const name of [names[0], "Cancel"]) {
+      const comes = page === null;
+      if (comes) {
+        page = await drafted();
+        await first(page);
+        await away(page);
+        await settle(page);
+      } else await again(name);
+      await moves(page);
+      await page.waitForTimeout(700);
+      if (comes) {
+        // The part of it that is in sight: with a notice under the list the row has less room than its field and the two.
+        const { left, right, top, bottom } = await box(button_(page, name)), edge = (await box(page.locator(".waiting"))).bottom;
+        await page.mouse.move((left + right) / 2, (top + Math.min(bottom, edge)) / 2);
+      }
+      await click(page);
+      await expect.poll(async () => [what, name, comes, await field(page).count(), (await outcome(page))[0]]).toEqual([what, name, comes, 0, name === "Send" ? [["last", words]] : []]);
+      await page.close();
+      page = null;
+    }
+  }
+  // A tap can be over before the browser tells of the change, at its next frame; also one on an answer that a message lay over.
+  // From the keyboard Send and Cancel count at once: Enter and Esc in the field, Space on Send.
+  for (const [name, moves, key] of [["Send", told, "Enter"], ["Cancel", goesOn, "Escape"], ["Cancel", told, "Space"], ["Yes, go ahead", closed]]) {
+    const page = key ? await drafted() : await atFoot(asks, asks("last", "Last", MIN, "Now?"));
+    if (!key) {
+      await button(page, "Last", name).hover();
+      await becomes(page, "last", { wait_id: "w-last-2" });
+      await click(page);
+      await expect.poll(() => row(page, "Last").innerText()).toContain(REFUSED);
+      await told(page);
+      expect(await offered(page, "Last")).not.toContain(name);
+    }
+    await settle(page);
+    await page.evaluate(`(async () => {
+      const { reportError } = await import("/src/store.ts");
+      const button = [...document.querySelectorAll(".wait-row:last-of-type :is(.wait-said, .wait-reply) button")].find((b) => b.textContent === ${JSON.stringify(name)});
+      window.__tell = () => reportError("The relay did not answer.");
+      window.__tap = () => {
+        const { left, top } = button.getBoundingClientRect(), at = { bubbles: true, cancelable: true, detail: 1, clientX: left + 3, clientY: top + 3 };
+        for (const kind of ["pointerdown", "pointerup"]) button.dispatchEvent(new PointerEvent(kind, at));
+        button.dispatchEvent(new MouseEvent("click", at));
+      };
+    })()`);
+    await page.evaluate(moves === told ? "window.__tell(), window.__tap()" : moves === closed ? `document.querySelector(".sidebar-error-close").click(), window.__tap()` : `window.__works("last").then(window.__tap)`);
+    expect([name, ...await all(page)]).toEqual([name, key ? [words] : [], [[], []], true]);
+    if (key === "Space") await button_(page, "Send").focus();
+    if (key) await page.keyboard.press(key);
+    if (key) await expect.poll(async () => [key, await field(page).count(), (await outcome(page))[0]]).toEqual([key, 0, key === "Escape" ? [] : [["last", words]]]);
+    await page.close();
+  }
+  // In a list that does not scroll, a row above them that goes while the pointer is elsewhere takes them along. A press just
+  // after that does nothing either when its conversation goes on under it.
+  const page = await drafted(900);
+  await away(page);
+  await works(page, "n1");
+  await page.mouse.move(...await middle(button_(page, "Cancel")));
+  await page.mouse.down();
+  await goesOn(page);
+  await drawn(page);
+  await page.mouse.up();
+  expect(["under the press", ...await all(page)]).toEqual(["under the press", ...kept]);
+  await isBack(page);
+  await away(page);
+  const { top } = await box(button_(page, "Cancel"));
+  await works(page, "n0");
+  await page.waitForTimeout(700);
+  expect((await box(button_(page, "Cancel"))).top).toBeLessThan(top - 20);
+  await page.mouse.move(...await middle(button_(page, "Cancel")));
+  await click(page);
+  await expect.poll(() => field(page).count()).toBe(0);
+}, 120);
+
 scene("down the list each press on the next answer counts at once, and on Continue once that has been there for 0.6 s, though the row before it goes meanwhile with what it said", async (open) => {
   const ask = { id: "ask-1", question: "Which channel should the build go to?", options: ["Stable", "Beta", "Nightly", "None"] };
   const page = await open([asks("a", "Alpha", 9 * MIN, "Ship it?"), asks("b", "Bravo", 8 * MIN, "Built both.", { ask }), asks("c", "Charlie", 7 * MIN, "Later?"),
@@ -857,7 +1024,8 @@ scene("a question that comes while No… is being answered, and times that do no
   await rested(over, "Push notifications", "No…");
   await over.keyboard.type("only for the first");
   await becomes(over, "push", { ask });
-  await drawn(over);
+  // The options came over Cancel, which went down for them.
+  await settle(over);
   await watchPlaces(over);
   await rested(over, "Push notifications", "Cancel");
   await over.waitForTimeout(200);
@@ -961,8 +1129,8 @@ scene("the bell stays readable under its number of one, two and three digits, an
 // The rule: a press acts on exactly the row under it when the pointer went down, and nothing in the list moves while the
 // pointer is over it. Everything the agents and the person can do, in an order nobody chose, also between a pointer that
 // goes down and comes up. These two seeds notice when a row may get smaller, or keeps its height when it asks something
-// longer, and when a button that has just come out, or the second click of a double click, counts.
-for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(",").map(Number) : [2, 4]) {
+// longer, and when a button that has just come out, or Send or Cancel that was elsewhere a moment ago, counts.
+for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(",").map(Number) : [2, 630]) {
   scene(`a random walk (seed ${seed}): a press acts on the row it went down on, and nothing moves under the pointer`, async (open) => {
     const next = random(seed);
     const pick = (all) => all[Math.floor(next() * all.length)];
@@ -987,9 +1155,10 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
     const go = async (x, y) => { pointer = { x, y }; await page.mouse.move(x, y); await drawn(page); };
     /** When the rows, or what lay over them, last changed: a one-tap press within 600 ms of it is refused (#457). */
     let changed = Date.now();
-    /** The row a press is on its way to: half of what happens meanwhile happens to it. */
-    let aimed = null;
-    const who = () => (aimed && next() < 0.5 ? aimed : pick(names));
+    /** The row a press is on its way to: half of what happens meanwhile happens to it, and all that is to put its Send and
+     *  Cancel elsewhere (`slides`). */
+    let aimed = null, slides = false;
+    const who = () => (aimed && (slides || next() < 0.5) ? aimed : pick(names));
     const comes = (kind) => { const name = who(); return becomes(page, name, wait(name, kind)); };
     const events = {
       "a turn finishes": [4, () => comes("finished")],
@@ -1007,10 +1176,17 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
         state.signoffs = state.signoffs.length ? [] : [0, 1].map((i) => ({ task_id: "t-a" + i, task: "Release 0.4." + i, at: 1, by: "a1", checked: "Ran it" }));
         return window.__emit("signoffs-changed", null);
       })()`)],
+      "one is let rest on the phone, or that is taken back": [1, () => page.evaluate(`(() => {
+        const agent = window.__state.agents.find((a) => a.name === ${JSON.stringify(who())});
+        if (agent.wait_id) agent.rested = !agent.rested;
+        return window.__push();
+      })()`)],
       "an error is told": [1, () => page.evaluate(`import("/src/store.ts").then((m) => m.reportError("The relay did not answer (" + Math.random() + ")"))`)],
     };
     const bag = (steps) => Object.entries(steps).flatMap(([name, [weight, step]]) => Array(Math.ceil(weight * 4)).fill([name, step]));
     const eventBag = bag(events);
+    // What puts Send and Cancel elsewhere: a message under them, that one going, or a notice under the list.
+    const slideBag = eventBag.filter(([name]) => /answered elsewhere|let rest|error/.test(name));
     const walked = [];
     const why = () => `seed ${seed}, step ${walked.length}, after: ${walked.slice(-7).join("; ")}`;
     /** What the listed conversations with a row wait for. */
@@ -1019,9 +1195,11 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       return getWaitingList().filter((w) => rows.has(w.agent.title)).map((w) => ({ wait: w.agent.wait_id, key: [w.agent.title, w.agent.wait_id, w.agent.ask?.id].join(" "), front: w.agent.name === getActiveAgent() }));
     })`);
     const event = async () => {
-      const [name, step] = pick(eventBag);
+      slides = !!aimed && (await drafts())[aimed] !== undefined && next() < 0.6;
+      const [name, step] = pick(slides ? slideBag : eventBag);
       const before = (await shows()).map(({ key }) => key);
       await step();
+      slides = false;
       await drawn(page);
       // A notice takes its room from the list, and a row can wait for something else in its place.
       if (name === "an error is told" || (await shows()).some(({ key }) => !before.includes(key))) changed = Date.now();
@@ -1035,7 +1213,10 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       const kind = e.matches(".wait-row") ? "row" : e.matches("input") ? "field" : e.closest(".wait-snooze-menu") ? "time" : e.title || e.textContent;
       return [{ x: Math.floor(x), y: Math.floor(y), kind }];
     })`);
-    let pressed = 0, refused = 0, cut = 0, uncovered = 0, early = 0, doubled = 0;
+    /** What stands in the reply fields, by conversation. */
+    const drafts = async () => Object.fromEntries((await page.evaluate(`[...document.querySelectorAll(".waiting .wait-reply-form input")].map((e) => [e.closest(".wait-row").querySelector(".wait-task").textContent, e.value])`))
+      .map(([title, text]) => [names[TITLES.indexOf(title)], text]));
+    let pressed = 0, refused = 0, cut = 0, uncovered = 0, early = 0, doubled = 0, slipped = 0, stood = 0;
     /** The reply fields and times that are open. */
     const fields = () => page.locator(".waiting :is(.wait-reply-form, .wait-snooze-menu):visible").count();
     /** What the rows but `name`'s offer. A press can change that by itself: it takes the cursor out of another's field, which
@@ -1044,15 +1225,16 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       .map((e) => [e.querySelector(".wait-task").textContent, ...[...e.querySelectorAll("button, input")].filter((b) => b.getClientRects().length).map((b) => b.textContent)])`))
       .filter(([title]) => title !== TITLES[names.indexOf(name)]));
     /** One press, on something in the list. `between`: something happens while the pointer is down, or just `before` it goes
-     *  down, too late for the hand to stop. */
-    const press = async (between, before_ = false) => {
+     *  down, too late for the hand to stop. `soon`: this many ms after the pointer has come. */
+    const press = async (between, before_ = false, soon = undefined) => {
       const all = await targets();
       if (!all.length) return walked.push("(nothing to press)");
       // First which kind, so that forty rows do not hide the one button for all of them.
-      const kind = pick([...new Set(all.map((t) => t.kind))]);
+      const kinds = [...new Set(all.map((t) => t.kind))], reply = kinds.filter((kind) => ["Send", "Cancel", "field"].includes(kind));
+      const kind = pick(reply.length && next() < 0.7 ? reply : kinds);
       const target = pick(all.filter((t) => t.kind === kind));
       await go(target.x, target.y);
-      await page.waitForTimeout(next() < 0.7 ? Math.max(pick([200, 700]), 650 - (Date.now() - changed)) : pick([0, 200]));
+      await page.waitForTimeout(soon ?? (next() < 0.7 ? Math.max(pick([200, 700]), 650 - (Date.now() - changed)) : pick([0, 200])));
       const sure = Date.now() - changed >= 640;
       const before = await done_(page), had = await fields();
       const front = await page.evaluate(`import("/src/store.ts").then((m) => m.isWindowFocused())`);
@@ -1063,7 +1245,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
         await page.waitForTimeout(pick([0, 80, 250]));
       }
       // Which conversation opens is a matter of where the pointer went down; what is sent, of what the hand was on its way to.
-      const down = before_ ? await at(page, target.x, target.y) : under;
+      const down = before_ ? await at(page, target.x, target.y) : under, texts = await drafts();
       await page.mouse.down();
       if (between) await event();
       aimed = null;
@@ -1085,7 +1267,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       // Nor does it answer anything, or put anything off, within 600 ms of rows going down as one above them grew, or when they
       // do before it ends: but for Send, which gives what the person typed to the conversation it was typed for, wherever that
       // is by then. Nor where a reply field or a message lay as short a time ago.
-      const { grew, lain, near, out, button: hit } = await page.evaluate("window.__press");
+      const { grew, lain, near, out, slid, sized, button: hit } = await page.evaluate("window.__press");
       const sent = made.filter(({ cmd }) => cmd !== "task_set_current");
       if ((grew < 590 && under.button !== "Send") || lain < 590) expect(sent, why()).toEqual([]);
       if (lain < 590) uncovered++;
@@ -1094,12 +1276,26 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
         early++;
         expect([sent, await fields() > had], why()).toEqual([[], false]);
       }
+      // Send and Cancel count only where they have stood for 0.6 s, or since they came: until then nothing is sent, the draft
+      // stays, and the row says so. After that they count at the first press.
+      const clear = !between && !under.times && !down.disabled, text = texts[down.name];
+      if (slid) {
+        const now = (await drafts())[down.name], says = async () => (await row(page, TITLES[names.indexOf(down.name)]).innerText()).includes(REFUSED);
+        if (slid[0] < 590) {
+          slipped++;
+          expect([sent, now], why()).toEqual([[], between && !text.trim() ? now : text]);
+          if (clear) expect(await says(), why()).toBe(true);
+        } else if (clear && !before_ && slid[1] > 640 && sure && front && !near) {
+          stood++;
+          expect([hit, now, sent.map(({ cmd, text }) => [cmd, text])], why()).toEqual([hit, undefined, hit === "Send" ? [["reply_to_wait", text.trim()]] : []]);
+        }
+      }
       pressed++;
       if (between || before_) cut++;
       if (!made.length) refused++;
       // And with nothing in its way it did act. (With times open, a press anywhere else closes them. A button can have come out
       // in the instant before it.)
-      if (!between && !before_ && sure && front && !near && !under.disabled && !under.times && hit === under.button && await others(under.name) === beside) {
+      if (!between && !before_ && sure && sized > 640 && front && !near && !under.disabled && !under.times && hit === under.button && await others(under.name) === beside) {
         const did = made.map((m) => m.cmd);
         const { button: b } = under;
         if (["Yes, go ahead", "Continue"].includes(b)) expect(did, why()).toEqual(["reply_to_wait"]);
@@ -1114,7 +1310,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       if (down.button === "Mark all read") {
         const now = await page.evaluate(`import("/src/store.ts").then((m) => m.getWaitingList().map((w) => w.agent.wait_id))`);
         const meant = under.button === down.button ? under.finished : [];
-        if (!between && !before_ && sure && front && !near && !under.times) expect(now.filter((id) => meant.includes(id)), why()).toEqual([]);
+        if (!between && !before_ && sure && sized > 640 && front && !near && !under.times) expect(now.filter((id) => meant.includes(id)), why()).toEqual([]);
         // The conversation in front of the person is read there.
         expect(there.filter((w) => !w.front && !meant.includes(w.wait) && !now.includes(w.wait)), why()).toEqual([]);
       }
@@ -1155,6 +1351,34 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
         expect(sent.map(({ name }) => TITLES[names.indexOf(name)]), why()).toEqual(sent.map(() => row));
       }],
       "Tab": [1.5, async () => { for (let i = Math.floor(next() * 4); i >= 0; i--) await pressTab(page, next() < 0.3); await page.waitForTimeout(450); changed = Date.now(); walked.push("Tab"); }],
+      "a draft at the foot": [3, async () => {
+        const last = page.locator(".waiting .wait-row:not(.gone, .signoff-row)").last(), opener = last.locator(".wait-reply:not([hidden], .covered) button:not([hidden])").last();
+        if (!(await opener.count()) || await last.locator(".wait-reply-form").count()) return walked.push("(no draft at the foot)");
+        await go(150, 200);
+        await page.mouse.wheel(0, 5000);
+        await page.waitForTimeout(450);
+        await go(...(await middle(opener)).map(Math.floor));
+        await page.waitForTimeout(700);
+        await click(page);
+        if (await last.locator(".wait-reply-form").count()) await page.keyboard.type("wait for CI");
+        changed = Date.now();
+        walked.push("a draft at the foot");
+        // And the hand goes on to it, mostly as something happens.
+        if (next() < 0.8) await press(next() < 0.2, next() < 0.8);
+      }],
+      "a notice is closed": [2, async () => {
+        const close = page.locator(".sidebar-error-close").first();
+        if (!(await close.count())) return walked.push("(no notice)");
+        await go(...(await middle(close)).map(Math.floor));
+        await click(page);
+        // The list can come under the pointer then. WebKit tells it so a moment later, or once the pointer moves: a hand is not
+        // quite still.
+        await go(pointer.x - 1, pointer.y);
+        changed = Date.now();
+        walked.push("a notice is closed");
+        // And the hand goes on at once.
+        if (next() < 0.7) await press(false, false, pick([0, 90, 300, 550]));
+      }],
       "the window goes away": [1, async () => {
         await page.evaluate(`window.dispatchEvent(new Event("blur"))`);
         await event();
@@ -1194,7 +1418,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       if (process.env.WAITING_TRACE) console.log(walked.length, walked.at(-1), JSON.stringify(await page.evaluate("window.__scrolls.splice(0)")));
       await check();
     }
-    console.log(`seed ${seed}: ${pressed} presses (${cut} with a change while the pointer was down or on its way, ${uncovered} where a field or a message had just lain, ${early} where a button had just come out, ${doubled} made twice, ${refused} that did nothing or only opened something in the row), ${reached.size} states: ${[...reached].join(" | ")}`);
+    console.log(`seed ${seed}: ${pressed} presses (${cut} with a change while the pointer was down or on its way, ${uncovered} where a field or a message had just lain, ${early} where a button had just come out, ${slipped} on Send or Cancel that had just gone elsewhere, ${stood} on one that had stood there, ${doubled} made twice, ${refused} that did nothing or only opened something in the row), ${reached.size} states: ${[...reached].join(" | ")}`);
     if (!process.env.WAITING_SEED) expect(reached.size).toBeGreaterThanOrEqual(4);
   }, 150);
 }
