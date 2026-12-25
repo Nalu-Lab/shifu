@@ -185,7 +185,7 @@ class RemoteView {
       const agent = values.find(a => a.name === name);
       if (!agent) {this.creationText(tr("会话已创建，请刷新会话列表后进入。", "Conversation created. Refresh the list to open it.")); return;}
       this.leaveTyped();
-      this.open(agent, true); this.createForm.hidden = true;
+      this.open(agent, true); saveDrafts(); this.createForm.hidden = true;
     } catch (error) {if (!this.disposed) this.creationText(created ? tr("会话已创建，连接恢复后请刷新会话列表进入。", "Conversation created. Once the connection is back, refresh the list to open it.") : error instanceof Error ? error.message : String(error));}
     finally {this.creating = false; this.controls();}
   }

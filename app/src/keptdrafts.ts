@@ -19,27 +19,43 @@ export function leaveInNotice(list: readonly Draft[]): void {
 }
 
 type Store = Pick<Storage, "length" | "key" | "getItem" | "setItem" | "removeItem">;
+type Entry = { key: string; text: string };
 let store: Store | null = null, count = 0, failed = false;
-/** The entry each text is in. Each has its own, so that one the storage refuses touches no other. An entry is never
- *  written twice: a second copy of the app has the same storage, and may have taken it over. */
-const entries = new Map<string, string>();
+/** What this window has in the storage, by the field or the notice it is of. Each has an entry of its own, so that one the
+ *  storage refuses touches no other. */
+const entries = new Map<string, Entry>();
+/** The entries of what the window holds no more. They go once everything it does hold is written. */
+let left: Entry[] = [];
+const idOf = (field: string, of: string): string => JSON.stringify([field, of]);
 
-/** Writes down what the window holds. False when some of it is not on disk: the page's storage refused it. */
+/** Writes down what the window holds. False when some of it is not on disk: the page's storage refused it. Call it too
+ *  right after a text went from its field or came back by itself, before anything else can be typed there. */
 export function saveDrafts(): boolean {
   if (!store) return false;
-  const held = new Set(drafts().map(noticeOf));
-  let refused: unknown = null;
-  for (const text of held) {
-    const at = entries.get(text), key = `${KEY}${Date.now()}:${count++}:${PAGE_OWNER}`;
-    // As it is there, not as it was left: another copy may have removed it.
-    if (at !== undefined && store.getItem(at) === text) continue;
-    try { store.setItem(key, text); entries.set(text, key); } catch (error) { refused = error; }
+  const held = new Map<string, string>();
+  for (const draft of drafts()) {
+    let id = idOf(draft.field, draft.field === "notice" ? draft.text : draft.of);
+    while (held.has(id)) id += "+";
+    held.set(id, noticeOf(draft));
   }
+  let refused: unknown = null;
+  for (const [id, text] of held) {
+    const at = entries.get(id), there = at && store.getItem(at.key);
+    if (there === text) continue;
+    // Over the older words of the same field, in one step: refused, those stay. A second copy of the app has the same
+    // storage: what it wrote there, or took away, is not ours.
+    const key = at && there === at.text ? at.key : `${KEY}${Date.now()}:${count++}:${PAGE_OWNER}`;
+    try { store.setItem(key, text); entries.set(id, { key, text }); } catch (error) { refused = error; }
+  }
+  for (const [id, entry] of entries) if (!held.has(id)) { entries.delete(id); left.push(entry); }
   if (refused) {
-    // Nothing goes meanwhile. What went from the window may be the only copy of a text that is refused now, typed on or
-    // quoted in a notice; told once too often is better than gone.
+    // Nothing is removed meanwhile. What went may be the only copy of a text that is refused now, say as a notice quotes it;
+    // told once too often is better than gone.
     if (!failed) reportError(tr(`没能暂存还没发送的字，关闭 Shifu 前请先发送：${String(refused)}`, `Couldn't keep what you typed. Send it before you close Shifu: ${String(refused)}`));
-  } else for (const [text, key] of entries) if (!held.has(text)) { store.removeItem(key); entries.delete(text); }
+  } else {
+    for (const { key, text } of left) if (store.getItem(key) === text) store.removeItem(key);
+    left = [];
+  }
   failed = !!refused;
   return !failed;
 }
@@ -48,11 +64,11 @@ export function saveDrafts(): boolean {
  *  notices: those are drafts too, until the person closes them. */
 export function keepDrafts(storage: Store = localStorage): void {
   store = storage;
-  const left = Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? "").filter((key) => key.startsWith(KEY));
-  for (const key of left.sort()) {
-    const text = storage.getItem(key);
+  const keys = Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? "").filter((key) => key.startsWith(KEY));
+  for (const key of keys.sort()) {
+    const text = storage.getItem(key), id = idOf("notice", text ?? "");
     // It stays where it is, and is this window's from now on: nothing has to be written for it to be there again.
-    if (text && !entries.has(text)) { entries.set(text, key); reportKept(text); }
+    if (text && !entries.has(id)) { entries.set(id, { key, text }); reportKept(text); }
     else storage.removeItem(key);
   }
   // Once the fields have taken the event. What is typed in a terminal is no draft of ours.

@@ -267,6 +267,7 @@ export class AskReply {
         const text = this.input.value.trim();
         if (text && !onItsWay) reportKept(tr(`写给「${draftOf}」的草稿${quoted(text)}没有发送。`, `Your draft${quoted(text)} for “${draftOf}” was not sent.`));
         this.clearField();
+        if (text) saveDrafts();
       }
       if (!this.settled) this.feedback.textContent = this.said();
     }
