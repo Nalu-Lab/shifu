@@ -110,6 +110,7 @@ import { LimitsBar } from "./limitsbar";
 import { PowerButton } from "./power";
 import { RemoteButton } from "./remote";
 import { handleRemoteControlMenu, leaveRemoteController } from "./remotecontrol";
+import { keepDrafts } from "./keptdrafts";
 import {
   getActiveAgent,
   getAgentOrder,
@@ -756,6 +757,7 @@ async function main() {
     renameBot: botRename,
     openBot: (bot, anchor) => void openBot(bot, anchor).catch(reportError),
   });
+  keepDrafts();
   try {
     const bots = await botList();
     if (bots) sidebar.setBots(bots);
@@ -865,6 +867,7 @@ async function main() {
     () => sidebar.shownProjects().flatMap((p) => p.tasks),
     () => void refreshTaskGoals(true),
   );
+  addDraftSource(() => progress.drafts);
   const refreshTaskGoals = progressReader(taskGoalsGet, (goals) => progress.setTaskGoals(goals), reportError);
   const refreshProjectGoals = progressReader(goalsGet, (goals) => progress.setGoals(goals), reportError);
   dock.append(progress.element);
@@ -1159,7 +1162,10 @@ async function main() {
   });
   // Above the drawer's terminal: the `shifu ask --you` question it waits on, with its buttons (decision queue step 4).
   const drawerAsk = new AskReply(() => { if (drawer.showing) drawer.show(drawer.showing); });
-  addDraftSource(() => drawerAsk.draftOf ? [drawerAsk.draftOf] : []);
+  addDraftSource(() => {
+    const of = drawerAsk.draftOf, agent = of === null ? undefined : findAgent(of);
+    return of === null ? [] : [{ field: "drawer", of, label: agent ? agentLabel(agent) : of, text: drawerAsk.draftText }];
+  });
   drawer.top.append(drawerAsk.element);
   // The drawer fills the area under the team bar: a line appearing there moves its buttons too.
   watchRows(drawer.top, [drawer.element]);

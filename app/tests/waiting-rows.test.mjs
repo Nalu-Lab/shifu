@@ -93,8 +93,9 @@ async function start(browser, server, agents, { width = 1440, height = 900, scal
         case "seen_load": return {};
         case "tasks_load": return copy(state.file);
         case "task_set_current": state.file.current = args.id; return copy(state.file);
-        case "reply_to_wait": works(waits(args)); return "queued";
+        case "reply_to_wait": if (state.replyError) { await new Promise((ok) => setTimeout(ok, 100)); throw state.replyError; } works(waits(args)); return "queued";
         case "answer_ask": {
+          if (state.replyError) { await new Promise((ok) => setTimeout(ok, 100)); throw state.replyError; }
           const agent = state.agents.find((a) => a.name === args.name);
           if (agent?.ask?.id !== args.askId) throw "already_answered";
           works(agent);
@@ -103,6 +104,7 @@ async function start(browser, server, agents, { width = 1440, height = 900, scal
         case "wait_reply_status": case "ask_answer_status": return state.outcome ?? "received";
         case "snooze_wait": waits(args).snoozed_until = args.until; return null;
         case "rest_wait": waits(args).rested = true; return null;
+        case "update_check": return state.update ?? null;
         case "term_attach": return 1;
         case "pm_dir": return "/h/pm";
         case "daily_dir": return "/h/daily";
@@ -1265,6 +1267,163 @@ scene("a press on its way to what a row showed a moment ago does nothing to what
   expect([(await listed(page)).slice(0, 2), await readAll(page).isVisible()]).toEqual([["Needs you", "Fix login redirect"], false]);
   await away(page);
   expect([(await listed(page)).slice(0, 2), await readAll(page).isVisible(), await page.evaluate("window.__moved")]).toEqual([["Finished", "Fix login redirect"], true, []]);
+});
+
+scene("Update and Restart first names the replies typed in the rows and not sent, and installs nothing; once they are gone it goes on (#598)", async (open) => {
+  const ask = { id: "ask-1", question: "Which channel should the build go to?", options: ["Stable", "Beta"] };
+  const page = await open([asks("release", "Release 0.5", HOUR, "Built both.", { ask }), ...sample()], { update: { status: "available", current: "1.0", version: "1.1" } });
+  await button(page, "Fix login redirect", "No…").hover();
+  await settle(page);
+  await click(page);
+  const fields = [row(page, "Release 0.5").locator(".ask-other input"), row(page, "Fix login redirect").locator(".wait-reply-form input")];
+  for (const field of fields) await field.fill("wait for CI");
+  await page.locator(".update-button").click();
+  const go = page.locator(".update-actions button");
+  // The button stays where it is: a double click asks, and does not answer what it asks.
+  await go.dblclick();
+  const said = await page.locator(".update-status").textContent();
+  for (const title of ["Release 0.5", "Fix login redirect"]) expect(said).toContain(title);
+  await shot(page, "update-drafts");
+  expect(await calls(page, "update_install")).toEqual([]);
+  for (const field of fields) expect(await field.inputValue()).toBe("wait for CI");
+  // Another question takes the field: the words are in a notice alone, which the restart would drop as well.
+  await fields[1].fill("");
+  await becomes(page, "release", { ask: { ...ask, id: "ask-2", question: "Tag it now?" } });
+  const notice = page.locator(".sidebar-error", { hasText: "wait for CI" });
+  await notice.waitFor();
+  await go.click();
+  expect(await page.locator(".update-status").textContent()).toContain("or saved yet: the reply quoted in a sidebar notice.");
+  expect(await calls(page, "update_install")).toEqual([]);
+  await page.locator(".update-collapse").click();
+  await notice.locator(".sidebar-error-close").click();
+  // A field that holds only what "No…" put in it holds nothing typed.
+  await fields[1].fill("No, ");
+  await page.locator(".update-button").click();
+  await go.click();
+  await expect.poll(() => calls(page, "update_install")).toHaveLength(1);
+});
+
+/** What is written down of what was typed (keptdrafts.ts). */
+const entries = (page) => page.evaluate("Object.fromEntries(Object.entries(localStorage).filter(([key]) => key.startsWith('shifu.unsentDrafts:')).sort())");
+const kept = async (page) => Object.values(await entries(page));
+/** What is stored at every change of the page: a text that comes back is there with it, not a look later. */
+const watch = (page) => page.evaluate(`(() => {
+  window.__stored = [];
+  new MutationObserver(() => window.__stored.push({ sending: !!document.querySelector(".wait-reply-form input:disabled"), notices: document.querySelectorAll(".sidebar-error > span").length,
+    words: document.querySelectorAll(".sidebar-error > span").length > 0 || !!document.querySelector(".waiting form input:enabled:not(:placeholder-shown)")?.value,
+    texts: Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).map((key) => localStorage[key]).join() })).observe(document.body, { subtree: true, childList: true, attributes: true });
+})()`);
+const stored = (page) => page.evaluate("window.__stored");
+
+scene("what was typed and not sent is in a notice after a restart, until the person closes it; what was sent or erased is not (#600)", async (open) => {
+  const said = async (page) => (await kept(page)).join();
+  const notices = (page) => page.locator(".sidebar-error > span").allTextContents();
+  const restart = async (page) => {
+    const storage = await entries(page);
+    await page.close();
+    return open(sample(), { storage });
+  };
+  const type = async (page, title, text) => {
+    await button(page, title, "No…").hover();
+    await settle(page);
+    await click(page);
+    await row(page, title).locator(".wait-reply-form input").fill(text);
+  };
+  let page = await open(sample());
+  await type(page, "Fix login redirect", "No, wait for CI");
+  await type(page, "Push notifications", "No, only errors");
+  await expect.poll(() => said(page)).toContain("wait for CI");
+  await expect.poll(() => said(page)).toContain("only errors");
+  // Sent: it is not told as unsent.
+  await row(page, "Push notifications").locator(".wait-reply-form input").press("Enter");
+  await expect.poll(() => said(page)).not.toContain("only errors");
+  const told = "Not sent or saved (Fix login redirect): No, wait for CI";
+  for (let i = 0; i < 2; i++) {
+    page = await restart(page);
+    // The second time it is the notice that was open, as it was.
+    await expect.poll(() => notices(page)).toEqual([told]);
+    await page.waitForTimeout(700);
+    expect(await kept(page)).toEqual([told]);
+    expect(await calls(page, "reply_to_wait")).toEqual([]);
+  }
+  // No answer, refused, or cancelled later, with nothing else typed: it is a draft again, or in a notice, and written down again.
+  for (const [error, text] of [["no answer", "No, only failures"], ["stale_wait", "No, only errors"]]) {
+    await page.locator(".sidebar-error-close").click();
+    await expect.poll(() => kept(page)).toEqual([]);
+    await page.evaluate(`void (window.__state.replyError = ${JSON.stringify(error)})`);
+    await type(page, "Push notifications", text);
+    await watch(page);
+    await row(page, "Push notifications").locator(".wait-reply-form input").press("Enter");
+    await expect.poll(() => calls(page, "reply_to_wait")).toHaveLength(1);
+    await expect.poll(async () => (await stored(page)).at(-1)?.sending).toBe(false);
+    const at = await stored(page);
+    expect(at.some((then) => then.sending && !then.texts)).toBe(true);
+    expect([error, at[at.findLastIndex((then) => then.sending) + 1].texts]).toEqual([error, `Not sent or saved (Push notifications): ${text}`]);
+    page = await restart(page);
+    await expect.poll(() => notices(page)).toEqual([`Not sent or saved (Push notifications): ${text}`]);
+  }
+  await page.evaluate("void (window.__state.outcome = 'written')");
+  await type(page, "Fix login redirect", "No, use Lax");
+  await page.locator(".sidebar-error-close").click();
+  await watch(page);
+  await row(page, "Fix login redirect").locator(".wait-reply-form input").press("Enter");
+  await expect.poll(() => kept(page)).toEqual([]);
+  await page.evaluate("void (window.__state.outcome = 'cancelled')");
+  // From when it was sent and nothing was stored: the first change that brings a notice.
+  const cancelled = async () => { const at = await stored(page); return at.slice(at.findIndex((then) => !then.texts)).find((then) => then.notices); };
+  await expect.poll(async () => !!await cancelled(), { timeout: 8000 }).toBe(true);
+  expect((await cancelled()).texts).toContain("use Lax");
+  page = await restart(page);
+  await expect.poll(async () => (await notices(page)).join()).toContain("use Lax");
+  await type(page, "Fix login redirect", "x");
+  await expect.poll(async () => (await kept(page)).length).toBe(2);
+  await row(page, "Fix login redirect").locator(".wait-reply-form input").press("Escape");
+  await page.locator(".sidebar-error-close").click();
+  await expect.poll(() => kept(page)).toEqual([]);
+});
+
+scene("a typed answer that is refused or cancelled is written down with that (#600)", async (open) => {
+  const question = "Which channel should the build go to?";
+  for (const [error, outcome] of [["no answer"], ["stale_wait"], [null, "cancelled"]]) {
+    const page = await open([asks("release", "Release build", 5 * MIN, question, { ask: { id: "ask-1", question, options: ["Stable", "Beta"] } })]);
+    await page.evaluate(`void Object.assign(window.__state, ${JSON.stringify({ replyError: error, outcome: outcome && "written", slow: 1e6 })})`);
+    await row(page, "Release build").locator(".wait-reply button:visible, .ask-reply button:visible, button.ask-other:visible").last().focus();
+    const field = row(page, "Release build").getByRole("textbox", { name: "Other answer" });
+    if (!await field.isVisible()) await page.keyboard.press("Enter");
+    await field.fill("Neither, wait");
+    await expect.poll(() => kept(page)).toEqual(["Not sent or saved (Release build): Neither, wait"]);
+    await watch(page);
+    await field.press("Enter");
+    await expect.poll(() => calls(page, "answer_ask")).toHaveLength(1);
+    await expect.poll(async () => (await stored(page)).some((at) => !at.texts)).toBe(true);
+    if (outcome) await page.evaluate(`void (window.__state.outcome = ${JSON.stringify(outcome)})`);
+    // The first change after which the page has the words again: in the field, or in a notice.
+    const back = async () => { const at = await stored(page); return at.slice(at.findIndex((then) => !then.texts)).find((then) => then.words); };
+    await expect.poll(async () => !!await back(), { timeout: 8000 }).toBe(true);
+    expect([error, (await back()).texts]).toEqual([error, expect.stringContaining("Neither, wait")]);
+    await page.close();
+  }
+});
+
+scene("a long goal in a notice keeps its lines and hides no other notice, nor an error that comes later", async (open) => {
+  const reply = "Not sent or saved (Fix login redirect): No, wait for CI", goal = ["# Goal", ...Array.from({ length: 40 }, (_, i) => `- [ ] step ${i + 1}`)].join("\n");
+  const page = await open(sample(), { storage: Object.fromEntries([goal, reply, `${reply} as well`, `${reply}, then tag it`].map((text, i) => [`shifu.unsentDrafts:${i}`, text])) });
+  const notice = (i) => page.locator(".sidebar-errors .sidebar-error").nth(i);
+  await notice(3).waitFor();
+  await shot(page, "kept-notices");
+  const inView = (i) => notice(i).evaluate((e) => {
+    const { top, bottom } = e.getBoundingClientRect(), list = e.parentElement.getBoundingClientRect();
+    return top >= list.top && bottom <= list.bottom + 1 && e.scrollHeight - e.clientHeight <= 0;
+  });
+  expect(await inView(1)).toBe(true);
+  // As it is copied, and closed from its end.
+  expect(await notice(0).locator("span").evaluate((e) => { getSelection().selectAllChildren(e); return getSelection().toString(); })).toBe(goal);
+  await notice(0).evaluate((e) => { e.scrollTop = e.scrollHeight; });
+  const close = notice(0).locator(".sidebar-error-close");
+  expect(await close.evaluate((e) => { const { left, top } = e.getBoundingClientRect(); return document.elementFromPoint(left + 3, top + 3) === e; })).toBe(true);
+  await page.evaluate(`import("/src/store.ts").then((store) => store.reportError("The conversation could not be opened."))`);
+  await notice(4).waitFor();
+  expect(await inView(4)).toBe(true);
 });
 
 scene("what became of an answer is told also once its row has gone from under the pointer", async (open) => {

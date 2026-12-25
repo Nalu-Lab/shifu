@@ -4,6 +4,7 @@ import { type AgentView, displayKey } from "./format";
 import { tr } from "./i18n";
 import { getAgents, reportError, reportKept } from "./store";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
+import { saveDrafts } from "./keptdrafts";
 import { MOVED, bindPress, movedText, takePress } from "./onetap";
 
 let nextReply = 0;
@@ -105,6 +106,8 @@ interface Typed {
   /** The wait it was opened for (`replyIdentity`). */
   identity: string;
   input: HTMLInputElement;
+  /** What the field opened with: not the person's words. */
+  prefill: string;
   send: HTMLButtonElement;
   cancel: HTMLButtonElement;
   close: () => void;
@@ -213,6 +216,12 @@ export class WaitReply {
     return !this.isSending && !!this.typed?.input.value.trim();
   }
 
+  /** The words typed in it and not sent; "" when it holds only what it opened with. */
+  get draftText(): string {
+    const text = this.hasDraft ? this.typed!.input.value.trim() : "";
+    return text === this.typed?.prefill.trim() ? "" : text;
+  }
+
   /** A typed reply is on its way: its call has not returned, so its text may be a draft again. */
   get isSending(): boolean {
     return !!this.typed?.sending;
@@ -300,7 +309,7 @@ export class WaitReply {
       // The row may have been kept for this text alone (sidebar.ts).
       this.onDraft();
     };
-    const typed: Typed = { identity, input, send, cancel, close, redraw, sending: false, blocked: null };
+    const typed: Typed = { identity, input, prefill, send, cancel, close, redraw, sending: false, blocked: null };
     // As every one-tap button they take no press just after the list moved or scrolled, or after they went to another place
     // on the screen, where the field was, say (onetap.ts): that press sends nothing and keeps the draft. Also when its
     // conversation goes on under the press: they are bound to the wait of the text.
@@ -393,6 +402,7 @@ export class WaitReply {
         setSending(false);
         typed?.redraw(true);
         this.onDraft();
+        saveDrafts();
         if (epoch !== this.epoch || identity !== this.identity) return;
         this.busy(false);
         if (!this.current()) {
@@ -421,6 +431,7 @@ export class WaitReply {
       else if (epoch === this.epoch) this.feedback.textContent = answered();
       typed?.redraw(true);
       this.onDraft();
+      saveDrafts();
     });
   }
 
@@ -441,6 +452,7 @@ export class WaitReply {
         `Delivery of your reply${quoted(text)} to “${name}” is unconfirmed. Open the original conversation to check.`)
       : tr(`给「${name}」的回复${quoted(text)}已取消，请打开原对话查看。`,
         `Your reply${quoted(text)} to “${name}” was cancelled. Open the original conversation to check.`));
+    if (text !== undefined) saveDrafts();
   }
 
   private showPhase(phase: Phase, name: string, requestId: string, epoch: number, identity: string): void {

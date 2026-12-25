@@ -2621,15 +2621,24 @@ body.fullscreen.side-hidden .team-bar {
 
 .sidebar-errors .sidebar-error {
   display: flex;
+  /* A long one scrolls by itself, and the list of them does: neither takes room from the others. */
+  flex: none;
   align-items: flex-start;
   gap: 6px;
   margin-bottom: 0;
-  max-height: none;
+  max-height: 170px;
+}
+
+.sidebar-errors .sidebar-error-close {
+  position: sticky;
+  top: 0;
 }
 
 .sidebar-errors .sidebar-error > span {
   flex: 1;
   min-width: 0;
+  /* Words of the person's keep their lines, also when they are copied out. */
+  white-space: pre-wrap;
 }
 
 .sidebar-error-close {

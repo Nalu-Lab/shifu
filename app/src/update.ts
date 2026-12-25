@@ -3,6 +3,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isChinese, tr } from "./i18n";
+import { saveDrafts } from "./keptdrafts";
+import { drafts, type Draft } from "./store";
 
 export interface UpdateCheck {
   status: "available" | "latest" | "skipped" | "unsupported";
@@ -137,7 +139,7 @@ function setCardOpen(open: boolean, moveFocus = true): void {
   }
 }
 
-function button(label: string, primary: boolean, run: () => void): HTMLButtonElement {
+function button(label: string, primary: boolean, run: (click: MouseEvent) => void): HTMLButtonElement {
   const b = document.createElement("button");
   b.className = primary ? "btn primary" : "btn";
   b.textContent = label;
@@ -206,6 +208,16 @@ function showMessage(text: string, ...actions: HTMLButtonElement[]): void {
 
 const okButton = (): HTMLButtonElement => button(tr("好", "OK"), true, closeCard);
 
+/** One draft: this text in this place. Another place may have the same name, and the same place other text later. */
+const draftKey = ({ field, of, text }: Draft): string => JSON.stringify([field, of, text]);
+
+/** Where they are, each name once, with how many when there are more. */
+function draftNames(list: readonly Draft[]): string {
+  const count = new Map<string, number>();
+  for (const { label } of list) count.set(label, (count.get(label) ?? 0) + 1);
+  return [...count].map(([label, n]) => n > 1 ? tr(`${label}（${n} 处）`, `${label} (${n})`) : label).join(tr("、", ", "));
+}
+
 function showAvailable(check: UpdateCheck): void {
   availableVersion = check.version;
   showCard(tr(`Shifu ${check.version} 可以更新了`, `Shifu ${check.version} is available`), (body) => {
@@ -227,11 +239,30 @@ function showAvailable(check: UpdateCheck): void {
     bar.hidden = true;
     const row = document.createElement("div");
     row.className = "update-actions";
-    const go = button(tr("更新并重启", "Update and Restart"), true, () => void install());
+    // The restart moves what is typed and not sent to a notice (keptdrafts.ts), where it can only be copied from, so the
+    // card names it before anything is installed, and "Update Anyway" is for the drafts it named and no other, in this one
+    // attempt. A double click, or Enter held down, does not answer.
+    let named = new Set<string>(), promised = false;
+    const go = button(tr("更新并重启", "Update and Restart"), true, (click) => {
+      const typed = drafts(), kept = saveDrafts();
+      if (!typed.length || (click.detail < 2 && kept === promised && typed.every((d) => named.has(draftKey(d))))) { void install(); return; }
+      named = new Set(typed.map(draftKey));
+      promised = kept;
+      status.hidden = false;
+      status.classList.add("error");
+      const names = draftNames(typed);
+      status.textContent = kept ? tr(`写了还没发送或保存：${names}。最好先发送或保存。现在就更新的话，重启后这些字在侧栏的通知里。`,
+        `Typed and not sent or saved yet: ${names}. Best send or save it first. If you update now, it is in a sidebar notice after the restart.`)
+        : tr(`写了还没发送或保存：${names}。没能暂存，重启后这些字就没有了。先发送、保存或复制，再更新。`,
+          `Typed and not sent or saved yet: ${names}. It could not be kept, so the restart loses it. Send, save or copy it first.`);
+      go.textContent = tr("仍要更新", "Update Anyway");
+    });
+    go.addEventListener("keydown", (e) => { if (e.repeat) e.preventDefault(); });
     row.append(go);
     body.append(safe, bar, status, row);
 
     const install = async () => {
+      named.clear();
       installing = true;
       paintEntry();
       row.hidden = true;

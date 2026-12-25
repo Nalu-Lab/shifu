@@ -9,9 +9,12 @@ import { specOf } from "./models";
 import { markFor, vendorIcon } from "./vendoricons";
 import { remoteAgents, remoteTaskGroups, remoteStatus, type RemoteAgent as Agent } from "./remoteagents";
 import { tr } from "./i18n";
+import { leaveInNotice, saveDrafts } from "./keptdrafts";
+import { addDraftSource, type Draft } from "./store";
 
 const button = (text: string) => Object.assign(document.createElement("button"), {type: "button", className: "btn", textContent: text});
 let active: RemoteView | null = null;
+addDraftSource(() => active?.drafts ?? []);
 
 class RemoteView {
   private root = document.createElement("section");
@@ -57,6 +60,8 @@ class RemoteView {
   private createNotice = document.createElement("p");
   private versionNotice = document.createElement("p");
   private creating = false;
+  /** The person was asked about the reply in the field, and gave it up. Not what they type after that. */
+  private givenUp = false;
   private catalogBusy = false;
   private local = Array.from(document.querySelectorAll<HTMLElement>(".app-body, .statusbar, .side-toggle"), element => ({element, inert: element.inert}));
 
@@ -118,7 +123,7 @@ class RemoteView {
     const form = document.createElement("form"); form.className = "remote-control-reply";
     const tools = document.createElement("div"); tools.className = "remote-control-tools";
     tools.append(keys, Object.assign(document.createElement("span"), {className: "remote-control-send-hint", textContent: tr("⌘ Enter 发送", "⌘ Enter to send")}));
-    this.reply.setAttribute("aria-label", tr("回复远端会话", "Reply to remote conversation")); this.reply.placeholder = tr("回复远端会话", "Reply to remote conversation"); this.reply.oninput = () => this.controls(); this.send.type = "submit";
+    this.reply.setAttribute("aria-label", tr("回复远端会话", "Reply to remote conversation")); this.reply.placeholder = tr("回复远端会话", "Reply to remote conversation"); this.reply.oninput = () => {this.givenUp = false; this.controls();}; this.send.type = "submit";
     this.send.classList.add("primary"); form.append(tools, this.reply, this.send); form.onsubmit = e => {e.preventDefault(); this.submit();};
     this.reply.onkeydown = e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) {e.preventDefault(); this.submit();} };
     pane.append(paneHead, viewport, this.notice, form); body.append(side, pane); this.root.append(head, body);
@@ -167,6 +172,7 @@ class RemoteView {
   private async createSession() {
     if (this.createButton.disabled) return;
     if (this.reply.value && !confirm(tr("新建并进入远端会话会清空未发送的回复，继续吗？", "Creating and opening a remote conversation clears your unsent reply. Continue?"))) return;
+    this.givenUp = true;
     this.creating = true; this.creationText(""); this.controls();
     let created = false;
     try {
@@ -178,10 +184,13 @@ class RemoteView {
       this.renderRows(values);
       const agent = values.find(a => a.name === name);
       if (!agent) {this.creationText(tr("会话已创建，请刷新会话列表后进入。", "Conversation created. Refresh the list to open it.")); return;}
-      this.open(agent, true); this.createForm.hidden = true;
+      this.leaveTyped();
+      this.open(agent, true); saveDrafts(); this.createForm.hidden = true;
     } catch (error) {if (!this.disposed) this.creationText(created ? tr("会话已创建，连接恢复后请刷新会话列表进入。", "Conversation created. Once the connection is back, refresh the list to open it.") : error instanceof Error ? error.message : String(error));}
     finally {this.creating = false; this.controls();}
   }
+  /** What was typed while a conversation was being created: nobody was asked about it. */
+  private leaveTyped() {if (!this.givenUp) leaveInNotice(this.drafts);}
   private cancelPending() {
     if (this.pending) this.noticeText(tr("发送结果未确认，请查看远端终端后再决定是否重发。", "Delivery not confirmed. Check the remote terminal before sending again."));
     this.pending = null; clearTimeout(this.ackTimer); this.controls();
@@ -218,7 +227,7 @@ class RemoteView {
       }
       else if (message.type === "sent" && this.pending && this.pending.id === message.id) {
         if (this.reply.value === this.pending.text) this.reply.value = "";
-        this.pending = null; clearTimeout(this.ackTimer); this.noticeText(""); this.controls();
+        this.pending = null; clearTimeout(this.ackTimer); this.noticeText(""); this.controls(); saveDrafts();
       } else if (message.type === "error" || message.type === "ended") {
         this.ended = true; this.ready = false; this.noticeText(message.message || tr("远端会话已结束", "The remote conversation ended")); this.controls();
       }
@@ -337,9 +346,14 @@ class RemoteView {
     this.anchor.setAttribute("aria-label", this.anchor.title); this.anchor.setAttribute("aria-expanded", "true");
     this.resize(); this.reply.focus();
   }
+  get drafts(): Draft[] {
+    const text = this.reply.value;
+    return text.trim() ? [{ field: "remote", of: `${this.name}/${this.selected?.name ?? ""}`, label: tr(`远程 Mac「${this.name}」`, `the remote Mac “${this.name}”`), text }] : [];
+  }
   close(): boolean {
     if (this.creating && !confirm(tr("远端正在创建会话，断开后结果可能未确认，继续吗？", "The remote is creating a conversation; if you disconnect, the result may stay unconfirmed. Continue?"))) return false;
     if (!this.creating && this.reply.value && !confirm(tr(`断开“${this.name}”会清空未发送的回复，继续吗？`, `Disconnecting "${this.name}" clears your unsent reply. Continue?`))) return false;
+    if (this.creating) this.leaveTyped();
     this.disposed = true; clearTimeout(this.reconnectTimer); clearTimeout(this.ackTimer); clearInterval(this.listTimer);
     this.socket?.close(); this.channel.fail(tr("已断开连接", "Disconnected"), true); this.observer.disconnect(); this.term.dispose(); this.root.remove(); this.online(false);
     if (this.visible) this.local.forEach(({element, inert}) => {element.inert = inert;});
