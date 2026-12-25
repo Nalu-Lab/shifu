@@ -103,6 +103,7 @@ async function start(browser, server, agents, { width = 1440, height = 900, scal
         case "wait_reply_status": case "ask_answer_status": return state.outcome ?? "received";
         case "snooze_wait": waits(args).snoozed_until = args.until; return null;
         case "rest_wait": waits(args).rested = true; return null;
+        case "update_check": return state.update ?? null;
         case "term_attach": return 1;
         case "pm_dir": return "/h/pm";
         case "daily_dir": return "/h/daily";
@@ -1265,6 +1266,40 @@ scene("a press on its way to what a row showed a moment ago does nothing to what
   expect([(await listed(page)).slice(0, 2), await readAll(page).isVisible()]).toEqual([["Needs you", "Fix login redirect"], false]);
   await away(page);
   expect([(await listed(page)).slice(0, 2), await readAll(page).isVisible(), await page.evaluate("window.__moved")]).toEqual([["Finished", "Fix login redirect"], true, []]);
+});
+
+scene("Update and Restart first names the replies typed in the rows and not sent, and installs nothing; once they are gone it goes on (#598)", async (open) => {
+  const ask = { id: "ask-1", question: "Which channel should the build go to?", options: ["Stable", "Beta"] };
+  const page = await open([asks("release", "Release 0.5", HOUR, "Built both.", { ask }), ...sample()], { update: { status: "available", current: "1.0", version: "1.1" } });
+  await button(page, "Fix login redirect", "No…").hover();
+  await settle(page);
+  await click(page);
+  const fields = [row(page, "Release 0.5").locator(".ask-other input"), row(page, "Fix login redirect").locator(".wait-reply-form input")];
+  for (const field of fields) await field.fill("wait for CI");
+  await page.locator(".update-button").click();
+  const go = page.locator(".update-actions button");
+  // The button stays where it is: a double click asks, and does not answer what it asks.
+  await go.dblclick();
+  const said = await page.locator(".update-status").textContent();
+  for (const title of ["Release 0.5", "Fix login redirect"]) expect(said).toContain(title);
+  await shot(page, "update-drafts");
+  expect(await calls(page, "update_install")).toEqual([]);
+  for (const field of fields) expect(await field.inputValue()).toBe("wait for CI");
+  // Another question takes the field: the words are in a notice alone, which the restart would drop as well.
+  await fields[1].fill("");
+  await becomes(page, "release", { ask: { ...ask, id: "ask-2", question: "Tag it now?" } });
+  const notice = page.locator(".sidebar-error", { hasText: "wait for CI" });
+  await notice.waitFor();
+  await go.click();
+  expect(await page.locator(".update-status").textContent()).toContain("or saved yet: the reply quoted in a sidebar notice.");
+  expect(await calls(page, "update_install")).toEqual([]);
+  await page.locator(".update-collapse").click();
+  await notice.locator(".sidebar-error-close").click();
+  // A field that holds only what "No…" put in it holds nothing typed.
+  await fields[1].fill("No, ");
+  await page.locator(".update-button").click();
+  await go.click();
+  await expect.poll(() => calls(page, "update_install")).toHaveLength(1);
 });
 
 scene("what became of an answer is told also once its row has gone from under the pointer", async (open) => {

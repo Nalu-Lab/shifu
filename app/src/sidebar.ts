@@ -13,7 +13,7 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, findAgent, isWindowFocused, markRead, onError, reportError, reportNotice, subscribe } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, type Draft, findAgent, isWindowFocused, markRead, onError, reportError, reportNotice, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -476,6 +476,12 @@ class WaitingRow {
   /** It holds a reply or an answer typed and not sent. */
   get hasDraft(): boolean {
     return this.reply.hasDraft || this.ask.draftOf !== null;
+  }
+
+  get drafts(): Draft[] {
+    const { agent } = this.waiting;
+    return [["reply", this.reply.draftText], ["answer", this.ask.draftText]]
+      .flatMap(([field, text]) => text ? [{ field, of: agent.name, label: agentLabel(agent), text }] : []);
   }
 
   /** Text typed in it is on its way: no draft, but one again if its call fails. */
@@ -1189,7 +1195,10 @@ export class Sidebar {
     this.botSection.append(this.progressButton, this.pinned.pm.element, this.pinned.daily.element, this.botRows);
     // Its rows answer in one tap: a press right after they moved under the pointer sends nothing (#457).
     watchRows(this.waitingBox, [this.waitingBox]);
-    addDraftSource(() => [...this.waitingRows].filter(([, row]) => row.hasDraft).map(([name]) => name));
+    addDraftSource(() => [...this.waitingRows.values()].flatMap((row) => row.drafts));
+    // A notice to keep quotes words that are nowhere else (attacherror.ts).
+    addDraftSource(() => this.errors.filter((notice) => notice.keep).map(({ id, text }) =>
+      ({ field: "notice", of: String(id), label: tr("侧栏通知里引用的回复", "the reply quoted in a sidebar notice"), text })));
     this.waitingBox.addEventListener("focusout", this.draftMoved);
     this.waitingBox.addEventListener("pointerenter", () => { this.pointed = true; this.render(); });
     this.waitingBox.addEventListener("pointerleave", () => { this.pointed = false; this.render(); });

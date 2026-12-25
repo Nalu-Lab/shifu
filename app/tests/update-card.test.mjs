@@ -13,6 +13,13 @@ async function updatePage(mock, run) {
     optimizeDeps: { entries: ["src/update.ts"] },
     server: { host: "127.0.0.1", port: 0, hmr: false },
     logLevel: "error",
+    // The generated remote crypto module is not built in the browser job, and nothing here connects.
+    plugins: [{
+      name: "update-unused-crypto",
+      enforce: "pre",
+      resolveId: (id) => (id.endsWith("/crypto/pkg/shifu_channel.js") ? "\0update-unused-crypto" : undefined),
+      load: (id) => (id === "\0update-unused-crypto" ? "export default function init() {} export class Channel {}" : undefined),
+    }],
   });
   try {
     await server.listen();
@@ -28,6 +35,7 @@ async function updatePage(mock, run) {
       window.menu = update.checkForUpdates;
       window.startUpdateChecks = update.startUpdateChecks;
       document.querySelector("nav").append(update.updateButton());
+      window.store = await import("/src/store.ts");
     })()`);
     await run(page);
   } finally {
@@ -237,5 +245,117 @@ it.skipIf(!connector)("a failed check keeps the release another check found, whi
     await answer("launch", found("1.2"));
     expect(await title.textContent()).toBe("Shifu 1.2 可以更新了");
     expect(await install.count()).toBe(1);
+  });
+}, 30000);
+
+/** An update to 1.1; `window.fail(why)` fails the install under way. `window.typed`: the drafts in the window. */
+const offered = `(() => {
+  window.installs = 0;
+  window.typed = [];
+  return (cmd) => {
+    if (cmd === "update_check") return { status: "available", current: "1.0", version: "1.1" };
+    if (cmd === "update_install") { window.installs++; return new Promise((_, no) => { window.fail = no; }); }
+  };
+})()`;
+const types = (page, ...typed) => page.evaluate((list) => { window.typed = list.map(([field, of, label, text]) => ({ field, of, label, text })); }, typed);
+
+it.skipIf(!connector)("asks before the restart drops what was typed and not sent, and Update Anyway is for what it named alone (#598)", async () => {
+  await updatePage(offered, async (page) => {
+    const card = page.getByRole("dialog"), status = card.locator(".update-status"), go = card.locator(".update-actions button");
+    const installs = () => page.evaluate(() => window.installs);
+    await page.evaluate(() => window.store.addDraftSource(() => window.typed));
+    await types(page, ["reply", "claude-1", "修复登录", "可以"], ["drawer", "claude-1", "修复登录", "先等等"], ["remote", "加州 Mac/x", "加州 Mac", "跑测试"]);
+    await page.locator("nav button").click();
+    await go.click();
+    expect(await status.textContent()).toBe("写了还没发送或保存：修复登录（2 处）、加州 Mac。重启后这些字就没有了。先发送、保存或复制，再更新。");
+    expect(await go.textContent()).toBe("仍要更新");
+    // Not named, though the name is the same: other text in the same place, the same text in another, another thing.
+    for (const other of [["reply", "claude-1", "修复登录", "先跑测试"], ["drawer", "claude-1", "修复登录", "先跑测试"], ["drawer", "claude-2", "修复登录", "先跑测试"]]) {
+      await card.getByRole("button", { name: "收起" }).click();
+      await types(page, other);
+      await page.locator("nav button").click();
+      await go.click();
+      expect([await installs(), await status.textContent()]).toEqual([0, "写了还没发送或保存：修复登录。重启后这些字就没有了。先发送、保存或复制，再更新。"]);
+    }
+    await go.click();
+    expect([await installs(), await status.textContent()]).toEqual([1, "正在连接…"]);
+    // A failed update used the answer up.
+    await page.evaluate(() => window.fail("offline"));
+    await expect.poll(() => go.textContent()).toBe("再试一次");
+    await go.click();
+    expect([await installs(), await go.textContent()]).toEqual([1, "仍要更新"]);
+    await go.click();
+    expect(await installs()).toBe(2);
+  });
+}, 30000);
+
+it.skipIf(!connector)("goes on at once when some of what it named is gone and nothing else was typed", async () => {
+  for (const left of [[], [["reply", "b", "b", "later"]]]) await updatePage(offered, async (page) => {
+    await page.evaluate(() => window.store.addDraftSource(() => window.typed));
+    await types(page, ["reply", "a", "a", "later"], ["reply", "b", "b", "later"]);
+    await page.locator("nav button").click();
+    const go = page.locator(".update-actions button");
+    await go.click();
+    expect(await page.evaluate(() => window.installs)).toBe(0);
+    await types(page, ...left);
+    await go.click();
+    expect(await page.evaluate(() => window.installs)).toBe(1);
+  });
+}, 30000);
+
+it.skipIf(!connector)("Enter held down asks and does not answer; pressed again it does", async () => {
+  await updatePage(offered, async (page) => {
+    await page.evaluate(() => window.store.addDraftSource(() => window.typed));
+    await types(page, ["reply", "a", "a", "later"]);
+    await page.locator("nav button").click();
+    const go = page.locator(".update-actions button");
+    await go.focus();
+    for (let i = 0; i < 4; i++) await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    expect([await page.evaluate(() => window.installs), await go.textContent()]).toEqual([0, "仍要更新"]);
+    await page.keyboard.press("Enter");
+    expect(await page.evaluate(() => window.installs)).toBe(1);
+  });
+}, 30000);
+
+it.skipIf(!connector)("knows of a goal being edited and of a reply to another Mac", async () => {
+  await updatePage(`(cmd) => cmd === "remote_macs_load"
+    ? [{ name: "加州 Mac", relay: "https://127.0.0.1:1", host: "1".repeat(32), credential: { id: "2".repeat(32), key: "3".repeat(64) } }] : null`, async (page) => {
+    const typed = () => page.evaluate(() => window.store.drafts().map((d) => [d.label, d.text]));
+    await page.evaluate(`(async () => { window.progressPage = await import("/src/progress.ts"); window.remote = await import("/src/remotecontrol.ts"); })()`);
+    await page.evaluate(() => {
+      const task = { id: "t-1", project: "/w", name: "求职", auto_name: false, created_at: 0, agents: [] };
+      window.goals = new window.progressPage.ProgressPage(() => {}, () => [task]);
+      window.goals.element.hidden = false;
+      document.body.append(window.goals.element);
+      window.goals.setTaskGoals({ "t-1": { path: "/g/t-1.md", text: "# 终点\r\n拿到 offer\r\n" } });
+      window.store.addDraftSource(() => window.goals.drafts);
+    });
+    await page.locator(".goal-head").click();
+    await page.getByRole("button", { name: "编辑" }).click();
+    expect(await typed()).toEqual([]);
+    // A conversation writes a note to the file meanwhile: nothing was typed.
+    await page.evaluate(() => window.goals.setTaskGoals({ "t-1": { path: "/g/t-1.md", text: "# 终点\r\n拿到 offer\r\n# 记录\r\n- 投了三家\r\n" } }));
+    expect(await typed()).toEqual([]);
+    const area = page.locator(".goal-editor-text");
+    await area.press("End");
+    await area.pressSequentially("x");
+    expect(await typed()).toEqual([["「求职」的目标", await area.inputValue()]]);
+    await page.getByRole("button", { name: "取消" }).click();
+    expect(await typed()).toEqual([]);
+
+    await page.evaluate(() => {
+      document.body.append(Object.assign(document.createElement("div"), { id: "app" }));
+      window.remote.showRemoteController(document.querySelector("nav button"), () => {}, () => {});
+    });
+    await page.getByRole("button", { name: "加州 Mac" }).click();
+    const reply = page.locator(".remote-control-workspace textarea[aria-label='回复远端会话']");
+    // Its field opens with the connection, which there is none of here.
+    const type = (text) => reply.evaluate((field, value) => { field.value = value; }, text);
+    expect(await typed()).toEqual([]);
+    await type("先跑测试");
+    expect(await typed()).toEqual([["远程 Mac「加州 Mac」", "先跑测试"]]);
+    await type("  ");
+    expect(await typed()).toEqual([]);
   });
 }, 30000);

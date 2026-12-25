@@ -187,6 +187,11 @@ export class AskReply {
     return !this.sending && this.input.value.trim() ? this.agent?.name ?? null : null;
   }
 
+  /** That answer; "" with none. */
+  get draftText(): string {
+    return this.draftOf === null ? "" : this.input.value.trim();
+  }
+
   /** A typed answer is on its way: its call has not returned, so its text may be a draft again. */
   get isSending(): boolean {
     return this.sending !== null;

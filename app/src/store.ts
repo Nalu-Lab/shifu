@@ -75,14 +75,22 @@ export function setHideRead(hide: boolean): void {
   hideRead = hide;
   emit();
 }
-const draftSources = new Set<() => Iterable<string>>();
-/** A part of the window where replies are typed says which conversations it holds text for. */
-export function addDraftSource(source: () => Iterable<string>): void {
+/** Text typed in this window and neither sent, saved nor cleared, whatever became of the wait it was typed for. */
+export interface Draft {
+  /** Which kind of field holds it, and what it is for: a conversation's name, a task's id. */
+  field: string;
+  of: string;
+  /** `of` as the person knows it. Two drafts may have the same. */
+  label: string;
+  text: string;
+}
+const draftSources = new Set<() => Iterable<Draft>>();
+/** A part of the window where text is typed says what it holds. */
+export function addDraftSource(source: () => Iterable<Draft>): void {
   draftSources.add(source);
 }
-/** The conversations that hold an unsent draft: text typed to them in this window and neither sent nor cleared, whatever
- *  became of the wait it was typed for. Read as it is now; ask before anything that would drop it. */
-export const conversationsWithDrafts = (): ReadonlySet<string> => new Set([...draftSources].flatMap((names) => [...names()]));
+/** Every draft in the window. Read as it is now; ask before anything that would drop them. */
+export const drafts = (): Draft[] => [...draftSources].flatMap((source) => [...source()]);
 /** The read-only sign-off rows of Waiting for you; not counted in the Dock badge (tasks.ts `signoffRows`). */
 export const getSignoffRows = () => signoffRows(tasks, awaitingSignoffs);
 export const getProjectOrder = () => projectOrder;
