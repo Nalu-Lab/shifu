@@ -1108,7 +1108,8 @@ scene("with read questions hidden, opening one moves nothing under the pointer: 
   const [x, y] = centre(await rows[0].getByRole("button", { name: "Cancel", exact: true }).boundingBox());
   await page.mouse.move(x, y);
   await openFirst();
-  // Had its row gone, the next one's Cancel would be exactly here.
+  // Had its row gone, the next one's Cancel would be exactly here. (In the first 0.6 s it would take no press.)
+  await settle(page);
   await page.mouse.click(x, y);
   expect(await opener(rows[0]).isVisible()).toBe(true);
   expect(await rows[1].getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("half a thought");
@@ -1503,6 +1504,8 @@ scene("a replacement wait with the same timestamp cannot receive the old draft",
   expect(await row.getByRole("button", { name: "Send", exact: true }).isDisabled()).toBe(true);
   await page.evaluate("window.__oldReplyForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))");
   expect(await replyCalls(page)).toHaveLength(0);
+  // Another wait in the row counts as the list moving: Cancel takes no press for 0.6 s.
+  await settle(page);
   await row.getByRole("button", { name: "Cancel", exact: true }).click();
   await openReply(row);
   expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("");
@@ -1612,6 +1615,8 @@ scene("an inline reply editor keeps its conversation on screen until cancelled o
   expect(await names()).toContain("codex-r");
   await page.evaluate("document.body.classList.remove('side-hidden')");
   expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("Keep this draft");
+  // The list has just come back: Cancel takes no press for 0.6 s.
+  await settle(page);
   await row.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect.poll(names).not.toContain("codex-r");
   await openReply(row);

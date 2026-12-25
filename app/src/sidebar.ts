@@ -22,7 +22,7 @@ import { RoleSaves } from "./roles";
 import { teamDailyOffered } from "./teamdaily";
 import { showRecord } from "./record";
 import { CurrentRowReveal } from "./sidebarreveal";
-import { MOVED, bindPress, noteMoved, takePress, watchOver, watchRows } from "./onetap";
+import { MOVED, bindPress, noteGone, noteMoved, takePress, watchOver, watchRows } from "./onetap";
 import { waitingKeys } from "./waitingseen";
 import { setText } from "./settext";
 import { isSnoozed } from "./snooze";
@@ -483,6 +483,13 @@ class WaitingRow {
   get retyping(): boolean {
     const field = document.activeElement;
     return !!this.waiting.kept && field instanceof HTMLInputElement && !field.disabled && this.element.contains(field);
+  }
+
+  /** Only its place is left. Back in it, it counts as come (`update`). */
+  leave(): void {
+    this.notNow.close();
+    if (this.shown.length) noteGone(this.element);
+    this.shown = [];
   }
 
   update(waiting: Waiting, now: number): void {
@@ -1172,6 +1179,8 @@ export class Sidebar {
     this.botSection.append(this.progressButton, this.pinned.pm.element, this.pinned.daily.element, this.botRows);
     // Its rows answer in one tap: a press right after they moved under the pointer sends nothing (#457).
     watchRows(this.waitingBox, [this.waitingBox]);
+    // The row that Tab goes to comes over the others, with its reply field (style.css `.wait-row`): as if they had moved.
+    document.addEventListener("keydown", (e) => { if (e.key === "Tab") noteMoved(this.waitingBox); }, true);
     addDraftSource(() => [...this.waitingRows].filter(([, row]) => row.hasDraft).map(([name]) => name));
     this.waitingBox.addEventListener("focusout", this.draftMoved);
     this.waitingBox.addEventListener("pointerenter", () => { this.pointed = true; this.render(); });
@@ -1634,9 +1643,12 @@ export class Sidebar {
       const shown = waiting.find((w) => w.agent.name === name);
       row.element.classList.toggle("gone", !shown);
       if (shown) row.update(shown, ctx.now);
-      else row.notNow.close();
+      else row.leave();
     }
-    for (const { heading, rows } of this.groups) heading.classList.toggle("gone", rows.every((row) => row.element.matches(".gone")));
+    for (const { heading, rows } of this.groups) {
+      const was = heading.matches(".gone");
+      if (heading.classList.toggle("gone", rows.every((row) => row.element.matches(".gone"))) && !was) noteGone(heading);
+    }
     const signoffs = this.signoffsAll ? this.signoffs : this.signoffs.slice(0, SIGNOFFS_SHOWN);
     const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.actions, signoffs.find((s) => s.task.id === id)!));
     signoffs.forEach((s, i) => signoffViews[i].update(s, ctx.now));
