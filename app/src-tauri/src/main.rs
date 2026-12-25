@@ -774,10 +774,17 @@ async fn path_reveal(path: String) -> Result<(), String> {
     off_main(move || session::reveal(&path)).await?
 }
 
-/// Codex can put this Mac's hostname in an OSC 8 file URL. The first lookup may run `hostname`.
+/// Codex can include this Mac's hostname in an OSC 8 file URL. Read it at click time since it can change
+/// while Shifu is running. This only reads the local kernel name, without starting a process or doing DNS.
 #[tauri::command]
-async fn file_link_hostname() -> Result<&'static str, String> {
-    off_main(shifu::topic::hostname).await
+fn file_link_hostname() -> String {
+    let mut name = [0u8; 256]; // MAXHOSTNAMELEN on macOS
+    // SAFETY: the whole buffer is writable. A failed or unterminated result cannot match a named host.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
+        return String::new();
+    }
+    std::ffi::CStr::from_bytes_until_nul(&name).ok()
+        .and_then(|s| s.to_str().ok()).unwrap_or_default().to_owned()
 }
 
 /// Which of the paths written in a terminal exist; relative ones are taken from the agent's directory.
@@ -1390,6 +1397,14 @@ fn main() {
 mod tests {
     use super::{cli_notice, menu_in_chinese};
     use std::process::Command;
+
+    #[test]
+    fn file_links_recognize_the_hostname_seen_by_the_terminal() {
+        let output = Command::new("hostname").output().unwrap();
+        assert!(output.status.success());
+        let expected = String::from_utf8(output.stdout).unwrap();
+        assert!(!expected.trim().is_empty() && super::file_link_hostname() == expected.trim());
+    }
 
     /// Compiles only while `agents_list` is an async command taking the app handle: a sync command runs on the main
     /// thread, where it would wait on the watcher's read (the snapshot clock's lock) and run tmux itself (#317).

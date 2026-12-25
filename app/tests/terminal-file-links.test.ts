@@ -43,6 +43,32 @@ it("opens the file menu for a Codex OSC 8 link naming this Mac, preserving the p
   expect(openFile).toHaveBeenCalledWith(path, 12, group);
 });
 
+it("uses the current Mac name for folder links after a rename", async () => {
+  setChinese(false);
+  const panel = Object.create(TerminalPanel.prototype) as TerminalPanel;
+  const path = "/tmp/项目 甲";
+  let host = "first.local";
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "file_link_hostname") return host;
+    if (command === "paths_resolve") {
+      expect(args).toMatchObject({ paths: [path] });
+      return [{ path, is_dir: true }];
+    }
+    if (command === "path_open") return;
+    throw new Error(String(command));
+  });
+  const click = (name: string) => panel["openHyperlink"]({} as MouseEvent, `file://${name}${encodeURI(path)}`);
+  await click(host);
+  expect(showMenu).toHaveBeenCalledOnce();
+  host = "second.local";
+  await click("first.local");
+  expect(showMenu).toHaveBeenCalledOnce();
+  await click(host);
+  expect(showMenu).toHaveBeenCalledTimes(2);
+  await vi.mocked(showMenu).mock.calls[1][2].find(item => item.label === "Open in Finder")!.run();
+  expect(invoke).toHaveBeenCalledWith("path_open", { target: path });
+});
+
 it("does not look up another host's file, even when the host looks local", async () => {
   const panel = Object.create(TerminalPanel.prototype) as TerminalPanel;
   vi.mocked(invoke).mockImplementation(async command => {
