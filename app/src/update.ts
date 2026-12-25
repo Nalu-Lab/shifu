@@ -2,7 +2,9 @@
  *  in settings.json turns it off) and 「检查更新…」 in the Shifu menu. Text follows the system language (i18n.ts). */
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { agentLabel } from "./format";
 import { isChinese, tr } from "./i18n";
+import { conversationsWithDrafts, findAgent } from "./store";
 
 export interface UpdateCheck {
   status: "available" | "latest" | "skipped" | "unsupported";
@@ -137,7 +139,7 @@ function setCardOpen(open: boolean, moveFocus = true): void {
   }
 }
 
-function button(label: string, primary: boolean, run: () => void): HTMLButtonElement {
+function button(label: string, primary: boolean, run: (click: MouseEvent) => void): HTMLButtonElement {
   const b = document.createElement("button");
   b.className = primary ? "btn primary" : "btn";
   b.textContent = label;
@@ -206,6 +208,12 @@ function showMessage(text: string, ...actions: HTMLButtonElement[]): void {
 
 const okButton = (): HTMLButtonElement => button(tr("好", "OK"), true, closeCard);
 
+/** What was typed in the window and is neither sent nor saved, by the name of where it goes. The restart drops it. */
+const unsent = (): string => [...conversationsWithDrafts()].map((name) => {
+  const agent = findAgent(name);
+  return agent ? agentLabel(agent) : name;
+}).join(tr("、", ", "));
+
 function showAvailable(check: UpdateCheck): void {
   availableVersion = check.version;
   showCard(tr(`Shifu ${check.version} 可以更新了`, `Shifu ${check.version} is available`), (body) => {
@@ -227,7 +235,18 @@ function showAvailable(check: UpdateCheck): void {
     bar.hidden = true;
     const row = document.createElement("div");
     row.className = "update-actions";
-    const go = button(tr("更新并重启", "Update and Restart"), true, () => void install());
+    // Asked before anything is installed, and again when other text was typed since. A double click does not answer it.
+    let told = "";
+    const go = button(tr("更新并重启", "Update and Restart"), true, (click) => {
+      const typed = unsent();
+      if (!typed || (typed === told && click.detail < 2)) { void install(); return; }
+      told = typed;
+      status.hidden = false;
+      status.classList.add("error");
+      status.textContent = tr(`写了还没发送或保存：${typed}。重启后这些字就没有了。先发送、保存或复制，再更新。`,
+        `Typed and not sent or saved yet: ${typed}. The restart loses it. Send, save or copy it first.`);
+      go.textContent = tr("仍要更新", "Update Anyway");
+    });
     row.append(go);
     body.append(safe, bar, status, row);
 

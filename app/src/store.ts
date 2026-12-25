@@ -76,7 +76,8 @@ export function setHideRead(hide: boolean): void {
   emit();
 }
 const draftSources = new Set<() => Iterable<string>>();
-/** A part of the window where replies are typed says which conversations it holds text for. */
+/** A part of the window where replies are typed says which conversations it holds text for (or what else, by name: the
+ *  remote Mac, the task whose goal is edited). */
 export function addDraftSource(source: () => Iterable<string>): void {
   draftSources.add(source);
 }

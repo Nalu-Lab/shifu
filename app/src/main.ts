@@ -865,6 +865,7 @@ async function main() {
     () => sidebar.shownProjects().flatMap((p) => p.tasks),
     () => void refreshTaskGoals(true),
   );
+  addDraftSource(() => progress.unsaved);
   const refreshTaskGoals = progressReader(taskGoalsGet, (goals) => progress.setTaskGoals(goals), reportError);
   const refreshProjectGoals = progressReader(goalsGet, (goals) => progress.setGoals(goals), reportError);
   dock.append(progress.element);

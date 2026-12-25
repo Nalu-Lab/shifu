@@ -28,6 +28,7 @@ async function updatePage(mock, run) {
       window.menu = update.checkForUpdates;
       window.startUpdateChecks = update.startUpdateChecks;
       document.querySelector("nav").append(update.updateButton());
+      window.store = await import("/src/store.ts");
     })()`);
     await run(page);
   } finally {
@@ -237,5 +238,93 @@ it.skipIf(!connector)("a failed check keeps the release another check found, whi
     await answer("launch", found("1.2"));
     expect(await title.textContent()).toBe("Shifu 1.2 可以更新了");
     expect(await install.count()).toBe(1);
+  });
+}, 30000);
+
+it.skipIf(!connector)("asks before the restart drops what was typed and not sent (#598)", async () => {
+  await updatePage(`(() => {
+    window.installs = 0;
+    return (cmd) => {
+      if (cmd === "update_check") return { status: "available", current: "1.0", version: "1.1" };
+      if (cmd === "update_install") { window.installs++; return new Promise(() => {}); }
+    };
+  })()`, async (page) => {
+    const card = page.getByRole("dialog"), status = card.locator(".update-status"), go = card.locator(".update-actions button");
+    const installs = () => page.evaluate(() => window.installs);
+    await page.evaluate(() => {
+      window.store.setAgents([{ name: "claude-1", kind: "claude", label: "修复登录", status: "needs_reply", status_since: 1 }]);
+      window.typed = ["claude-1", "加州 Mac"];
+      window.store.addDraftSource(() => window.typed);
+    });
+    await page.locator("nav button").click();
+    await go.click();
+    expect(await status.textContent()).toBe("写了还没发送或保存：修复登录、加州 Mac。重启后这些字就没有了。先发送、保存或复制，再更新。");
+    expect(await go.textContent()).toBe("仍要更新");
+    // Text typed elsewhere since is asked about too.
+    await page.evaluate(() => { window.typed = ["另一个任务"]; });
+    await go.click();
+    expect(await status.textContent()).toContain("另一个任务");
+    expect(await installs()).toBe(0);
+    await go.click();
+    expect(await installs()).toBe(1);
+    expect(await status.textContent()).toBe("正在连接…");
+  });
+}, 30000);
+
+it.skipIf(!connector)("goes on at once when what was typed has been sent meanwhile", async () => {
+  await updatePage(`(() => {
+    window.installs = 0;
+    return (cmd) => {
+      if (cmd === "update_check") return { status: "available", current: "1.0", version: "1.1" };
+      if (cmd === "update_install") { window.installs++; return new Promise(() => {}); }
+    };
+  })()`, async (page) => {
+    await page.evaluate(() => { window.typed = ["a"]; window.store.addDraftSource(() => window.typed); });
+    await page.locator("nav button").click();
+    const go = page.locator(".update-actions button");
+    await go.click();
+    expect(await page.evaluate(() => window.installs)).toBe(0);
+    await page.evaluate(() => { window.typed = []; });
+    await go.click();
+    expect(await page.evaluate(() => window.installs)).toBe(1);
+  });
+}, 30000);
+
+it.skipIf(!connector)("knows of a goal being edited and of a reply to another Mac", async () => {
+  await updatePage(`(cmd) => cmd === "remote_macs_load"
+    ? [{ name: "加州 Mac", relay: "https://127.0.0.1:1", host: "1".repeat(32), credential: { id: "2".repeat(32), key: "3".repeat(64) } }] : null`, async (page) => {
+    const typed = () => page.evaluate(() => [...window.store.conversationsWithDrafts()]);
+    await page.evaluate(`(async () => { window.progressPage = await import("/src/progress.ts"); window.remote = await import("/src/remotecontrol.ts"); })()`);
+    await page.evaluate(() => {
+      const task = { id: "t-1", project: "/w", name: "求职", auto_name: false, created_at: 0, agents: [] };
+      const goals = new window.progressPage.ProgressPage(() => {}, () => [task]);
+      goals.element.hidden = false;
+      document.body.append(goals.element);
+      goals.setTaskGoals({ "t-1": { path: "/g/t-1.md", text: "# 终点\r\n拿到 offer\r\n" } });
+      window.store.addDraftSource(() => goals.unsaved);
+    });
+    await page.locator(".goal-head").click();
+    await page.getByRole("button", { name: "编辑" }).click();
+    expect(await typed()).toEqual([]);
+    const area = page.locator(".goal-editor-text");
+    await area.press("End");
+    await area.pressSequentially("x");
+    expect(await typed()).toEqual(["求职"]);
+    await page.getByRole("button", { name: "取消" }).click();
+    expect(await typed()).toEqual([]);
+
+    await page.evaluate(() => {
+      document.body.append(Object.assign(document.createElement("div"), { id: "app" }));
+      window.remote.showRemoteController(document.querySelector("nav button"), () => {}, () => {});
+    });
+    await page.getByRole("button", { name: "加州 Mac" }).click();
+    const reply = page.locator(".remote-control-workspace textarea[aria-label='回复远端会话']");
+    // Its field opens with the connection, which there is none of here.
+    const type = (text) => reply.evaluate((field, value) => { field.value = value; }, text);
+    expect(await typed()).toEqual([]);
+    await type("先跑测试");
+    expect(await typed()).toEqual(["加州 Mac"]);
+    await type("  ");
+    expect(await typed()).toEqual([]);
   });
 }, 30000);

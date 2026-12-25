@@ -55,6 +55,8 @@ export interface TaskGoal {
 }
 
 export const GOAL_TEMPLATE = "# 终点\n\n\n# 重点\n\n\n# 清单\n\n\n# 记录\n\n";
+/** What the editor of a task's goal starts with. */
+const startOf = (text: string): string => (text.trim() ? text : GOAL_TEMPLATE);
 
 /** Return only complete notes appended to the shared file while the editor kept its original notes section. */
 export function appendedTaskNotes(base: string, disk: string, ...drafts: string[]): string | undefined {
@@ -300,6 +302,15 @@ export class ProgressPage {
     private readonly reloadTaskGoals: () => void = () => {},
   ) {
     this.element.hidden = true;
+  }
+
+  /** The task whose goal is being edited and differs from its file. */
+  get unsaved(): string[] {
+    const { id, form } = this.editing ?? {}, area = form?.querySelector<HTMLTextAreaElement>(".goal-editor-text");
+    // A text field has no \r\n.
+    if (!id || !area || area.value === startOf(this.taskGoals[id]?.text ?? "").replace(/\r\n?/g, "\n")) return [];
+    const task = this.tasks().find((t) => t.id === id);
+    return [task ? taskLabel(task, this.agents) : id];
   }
 
   setTaskGoals(goals: Record<string, TaskGoal>): void {
@@ -566,7 +577,7 @@ export class ProgressPage {
   private editor(id: string, text: string): HTMLFormElement {
     const form = el("form", "goal-editor") as HTMLFormElement;
     const area = el("textarea", "goal-editor-text") as HTMLTextAreaElement;
-    area.value = text.trim() ? text : GOAL_TEMPLATE;
+    area.value = startOf(text);
     area.rows = 12;
     area.spellcheck = false;
     const save = el("button", "goal-action primary", tr("保存", "Save")) as HTMLButtonElement;
