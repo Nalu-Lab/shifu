@@ -1165,11 +1165,12 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
     };
     const stepBag = bag(steps);
     const reached = new Set();
-    let places = "";
+    let places = "", menu = false;
     const check = async () => {
       const now = await look(page);
-      if (now.places !== places) changed = Date.now();
-      places = now.places;
+      // Times that are open close with their row too, whoever answered it, and show what they covered.
+      if (now.places !== places || (menu && !now.menu)) changed = Date.now();
+      [places, menu] = [now.places, now.menu];
       if (process.env.WAITING_TRACE && now.moved.length) console.log("moved", JSON.stringify(now), JSON.stringify(await page.evaluate("window.__log ?? []")));
       expect([now.moved, now.spilt], why()).toEqual([[], []]);
       changed = Math.max(changed, Date.now() - now.grew);
