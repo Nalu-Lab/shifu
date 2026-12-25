@@ -105,7 +105,7 @@ From 0.4.4 on, Shifu updates itself: Shifu → Check for Updates…, plus a quie
 | Let an agent work until it stops for approval or a reply | Marks it in the sidebar, counts it on the bell at the left edge and lists it under “Waiting for you” |
 | Press ⌘J, or click a waiting conversation | Opens its task and activates the original terminal |
 | Drag a tab to the side or bottom of another panel | Puts terminals side by side or above each other, each keeping its own controls |
-| Click a file path in a terminal | Opens it in Shifu, the default app or Finder; URI-encoded names, Markdown and terminal file labels, quoted names with spaces or brackets and wrapped paths all work |
+| Click a file path in a terminal | Open it in Shifu, the default app or Finder. Encoded names, Markdown links, quoted names with spaces or brackets, wrapped paths and terminal links that include this Mac's hostname all work. |
 | Quit Shifu and reopen it | Finds the agents still running and restores tasks and split layouts |
 
 **Desktop sidebar from the CLI.** Each folder (arrow) contains its tasks. Run `shifu tree` for their paths, IDs and conversation names. Inside a conversation, `shifu where --json` reports its task and working directory. To work in a subfolder while keeping a task under its parent, use two existing directories:

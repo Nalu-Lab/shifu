@@ -45,14 +45,14 @@ export function pathCandidates(path: string): string[] {
 }
 
 /** Also used for OSC 8 links, whose visible label need not contain the path. Only local files and HTTP(S) open. */
-export function parseLinkTarget(written: string, allowFilename = false): Omit<FoundLink, "start" | "end"> | null {
+export function parseLinkTarget(written: string, allowFilename = false, localHostname = ""): Omit<FoundLink, "start" | "end"> | null {
   if (/^https?:\/\/\S/.test(written)) return { kind: "url", target: written };
   const suffix = written.match(LINE_SUFFIX);
   let path = suffix ? written.slice(0, -suffix[0].length) : written;
   if (path.startsWith("file://")) {
     try {
       const url = new URL(path);
-      if (url.hostname && url.hostname !== "localhost") return null;
+      if (url.hostname && url.hostname !== "localhost" && url.hostname !== localHostname.toLowerCase()) return null;
       path = decoded(url.pathname);
     } catch {
       return null;

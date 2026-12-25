@@ -188,6 +188,7 @@ export const appName = () => invoke<string>("app_name");
 export type FullscreenInset = { fullscreen: boolean; top: number };
 export const fullscreenInset = () => invoke<FullscreenInset>("fullscreen_inset");
 export const pathReveal = (path: string) => invoke<void>("path_reveal", { path });
+export const fileLinkHostname = () => invoke<string>("file_link_hostname");
 export const pathsResolve = (paths: string[], cwd: string) =>
   invoke<({ path: string; is_dir: boolean } | null)[]>("paths_resolve", { paths, cwd });
 /** A title of a link in a recent Codex reply: a local file's, or, with `other`, any other link's (a web page, a
