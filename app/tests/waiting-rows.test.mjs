@@ -1303,10 +1303,12 @@ scene("Update and Restart first names the replies typed in the rows and not sent
 });
 
 scene("what was typed and not sent is in a notice after a restart, until the person closes it; what was sent or erased is not (#600)", async (open) => {
-  const kept = (page) => page.evaluate("Object.keys(localStorage).filter((key) => key.startsWith('shifu.unsentDrafts')).map((key) => localStorage[key])[0] ?? null");
+  const entries = (page) => page.evaluate("Object.fromEntries(Object.entries(localStorage).filter(([key]) => key.startsWith('shifu.unsentDrafts:')).sort())");
+  const kept = async (page) => Object.values(await entries(page));
+  const said = async (page) => (await kept(page)).join();
   const notices = (page) => page.locator(".sidebar-error > span").allTextContents();
   const restart = async (page) => {
-    const storage = { "shifu.unsentDrafts:the last window": await kept(page) };
+    const storage = await entries(page);
     await page.close();
     return open(sample(), { storage });
   };
@@ -1319,47 +1321,47 @@ scene("what was typed and not sent is in a notice after a restart, until the per
   let page = await open(sample());
   await type(page, "Fix login redirect", "No, wait for CI");
   await type(page, "Push notifications", "No, only errors");
-  await expect.poll(() => kept(page)).toContain("wait for CI");
-  await expect.poll(() => kept(page)).toContain("only errors");
+  await expect.poll(() => said(page)).toContain("wait for CI");
+  await expect.poll(() => said(page)).toContain("only errors");
   // Sent: it is not told as unsent.
   await row(page, "Push notifications").locator(".wait-reply-form input").press("Enter");
-  await expect.poll(() => kept(page)).not.toContain("only errors");
+  await expect.poll(() => said(page)).not.toContain("only errors");
   const told = "Not sent or saved (Fix login redirect): No, wait for CI";
   for (let i = 0; i < 2; i++) {
     page = await restart(page);
     // The second time it is the notice that was open, as it was.
     await expect.poll(() => notices(page)).toEqual([told]);
     await page.waitForTimeout(700);
-    expect(JSON.parse(await kept(page))).toEqual([told]);
+    expect(await kept(page)).toEqual([told]);
     expect(await calls(page, "reply_to_wait")).toEqual([]);
   }
   // Refused, or cancelled later, with nothing else typed: it is a draft again, or in a notice, and written down again.
   await page.locator(".sidebar-error-close").click();
-  await expect.poll(() => kept(page)).toBeNull();
+  await expect.poll(() => kept(page)).toEqual([]);
   await page.evaluate("void (window.__state.replyError = 'stale_wait')");
   await type(page, "Push notifications", "No, only errors");
   await row(page, "Push notifications").locator(".wait-reply-form input").press("Enter");
   await expect.poll(() => calls(page, "reply_to_wait")).toHaveLength(1);
-  await expect.poll(() => kept(page), { timeout: 3000 }).toContain("only errors");
+  await expect.poll(() => said(page), { timeout: 3000 }).toContain("only errors");
   page = await restart(page);
   await expect.poll(() => notices(page)).toEqual(["Not sent or saved (Push notifications): No, only errors"]);
   await page.evaluate("void (window.__state.outcome = 'cancelled')");
   await type(page, "Fix login redirect", "No, use Lax");
   await page.locator(".sidebar-error-close").click();
   await row(page, "Fix login redirect").locator(".wait-reply-form input").press("Enter");
-  await expect.poll(() => kept(page), { timeout: 8000 }).toContain("use Lax");
+  await expect.poll(() => said(page), { timeout: 8000 }).toContain("use Lax");
   page = await restart(page);
   await expect.poll(async () => (await notices(page)).join()).toContain("use Lax");
   await type(page, "Fix login redirect", "x");
-  await expect.poll(async () => JSON.parse(await kept(page)).length).toBe(2);
+  await expect.poll(async () => (await kept(page)).length).toBe(2);
   await row(page, "Fix login redirect").locator(".wait-reply-form input").press("Escape");
   await page.locator(".sidebar-error-close").click();
-  await expect.poll(() => kept(page)).toBeNull();
+  await expect.poll(() => kept(page)).toEqual([]);
 });
 
 scene("a long goal in a notice keeps its lines and hides no other notice, nor an error that comes later", async (open) => {
   const reply = "Not sent or saved (Fix login redirect): No, wait for CI", goal = ["# Goal", ...Array.from({ length: 40 }, (_, i) => `- [ ] step ${i + 1}`)].join("\n");
-  const page = await open(sample(), { storage: { "shifu.unsentDrafts:the last window": JSON.stringify([goal, reply, `${reply} as well`, `${reply}, then tag it`]) } });
+  const page = await open(sample(), { storage: Object.fromEntries([goal, reply, `${reply} as well`, `${reply}, then tag it`].map((text, i) => [`shifu.unsentDrafts:${i}`, text])) });
   const notice = (i) => page.locator(".sidebar-errors .sidebar-error").nth(i);
   await notice(3).waitFor();
   await shot(page, "kept-notices");

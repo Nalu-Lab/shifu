@@ -83,7 +83,7 @@ it("writes down again what comes back by itself, with nothing else typed", async
   typed.length = 0;
   notices.push("Your reply “go” was cancelled.");
   vi.advanceTimersByTime(1000);
-  expect(JSON.parse([...store.values()].join())).toEqual(notices);
+  expect([...store.values()]).toEqual(notices);
 });
 
 it("puts what the window is about to drop in a notice, once", async () => {
@@ -93,8 +93,7 @@ it("puts what the window is about to drop in a notice, once", async () => {
   expect(notices[0]).toContain("go");
 });
 
-it("says once, and to who asks, that it cannot write; and starts over whatever is stored", async () => {
-  for (const raw of ["{", "null", "{}", "[1]"]) expect((await start(new Map([["shifu.unsentDrafts", raw]]))).notices).toEqual([]);
+it("says once, and to who asks, that it cannot write", async () => {
   const { typed, errors, notices, saveDrafts } = await start(new Map(), () => { throw new Error("full"); });
   expect(saveDrafts()).toBe(true);
   typed.push(reply("go"));
@@ -114,6 +113,14 @@ it("keeps what each of two copies of the app holds, whatever the other sends, er
   const b = await start(store, undefined, false);
   // It was there when b started: b shows it, and a, where it is still typed, writes it down again.
   expect(b.notices.join()).toContain("from a");
+  // Typed on in a: b's notice still says what it said.
+  a.typed[0].text = "from a, and more";
+  expect(a.saveDrafts()).toBe(true);
+  for (const copy of [b, a, b]) {
+    expect(copy.saveDrafts()).toBe(true);
+    expect([...store.values()].map((text) => text.split(/: |：/)[1]).sort()).toEqual(["from a", "from a, and more"]);
+  }
+  a.typed[0].text = "from a";
   b.notices.length = 0;
   b.typed.push(reply("from b"));
   happens("input");
@@ -141,4 +148,54 @@ it("writes what fits when one text is too long, and does not tell what was sent 
   expect([saveDrafts(), errors.length]).toEqual([false, 1]);
   expect([...store.values()].join()).toContain("stays");
   expect([...store.values()].join()).not.toContain("sent soon");
+});
+
+it("loses nothing that was written, whatever the storage refuses later", async () => {
+  const store = new Map<string, string>(), full = () => { throw new Error("full"); };
+  const first = await start(store);
+  first.typed.push(reply("an old goal"));
+  happens("input");
+  // A window that can write nothing still leaves it for the next one.
+  const second = await start(store, full);
+  expect([second.saveDrafts(), second.errors]).toEqual([true, []]);
+  second.typed.push(reply("\\".repeat(90)));
+  expect(second.saveDrafts()).toBe(false);
+  vi.advanceTimersByTime(5000);
+  const third = await start(store);
+  expect(third.notices).toEqual(second.notices);
+  // Closed, it is gone, also while nothing can be written.
+  const fourth = await start(store, full);
+  fourth.notices.length = 0;
+  happens("click");
+  expect(store.size).toBe(0);
+});
+
+it("writes what is new in the room of what went", async () => {
+  const store = new Map<string, string>();
+  const { typed, saveDrafts, errors } = await start(store, (key, value) => { if (store.size) throw new Error("full"); store.set(key, value); });
+  typed.push(reply("go"));
+  expect(saveDrafts()).toBe(true);
+  typed[0].text = "go on";
+  expect([saveDrafts(), errors]).toEqual([true, []]);
+  expect([...store.values()].join()).toContain("go on");
+});
+
+it("writes a text that stays in its field or notice once", async () => {
+  const store = new Map<string, string>(), setItem = vi.fn((key: string, value: string) => void store.set(key, value));
+  const { typed, notices, leaveInNotice } = await start(store, setItem);
+  typed.push(reply("go"));
+  happens("input");
+  leaveInNotice(typed);
+  typed.length = 0;
+  vi.advanceTimersByTime(5000);
+  expect([notices.length, setItem.mock.calls.length, [...store.values()]]).toEqual([1, 1, notices]);
+});
+
+it("shows one text that two copies of the app left once, and forgets both with it", async () => {
+  const store = new Map([["shifu.unsentDrafts:1", "go"], ["shifu.unsentDrafts:2", "go"], ["shifu.other", "stays"]]);
+  const { notices } = await start(store);
+  expect(notices).toEqual(["go"]);
+  notices.length = 0;
+  happens("click");
+  expect([...store.keys()]).toEqual(["shifu.other"]);
 });

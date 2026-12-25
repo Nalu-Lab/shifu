@@ -324,7 +324,7 @@ it.skipIf(!connector)("promises the text after the restart only when it is writt
     await page.evaluate(() => { Storage.prototype.setItem = window.writes; });
     await go.click();
     expect([await installs(), await status.textContent()]).toEqual([0, "写了还没发送或保存：a。最好先发送或保存。现在就更新的话，重启后这些字在侧栏的通知里。"]);
-    expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts")).map((key) => localStorage[key])[0] ?? null)).toContain("later");
+    expect((await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).sort().map((key) => localStorage[key]))).join()).toContain("later");
     await go.click();
     expect(await installs()).toBe(1);
   });
@@ -378,7 +378,7 @@ it.skipIf(!connector)("knows of a goal being edited and of a reply to another Ma
     expect(await typed()).toEqual([]);
     await area.press("End");
     await area.pressSequentially("y");
-    const kept = () => page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts")).map((key) => localStorage[key])[0] ?? null);
+    const kept = async () => (await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).sort().map((key) => localStorage[key]))).join();
     await expect.poll(kept).toContain("「搬家」的目标");
     await page.getByRole("button", { name: "保存" }).click();
     await expect.poll(() => page.evaluate(() => !!window.goalSaved)).toBe(true);
@@ -387,8 +387,8 @@ it.skipIf(!connector)("knows of a goal being edited and of a reply to another Ma
     expect(await page.evaluate(async () => {
       window.goalSaved();
       while (document.querySelector(".goal-editor")) await new Promise((ok) => setTimeout(ok));
-      return Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts")).map((key) => localStorage[key])[0] ?? null;
-    })).toBe(null);
+      return Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).sort().map((key) => localStorage[key]);
+    })).toEqual([]);
     expect(await page.evaluate(() => window.told.length)).toBe(1);
 
     await page.evaluate(() => {
@@ -407,7 +407,7 @@ it.skipIf(!connector)("knows of a goal being edited and of a reply to another Ma
   });
 }, 30000);
 
-it.skipIf(!connector)("a reply typed while a conversation is created on another Mac is in a notice once that one opens; one it asked about is not", async () => {
+it.skipIf(!connector)("a reply typed while a conversation is created on another Mac is in a notice once that one opens, or once it is disconnected; one it asked about is not", async () => {
   await updatePage(`(cmd) => cmd === "remote_macs_load"
     ? [{ name: "加州 Mac", relay: "https://127.0.0.1:1", host: "1".repeat(32), credential: { id: "2".repeat(32), key: "3".repeat(64) } }] : null`, async (page) => {
     await page.evaluate(`(async () => {
@@ -425,14 +425,14 @@ it.skipIf(!connector)("a reply typed while a conversation is created on another 
     await page.locator(".remote-control-rows button[data-name=far]").click();
     await expect.poll(() => reply.isEnabled()).toBe(true);
     await reply.fill("先跑测试");
-    const kept = () => page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts")).map((key) => localStorage[key])[0] ?? null);
+    const kept = async () => (await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).sort().map((key) => localStorage[key]))).join();
     await expect.poll(kept).toContain("先跑测试");
     expect(await page.evaluate(async () => {
       document.querySelector(".remote-control-reply").requestSubmit();
       const field = document.querySelector(".remote-control-reply textarea");
       while (field.value) await new Promise((ok) => setTimeout(ok));
-      return Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts")).map((key) => localStorage[key])[0] ?? null;
-    })).toBe(null);
+      return Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).sort().map((key) => localStorage[key]);
+    })).toEqual([]);
     for (const [asked, later, told] of [["旧的", "旧的", []], ["", "先跑测试", ["还没发送或保存（远程 Mac「加州 Mac」）：先跑测试"]]]) {
       await reply.fill(asked);
       await page.locator(".remote-control-sessions > button").first().click();
@@ -444,6 +444,26 @@ it.skipIf(!connector)("a reply typed while a conversation is created on another 
       await reply.fill(later);
       await page.evaluate(() => { window.creates(); window.creates = window.asked = null; });
       await expect.poll(() => reply.inputValue()).toBe("");
+      expect(await page.evaluate(() => window.told)).toEqual(told);
+    }
+    // Disconnected before the other Mac has answered.
+    for (const [asked, later, told] of [["旧的", "旧的", []], ["旧的", "再跑一次", ["还没发送或保存（远程 Mac「加州 Mac」）：再跑一次"]]]) {
+      await page.evaluate(() => { window.told.length = 0; window.creates = null; });
+      if (!await reply.count()) {
+        await page.evaluate(() => { window.remote.showRemoteController(document.querySelector("nav button"), () => {}, () => {}); });
+        await page.getByRole("button", { name: "加州 Mac" }).click();
+        await page.locator(".remote-control-rows button[data-name=far]").click();
+        await expect.poll(() => reply.isEnabled()).toBe(true);
+      }
+      await reply.fill(asked);
+      await page.locator(".remote-control-sessions > button").first().click();
+      const create = page.locator(".remote-control-create button[type=submit]");
+      await expect.poll(() => create.isEnabled()).toBe(true);
+      await create.click();
+      await expect.poll(() => page.evaluate(() => !!window.creates)).toBe(true);
+      await reply.fill(later);
+      await page.locator(".remote-control-disconnect").click();
+      await expect.poll(() => reply.count()).toBe(0);
       expect(await page.evaluate(() => window.told)).toEqual(told);
     }
   }, `export const parsePairLink = () => null;
