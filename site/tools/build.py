@@ -18,8 +18,8 @@ from html.parser import HTMLParser
 
 # ---- The one place to edit for a new release ---------------------------------------------------------------
 RELEASE = {
-    "version": "0.4.37",                     # shown as "0.4.28 预览版" / "0.4.7 preview"
-    "tag": "remote-v0.4.37-preview.1",        # GitHub release tag the download buttons point to
+    "version": "0.4.36",                     # shown as "0.4.28 预览版" / "0.4.7 preview"
+    "tag": "remote-v0.4.36-preview.1",        # GitHub release tag the download buttons point to
     # How this release starts agents, shown under the hero's download button (see PERMISSION_LINE below):
     #   "no-confirmation": it does not ask and starts agents without approvals (0.4.3 and earlier);
     #   "asks": a fresh install asks once (the first-run screen's toggle, or a question before the first agent
@@ -32,8 +32,10 @@ RELEASE = {
     "own_label": "按 Agent 自己的设置",
     "own_label_en": "Agent's own settings",
 }
-# The build the hero video and screenshots were recorded with. When it differs from RELEASE["version"] the demo
-# note says so; after re-recording (site/tools/video/), set it to the release version and the note says "current".
+# The build the hero video and the screenshots of terminals and of the new-task form were recorded with. When it differs
+# from RELEASE["version"] the demo note says so; after re-recording (site/tools/video/), set it to the release version
+# and the note says "current". The sidebar's pictures have no version here: scripts/dev/pictures.mjs draws them from the
+# app's source.
 DEMO = {
     "version": "0.4.2",
     "extra_zh": "外加当时源码中的 Gemini CLI",
@@ -51,11 +53,12 @@ DEMO_NOTE = {
               "agent's permission setting.",
     },
     "older": {
-        "zh": "* 视频和截图录制于 {version} 预览版（{extra}）；当前下载是 {release}，部分界面细节可能不同。"
-              "画面来自独立的演示环境，项目、任务、终端内容和时间都是演示数据。",
-        "en": "* The video and screenshots were recorded with the {version} preview ({extra}); the current download is "
-              "{release}, and some interface details may differ. They come from an isolated demo: projects, tasks, "
-              "terminal output and times are demo data.",
+        "zh": "* 视频，以及终端和新建任务的截图，录制于 {version} 预览版（{extra}）；当前下载是 {release}，部分界面细节可能不同。"
+              "侧栏的图由 App 当前的源码画出。画面都来自独立的演示环境，项目、任务、终端内容和时间都是演示数据。",
+        "en": "* The video and the screenshots of terminals and of the new-task form were recorded with the {version} "
+              "preview ({extra}); the current download is {release}, and some interface details may differ. The sidebar "
+              "pictures are drawn by the app's current source code. All of them come from an isolated demo: projects, "
+              "tasks, terminal output and times are demo data.",
     },
     "overlays": {"zh": "视频里的通知横幅和按键提示是后期叠加的示意。",
                  "en": " The notification banner and key hints in the video are added overlays."},
