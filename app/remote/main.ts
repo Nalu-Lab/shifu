@@ -27,6 +27,8 @@ function discardPending() {
   if (pending) setNotice("发送结果未确认，请查看终端后再决定是否重发。");
   pending = null; clearTimeout(acknowledgmentTimer); controls();
 }
+/** What was typed goes only when it is sent, erased by hand, or the person says yes here (#602). */
+function mayClearReply() { return !reply.value.trim() || confirm("还没有发送的回复会被清空，继续吗？"); }
 function disconnect() {
   clearTimeout(reconnectTimer);
   const old = socket; socket = null; ready = false;
@@ -83,8 +85,12 @@ function connectTerminal() {
 
 function openAgent(agent: Agent) {
   if (selected?.name === agent.name && socket) {workspace.classList.add("has-terminal"); return;}
-  if (selected?.name !== agent.name && reply.value.trim() && !confirm("切换对话会清空当前未发送的回复，继续吗？")) return;
-  disconnect(); selected = agent; ended = false; retryDelay = 800; reply.value = ""; setNotice("");
+  // Only its connection is gone: what was typed for it stays, and so does a notice that it may have been sent. Once it
+  // has ended, its name can be another conversation's.
+  const same = selected?.name === agent.name && !ended;
+  if (!same && !mayClearReply()) return;
+  disconnect(); selected = agent; ended = false; retryDelay = 800;
+  if (!same) {reply.value = ""; setNotice("");}
   pane.hidden = false; el("empty-selection").hidden = true; workspace.classList.add("has-terminal");
   el("terminal-title").textContent = agent.title;
   if (!mounted) {term.open(host); mounted = true;}
@@ -153,11 +159,16 @@ loginForm.onsubmit = async event => {
   finally {button.disabled = false;}
 };
 el("logout").onclick = async () => {
+  if (!mayClearReply()) return;
+  // The answer can take long on a phone. Until it is there nothing can be typed, so what is cleared then is what the
+  // person said yes to; and one sign-out at a time, so that no second one clears what was typed after the first.
+  const button = el<HTMLButtonElement>("logout"); reply.disabled = button.disabled = true;
   try {
     if (cloudHost) forgetCloud();
     else { const response = await fetch("/api/logout", { method: "POST" }); if (!response.ok) throw new Error(); }
     loginScreen(); selected = null; reply.value = ""; setNotice(""); workspace.classList.remove("has-terminal"); pane.hidden = true;
   } catch {listError.textContent = "退出未完成，请连接电脑后重试。"; listError.hidden = false;}
+  finally {reply.disabled = button.disabled = false;}
 };
 el("back").onclick = () => {workspace.classList.remove("has-terminal");};
 el("refresh").onclick = () => {void refreshAgents();};
