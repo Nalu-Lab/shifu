@@ -2,6 +2,20 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.38 preview · December 25, 2026
+
+- **The phone page no longer drops a reply you typed and have not sent.** When the connection was gone and you opened the same conversation again while the page reconnected, the field was emptied without a question; every version since 0.4.0 did that. Now the text stays. The page asks first when you open another conversation, open one again that has ended, or sign out, and while it signs out nothing can be typed. **Load the page again on your phone once after the update**; send what you typed there first. If you open it through a relay server of your own, or installed the remote gateway separately in `~/.shifu/remote`, the page there needs updating too.
+- Fixed: a click on the title of a local file in a Codex reply opens the file menu also when the link carries this Mac's hostname. Before, nothing happened.
+- **Before you update from 0.4.36 or earlier: send or copy any reply you typed in Shifu and have not sent**, and save a task's goal you are editing. The update restarts Shifu, and those versions drop such text without asking. Since 0.4.37 Update and Restart says first which ones there are, and the next start shows them in a notice in the sidebar.
+- **Before you update from 0.4.34 or earlier: copy the computer-use screenshots you want to keep to a folder of your own, outside `~/.shifu`.** Since 0.4.35 Shifu deletes them after 7 days; before that it kept them forever. The first clean-up after the update permanently removes the screenshots in `~/.shifu/computer/screenshots/` that are older than 7 days, and renaming or editing one where it is does not reliably keep it. It runs when the background process of computer use starts, and once a day while that runs; the [0.4.35 notes](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.35-preview.1) say exactly which files it takes. If you already have 0.4.35 or later, nothing changes.
+- **If you come from 0.4.36 or earlier, the sidebar is new.** Each row under your projects says whether it needs you and what was said last, and Waiting for you has two groups, Needs you and Finished: see the [0.4.37 notes](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.37-preview.1). From 0.4.35 or earlier, Waiting for you is behind the bell at the left edge, and a question leaves it once you have seen it: see the [0.4.36 notes](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.36-preview.1).
+- Known issues: if you rename a bot while the sidebar is hidden and the new name is refused, for example because it is too long, nothing says so and the old name comes back. A conversation you open can take the keyboard from a text box you went to while it was opening.
+- A `shifu` command-line tool you installed separately (for example `~/.cargo/bin/shifu`) is not updated with the app: install it again from this release's package. One from 0.4.35 to 0.4.37 works as before, without this version's fixes. Once an older one has written to a conversation, a `shifu ask --you` question you have not answered there can be gone.
+- **After you update from 0.4.34 or earlier:** if you use remote access, turn it off and on once under Remote Connection so that the new version takes over, and tick Start at login again if you use it. A question an agent asked with `shifu ask --you` before the update still goes when that agent's next turn begins, or when you open its conversation while that is asleep. If you skipped versions, the [notes of those in between](https://github.com/Nalu-Lab/shifu/blob/main/docs/UPDATES.md) say what else changed.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every macOS permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md). Since 0.4.19 an agent also needs your approval before it uses the computer, in a Shifu conversation for each task; coming from an older version, an agent that uses the `shifu computer` command in a conversation that stayed open through the update can ask for it only after that conversation is started again or resumed.
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.37 preview · December 25, 2026
 
 - **Before you update: send or copy any reply you typed in Shifu and have not sent.** The update restarts Shifu, and the version you have now drops such a reply, or a task's goal you have not saved, without asking. From this version on, Update and Restart says first which ones there are, and installs nothing until you decide; and however Shifu closed, for an update, with ⌘Q or by a crash, the next start shows them in a notice in the sidebar. They are never sent by themselves.
@@ -576,6 +590,20 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.38 预发布 · 2026-12-25
+
+- **手机网页上写了还没发送的回复，不会再被直接清空。** 以前连接断开、正在重连时，再点开同一个对话，输入框里的字就没了，也不提示；从 0.4.0 起每一版都这样。现在会留着。点开别的对话、重新点开已经结束的对话，或者退出登录之前，如果还有没发送的字，会先问一句；正在退出登录时不能打字。**更新以后，请在手机上把网页重新载入一次**，载入前先把写好的发出去。如果用自己的中继服务器打开手机网页，或者把远程服务单独装在 `~/.shifu/remote`，那里的网页也要更新。
+- 修复：点 Codex 回复里本地文件的标题，链接里带有这台 Mac 的主机名时，也能打开文件菜单了；以前点了没有反应。
+- **从 0.4.36 或更早的版本更新，更新前请看：在 Shifu 里写了还没发送的回复，请先发送或复制**，正在编辑的任务目标请先保存。更新会重启 Shifu，那些版本不会问，这些字就没有了。从 0.4.37 起，点「更新并重启」会先说出是哪些，下次打开时它们也在侧栏的一条通知里。
+- **从 0.4.34 或更早的版本更新，更新前请看：想留的电脑操作截图，请先复制到 `~/.shifu` 以外、你自己的文件夹。** 从 0.4.35 起，这些截图只保留 7 天，以前一直留着。更新后的第一次清理，会永久删除 `~/.shifu/computer/screenshots/` 里超过 7 天的截图；在原处改名或修改，不一定留得住。清理在电脑操作的后台进程启动时进行，这个进程一直开着的话每天再做一次；具体删哪些文件，见 [0.4.35 的说明](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.35-preview.1)。已经是 0.4.35 或更新的，这一点没有变化。
+- **从 0.4.36 或更早的版本更新过来，侧栏不一样了。** 项目下面的每一行写出要不要你、上次说了什么；「在等你」分成「需要你」和「做完了」两组，见 [0.4.37 的说明](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.37-preview.1)。从 0.4.35 或更早的版本更新过来，「在等你」在左边的铃铛后面，提问看过以后会离开它，见 [0.4.36 的说明](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.36-preview.1)。
+- 已知问题：侧栏收起时给 Bot 改名，新名字不能用（比如太长）时没有提示，只是变回原来的名字。打开一个对话的时候，你要是已经去别的输入框里打字，键盘可能会被它拿走。
+- 另外安装的 `shifu` 命令行（比如 `~/.cargo/bin/shifu`）不会跟着 App 更新，请用这一版的安装包重新装一次。0.4.35 到 0.4.37 的还能照常用，只是没有这一版的修复；更早的往某个对话写过东西以后，那个对话里没回答的 `shifu ask --you` 问题可能会消失。
+- **从 0.4.34 或更早的版本更新，更新后请做：** 用远程连接的，在「远程连接」里停用再启用一次，新版本才会接手；用了「登录后启动」的，再勾选一次。Agent 在更新以前用 `shifu ask --you` 问的问题，还是会在它开始下一轮时、或你打开正在睡的那个对话时离开。跳过了几版的，还改了什么见[中间各版的说明](https://github.com/Nalu-Lab/shifu/blob/main/docs/UPDATES.md)。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，macOS 授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。从 0.4.19 起，Agent 要用电脑，还得先由你批准，Shifu 里的对话按任务批准；从更早的版本更新过来时，更新中一直开着的对话要重新启动或恢复一次，里面用 `shifu computer` 命令的 Agent 才能申请。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.37 预发布 · 2026-12-25
 
