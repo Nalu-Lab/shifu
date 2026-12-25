@@ -31,13 +31,14 @@ function scene(name, body, timeout = 30000) {
       await page.setViewportSize({ width: 390, height: 844 });
       const agent = (name, title) => ({ name, title, kind: "claude", task: "Release", status: "idle", cwd: "/w/mine" });
       // `lines`: every connection to a terminal the page asked for; one comes up while `reachable`. `got`: the replies
-      // the page sent, each confirmed while `confirms`. `slow`: signing out is answered only once this is over.
-      const mac = { signedIn: true, reachable: true, confirms: true, slow: null, lines: [], got: [] };
+      // the page sent, each confirmed while `confirms`. `slow`: signing out is answered only once this is over,
+      // and with an error while `refuses`.
+      const mac = { signedIn: true, reachable: true, confirms: true, slow: null, refuses: false, lines: [], got: [] };
       await page.route("**/api/agents", (route) => (mac.signedIn
         ? route.fulfill({ json: [agent("claude-helper", "Helper"), agent("claude-second", "Second")] })
         : route.fulfill({ status: 401, body: "" })));
       await page.route("**/api/login", (route) => { mac.signedIn = true; return route.fulfill({ json: {} }); });
-      await page.route("**/api/logout", async (route) => { await mac.slow; mac.signedIn = false; return route.fulfill({ json: {} }); });
+      await page.route("**/api/logout", async (route) => { await mac.slow; mac.signedIn = mac.refuses; return route.fulfill({ status: mac.refuses ? 500 : 200, json: {} }); });
       await page.routeWebSocket(/\/api\/terminal\//, (line) => {
         mac.lines.push(line);
         line.onMessage((text) => {
@@ -65,17 +66,23 @@ function scene(name, body, timeout = 30000) {
         }
         return mac.signedIn && await page.locator("#workspace").isVisible();
       }, { timeout: 10000 }).toBe(true);
-      /** Presses "sign out" with the answer held back, runs `meanwhile` once a yes or an empty field lets it go on, then
-       *  lets the answer come. Says whether the page signed out. */
-      const signOut = async (meanwhile = () => {}) => {
+      /** Presses "sign out" with the answer held back and, once a yes or an empty field lets it go on, tries to type into
+       *  the field and to press it again; then lets the answer come. Says whether it went on to ask the Mac. */
+      const signOut = async () => {
         await list();
         const before = asked.length;
         let answer; mac.slow = new Promise((resolve) => { answer = resolve; });
         await page.locator("#logout").click();
         const goes = asked.length === before || asked.yes;
-        if (goes) await meanwhile();
+        if (goes) {
+          const text = await typed();
+          await page.locator("#reply").evaluate((field) => { field.closest("#workspace").classList.add("has-terminal"); field.focus(); });
+          await page.keyboard.type("late");
+          await page.locator("#workspace").evaluate((space) => space.classList.remove("has-terminal"));
+          expect([await typed(), await page.locator("#logout").isDisabled()]).toEqual([text, true]);
+        }
         answer(); mac.slow = null;
-        if (goes) await expect.poll(() => mac.signedIn).toBe(false);
+        if (goes) await expect.poll(() => page.locator("#logout").isDisabled()).toBe(false);
         return goes;
       };
       await open("Helper");
@@ -140,14 +147,12 @@ scene("signing out on the phone asks before it clears typed text", async ({ page
   expect([asked.length, await typed()]).toEqual([2, ""]);
 });
 
-scene("text typed while signing out is still on its way is there after signing in again", async ({ page, asked, open, shows, signIn, signOut, typed }) => {
-  asked.yes = true;
-  await signOut(async () => { await open("Helper"); await page.locator("#reply").fill("a new reply"); });
-  await expect.poll(() => page.locator("#login-view").isVisible()).toBe(true);
-  expect([asked.length, await typed()]).toEqual([1, "a new reply"]);
-  await signIn();
-  await shows("已连接");
-  expect([asked.length, await typed(), await page.locator("#reply").isVisible()]).toEqual([1, "a new reply", true]);
+scene("a sign-out that fails leaves the text, and the field takes more", async ({ page, mac, asked, open, signOut, typed }) => {
+  Object.assign(mac, { refuses: true }); asked.yes = true;
+  expect([await signOut(), asked.length, await typed(), await page.locator("#login-view").isVisible()]).toEqual([true, 1, "half a reply", false]);
+  await open("Helper");
+  await page.locator("#reply").fill("half a reply, and more");
+  expect([asked.length, await page.locator("#send").isEnabled()]).toEqual([1, true]);
 });
 
 // The rule itself, over steps in any order. The seed is printed with a failure; PHONE_SEED runs one again.
@@ -177,13 +182,11 @@ scene("typed text goes only when it is sent or given up, whatever happens in bet
       if (mac.confirms) text = "";
     },
     signOut: async () => { if (await signOut()) { text = ""; await signIn(); } },
-    signOutAndType: async () => {
-      if (await signOut(async () => { text = ""; await open("Helper"); if (!(await page.locator("#reply").isVisible())) return; await type(); })) await signIn();
-    },
+    signOutFails: async () => { mac.refuses = true; await signOut(); mac.refuses = false; },
   };
   const names = Object.keys(steps);
   // First each kind of step, and a question answered both ways; then any of them.
-  const first = ["type", "second", "second+", "type", "send", "drop", "helper", "type", "away", "drop", "helper", "away", "helper", "signOut", "signOut+", "helper", "type", "signOutAndType+", "end", "helper+"];
+  const first = ["type", "second", "second+", "type", "send", "drop", "helper", "type", "away", "drop", "helper", "away", "helper", "signOut", "signOut+", "helper", "type", "signOutFails+", "end", "helper+"];
   for (let i = 0; i < 90; i++) {
     let [name, yes] = first[i] ? [first[i].replace("+", ""), first[i].endsWith("+")] : [names[random(names.length)], random(3) === 0];
     // The field is on screen only with a conversation open.

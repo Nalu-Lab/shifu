@@ -160,15 +160,15 @@ loginForm.onsubmit = async event => {
 };
 el("logout").onclick = async () => {
   if (!mayClearReply()) return;
-  // Cleared now, for what the person said yes to: the answer can take long, and what is typed until then is new.
-  reply.value = ""; controls();
+  // The answer can take long on a phone. Until it is there nothing can be typed, so what is cleared then is what the
+  // person said yes to; and one sign-out at a time, so that no second one clears what was typed after the first.
+  const button = el<HTMLButtonElement>("logout"); reply.disabled = button.disabled = true;
   try {
     if (cloudHost) forgetCloud();
     else { const response = await fetch("/api/logout", { method: "POST" }); if (!response.ok) throw new Error(); }
-    loginScreen();
-    // Something typed since stays with its conversation, as when the session runs out.
-    if (!reply.value.trim()) {selected = null; setNotice(""); workspace.classList.remove("has-terminal"); pane.hidden = true;}
+    loginScreen(); selected = null; reply.value = ""; setNotice(""); workspace.classList.remove("has-terminal"); pane.hidden = true;
   } catch {listError.textContent = "退出未完成，请连接电脑后重试。"; listError.hidden = false;}
+  finally {reply.disabled = button.disabled = false;}
 };
 el("back").onclick = () => {workspace.classList.remove("has-terminal");};
 el("refresh").onclick = () => {void refreshAgents();};
