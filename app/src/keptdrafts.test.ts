@@ -4,7 +4,7 @@ const listeners = new Map<string, (e: unknown) => void>();
 const reply = (text: string, of = text) => ({ field: "reply", of, label: "Login", text });
 
 /** A fresh window over `store`, with its notices and the drafts in it. */
-async function start(store: Map<string, string>, setItem = (key: string, value: string) => void store.set(key, value), ended = true) {
+async function start(store: Map<string, string>, setItem: (key: string, value: string) => void = (key, value) => { store.set(key, value); }, ended = true) {
   // The window before it has ended, unless a second copy of the app is started.
   if (ended) vi.clearAllTimers();
   vi.resetModules();
@@ -138,16 +138,18 @@ it("keeps what each of two copies of the app holds, whatever the other sends, er
   expect(store.size).toBe(1);
 });
 
-it("writes what fits when one text is too long, and does not tell what was sent since", async () => {
-  const store = new Map<string, string>();
+it("writes what fits when one text is too long, and forgets what was sent once that one has gone", async () => {
+  const store = new Map<string, string>(), all = () => [...store.values()].join();
   const { typed, saveDrafts, errors } = await start(store, (key, value) => { if (value.length > 200) throw new Error("full"); store.set(key, value); });
   typed.push(reply("sent soon"), reply("stays"));
   expect(saveDrafts()).toBe(true);
-  typed.shift();
-  typed.push(reply("x".repeat(300)));
+  typed[0] = reply("x".repeat(300));
+  typed.push(reply("new"));
   expect([saveDrafts(), errors.length]).toEqual([false, 1]);
-  expect([...store.values()].join()).toContain("stays");
-  expect([...store.values()].join()).not.toContain("sent soon");
+  expect([all().includes("stays"), all().includes("new")]).toEqual([true, true]);
+  typed.shift();
+  expect(saveDrafts()).toBe(true);
+  expect([all().includes("stays"), all().includes("new"), all().includes("sent soon")]).toEqual([true, true, false]);
 });
 
 it("loses nothing that was written, whatever the storage refuses later", async () => {
@@ -170,17 +172,6 @@ it("loses nothing that was written, whatever the storage refuses later", async (
   expect(store.size).toBe(0);
 });
 
-it("writes what is new in the room of what went", async () => {
-  const store = new Map<string, string>();
-  const { typed, saveDrafts, errors } = await start(store, (key, value) => { if (store.size) throw new Error("full"); store.set(key, value); });
-  typed.push(reply("go"));
-  expect(saveDrafts()).toBe(true);
-  // Sent, and something else typed for another conversation.
-  typed[0] = reply("no, wait");
-  expect([saveDrafts(), errors]).toEqual([true, []]);
-  expect([...store.values()].join()).toContain("no, wait");
-});
-
 it("writes a text that stays in its field or notice once", async () => {
   const store = new Map<string, string>(), setItem = vi.fn((key: string, value: string) => void store.set(key, value));
   const { typed, notices, leaveInNotice } = await start(store, setItem);
@@ -201,29 +192,57 @@ it("shows one text that two copies of the app left once, and forgets both with i
   expect([...store.keys()]).toEqual(["shifu.other"]);
 });
 
-it("keeps the copy it has while what is to replace it is refused", async () => {
-  type Window = Awaited<ReturnType<typeof start>>;
-  for (const [what, change] of Object.entries<(w: Window) => void>({
-    "a new title": ({ typed }) => { typed[0].label = "Fix login redirect"; },
-    "typed on": ({ typed }) => { typed[0].text = "wait for CI, then tag it"; },
-    "one letter erased": ({ typed }) => { typed[0].text = "wait for C"; },
-    "in a notice that says more": ({ typed, notices }) => { typed.length = 0; notices.push("Your reply “wait for CI” was cancelled."); },
-  })) {
-    const store = new Map<string, string>();
-    let full = false;
-    const first = await start(store, (key, value) => { if (full) throw new Error("full"); store.set(key, value); });
-    first.typed.push(reply("wait for CI", "a"));
-    expect(first.saveDrafts()).toBe(true);
-    const before = [...store.values()];
-    full = true;
-    change(first);
-    expect([what, first.saveDrafts(), first.saveDrafts(), [...store.values()]]).toEqual([what, false, false, before]);
-    // There is room again: only what is there now is told.
-    full = false;
-    expect([what, first.saveDrafts(), store.size, [...store.values()].join() === before.join()]).toEqual([what, true, 1, false]);
-    // Sent, it goes, also while nothing can be written.
-    full = true;
-    first.typed.length = first.notices.length = 0;
-    expect([what, first.saveDrafts(), store.size]).toEqual([what, true, 0]);
+/** The same numbers for the same seed (mulberry32). */
+const random = (seed: number) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+
+it("never loses a text it has written, whatever happens to it, in whatever order, with whatever room", async () => {
+  // A text, from when it is typed to when the person sends, erases or closes it: every way it was ever told in.
+  type Text = { told: string[]; draft?: ReturnType<typeof reply>; notice?: string };
+  let restarts = 0, refusals = 0, moved = 0;
+  for (let seed = 1; seed <= 150; seed++) {
+    const next = random(seed), pick = (n: number) => Math.floor(next() * n);
+    const store = new Map<string, string>(), size = () => [...store.values()].reduce((sum, text) => sum + text.length, 0);
+    let room = 1e6, serial = 0, texts: Text[] = [], ops: string[] = [];
+    const setItem = (key: string, value: string) => { if (size() + value.length > room) throw new Error("full"); store.set(key, value); };
+    let window = await start(store, setItem);
+    const told = (text: Text) => text.notice ?? `还没发送或保存（${text.draft!.label}）：${text.draft!.text}`;
+    const drawn = () => {
+      window.typed.splice(0, Infinity, ...texts.flatMap(({ draft }) => draft ? [draft] : []));
+      window.notices.splice(0, Infinity, ...texts.flatMap(({ notice }) => notice ? [notice] : []));
+      for (const text of texts) if (!text.told.includes(told(text))) text.told.push(told(text));
+    };
+    const isThere = (text: Text) => text.told.some((one) => [...store.values()].includes(one));
+    for (let step = 0; step < 40; step++) {
+      const there = new Set(texts.filter(isThere)), op = pick(9), text = texts[pick(texts.length || 1)], draft = text?.draft;
+      if (op <= 1) texts.push({ told: [], draft: reply(`text ${++serial}`, String(serial)) });
+      else if (op === 2 && draft) { const at = pick(draft.text.length); draft.text = draft.text.slice(0, at) + "abcdefgh".slice(0, 1 + pick(8)) + draft.text.slice(at + pick(2)); }
+      else if (op === 3 && draft) draft.label = "a title".repeat(1 + pick(3)) + pick(9);
+      else if (op === 4 && draft) { text.notice = `Your reply “${draft.text}” to conversation ${draft.of} was cancelled.`; text.draft = undefined; moved++; }
+      else if (op === 5 && text) texts = texts.filter((one) => one !== text);
+      else if (op === 6) room = pick(3) ? size() + pick(60) : 1e6;
+      ops.push(`${op}`);
+      drawn();
+      const saved = window.saveDrafts(), values = [...store.values()].sort(), where = `seed ${seed}, steps ${ops.join(" ")}`;
+      if (!saved) refusals++;
+      // One that was there still is, in some way it was told; and all is there as it is now when that is what it says.
+      for (const one of texts) if (there.has(one)) expect([where, one.told, isThere(one)]).toEqual([where, one.told, true]);
+      if (saved) expect([where, ...values]).toEqual([where, ...new Set(texts.map(told).sort())]);
+      if (op === 7) {
+        const before = texts.filter(isThere);
+        window = await start(store, setItem);
+        restarts++;
+        for (const one of before) expect([where, one.told, one.told.some((way) => window.notices.includes(way))]).toEqual([where, one.told, true]);
+        texts = window.notices.map((notice) => ({ told: [notice], notice }));
+        // Nothing had to be written for them to be there at the next start too.
+        for (const one of texts) expect([where, one.told, isThere(one)]).toEqual([where, one.told, true]);
+      }
+    }
   }
-});
+  // It went where it was meant to go.
+  expect([restarts > 300, refusals > 300, moved > 100]).toEqual([true, true, true]);
+}, 30000);

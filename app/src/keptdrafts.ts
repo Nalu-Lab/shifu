@@ -20,39 +20,27 @@ export function leaveInNotice(list: readonly Draft[]): void {
 
 type Store = Pick<Storage, "length" | "key" | "getItem" | "setItem" | "removeItem">;
 let store: Store | null = null, count = 0, failed = false;
-/** The entry each notice of the next start is in, and the draft it is of. Each has its own, so that one the storage
- *  refuses touches no other. An entry is never written twice: a second copy of the app has the same storage, and may
- *  have taken it over. */
-const entries = new Map<string, { key: string; draft: Draft }>();
-
-/** The same words, typed on, told in another way or under a new title; or what the same field holds now. */
-const follows = (now: Draft, old: Draft): boolean =>
-  now.text.includes(old.text) || (now.field === old.field && now.of === old.of);
+/** The entry each text is in. Each has its own, so that one the storage refuses touches no other. An entry is never
+ *  written twice: a second copy of the app has the same storage, and may have taken it over. */
+const entries = new Map<string, string>();
 
 /** Writes down what the window holds. False when some of it is not on disk: the page's storage refused it. */
 export function saveDrafts(): boolean {
   if (!store) return false;
-  const held = new Map(drafts().map((draft) => [noticeOf(draft), draft]));
-  let error: unknown, refused: Draft[], room: boolean;
-  do {
-    [error, refused, room] = [null, [], false];
-    for (const [text, draft] of held) {
-      const at = entries.get(text), key = `${KEY}${Date.now()}:${count++}:${PAGE_OWNER}`;
-      // As it is there, not as it was left: another copy may have removed it.
-      if (at && store.getItem(at.key) === text) continue;
-      entries.delete(text);
-      try { store.setItem(key, text); entries.set(text, { key, draft }); } catch (e) { error = e; refused.push(draft); }
-    }
-    for (const [text, { key, draft }] of entries) {
-      // What was to replace it is not there: an older copy is better than none.
-      if (held.has(text) || refused.some((now) => follows(now, draft))) continue;
-      store.removeItem(key);
-      entries.delete(text);
-      room = true;
-    }
-  } while (refused.length && room);
-  if (error && !failed) reportError(tr(`没能暂存还没发送的字，关闭 Shifu 前请先发送：${String(error)}`, `Couldn't keep what you typed. Send it before you close Shifu: ${String(error)}`));
-  failed = !!error;
+  const held = new Set(drafts().map(noticeOf));
+  let refused: unknown = null;
+  for (const text of held) {
+    const at = entries.get(text), key = `${KEY}${Date.now()}:${count++}:${PAGE_OWNER}`;
+    // As it is there, not as it was left: another copy may have removed it.
+    if (at !== undefined && store.getItem(at) === text) continue;
+    try { store.setItem(key, text); entries.set(text, key); } catch (error) { refused = error; }
+  }
+  if (refused) {
+    // Nothing goes meanwhile. What went from the window may be the only copy of a text that is refused now, typed on or
+    // quoted in a notice; told once too often is better than gone.
+    if (!failed) reportError(tr(`没能暂存还没发送的字，关闭 Shifu 前请先发送：${String(refused)}`, `Couldn't keep what you typed. Send it before you close Shifu: ${String(refused)}`));
+  } else for (const [text, key] of entries) if (!held.has(text)) { store.removeItem(key); entries.delete(text); }
+  failed = !!refused;
   return !failed;
 }
 
@@ -64,7 +52,7 @@ export function keepDrafts(storage: Store = localStorage): void {
   for (const key of left.sort()) {
     const text = storage.getItem(key);
     // It stays where it is, and is this window's from now on: nothing has to be written for it to be there again.
-    if (text && !entries.has(text)) { entries.set(text, { key, draft: { field: "notice", of: key, label: "", text } }); reportKept(text); }
+    if (text && !entries.has(text)) { entries.set(text, key); reportKept(text); }
     else storage.removeItem(key);
   }
   // Once the fields have taken the event. What is typed in a terminal is no draft of ours.

@@ -8,6 +8,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { type AgentView, menuUp, shownAsk } from "./format";
 import { tr } from "./i18n";
+import { saveDrafts } from "./keptdrafts";
 import { getAgents, reportError, reportKept } from "./store";
 import { inSight, quiet, quoted, validReply } from "./waitreply";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
@@ -423,6 +424,7 @@ export class AskReply {
       }
       this.update(this.agent);
       this.onDraft();
+      saveDrafts();
     });
   }
 
@@ -452,6 +454,7 @@ export class AskReply {
     }
     this.update(this.agent);
     this.onDraft();
+    if (words !== undefined) saveDrafts();
   }
 
   /** A non-empty free-text answer keeps its conversation from being put to sleep (main.ts `withReplyEditors`). */
