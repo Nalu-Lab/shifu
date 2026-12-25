@@ -4,13 +4,10 @@
  *  A pointer's click sends nothing, on Send and Cancel of a reply draft as on every other one-tap button, when:
  *  - the press began somewhere else (on a row that has left the list since, or anything else), and the click reached
  *    this button anyway;
- *  - the rows moved after the press began (a row came, went, was reordered or changed height, Tab brought one over the
- *    others, or the list scrolled;
+ *  - the rows moved after the press began (a row came, went, was reordered or changed height, or the list scrolled;
  *    the one exception: a scroll that left Not now under the pointer, still for the same wait, does not count for Not
- *    now and its times, see `scrolled`);
- *  - the press began within `SETTLE_MS` of such a move, or of something going that lay over this button (`watchOver`,
- *    `noteGone`), or of this button, Send or Cancel, going to another place on the screen (`watchOver`): the person aimed
- *    at what was there a moment before.
+ *    now and its times, see `scrolled`), or something moved in this button's own row (`lookIn`);
+ *  - the press began within `SETTLE_MS` of such a move: the person aimed at what was there a moment before.
  *  A click from the keyboard is bound to the focused button's own Space or Enter; a click with no press at all
  *  (assistive technology) is left to the owner's own check of its wait. */
 import { tr } from "./i18n";
@@ -48,13 +45,8 @@ let pointer: Press | null = null;
 let key: Press | null = null;
 /** Each watched list (see `watchRows`) and when its rows last moved. */
 const lists = new Map<Element, number>();
-/** When a one-tap button last came to be where something else was: what lay over it went (`watchOver`, `noteGone`), or it is
- *  Send or Cancel and stood elsewhere on the screen (`stood`). And a look at each row where something lies now, to find out: at
- *  each scroll and pointer event, and whenever rows come, go or change height, or the list does. */
-const bared = new WeakMap<Element, number>();
-const stood = new WeakMap<Element, DOMRect>();
-const looks = new Set<() => void>();
-const lookOver = () => { for (const look of looks) look(); };
+/** The heights of the parts of a row, and since when they are those (`lookIn`). */
+const shapes = new WeakMap<Element, { heights: string; since: number }>();
 const owners = new WeakMap<Element, () => string | null>();
 /** The buttons that may spare a scroll, and the control each one spares it for (`bindPress`'s `spares`): Not now,
  *  for itself and its times. Answer buttons have none. */
@@ -76,10 +68,11 @@ function aimIn(list: Element, target: Element | null): void {
   aimed.set(list, target);
   aimedWait.set(list, target ? owners.get(target)?.() : undefined);
 }
-/** Each watched list's boxes that scroll (`around` in `watchRows`), and their scroll offsets when a scroll of them was
- *  last judged: a scroll is judged once, at its event or at the next pointer event, whichever comes first. */
+/** Each watched list's boxes that scroll (`around` in `watchRows`), and their scroll offsets and heights when a scroll of
+ *  them was last judged: a scroll is judged once, at its event or at the next pointer event, whichever comes first. So is
+ *  another height, which the browser tells of at its next frame: a tap can be over before that. */
 const scrollers = new Map<Element, { boxes: readonly HTMLElement[]; seen: string }>();
-const offsets = (boxes: readonly HTMLElement[]) => boxes.map((b) => `${b.scrollLeft},${b.scrollTop}`).join(" ");
+const offsets = (boxes: readonly HTMLElement[]) => boxes.map((b) => `${b.scrollLeft},${b.scrollTop},${b.clientHeight}`).join(" ");
 
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
@@ -125,9 +118,6 @@ function targetAt(list: Element, hit: EventTarget | null): Element | null {
  *  spared for Not now and its times, so the next pick in them is not refused for it. It counts for every other
  *  button. Each scroll is judged once: at its event, or at a pointer event that comes before it (`aimAt`). */
 function scrolled(list: Element): void {
-  // What lies over the rows is looked at too (`watchOver`): a scroll moves it, and a tap can be over before the browser tells
-  // of a new size, at its next frame.
-  lookOver();
   const watch = scrollers.get(list);
   if (watch) {
     const seen = offsets(watch.boxes);
@@ -170,6 +160,17 @@ export function noteMovedAround(inside: Element, at = now()): void {
   if (list) noteMoved(list, at);
 }
 
+/** Since when the parts of `row` have the heights they have. Another one moves what is in the row, also while the row keeps its
+ *  own: at the foot of the list, where the reply field stays in sight, Send and Cancel go up for a message under them. Only this
+ *  row's buttons are elsewhere then, so those of the others count at once. */
+export function lookIn(row: Element): number {
+  const heights = Array.from(row.children, (part) => getComputedStyle(part).height).join();
+  let shape = shapes.get(row);
+  // One that has only come is told by the list (`watchRows`).
+  if (shape?.heights !== heights) shapes.set(row, shape = { heights, since: shape ? now() : -Infinity });
+  return shape.since;
+}
+
 /** Watches `list`, whose children are rows with one-tap buttons: a row added, removed or reordered, or one that
  *  changes height (which moves the rows under it), counts as the rows moving. So does any of `around` changing size
  *  (what sits over the list, and the box it scrolls in, which shrinks when something over it grows), and a scroll of
@@ -178,7 +179,10 @@ export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []
   listen();
   lists.set(list, now());
   if (typeof MutationObserver === "undefined" || typeof ResizeObserver === "undefined") return;
-  const sizes = new ResizeObserver(() => { noteMoved(list); lookOver(); });
+  const sizes = new ResizeObserver(() => {
+    noteMoved(list);
+    scrollers.set(list, { boxes: around, seen: offsets(around) });
+  });
   scrollers.set(list, { boxes: around, seen: offsets(around) });
   for (const other of around) {
     sizes.observe(other);
@@ -191,57 +195,9 @@ export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []
   };
   new MutationObserver(() => {
     noteMoved(list);
-    lookOver();
     look();
   }).observe(list, { childList: true });
   look();
-}
-
-/** Watches `said`, the part of a row where what a press opened or said lies, also over the row's own buttons and over the
- *  rows below: where it no longer does, a press was aimed at it a moment ago, and the buttons it covered take none. The
- *  others do: what an answer's row said goes with that row while the person presses the next one. Its own buttons, Send and
- *  Cancel, take none where they have only just come from another place on the screen: at the foot of the list a message under
- *  them, or a notice under the list, puts them where the field was. */
-export function watchOver(said: HTMLElement): void {
-  if (typeof ResizeObserver === "undefined") return;
-  const row = said.parentElement!;
-  // Where it lay when last looked at, from the top of the row: at the foot of the list that changes with a scroll.
-  let from = 0, to = 0;
-  const look = () => {
-    const [{ top }, lies] = [row, said].map((e) => e.getBoundingClientRect());
-    const [start, end] = [top + from, top + to];
-    [from, to] = [lies.top - top, lies.bottom - top];
-    if (lies.height) looks.add(look);
-    else looks.delete(look);
-    for (const button of Array.from(said.querySelectorAll("button"))) {
-      const at = button.getBoundingClientRect(), was = stood.get(button);
-      if (!at.height) stood.delete(button);
-      else if (!was || Math.hypot(at.left - was.left, at.top - was.top) > 1) {
-        // One that has only come was nowhere else.
-        if (was) bared.set(button, now());
-        stood.set(button, at);
-      }
-    }
-    // Nothing lay there, or what did is still covered. Half a pixel is none: the sums above are not exact.
-    if (start === end || (lies.top <= start + 0.5 && lies.bottom >= end - 0.5)) return;
-    for (const button of Array.from(listOf(row)?.querySelectorAll("button") ?? [])) {
-      // The part of it that lay under it, if any, and whether some of that no longer does.
-      const at = button.getBoundingClientRect(), [top, bottom] = [Math.max(at.top, start), Math.min(at.bottom, end)];
-      if (top < bottom && (lies.top > top + 0.5 || lies.bottom < bottom - 0.5) && !said.contains(button)) bared.set(button, now());
-    }
-  };
-  const sizes = new ResizeObserver(look);
-  for (const part of Array.from(row.children)) sizes.observe(part);
-}
-
-/** Notes that `gone`, a row or a heading, went and left its place empty: the Send or Cancel of another row's field that
- *  reached under it shows there now. */
-export function noteGone(gone: Element): void {
-  const { top, bottom } = gone.getBoundingClientRect();
-  for (const button of Array.from(gone.parentElement?.querySelectorAll("button") ?? [])) {
-    const at = button.getBoundingClientRect();
-    if (stood.has(button) && at.bottom > top && at.top < bottom) bared.set(button, now());
-  }
 }
 
 /** When the rows of `list` last moved for a press on `button`: a scroll spared for its control, while it shows the
@@ -290,8 +246,8 @@ export function takePress(button: HTMLElement, click: { detail?: number }): Pres
   const identity = p.identity;
   // A wait that changed under the press is the owner's to tell: it says so in its own words.
   if (identity !== (owners.get(button)?.() ?? null)) return identity;
-  const list = listOf(button);
-  const moved = Math.max(bared.get(button) ?? -Infinity, list ? movedFor(list, button) : -Infinity);
+  const list = listOf(button), row = button.closest(".wait-row");
+  const moved = Math.max(row ? lookIn(row) : -Infinity, list ? movedFor(list, button) : -Infinity);
   if (moved >= p.at || p.at - moved < SETTLE_MS) return MOVED;
   return identity;
 }

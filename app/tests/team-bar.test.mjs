@@ -1461,9 +1461,10 @@ const pressQuiet = async (row, name) => {
   await row.page().mouse.move(...centre(await button.boundingBox()));
   await button.click();
 };
-/** What opens the field where a reply is typed: Reply…, or a question's No…, which fills in its start; gone while it is open. */
+/** What opens the field where a reply is typed: Reply…, or a question's No…, which fills in its start; gone while it is open. The
+ *  rows below go down for the field, which counts as the list moving: Send and Cancel take no press for 0.6 s. */
 const opener = (row) => row.locator(".wait-reply button:visible", { hasText: /^(Reply|No)…$/ });
-const openReply = async (row) => { await settle(row.page()); await pressQuiet(row, await opener(row).textContent()); };
+const openReply = async (row) => { await settle(row.page()); await pressQuiet(row, await opener(row).textContent()); await settle(row.page()); };
 const centre = (box) => [box.x + box.width / 2, box.y + box.height / 2];
 
 scene("guarded reply sends the typed answer to the exact live wait once, even while delivery is pending", async (open) => {
@@ -1544,6 +1545,8 @@ scene("confirmed cancellation and stale rejection permit retry; unknown stays re
   const send = async (text) => {
     await openReply(row);
     await row.getByRole("textbox", { name: "Reply text" }).fill(text);
+    // What the row said of the last one went with the first letter: Send can have moved for it.
+    await settle(page);
     await row.getByRole("button", { name: "Send", exact: true }).click();
   };
   await send("First attempt");
@@ -1557,6 +1560,8 @@ scene("confirmed cancellation and stale rejection permit retry; unknown stays re
   expect(await draft.inputValue()).toBe("Explicit retry");
   expect(await draft.isDisabled()).toBe(false);
   await page.evaluate("window.__state.replyError = null; window.__state.replyStatus = 'unknown'");
+  // The line that told of it took its room.
+  await settle(page);
   await row.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/unconfirmed/i);
   expect(await opener(row).isDisabled()).toBe(true);
@@ -1711,6 +1716,7 @@ scene("Stop or «No» typed over the No start is still no reason", async (open) 
   }
   await box.pressSequentially(" the notes are wrong");
   expect(await send.isDisabled()).toBe(false);
+  await settle(page);
   await send.click();
   await expect.poll(() => replyCalls(page)).toHaveLength(1);
   expect((await replyCalls(page))[0]).toMatchObject({ waitId: "wait-A", text: "no! the notes are wrong" });
@@ -2249,7 +2255,8 @@ scene("Not now keeps a reply typed and not sent: the row is not snoozed until it
   expect(await row.locator(".wait-snooze-menu").isVisible()).toBe(false);
   expect(await snoozeCalls(page)).toHaveLength(0);
   expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("Build the beta first");
-  // Cancelled: Not now works again.
+  // Cancelled, once the line that says so has stood there: Not now works again.
+  await settle(page);
   await row.getByRole("button", { name: "Cancel", exact: true }).click();
   await settle(page);
   await pressQuiet(row, "Not now");

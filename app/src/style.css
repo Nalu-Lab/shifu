@@ -745,13 +745,11 @@ body.fullscreen.side-hidden .team-bar {
 
 /* Waiting for you: "Needs you" over approvals and questions, "Finished" over the rest, with Mark all read. */
 .wait-group {
-  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 25px;
+  min-height: 25px;
   padding: 0 5px 0 10px;
-  background: var(--bg-side);
   color: var(--text-2);
 }
 
@@ -768,13 +766,11 @@ body.fullscreen.side-hidden .team-bar {
   background: var(--bg-hover);
 }
 
-/* While the pointer is over the list a row only ever grows (`min-height`, sidebar.ts `render`), and what a press opens or
-   says then takes no room: it reaches over the next row while the pointer or the keyboard is on this one, and lies under it
-   otherwise. `contain`: it makes the list no longer to scroll, which would move the rows once it is gone. */
+/* Nothing of a row lies over another one, but for its Not now times. While the pointer is over the list a row only ever grows
+   (`min-height`, sidebar.ts `render`). */
 .wait-row {
   --row: var(--bg-side);
   position: relative;
-  contain: layout;
   padding-bottom: 4px;
   background: var(--row);
   cursor: default;
@@ -782,11 +778,6 @@ body.fullscreen.side-hidden .team-bar {
 
 .wait-row:hover {
   --row: var(--bg-hover);
-  z-index: 1;
-}
-
-.wait-row:has(:focus-visible, [aria-expanded="true"]) {
-  z-index: 2;
 }
 
 .wait-head {
@@ -850,22 +841,20 @@ body.fullscreen.side-hidden .team-bar {
   padding-top: 6px;
 }
 
-/* What a press said, and the reply field it opened: in sight also at the foot of the list, over the row's own words. It takes
-   no room while the rows keep theirs. */
+/* What a press said, and the reply field it opened: in sight also at the foot of the list, over the row's own words. */
 .wait-said {
   position: sticky;
   bottom: 0;
   background: var(--row);
 }
 
-.wait-row[style*="min-height"] .wait-said {
-  float: left;
-  width: 100%;
-  margin-bottom: -100vh;
-}
-
-.wait-row.gone:not(:active) .wait-said {
-  display: none;
+.wait-row:not(:has(.wait-reply-form)) .quiet {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 /* The agent's mark beside its name: which program does the work, at a glance. */
@@ -885,7 +874,7 @@ body.fullscreen.side-hidden .team-bar {
   padding-inline: 0;
 }
 
-/* Room for the reply field of the last row, which no row moves for. */
+/* Room for the reply field of the last row under its title: at the end of the list, opening it scrolls nothing. */
 .waiting::after {
   content: "";
   display: block;
@@ -5304,8 +5293,9 @@ body.fullscreen.side-hidden .team-bar {
 .ask-reply.ask-answered :is(.ask-option, .ask-other input, .ask-other button):disabled { opacity: 0.35; border-style: dashed; cursor: default; }
 .ask-reply.ask-answered .ask-option.ask-chosen:disabled { opacity: 1; border-style: solid; background: var(--bg-active); }
 .ask-option.ask-chosen::before { content: "\2713\00a0"; }
-/* The mark takes no room in a row: it could need another line, and the rows below would move. */
-.wait-row .ask-chosen { margin-right: -1.1em; }
+/* The mark takes no room in a row: it could need another line, and the rows below would move. Nor does it reach out of the row,
+   whose edge is 10 px away. */
+.wait-row .ask-chosen { padding-inline: 5px; margin-right: -0.8em; }
 .ask-option { max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ask-more { color: var(--text-2); font-size: 11px; align-self: center; }
 .ask-other { display: flex; gap: 4px; flex: 1 1 12em; min-width: 0; }

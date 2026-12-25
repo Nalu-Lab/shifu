@@ -20,12 +20,15 @@ const agent: AgentView = { name: "a", kind: "codex", cwd: "/w", dir_name: "w", b
 
 /** Just enough of the DOM for the panel: elements with children, attributes, listeners and a click. */
 class FakeElement {
-  className = ""; textContent = ""; title = ""; type = ""; placeholder = ""; value = "";
+  className = ""; title = ""; type = ""; placeholder = ""; value = "";
   hidden = false; disabled = false; isConnected = true;
   /** The row's empty place, once it has gone from under the pointer. */
   place: string | null = null;
   closest(selector: string) { return selector === this.place ? this : null; }
   dataset: Record<string, string> = {};
+  private text = "";
+  get textContent(): string { return this.text + this.children.map((child) => child.textContent).join(""); }
+  set textContent(text: string) { this.replaceChildren(text); }
   readonly children: FakeElement[] = [];
   readonly attrs = new Map<string, string>();
   private readonly listeners = new Map<string, ((e: unknown) => void)[]>();
@@ -36,7 +39,11 @@ class FakeElement {
   };
   constructor(readonly tagName: string) {}
   append(...nodes: FakeElement[]): void { this.children.push(...nodes); }
-  replaceChildren(...nodes: FakeElement[]): void { this.children.splice(0, this.children.length, ...nodes); }
+  /** Words come alone. */
+  replaceChildren(...nodes: (FakeElement | string)[]): void {
+    this.children.splice(0, this.children.length, ...nodes.filter((node) => typeof node !== "string"));
+    this.text = nodes.filter((node) => typeof node === "string").join("");
+  }
   setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
   addEventListener(type: string, fn: (e: unknown) => void): void { this.listeners.set(type, [...this.listeners.get(type) ?? [], fn]); }
   fire(type: string, event: Record<string, unknown> = {}): void {

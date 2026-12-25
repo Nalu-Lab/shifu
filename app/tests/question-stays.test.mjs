@@ -213,10 +213,12 @@ scene("a later turn that ends on a question of its own: that is below the button
   await settle(page);
   await row(page).getByRole("button", { name: "Stable", exact: true }).click();
   await expect.poll(() => answers(page)).toEqual([{ ...answer, paneId: "%2", waitId: "B", text: "Stable" }]);
-  // The question has left the conversation, which still waits on its own: nothing in the row changes its place.
+  // The question has left the conversation, which still waits on its own: nothing in the row changes its place, and what
+  // becomes of the answer is only read out.
   await expect.poll(() => page.evaluate(`import("/src/store.ts").then((s) => s.findAgent("codex-r").ask)`)).toBeNull();
   const lines = () => row(page).locator(":is(.wait-what, .ask-chosen, .ask-status, .wait-turn):visible").allTextContents();
-  await expect.poll(lines).toEqual([ask.question, "Stable", "Answer queued", `Needs reply: ${other}`]);
+  await expect.poll(lines).toEqual([ask.question, "Stable", `Needs reply: ${other}`]);
+  expect([await row(page).locator(".ask-status").textContent(), await part(".wait-turn")]).toEqual(["Answer queued", turn]);
   expect(await row(page).getAttribute("title")).toContain(ask.question);
   // That wait over, the row is the next one alone.
   await does(page, waits("C", { ask: null, wait_kind: "turn_question", waiting_for: "And the notes?", last_message: "And the notes?" }));

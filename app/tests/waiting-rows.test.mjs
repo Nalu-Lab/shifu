@@ -1,7 +1,7 @@
 // Run with SHIFU_TEST_CONNECTOR. The rows of Waiting for you: a press acts on exactly the row under it when the pointer
-// went down, and nothing in the list moves while the pointer is over it, but for the rows below one that now asks something
-// longer: they go down, and take no press for a moment. The real main.ts in the browser, against a small backend that answers
-// as the native one does.
+// went down, nothing of a row lies over another one, and nothing in the list moves while the pointer is over it, but for the
+// rows below one that got higher, as it asks something longer or a press opened or said something in it: they go down, and take
+// no press for a moment. The real main.ts in the browser, against a small backend that answers as the native one does.
 // SHIFU_SHOTS=<dir> saves pictures; WAITING_SEED=<n>,<n>… walks the random walk other ways, and twice as far.
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
@@ -81,7 +81,7 @@ async function start(browser, server, agents, { width = 1440, height = 900, scal
     const works = (agent) => {
       Object.assign(agent, { status: "running", turn_done: false, status_since: Math.floor(Date.now() / 1000), ask: null });
       for (const key of ["wait_id", "wait_kind", "waiting_for", "snoozed_until", "rested"]) delete agent[key];
-      setTimeout(window.__push);
+      setTimeout(window.__push, state.slow);
     };
     window.__works = (name) => { works(state.agents.find((a) => a.name === name)); return window.__push(); };
     mockIPC(async (cmd, args) => {
@@ -205,7 +205,7 @@ const random = (seed) => () => {
  *  partly out of sight, which the browser then shows whole: `window.__moved`. With none of
  *  its rows left it is another list. Also when a row last grew: `window.__grew`. And of the last press (`window.__press`): how
  *  long before it a row had grown, a reply field or a message had lain at its very point, and Continue, Reply… or Not now had
- *  come out there; whether a field or a message had lain anywhere on its button until a moment ago; that button; how long
+ *  come out there; whether a part of its row had another height until a moment ago; its button; how long
  *  before it that button, if it is Send or Cancel of a reply field, had come from another place on the screen (at most, and at
  *  least), and the list had changed its height; and whether the button, or else the row, is what the first press of the last
  *  double click was on. Last, and knowing nothing of how things move: what else than the button that got the press had shown at
@@ -214,8 +214,8 @@ const watchPlaces = (page) => page.evaluate(`(() => {
   window.__moved = [];
   window.__scrolls = [];
   window.__grew = -1e9;
-  let base = null, own = 0, front = true, down = 0, point = [0, 0], lain = -1e9, left = [], first = null, looked = 0, grew = -1e9, high = 0, sized = -1e9, offers = [], turned = -1e9;
-  const lay = new Map(), out = new Map(), stand = new Map();
+  let base = null, own = 0, front = true, down = 0, point = [0, 0], lain = -1e9, first = null, looked = 0, grew = -1e9, high = 0, sized = -1e9, offers = [], turned = -1e9;
+  const parts = new Map(), out = new Map(), stand = new Map();
   /** The control at a point and its row, else the row alone. Continue, Reply… and Not now are seen before they take a press. */
   const shows = ([x, y]) => {
     const hit = document.elementFromPoint(x, y), row = hit?.closest(".waiting > *");
@@ -240,11 +240,9 @@ const watchPlaces = (page) => page.evaluate(`(() => {
       if (getComputedStyle(b.parentElement).clipPath === "inset(50%)") out.delete(b);
       else out.set(b, { is, x, y, since: Math.hypot(x - was?.x, y - was?.y) < 3 ? was.since : before });
     }
-    left = left.filter(({ at }) => now - at < 640);
-    for (const said of document.querySelectorAll(".waiting .wait-said")) {
-      const is = said.getBoundingClientRect(), was = lay.get(said);
-      if (is.top > was?.top || is.bottom < was?.bottom) left.push({ at: now, top: was.top, bottom: was.bottom });
-      lay.set(said, is);
+    for (const e of document.querySelectorAll(".waiting .wait-row")) {
+      const heights = [...e.children].map((part) => part.getBoundingClientRect().height.toFixed(1)).join(), was = parts.get(e);
+      if (was?.heights !== heights) parts.set(e, { heights, at: was ? now : -1e9 });
     }
     for (const b of document.querySelectorAll(".waiting .wait-said button")) {
       const { left: x, top: y, height } = b.getBoundingClientRect(), was = stand.get(b);
@@ -264,7 +262,7 @@ const watchPlaces = (page) => page.evaluate(`(() => {
   let on = null;
   const slid = () => { const was = stand.get(on); return was ? [down - was.after, down - was.by] : null; };
   document.addEventListener("pointerdown", () => {
-    const hit = covers(), pressed = hit?.closest("button") ?? null, button = pressed?.getBoundingClientRect();
+    const hit = covers(), pressed = hit?.closest("button") ?? null;
     on = pressed ?? hit?.closest(".wait-row") ?? null;
     down = performance.now();
     if (hit?.tagName === "INPUT") {
@@ -275,7 +273,7 @@ const watchPlaces = (page) => page.evaluate(`(() => {
     // Those three are seen from 0.15 s after the pointer came to their row, and take a press from 0.6 s after it.
     const got = shows(point), others = String(seen.point) === String(point) ? seen.filter(({ at, what }) => at > down - (got.late ? 350 : 550) && what !== got.what).map(({ what }) => what) : [];
     const there = [...out.values()].find(({ is }) => is.left <= point[0] && is.right >= point[0] && is.top <= point[1] && is.bottom >= point[1]);
-    window.__press = { grew: down - grew, lain: hit?.closest(".wait-said") ? 1e9 : down - lain, out: there ? down - there.since : 1e9, near: !!button && left.some(({ top, bottom }) => button.bottom > top && button.top < bottom),
+    window.__press = { grew: down - grew, lain: hit?.closest(".wait-said") ? 1e9 : down - lain, out: there ? down - there.since : 1e9, near: down - (parts.get(hit?.closest(".wait-row"))?.at ?? -1e9) < 640,
       button: pressed && (pressed.title || pressed.textContent), slid: slid(), sized: down - sized, turned: down - turned, others: [...new Set(others)], got: got.what };
   }, true);
   document.addEventListener("mousedown", (e) => {
@@ -529,7 +527,7 @@ scene("Mark all read puts away the finished rows that were on screen at the pres
   expect([await listed(page), await page.evaluate("document.activeElement.className")]).toEqual([["Needs you", "Upgrade dependencies", "Fix login redirect"], expect.stringContaining("bell")]);
 });
 
-scene("while the pointer is over the list nothing in it moves: what comes waits, what goes leaves its place empty, and what a press opens lies over the rows", async (open) => {
+scene("while the pointer is over the list nothing in it moves: what comes waits, what goes leaves its place empty, and what a press opens or says pushes the rows below it down, which stay there", async (open) => {
   const page = await open([...sample(), agent("late", "Late question", MIN, { status: "running" })], { text: 120 });
   await watchPlaces(page);
   const all = ["Needs you", "Upgrade dependencies", "Push notifications", "Fix login redirect", "Finished", "Speed up images", "Invoice PDF export", "Sync queue", "Vector database"];
@@ -542,12 +540,21 @@ scene("while the pointer is over the list nothing in it moves: what comes waits,
   await expect.poll(() => listed(page)).toEqual(without("Push notifications"));
   expect(await number(page)).toBe("7");
   await shot(page, "held");
-  // The answer opens over the row below, and so do the times; neither moves it.
+  // The answer has room in its row, which keeps it once it is closed. The times open over the rows below.
+  const before = await places(page);
   await button(page, "Fix login redirect", "No…").click();
   await page.keyboard.type("Strict");
+  await drawn(page);
+  const opened = await places(page), more = opened["Fix login redirect"][1] - before["Fix login redirect"][1], [own] = before["Fix login redirect"];
+  // By as much as the row grew, but for a rounded pixel.
+  const wrong = Object.entries(before).filter(([title, [top, height]]) => Math.abs(opened[title][0] - top - (top > own ? more : 0)) > 1 || (top !== own && opened[title][1] !== height));
+  expect([more > 20, wrong]).toEqual([true, []]);
   await shot(page, "answer-open");
+  await settle(page);
   await button(page, "Fix login redirect", "Cancel").click();
+  await settle(page);
   await rested(page, "Fix login redirect", "Not now");
+  expect([await page.locator(".wait-reply-form").count(), await places(page)]).toEqual([0, opened]);
   await shot(page, "times-open");
   await settle(page);
   await button(page, "Fix login redirect", "Not now").click();
@@ -573,8 +580,26 @@ scene("while the pointer is over the list nothing in it moves: what comes waits,
 
 /** Where the rows are and how high, in whole pixels, by title. */
 const places = (page) => page.evaluate(`Object.fromEntries([...document.querySelectorAll(".waiting .wait-row")].map((e) => { const r = e.getBoundingClientRect(); return [e.querySelector(".wait-task").textContent, [Math.round(r.top), Math.round(r.height)]]; }))`);
-/** The rows whose words or answers lie over the next row. */
-const SPILT = `[...document.querySelectorAll(".waiting :is(.wait-words, .wait-turn)")].filter((e) => e.getClientRects().length && e.getBoundingClientRect().bottom > e.closest(".wait-row").getBoundingClientRect().bottom + 0.6).map((e) => e.closest(".wait-row").querySelector(".wait-task").textContent)`;
+/** What breaks the rule that nothing of a row lies over another one, as words: a part of a row outside that row's box, two boxes
+ *  that overlap, and a place in a row or a heading where something else shows. But for open Not now times, which lie over the rows. */
+const SPILT = `[...document.querySelectorAll(".waiting > *")].flatMap((e, i, all) => {
+  const name = (e.querySelector(".wait-task") ?? e).textContent.slice(0, 24), out = [], times = (part) => part?.closest(".wait-snooze-menu");
+  const [list, r, next] = [e.parentElement, e, all[i + 1]].map((e) => e?.getBoundingClientRect());
+  for (const part of e.querySelectorAll("*")) {
+    const p = part.getBoundingClientRect();
+    if (p.width && p.height && !times(part) && (p.top < r.top - 0.6 || p.bottom > r.bottom + 0.6 || p.left < r.left - 0.6 || p.right > r.right + 0.6)) out.push(name + ": ." + part.className + " is outside its row");
+  }
+  if (next && next.top < r.bottom - 0.1) out.push(name + ": lies over the next row");
+  // Not at the right edge, where the list has its scroll bar.
+  if (getComputedStyle(e).visibility === "visible") for (const x of [r.left + 14, (r.left + r.right) / 2, r.right - 24]) for (const y of [r.top + 2, (r.top + r.bottom) / 2, r.bottom - 2]) {
+    if (y < list.top + 1 || y > list.bottom - 1) continue;
+    const hit = document.elementFromPoint(x, y);
+    if (!e.contains(hit) && !times(hit)) out.push(name + ": ." + (hit?.className ?? "nothing") + " lies over it");
+  }
+  return out;
+})`;
+/** What stands in the reply fields, by title. */
+const inFields = (page) => page.evaluate(`Object.fromEntries([...document.querySelectorAll(".wait-reply-form input")].map((e) => [e.closest(".wait-row").querySelector(".wait-task").textContent, e.value]))`);
 const REFUSED = "The list just changed. Nothing was sent.";
 /** Every answer sent and wait ended, as who and what, and the task that was opened. */
 const outcome = async (page) => {
@@ -595,8 +620,10 @@ scene("a row that now asks something longer pushes the rows below it down and li
   await page.mouse.move(...await middle(button(page, "Release build", "Yes, go ahead")));
   await click(page);
   await expect.poll(() => row(page, "Release build").innerText()).toContain(REFUSED);
-  const grown = await places(page), more = grown["Pricing page"][1] - start["Pricing page"][1], below = ([top, height]) => [top + more, height];
-  expect([more > 40, grown, await page.evaluate(SPILT), await outcome(page)]).toEqual([true, { "Pricing page": [start["Pricing page"][0], start["Pricing page"][1] + more], "Release build": below(start["Release build"]), Docs: below(start.Docs) }, [], [[], []]]);
+  // And what that row says has a line in it, or two.
+  const grown = await places(page), more = grown["Pricing page"][1] - start["Pricing page"][1], line = grown["Release build"][1] - start["Release build"][1];
+  expect([more > 40, line > 10, grown, await page.evaluate(SPILT), await outcome(page)]).toEqual([true, true, { "Pricing page": [start["Pricing page"][0], start["Pricing page"][1] + more],
+    "Release build": [start["Release build"][0] + more, start["Release build"][1] + line], Docs: [start.Docs[0] + more + line, start.Docs[1]] }, [], [[], []]]);
   await row(page, "Pricing page").hover();
   await shot(page, "grown");
   await becomes(page, "first", { ask: null });
@@ -614,6 +641,107 @@ scene("a row that now asks something longer pushes the rows below it down and li
   await away(page);
   await expect.poll(() => listed(page)).toEqual(["Finished", "Docs"]);
 });
+
+scene("a hand that goes down from one row's draft to the title of the next opens that conversation: the draft is neither sent nor discarded on the way", async (open) => {
+  for (const name of ["Cancel", "Send"]) {
+    const page = await open([asks("first", "First", 9 * MIN, "Now?"), asks("second", "Second", 5 * MIN, "Now?")]);
+    await settle(page);
+    await rested(page, "First", "No…");
+    await page.keyboard.type("not before Monday");
+    const texts = await inFields(page);
+    // The cursor leaves the field, but not the list.
+    await page.locator(".waiting .wait-group").first().click();
+    await page.waitForTimeout(700);
+    const [x] = await middle(button(page, "First", name)), [, y] = await middle(row(page, "Second").locator(".wait-task"));
+    await page.mouse.move(x, y, { steps: 15 });
+    await click(page);
+    await page.waitForTimeout(100);
+    expect([name, await inFields(page), await outcome(page)]).toEqual([name, texts, [[], ["t-second"]]]);
+    await page.close();
+  }
+});
+
+scene("nothing of a row lies over another one, whatever is open in it and wherever the list is scrolled to, in every width and text size: a reply field and a message have room in their own row, and at the foot of the list they stay in sight over that row's own words", async (open) => {
+  const ask = { id: "ask-1", question: "Which channel should the build go to, now that both of them are open again?", options: ["Stable", "Beta", "Both, but not before Monday morning"] };
+  const agents = [
+    approval("deps", "Upgrade dependencies", 3 * HOUR, "git push origin chore/upgrade-deps --force-with-lease"),
+    done("ask", "Release 0.5", 2 * HOUR, "Built both.", { ask }),
+    asks("chinese", "发布流程的自动检查与回滚方案", 50 * MIN, "已经改好，测试全部通过；要不要顺便把旧的迁移脚本也一起删掉？"),
+    asks("tiny", "Tiny", 40 * MIN, "Now?"),
+    done("long", "Competitor notes with a title that is far too long for any sidebar", 30 * MIN, "The queue survives a restart now. 41 tests pass, and the two that failed yesterday were waiting for a port that another run held."),
+    done("file", "Search", 20 * MIN, "See/averyveryveryverylongfilenamewithoutanyspacesinit/and/another/one/index.test.ts"),
+    done("last", "Last", MIN, "Done."),
+  ];
+  // Each opens the field of its row; what goes on after that has a message under it.
+  const fields = ["chinese", "tiny", "long", "last"], goOn = ["tiny", "last"];
+  for (const chinese of [false, true]) {
+    for (const [sidebarWidth, sidebar] of [[180, 150], [248, 100], [340, 120], ...(chinese ? [] : [[180, 100], [248, 150], [340, 150]])]) {
+      const page = await open(agents, { chinese, side: sidebarWidth, text: sidebar, height: 420, theme: chinese ? "light" : "dark", storage: { "shifu.showSignoffs": "1" }, signoffs: [{ task_id: "t-last", task: "Last", at: 1, by: "last", checked: "Ran it" }] });
+      const list = page.locator(".waiting"), at_ = `${sidebarWidth} px, ${sidebar}%, ${chinese ? "Chinese" : "English"}`;
+      const of = (name) => page.locator(".waiting .wait-row:not(.signoff-row)").nth(agents.findIndex((a) => a.name === name));
+      await atOnce(page);
+      await watchPlaces(page);
+      await list.hover({ position: { x: 60, y: 8 } });
+      /** All the way down the list. And a field or a message is in sight as soon as its row shows as much as it is high. */
+      const holds = async (what) => expect([at_, what, await page.evaluate(`(async () => {
+        const list = document.querySelector(".waiting"), was = list.scrollTop, out = [];
+        for (let y = 0; y < list.scrollHeight - list.clientHeight + 37; y += 37) {
+          list.scrollTop = y;
+          await new Promise((done) => requestAnimationFrame(() => setTimeout(done)));
+          const foot = list.getBoundingClientRect().bottom;
+          out.push(...${SPILT}.map((what) => what + " at " + y));
+          for (const said of list.querySelectorAll(".wait-said")) {
+            const { height, bottom } = said.getBoundingClientRect(), { top } = said.parentElement.getBoundingClientRect();
+            if (height && top + height <= foot && bottom > foot + 0.6) out.push(said.innerText + " is not all in sight at " + y);
+          }
+        }
+        list.scrollTop = was;
+        return out;
+      })()`)]).toEqual([at_, what, []]);
+      for (const name of fields) {
+        await of(name).locator(".wait-reply button:visible").last().focus();
+        await page.keyboard.press("Enter");
+        await page.keyboard.type(chinese ? "先等测试" : "wait for CI");
+      }
+      await holds("with four fields");
+      for (const name of goOn) await works(page, name);
+      await expect.poll(() => of("last").locator(".wait-reply-status").innerText()).not.toBe("");
+      // Refused as its question has just changed: the row says so.
+      await becomes(page, "ask", { ask: { ...ask, id: "ask-2" } });
+      await of("ask").locator(".ask-option").first().hover();
+      await click(page);
+      await expect.poll(() => of("ask").locator(".ask-status").innerText()).not.toBe("");
+      await holds("with messages");
+      await shot(page, `rule-${sidebarWidth}-${sidebar}-${chinese ? "zh" : "en"}`);
+      // The option that was chosen has a mark before it, and its row stays until the window hears of the answer.
+      await page.evaluate("void (window.__state.slow = 1e6)");
+      await of("ask").locator(".ask-option").last().hover();
+      await settle(page);
+      await click(page);
+      await expect.poll(() => of("ask").locator(".ask-chosen").count()).toBe(1);
+      await holds("with an option chosen");
+      // The times are the one thing that lies over the rows.
+      await of("file").locator(".wait-snooze-open").focus();
+      await page.keyboard.press("Enter");
+      expect([at_, await of("file").locator(".wait-snooze-menu").isVisible(), await page.evaluate(SPILT)]).toEqual([at_, true, []]);
+      await page.keyboard.press("Escape");
+      // Closed, answered or gone: no row went up for a frame.
+      const top = () => list.evaluate((e) => { e.scrollTop = 0; });
+      await top();
+      const before = await places(page);
+      for (const name of fields) {
+        await of(name).locator(".wait-reply-form input").focus();
+        await page.keyboard.press("Escape");
+      }
+      await works(page, "ask");
+      await drawn(page);
+      await holds("with all of it closed");
+      await top();
+      expect([at_, await places(page), (await page.evaluate("window.__moved")).filter(([what]) => what !== "the list scrolled")]).toEqual([at_, before, []]);
+      await page.close();
+    }
+  }
+}, 120);
 
 scene("a press on a row's words opens its conversation, also where a button came out under the pointer less than 0.6 s ago; then the button takes it, and from the keyboard at once", async (open) => {
   // All with the same words, so that a button comes out in the same place in each.
@@ -679,61 +807,39 @@ scene("a press on a row's words opens its conversation, also where a button came
   await expect.poll(() => all(page)).toEqual([[["d1", "Continue"], ["d2", "Continue"]], [], []]);
 }, 60);
 
-scene("where a reply field or a message lay a moment ago a press sends nothing: on an answer it says so, and counts a moment later; on a finished row's words it opens the conversation", async (open) => {
-  const ask = { id: "ask-1", question: "Which channel should the build go to?", options: ["Friday", "Monday", "Both, but not before the review"] };
-  const field = async (page, opener, typed) => { await rested(page, "First", opener); await page.keyboard.type(typed); };
-  // How it comes to lie over the next row's answer, and how it goes.
-  const cases = [
-    ["a field that is closed", done, {}, (page) => field(page, "Reply…", ""), (page) => page.keyboard.press("Escape")],
-    ["a field that goes with its row", done, {}, (page) => field(page, "Reply…", ""), (page) => works(page, "first")],
-    ["a field whose text went in", done, {}, (page) => field(page, "Reply…", "Ship it"), (page) => page.keyboard.press("Enter")],
-    ["a field under a question that is taken back", asks, {}, async (page) => { await field(page, "No…", "only on Monday"); await becomes(page, "first", { ask }); }, (page) => becomes(page, "first", { ask: null })],
-    // In the narrowest sidebar the two are many lines.
-    ["messages that go with their row", asks, { side: 180, text: 150 }, async (page) => {
-      for (const [i, name] of ["Not now", "Yes, go ahead"].entries()) {
-        const point = await middle(button(page, "First", name));
-        await page.mouse.move(...point);
-        await reaches(page, point, name);
-        await becomes(page, "second", { wait_id: `w-second-${i + 2}` });
-        await drawn(page);
-        await click(page);
-        await expect.poll(async () => (await row(page, "First").innerText()).split(REFUSED).length).toBe(i + 2);
-      }
-    }, (page) => works(page, "first")],
-  ];
-  for (const [name, kind, options, comes, goes] of cases) {
-    const page = await open([kind("first", "First", 9 * MIN, "Now?"), kind("second", "Second", 5 * MIN, "Now?")].map((a) => ({ ...a, ...(kind === done && { waiting_for: "Done.", last_message: "Done." }) })), options);
-    await watchPlaces(page);
-    const answer = kind === done ? "Continue" : "Yes, go ahead";
-    await row(page, "First").hover();
+scene("where the reply field of a row lay a moment ago a press on that row's own answer sends nothing and says so, and counts a moment later; on a finished row's words it opens the conversation", async (open) => {
+  for (const [kind, opener, answer] of [[asks, "No…", "Yes, go ahead"], [done, "Reply…", "Continue"]]) {
+    const words = kind === done ? "Done." : "Now?";
+    const page = await open([...Array.from({ length: 9 }, (_, i) => kind(`n${i}`, `Result ${i + 1}`, HOUR - i, words)), kind("last", "Last", MIN, words)], { height: 420 });
+    await page.locator(".waiting").evaluate((list) => { list.scrollTop = 1e6; });
+    const point = await middle(button(page, "Last", answer));
     await settle(page);
-    await comes(page);
-    const point = await middle(button(page, "Second", answer));
+    await rested(page, "Last", opener);
+    await watchPlaces(page);
     await page.mouse.move(...point);
     await settle(page);
-    const before = await outcome(page);
-    expect([name, (await at(page, ...point)).name]).toEqual([name, "first"]);
-    await goes(page);
-    const sent = name.endsWith("went in") ? [...before[0], ["first", "Ship it"]] : before[0];
+    const under = await at(page, ...point);
+    expect([answer, under.name, under.button === answer]).toEqual([answer, "last", false]);
+    await page.keyboard.press("Escape");
     if (kind === done) {
       await page.waitForTimeout(200);
       await click(page);
-      await expect.poll(async () => [name, await outcome(page)]).toEqual([name, [sent, ["t-second"]]]);
+      await expect.poll(() => outcome(page)).toEqual([[], ["t-last"]]);
     } else {
       await reaches(page, point, answer);
       await click(page);
-      await expect.poll(() => row(page, "Second").innerText()).toContain(REFUSED);
-      expect([name, await outcome(page)]).toEqual([name, [sent, []]]);
+      await expect.poll(() => row(page, "Last").innerText()).toContain(REFUSED);
+      expect(await outcome(page)).toEqual([[], []]);
       await settle(page);
       await click(page);
-      await expect.poll(async () => [name, (await outcome(page))[0]]).toEqual([name, [...sent, ["second", answer]]]);
+      await expect.poll(async () => (await outcome(page))[0]).toEqual([["last", answer]]);
     }
-    expect([name, await page.evaluate("window.__moved")]).toEqual([name, []]);
+    expect([answer, await page.evaluate("window.__moved")]).toEqual([answer, []]);
     await page.close();
   }
 }, 60);
 
-scene("Send and Cancel take no press for 0.6 s after they went to another place on the screen, as when a message under the field or a notice under the list puts them where the field was: the draft stays, and the row says so", async (open) => {
+scene("Send and Cancel take no press for 0.6 s after they went to another place on the screen, as when a message under the field, a notice under the list or shorter words above it put them where the field was: the draft stays, and the row says so", async (open) => {
   const words = "wait for the review", last = done("last", "Last", MIN, "Done.");
   const button_ = (page, name) => row(page, "Last").locator(".wait-reply-form").getByRole("button", { name, exact: true });
   const field = (page) => row(page, "Last").locator(".wait-reply-form input");
@@ -852,8 +958,33 @@ scene("Send and Cancel take no press for 0.6 s after they went to another place 
     if (key) await expect.poll(async () => [key, await field(page).count(), (await outcome(page))[0]]).toEqual([key, 0, key === "Escape" ? [] : [["last", words]]]);
     await page.close();
   }
-  // In a list that does not scroll, a row above them that goes while the pointer is elsewhere takes them along. A press just
-  // after that does nothing either when its conversation goes on under it.
+  // In a list that does not scroll the words above the field get a line shorter, and the row keeps its height: the field goes up
+  // in it. No other row's answer is elsewhere for that.
+  for (const [name, after] of [["Cancel", 0], ["Cancel", 300], ["Cancel", 700], ["Yes, go ahead", 0]]) {
+    const page = await open([asks("other", "Other", HOUR, "Now?"), last], { height: 900 });
+    await page.evaluate(`document.addEventListener("pointerdown", () => { window.__down = performance.now(); }, true)`);
+    await rested(page, "Last", "Reply…");
+    await page.keyboard.type(words);
+    await goesOn(page);
+    await becomes(page, "last", { last_message: "The guide is ready to read, and all of the pictures in it are new." });
+    await drawn(page);
+    const input = await box(field(page));
+    await page.mouse.move(...name === "Cancel" ? [(await middle(button_(page, name)))[0], input.bottom - 5] : await middle(button(page, "Other", name)));
+    await settle(page);
+    const start = await page.evaluate("performance.now()");
+    await becomes(page, "last", { last_message: "Done." });
+    await drawn(page);
+    expect([name, input.top - (await box(field(page))).top > 10, (await at(page, ...name === "Cancel" ? await middle(button_(page, name)) : [0, 0])).button]).toEqual([name, true, name === "Cancel" ? name : null]);
+    await page.waitForTimeout(after);
+    await click(page);
+    await page.waitForTimeout(60);
+    if (name !== "Cancel") expect((await outcome(page))[0]).toEqual([["other", name]]);
+    else if (after === 700) expect(await field(page).count()).toBe(0);
+    else if (await page.evaluate("window.__down") - start < 595) expect([after, ...await all(page)]).toEqual([after, ...kept]);
+    await page.close();
+  }
+  // There a row above them that goes while the pointer is elsewhere takes them along. A press just after that does nothing
+  // either when its conversation goes on under it.
   const page = await drafted(900);
   await away(page);
   await works(page, "n1");
@@ -875,8 +1006,7 @@ scene("Send and Cancel take no press for 0.6 s after they went to another place 
 }, 120);
 
 const TEXTS = { Upper: "to the upper one", Lower: "to the lower one" };
-/** A scrolled list whose last two rows have a draft each, opened with the pointer over the list all along: the rows keep their
- *  height, the upper field lies over the lower row, and the lower one's Send and Cancel stick to the foot of the list. */
+/** A scrolled list whose last two rows have a draft each, opened with the pointer over the list all along. */
 const twoDrafts = async (open) => {
   const page = await open([...Array.from({ length: 9 }, (_, i) => done(`n${i}`, `Result ${i + 1}`, HOUR - i, "The guide is ready to read.")), done("upper", "Upper", 2 * MIN, "Done."), done("lower", "Lower", MIN, "Done.")], { height: 420 });
   await page.evaluate(`document.addEventListener("pointerdown", () => { window.__down = performance.now(); }, true)`);
@@ -889,38 +1019,34 @@ const twoDrafts = async (open) => {
   }
   return page;
 };
-/** Scrolls that list until `fits` gives a point for the button `name` of the two, from their boxes, and what else it gives. */
-const scrolledSo = (page, name, fits) => page.evaluate(`(() => {
-  const list = document.querySelector(".waiting"), hit = (x, y) => document.elementFromPoint(x, y);
-  const [upper, lower] = ["Upper", "Lower"].map((title) => [...document.querySelectorAll(".wait-row")].find((e) => e.querySelector(".wait-task").textContent === title));
-  const [above, below] = [upper, lower].map((row) => [...row.querySelectorAll(".wait-reply-form button")].find((b) => b.textContent === ${JSON.stringify(name)}));
-  const fits = ${fits}, r = (e) => e.getBoundingClientRect();
-  for (let from = list.scrollHeight - list.clientHeight; from > 0; from--) {
-    list.scrollTop = from;
-    const found = fits({ list, from, above, below, r, hit, said: r(upper.querySelector(".wait-said")), row: r(lower) });
-    if (found) return { from, ...found };
-  }
-  return null;
-})()`);
-const inFields = (page) => page.evaluate(`Object.fromEntries([...document.querySelectorAll(".wait-reply-form input")].map((e) => [e.closest(".wait-row").querySelector(".wait-task").textContent, e.value]))`);
 
-scene("two drafts at the foot of the list: a small scroll takes the upper field from over the Send and Cancel of the lower one, which take no press that was on its way to the upper ones; a moment later the first press counts", async (open) => {
-  for (const name of ["Cancel", "Send"]) {
+scene("two drafts at the foot of the list: a scroll that puts Send or Cancel of one of them where that of the other was, or the field, sends and discards nothing; a moment later the first press counts", async (open) => {
+  for (const name of ["Cancel", "Send"]) for (const over of ["button", "input"]) {
     const page = await twoDrafts(open);
-    // Where the list has to stand for the upper button to lie over the lower one, and the least scroll that takes it away.
-    const found = await scrolledSo(page, name, `({ list, from, above, below, r, hit }) => {
-      const [a, b] = [r(above), r(below)], x = Math.round((a.left + a.right) / 2), top = Math.max(a.top, b.top), bottom = Math.min(a.bottom, b.bottom), y = Math.round((top + bottom) / 2);
-      if (bottom - top < 8 || hit(x, y) !== above) return null;
-      for (let by = 1; by <= 40; by++) {
-        list.scrollTop = from + by;
-        if (hit(x, y) === below && Math.abs(r(below).top - b.top) < 0.1) return { by, x, y };
+    // Where the list has to stand for the pointer to be on the upper one's, and the least scroll that puts the button there: that
+    // of the lower one, or from its field its own.
+    const found = await page.evaluate(`(() => {
+      const list = document.querySelector(".waiting"), rows = ["Upper", "Lower"].map((title) => [...document.querySelectorAll(".wait-row")].find((e) => e.querySelector(".wait-task").textContent === title));
+      const buttons = rows.map((row) => [...row.querySelectorAll(".wait-reply-form button")].find((b) => b.textContent === ${JSON.stringify(name)}));
+      const [on, then] = ${JSON.stringify(over)} === "input" ? [rows[0].querySelector(".wait-reply-form input"), buttons[0]] : buttons, r = (e) => e.getBoundingClientRect(), box = r(list);
+      let best = null;
+      for (let from = list.scrollHeight - list.clientHeight; from > 0; from -= 2) {
+        list.scrollTop = from;
+        const x = Math.round((r(then).left + r(then).right) / 2), y = Math.round((r(on).top + r(on).bottom) / 2);
+        if (r(on).bottom > box.bottom || r(on).top < box.top) continue;
+        for (let by = 2; by < (best?.by ?? 200); by += 2) {
+          list.scrollTop = from + by;
+          if (list.scrollTop !== from + by) break;
+          if (r(then).top + 3 < y && r(then).bottom - 3 > y) best = { from, by, x, y };
+        }
       }
-    }`);
-    expect([name, found?.by > 4]).toEqual([name, true]);
-    const { from, by, x, y } = found;
+      return best;
+    })()`);
+    expect([name, over, found !== null]).toEqual([name, over, true]);
+    const { from, by, x, y } = found, lands = over === "input" ? "upper" : "lower";
     const under = async () => { const { name, button } = await at(page, x, y); return [name, button]; };
     for (const after of [0, 60, 300, 550, 700]) {
-      // As before the scroll, with nothing said, the keyboard in the upper field and the pointer on its button.
+      // As before the scroll, with nothing said, and the keyboard in the upper field.
       await page.evaluate(`(() => {
         for (const input of document.querySelectorAll(".wait-reply-form input")) input.dispatchEvent(new Event("input"));
         document.querySelector(".wait-reply-form[data-agent=upper] input").focus({ preventScroll: true });
@@ -929,76 +1055,38 @@ scene("two drafts at the foot of the list: a small scroll takes the upper field 
       await page.mouse.move(x + 1, y);
       await page.mouse.move(x, y);
       await settle(page);
-      expect([name, after, await under()]).toEqual([name, after, ["upper", name]]);
+      expect([name, over, after, await under()]).toEqual([name, over, after, ["upper", over === "input" ? null : name]]);
       const start = await page.evaluate("performance.now()");
       await page.mouse.wheel(0, by);
-      await expect.poll(under, { interval: 5 }).toEqual(["lower", name]);
+      await expect.poll(under, { interval: 5 }).toEqual([lands, name]);
       await page.waitForTimeout(after);
       await click(page);
       await page.waitForTimeout(60);
-      const all = [name, after, await inFields(page), await outcome(page), (await row(page, "Lower").innerText()).includes(REFUSED)];
-      if (after === 700) expect(all).toEqual([name, after, { Upper: TEXTS.Upper }, [name === "Send" ? [["lower", TEXTS.Lower]] : [], []], false]);
+      const title = lands === "upper" ? "Upper" : "Lower", { [title]: text, ...rest } = TEXTS;
+      const all = [name, over, after, await inFields(page), await outcome(page), (await row(page, title).innerText()).includes(REFUSED)];
+      if (after === 700) expect(all).toEqual([name, over, after, rest, [name === "Send" ? [[lands, text]] : [], []], false]);
       // On a busy machine the press can come later than it was meant to.
-      else if (await page.evaluate("window.__down") - start < 595) expect(all).toEqual([name, after, TEXTS, [[], []], true]);
+      else if (await page.evaluate("window.__down") - start < 595) expect(all).toEqual([name, over, after, TEXTS, [[], []], true]);
     }
     await page.close();
   }
 }, 60);
 
-scene("whatever else lay over Send or Cancel of a draft and goes, they take no press for 0.6 s: a part of another row's field, the row or the heading below, a row that Tab leaves, the empty place of an answer; what other conversations do meanwhile takes nothing from them", async (open) => {
+scene("an answer that is back in the place it had left takes no press for 0.6 s; what other conversations do meanwhile takes nothing from Send", async (open) => {
   const rest = (page, name, on) => page.evaluate(`(() => { window.__state.agents.find((a) => a.name === ${JSON.stringify(name)}).rested = ${on}; return window.__push(); })()`);
-  /** The pointer rests at the point, then `goes` and a press at once: whose row was there before, what was there then, the
-   *  drafts that are left, and what was sent. */
-  const pressed = async (page, [x, y], goes) => {
-    await page.mouse.move(x + 1, y);
-    await page.mouse.move(x, y);
-    await settle(page);
-    const before = (await at(page, x, y)).name;
-    await goes();
-    await drawn(page);
-    const { name, button } = await at(page, x, y);
-    await click(page);
-    await page.waitForTimeout(60);
-    return [before, name, button, await inFields(page), (await outcome(page))[0]];
-  };
-  for (const name of ["Cancel", "Send"]) {
-    // What the upper row said goes, and its field still lies over a part of the button.
-    let page = await twoDrafts(open);
-    await rest(page, "upper", true);
-    await expect.poll(() => row(page, "Upper").innerText()).toContain("This turn was let rest.");
-    const field = await page.evaluate(`document.querySelector(".wait-reply-form[data-agent=upper]").getBoundingClientRect().height`);
-    let point = await scrolledSo(page, name, `({ below, r, hit, said, row }) => {
-      const b = r(below), end = row.top - 4 + ${field}, x = (b.left + b.right) / 2, y = b.bottom - 3;
-      return said.bottom > b.bottom && end > b.top + 2 && end < b.bottom - 6 && !hit(x, y).closest("button") ? { x, y } : null;
-    }`);
-    expect(await pressed(page, [point.x, point.y], () => rest(page, "upper", false))).toEqual(["upper", "lower", name, TEXTS, []]);
-    await page.close();
-    // Tab goes from the upper field on to the lower row, which comes over it.
-    page = await twoDrafts(open);
-    point = await scrolledSo(page, name, `({ above, below, r }) => { const [a, b] = [r(above), r(below)]; return a.top <= b.top && b.top + 8 < a.bottom ? { x: (b.left + b.right) / 2, y: (b.top + a.bottom) / 2 } : null; }`);
-    const tabs = async () => { for (let i = 0; i < 6 && (await at(page, point.x, point.y)).name === "upper"; i++) await pressTab(page); };
-    expect(await pressed(page, [point.x, point.y], tabs)).toEqual(["upper", "lower", name, TEXTS, []]);
-    await page.close();
-    // The next row lay over the field, with the pointer on it, or the heading of the finished ones did: it goes.
-    for (const [first, words, next] of [["One", "Reply…", "two"], ["Ask", "No…", null]]) {
-      page = await open([asks("ask", "Ask", 10 * MIN, "Now?"), done("one", "One", 9 * MIN, "Done."), done("two", "Two", 8 * MIN, "The guide is ready to read, and all of the pictures in it are new."), done("three", "Three", 7 * MIN, "Done.")].filter(({ name }) => next || name !== "three"));
-      await settle(page);
-      await rested(page, first, words);
-      await page.keyboard.type("not yet");
-      const texts = await inFields(page), [x, y] = await middle(button(page, first, name)), heading = await box(page.locator(".waiting .wait-group").last());
-      await page.evaluate("document.activeElement.blur()");
-      await row(page, next ? "Three" : "Two").hover();
-      const goes = async () => { for (const other of next ? [next] : ["one", "two"]) await works(page, other); };
-      expect(await pressed(page, [x, next ? y : Math.min(y, heading.bottom - 2)], goes)).toEqual([next, first.toLowerCase(), name, texts, []]);
-      await page.close();
-    }
-  }
-  // An answer that is back in the place it left.
   let page = await open(sample());
   const point = await middle(button(page, "Fix login redirect", "Yes, go ahead"));
   await row(page, "Fix login redirect").hover();
   await rest(page, "login", true);
-  expect(await pressed(page, point, () => rest(page, "login", false))).toEqual([null, "login", "Yes, go ahead", {}, []]);
+  await page.mouse.move(...point);
+  await settle(page);
+  expect((await at(page, ...point)).name).toBe(null);
+  await rest(page, "login", false);
+  await drawn(page);
+  expect((await at(page, ...point)).button).toBe("Yes, go ahead");
+  await click(page);
+  await expect.poll(() => row(page, "Fix login redirect").innerText()).toContain(REFUSED);
+  expect(await outcome(page)).toEqual([[], []]);
   await page.close();
   // Others finish, or are answered elsewhere, every 150 ms: with the pointer over the list that moves nothing in it.
   page = await open([...Array.from({ length: 6 }, (_, i) => done(`n${i}`, `Result ${i + 1}`, HOUR - i, "The guide is ready to read.")), done("last", "Last", MIN, "Done."), ...Array.from({ length: 6 }, (_, i) => agent(`r${i}`, `Run ${i + 1}`, MIN, { status: "running" }))]);
@@ -1014,9 +1102,9 @@ scene("whatever else lay over Send or Cancel of a draft and goes, they take no p
   await page.waitForTimeout(700);
   await click(page);
   await expect.poll(async () => (await outcome(page))[0]).toEqual([["last", "not yet"]]);
-}, 60);
+});
 
-scene("down the list each press on the next answer counts at once, and on Continue once that has been there for 0.6 s, though the row before it goes meanwhile with what it said", async (open) => {
+scene("down the list each press on the next answer counts at once, and on Continue once that has been there for 0.6 s, though the row before it goes meanwhile, or is still there and is read out to a screen reader alone", async (open) => {
   const ask = { id: "ask-1", question: "Which channel should the build go to?", options: ["Stable", "Beta", "Nightly", "None"] };
   const page = await open([asks("a", "Alpha", 9 * MIN, "Ship it?"), asks("b", "Bravo", 8 * MIN, "Built both.", { ask }), asks("c", "Charlie", 7 * MIN, "Later?"),
     ...["Delta", "Echo", "Foxtrot"].map((title, i) => done(title[0].toLowerCase(), title, (6 - i) * MIN, "Done."))]);
@@ -1043,6 +1131,27 @@ scene("down the list each press on the next answer counts at once, and on Contin
   // The mark on the option that was chosen gave its row no other line, and the presses came as soon as they are meant to.
   expect([await page.evaluate("window.__moved"), await page.evaluate("window.__grew < 0")]).toEqual([[], true]);
   expect(await page.evaluate("Math.min(...[...window.__went.values()].map((went, i) => (window.__downs[i + 1] ?? Infinity) - went))")).toBeLessThan(600);
+  await page.close();
+  // The window hears of it two seconds later, and the first of them had been refused, and said so.
+  const slow = await open([asks("a", "Alpha", 9 * MIN, "Ship it?"), asks("b", "Bravo", 8 * MIN, "Built both.", { ask }), asks("c", "Charlie", 7 * MIN, "Later?"), asks("d", "Delta", 6 * MIN, "Now?")], { slow: 2000, outcome: "written" });
+  await button(slow, "Alpha", "Yes, go ahead").hover();
+  await becomes(slow, "a", { wait_id: "w-a-2" });
+  await click(slow);
+  await expect.poll(() => row(slow, "Alpha").innerText()).toContain(REFUSED);
+  await settle(slow);
+  await watchPlaces(slow);
+  const before = await places(slow);
+  for (const [title, name] of [["Alpha", "Yes, go ahead"], ["Bravo", "Beta"], ["Charlie", "Yes, go ahead"]]) {
+    await button(slow, title, name).hover();
+    await click(slow);
+    // The option has its mark before its name by now.
+    expect([title, await row(slow, title).getByRole("button", { name }).isDisabled()]).toEqual([title, true]);
+  }
+  expect([(await outcome(slow))[0].sort(), await listed(slow)]).toEqual([[["a", "Yes, go ahead"], ["b", "Beta"], ["c", "Yes, go ahead"]], ["Needs you", "Alpha", "Bravo", "Charlie", "Delta"]]);
+  // What became of it is there to be read out, in no more than a pixel, and no row has another height or place for it.
+  const words = await slow.locator('.wait-said [role="status"] .quiet').evaluateAll((all) => all.map((e) => [e.closest(".wait-row").querySelector(".wait-task").textContent, e.textContent, e.offsetWidth * e.offsetHeight]));
+  expect(words).toEqual([["Alpha", expect.stringMatching(/Submi/), 1], ["Bravo", expect.stringMatching(/Submi/), 1], ["Charlie", expect.stringMatching(/Submi/), 1]]);
+  expect([await places(slow), await slow.evaluate("window.__moved")]).toEqual([before, []]);
 });
 
 scene("a double click on an option, on Send or Cancel or on a time does what its first click does, and nothing to the row below; one on a row's words opens it and sends nothing", async (open) => {
@@ -1087,6 +1196,7 @@ scene("a double click on an option, on Send or Cancel or on a time does what its
   await rested(page, "Docs guide", "Reply…");
   await again(2);
   expect([await page.locator(".wait-reply-form").count(), await outcome(page)]).toEqual([1, [[], []]]);
+  await settle(page);
   await button(page, "Docs guide", "Cancel").click();
   await away(page);
   for (const [title, name] of [["Pricing page", "Not now"], ["Docs guide", "Continue"]]) {
@@ -1101,7 +1211,8 @@ scene("a double click on an option, on Send or Cancel or on a time does what its
     expect([title, await page.locator(".wait-snooze-menu:visible").count()]).toEqual([title, 0]);
   }
   expect(await outcome(page)).toEqual([[], ["t-first", "t-guide"]]);
-  // Refused as its row had changed, a press on the same button is made again at once: that one counts.
+  // Refused as its row had changed, a press on the same button is made again: that one counts, 0.6 s after what the row says has
+  // pushed the rows below it down.
   await window_("focus");
   await button(page, "Pricing page", "Yes, go ahead").hover();
   await becomes(page, "first", { wait_id: "w-first-2" });
@@ -1109,7 +1220,7 @@ scene("a double click on an option, on Send or Cancel or on a time does what its
   await page.waitForTimeout(250);
   await click(page);
   await expect.poll(() => row(page, "Pricing page").innerText()).toContain(REFUSED);
-  await page.waitForTimeout(450);
+  await settle(page);
   await again(2);
   await expect.poll(async () => (await outcome(page))[0]).toEqual([["first", "Yes, go ahead"]]);
   // So does the second of two on a window that was behind: the first only brought it to the front.
@@ -1191,12 +1302,12 @@ scene("a question that comes while No… is being answered, and times that do no
   await rested(over, "Push notifications", "No…");
   await over.keyboard.type("only for the first");
   await becomes(over, "push", { ask });
-  // The options came over Cancel, which went down for them.
+  // Cancel went down for the options.
   await settle(over);
   await watchPlaces(over);
   await rested(over, "Push notifications", "Cancel");
   await over.waitForTimeout(200);
-  expect([await offered(over, "Push notifications"), await over.evaluate("window.__moved"), await over.evaluate("window.__grew < 0")]).toEqual([[...ask.options, "Send", "Open"], [], true]);
+  expect([await offered(over, "Push notifications"), await over.evaluate("window.__moved"), await over.evaluate("window.__grew < 0")]).toEqual([[...ask.options, "Send", "Open", "Not now"], [], true]);
   await over.close();
   // Its times scroll in a very low window. A press on its way as they do so is for the one that was there.
   const low = await open(["Older", "Before", "Notes", "After", "Newer"].map((title, i) => done(title.toLowerCase(), title, HOUR - i, "Done.")), { side: 180, text: 150, height: 320 });
@@ -1296,7 +1407,7 @@ scene("the bell stays readable under its number of one, two and three digits, an
 // The rule: a press acts on exactly the row under it when the pointer went down, and nothing in the list moves while the
 // pointer is over it. Everything the agents and the person can do, in an order nobody chose, also between a pointer that
 // goes down and comes up. These two seeds notice when a row may get smaller, or keeps its height when it asks something
-// longer, and when Send of another draft counts that a small scroll has just put under the pointer.
+// longer, and when Send of another draft counts that a scroll has just put under the pointer.
 for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(",").map(Number) : [2, 602]) {
   scene(`a random walk (seed ${seed}): a press acts on the row it went down on, and nothing moves under the pointer`, async (open) => {
     const next = random(seed);
@@ -1320,7 +1431,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
     await watchPlaces(page);
     let pointer = { x: 900, y: 300 };
     const go = async (x, y) => { pointer = { x, y }; await page.mouse.move(x, y); await drawn(page); };
-    /** When the rows, or what lay over them, last changed: a one-tap press within 600 ms of it is refused (#457). */
+    /** When the rows last moved, or a menu over them closed: a one-tap press within 600 ms of it is refused (#457). */
     let changed = Date.now();
     /** The row a press is on its way to: half of what happens meanwhile happens to it, and all that is to put its Send and
      *  Cancel elsewhere (`slides`). `nudged`: the list is scrolled a little then. */
@@ -1350,9 +1461,17 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       })()`)],
       "an error is told": [1, () => page.evaluate(`import("/src/store.ts").then((m) => m.reportError("The relay did not answer (" + Math.random() + ")"))`)],
     };
-    /** When a row last left its place empty: a Send or Cancel that reaches there takes no press for 600 ms. */
-    let emptied = Date.now();
-    events["the list is scrolled a little"] = [3, async () => { await page.mouse.wheel(0, pick([-25, 15, 25, 35])); await drawn(page); changed = Date.now(); }];
+    /** The least scroll that puts Send or Cancel of another draft where the pointer is: a field sticks to the foot of the list
+     *  as far as its row reaches. */
+    const over = () => page.evaluate(`(() => {
+      const r = (e) => e.getBoundingClientRect(), foot = r(document.querySelector(".waiting")).bottom, [x, y] = window.__point, on = document.elementFromPoint(x, y)?.closest(".wait-reply-form button");
+      return on && Array.from({ length: 200 }, (_, i) => (i % 2 ? 1 : -1) * (i + 3)).find((by) => [...document.querySelectorAll(".waiting .wait-row:not(.gone) .wait-reply-form button")].some((b) => {
+        const said = b.closest(".wait-said"), row = b.closest(".wait-row"), high = r(said).height;
+        const off = Math.max(Math.min(r(said.previousElementSibling).bottom + high - by, foot), r(row).top + high - by) - r(said).bottom;
+        return row !== on.closest(".wait-row") && r(b).left < x && r(b).right > x && r(b).top + off + 2 < y && r(b).bottom + off - 2 > y;
+      })) || null;
+    })()`);
+    events["the list is scrolled a little"] = [3, async () => { await page.mouse.wheel(0, (nudged && next() < 0.8 && await over()) || pick([-25, 15, 25, 35])); await drawn(page); changed = Date.now(); }];
     const bag = (steps) => Object.entries(steps).flatMap(([name, [weight, step]]) => Array(Math.ceil(weight * 4)).fill([name, step]));
     const eventBag = bag(events);
     // What puts Send and Cancel elsewhere: a message under them, that one going, a notice under the list, or a scroll.
@@ -1374,7 +1493,6 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       // A notice takes its room from the list, and a row can wait for something else in its place.
       const after = (await shows()).map(({ key }) => key);
       if (name === "an error is told" || after.some((key) => !before.includes(key))) changed = Date.now();
-      if (before.some((key) => !after.includes(key))) emptied = Date.now();
       walked.push(name);
     };
     /** The controls in sight, each at a point where a press would reach it: whole pixels, as a pointer's place is. */
@@ -1408,7 +1526,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       await page.evaluate(`void (window.__point = [${target.x}, ${target.y}])`);
       await go(target.x, target.y);
       await page.waitForTimeout(soon ?? (next() < 0.7 ? Math.max(pick([200, 700]), 650 - (Date.now() - changed)) : pick([0, 200])));
-      const sure = Date.now() - changed >= 640, kept = Date.now() - emptied >= 640;
+      const sure = Date.now() - changed >= 640;
       const before = await done_(page), had = await fields();
       const front = await page.evaluate(`import("/src/store.ts").then((m) => m.isWindowFocused())`);
       const under = await at(page, target.x, target.y), beside = await others(under.name);
@@ -1466,7 +1584,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
           slipped++;
           expect([sent, now], why()).toEqual([[], between && !text.trim() ? now : text]);
           if (clear) expect(await says(), why()).toBe(true);
-        } else if (clear && !before_ && slid[1] > 640 && calm && kept) {
+        } else if (clear && !before_ && slid[1] > 640 && calm) {
           stood++;
           expect([hit, now, sent.map(({ cmd, text }) => [cmd, text])], why()).toEqual([hit, undefined, hit === "Send" ? [["reply_to_wait", text.trim()]] : []]);
         }
@@ -1495,7 +1613,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
         // The conversation in front of the person is read there.
         expect(there.filter((w) => !w.front && !meant.includes(w.wait) && !now.includes(w.wait)), why()).toEqual([]);
       }
-      // What closes shows what it covered, and what Mark all read says takes its room from the list.
+      // Times that close show what they covered, and what Mark all read says takes its room from the list.
       if (under.times || under.time || [under, down].some(({ button }) => ["Not now", "Mark all read"].includes(button))) changed = Date.now();
       // Now and then it is a double click: what its second click does, it does to what the first went down on.
       if (between || before_ || next() < 0.7) return;
@@ -1536,8 +1654,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
       "Tab": [1.5, async () => { for (let i = Math.floor(next() * 4); i >= 0; i--) await pressTab(page, next() < 0.3); await page.waitForTimeout(450); changed = Date.now(); walked.push("Tab"); }],
       "two drafts at the foot": [4, async () => {
         // Two rows that follow each other get a draft each, the lower one first, as the pointer stays over the list with the
-        // lower one at its foot: the upper field lies over the lower row, and what does not fit sticks to the foot. Mostly the
-        // drafts there are given up first: as the pointer left the list each got a place of its own.
+        // lower one at its foot, where its field then sticks. Mostly the drafts there are given up first.
         for (let open = next() < 0.8 ? await page.locator(".waiting .wait-reply-form").count() : 0; open > 0; open--) {
           await page.locator(".waiting .wait-reply-form input").first().focus();
           await page.keyboard.press("Escape");
@@ -1563,8 +1680,7 @@ for (const seed of process.env.WAITING_SEED ? process.env.WAITING_SEED.split(","
         walked.push("two drafts at the foot");
         // And the hand goes on to them, mostly as something happens.
         for (let i = pick([2, 3, 4]); i > 0; i--) {
-          // Mostly from about where the buttons of the upper field lie over those of the lower one: that sticks to the foot, and
-          // its row begins where it does.
+          // Mostly from about where the lower field is only just whole, at the foot of the list, and its row begins where it does.
           const off = await page.evaluate(`(() => {
             const row = [...document.querySelectorAll(".waiting .wait-row:not(.gone):has(.wait-reply-form)")].at(-1), said = row?.querySelector(".wait-said").getBoundingClientRect();
             return row && row.getBoundingClientRect().top + said.height - row.parentElement.getBoundingClientRect().bottom;

@@ -22,7 +22,7 @@ import { RoleSaves } from "./roles";
 import { teamDailyOffered } from "./teamdaily";
 import { showRecord } from "./record";
 import { CurrentRowReveal } from "./sidebarreveal";
-import { MOVED, bindPress, noteGone, noteMoved, takePress, watchOver, watchRows } from "./onetap";
+import { MOVED, bindPress, lookIn, noteMoved, takePress, watchRows } from "./onetap";
 import { waitingKeys } from "./waitingseen";
 import { setText } from "./settext";
 import { isSnoozed } from "./snooze";
@@ -419,6 +419,10 @@ class Row {
   }
 }
 
+/** The least height for a row as high as it is now. The hair more keeps it from being rounded down: onetap.ts would take that
+ *  for rows that moved, and refuse a press. */
+const heldHeight = (row: HTMLElement): string => `${parseFloat(getComputedStyle(row).height) + 0.004}px`;
+
 /** "在等你": one agent that needs the user, in whatever task it is: its name and age, up to two lines of its words, and
  *  what can be pressed there. style.css says where each part lies. */
 class WaitingRow {
@@ -458,7 +462,14 @@ class WaitingRow {
     // The reply field's clicks and keys are its own.
     for (const kind of ["click", "keydown"]) said.addEventListener(kind, (e) => e.stopPropagation());
     this.element.append(head, words, said, this.turn);
-    watchOver(said);
+    if (typeof ResizeObserver !== "undefined") {
+      const sizes = new ResizeObserver(() => {
+        // What a press opened or said goes again: a row that is held (`render`) stays as high as it was with it.
+        if (this.element.style.minHeight) this.element.style.minHeight = heldHeight(this.element);
+        lookIn(this.element);
+      });
+      for (const part of [head, words, said, this.turn]) sizes.observe(part);
+    }
     this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
   }
 
@@ -488,7 +499,6 @@ class WaitingRow {
   /** Only its place is left. Back in it, it counts as come (`update`). */
   leave(): void {
     this.notNow.close();
-    if (this.shown.length) noteGone(this.element);
     this.shown = [];
   }
 
@@ -1179,8 +1189,6 @@ export class Sidebar {
     this.botSection.append(this.progressButton, this.pinned.pm.element, this.pinned.daily.element, this.botRows);
     // Its rows answer in one tap: a press right after they moved under the pointer sends nothing (#457).
     watchRows(this.waitingBox, [this.waitingBox]);
-    // The row that Tab goes to comes over the others, with its reply field (style.css `.wait-row`): as if they had moved.
-    document.addEventListener("keydown", (e) => { if (e.key === "Tab") noteMoved(this.waitingBox); }, true);
     addDraftSource(() => [...this.waitingRows].filter(([, row]) => row.hasDraft).map(([name]) => name));
     this.waitingBox.addEventListener("focusout", this.draftMoved);
     this.waitingBox.addEventListener("pointerenter", () => { this.pointed = true; this.render(); });
@@ -1608,9 +1616,9 @@ export class Sidebar {
     this.projectBox.hidden = this.showing !== "projects";
     this.pointed &&= !this.waitingBox.hidden;
     // Nothing in Waiting for you moves up while the pointer is over it: until it leaves, a row that goes leaves its place
-    // empty, no other comes, and none gets smaller. Only one that now asks something longer grows, so that it never lies
-    // over the next: the rows below move down then, and take no press for a moment (onetap.ts). Unless everything in it is
-    // gone, but for a row being pressed.
+    // empty, no other comes, and none gets smaller. One that now asks something longer grows, and one that opens a field or
+    // says something, so that it never lies over the next: the rows below move down then, and take no press for a moment
+    // (onetap.ts). Unless everything in it is gone, but for a row being pressed.
     const held = this.pointing && (this.signoffs.length > 0 || waiting.some((w) => this.waitingRows.has(w.agent.name)) || !!this.waitingBox.querySelector(".wait-row:active"));
     this.pinned.pm.element.hidden = !this.shownRoles.has("pm");
     this.pinned.daily.element.hidden = this.pinned.daily.dir === null || !this.shownRoles.has("daily");
@@ -1645,10 +1653,7 @@ export class Sidebar {
       if (shown) row.update(shown, ctx.now);
       else row.leave();
     }
-    for (const { heading, rows } of this.groups) {
-      const was = heading.matches(".gone");
-      if (heading.classList.toggle("gone", rows.every((row) => row.element.matches(".gone"))) && !was) noteGone(heading);
-    }
+    for (const { heading, rows } of this.groups) heading.classList.toggle("gone", rows.every((row) => row.element.matches(".gone")));
     const signoffs = this.signoffsAll ? this.signoffs : this.signoffs.slice(0, SIGNOFFS_SHOWN);
     const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.actions, signoffs.find((s) => s.task.id === id)!));
     signoffs.forEach((s, i) => signoffViews[i].update(s, ctx.now));
@@ -1666,10 +1671,9 @@ export class Sidebar {
     const typing = this.waitingBox.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
     syncChildren(this.waitingBox, children);
     if (typing?.isConnected && document.activeElement !== typing) typing.focus({ preventScroll: true });
-    // The least height a row has, the most it had so far, read from all before it is set on one. The hair more keeps it
-    // from being rounded down: onetap.ts would take that for rows that moved, and refuse a press.
+    // The least height a row has, the most it had so far, read from all before it is set on one.
     const rows = [...this.waitingRows.values()].map((row) => row.element);
-    const heights = rows.map((row) => this.pointing ? `${parseFloat(getComputedStyle(row).height) + 0.004}px` : "");
+    const heights = rows.map((row) => this.pointing ? heldHeight(row) : "");
     rows.forEach((row, i) => { row.style.minHeight = heights[i]; });
 
     const projects = this.shownProjects();

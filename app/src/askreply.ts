@@ -9,7 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { type AgentView, menuUp, shownAsk } from "./format";
 import { tr } from "./i18n";
 import { getAgents, reportError, reportKept } from "./store";
-import { inSight, quoted, validReply } from "./waitreply";
+import { inSight, quiet, quoted, validReply } from "./waitreply";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
 import { MOVED, bindPress, movedText, takePress } from "./onetap";
 import { setText } from "./settext";
@@ -367,7 +367,8 @@ export class AskReply {
     if (typed) this.sending = this.draftFor = identity;
     this.outstanding.add(identity);
     this.stale = this.why = "";
-    this.feedback.textContent = tr("正在提交答复", "Submitting answer");
+    const going = tr("正在提交答复", "Submitting answer");
+    this.feedback.replaceChildren(typed ? going : quiet(going));
     this.paintControls(true);
     this.sawGone = false;
     // The person answered this wait (the Answer drawer counts it, #393), unless it turns out not to go in.
@@ -435,7 +436,7 @@ export class AskReply {
     if (phase === "cancelled" && this.settled === wait) this.settled = null;
     // Given back: it answered nothing (the wait string is name, session, pane, wait id).
     if (phase === "cancelled" && wait) dropButtonAnswer(name, JSON.parse(wait)[3]);
-    if (here) this.feedback.textContent = message(phase);
+    if (here) this.feedback.replaceChildren(words === undefined && (pending(phase) || phase === "received") ? quiet(message(phase)) : message(phase));
     // Its row moved on (or is gone): the outcome is still told, against the conversation it was for. Typed words that did
     // not go in are told whatever the panel shows, or whether anyone sees it: quoted, until the person closes the notice.
     if (phase === "cancelled" && (!here || words !== undefined)) {

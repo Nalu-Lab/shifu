@@ -134,7 +134,7 @@ describe("one-tap answers (decision queue step 2)", () => {
   function row(shown: AgentView): Tapper {
     const view = Object.create(WaitReply.prototype) as Record<string, unknown>;
     Object.assign(view, { form: null, reserved: false, quickButtons: new Map(), identity: replyIdentity(shown),
-      agent: shown, element: { isConnected: true, closest: () => null }, feedback: { textContent: "" }, epoch: 1, staleTap: false, outstanding: new Set() });
+      agent: shown, element: { isConnected: true, closest: () => null }, feedback: { textContent: "", replaceChildren(words: { textContent: string }) { this.textContent = words.textContent; } }, epoch: 1, staleTap: false, outstanding: new Set() });
     return view as unknown as Tapper;
   }
 
@@ -164,11 +164,12 @@ describe("one-tap answers (decision queue step 2)", () => {
     expect(view.feedback.textContent).toBe(tr("等待内容已变化，没有发送", "The wait changed. Nothing was sent."));
   });
 
-  it("sends the tapped text to the exact wait the row shows", () => {
+  it("sends the tapped text to the exact wait the row shows", async () => {
     vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockResolvedValue("queued" as never);
     const kept = new Map<string, string>();
     vi.stubGlobal("localStorage", { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => kept.set(k, v), removeItem: (k: string) => kept.delete(k) });
+    vi.stubGlobal("document", { createElement: () => ({}) });
     try {
       live.agents = [finished];
       const view = row(finished);
@@ -180,6 +181,8 @@ describe("one-tap answers (decision queue step 2)", () => {
       // A second tap on the same wait is refused by the reservation.
       view.tap("Continue");
       expect(invoke).toHaveBeenCalledTimes(1);
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(view.feedback.textContent).toBe(tr("回复已排队", "Reply queued"));
     } finally {
       vi.unstubAllGlobals();
       vi.mocked(invoke).mockReset();

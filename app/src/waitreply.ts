@@ -89,6 +89,15 @@ const message = (phase: string) => ({
 
 const submitting = () => tr("正在提交回复", "Submitting reply");
 
+/** What an answer given by a button says while all is well, for a screen reader alone as long as no field is open in the row
+ *  (style.css `.quiet`): the buttons out of use show it, and no row moves for it, so that the next answer counts at once. */
+export function quiet(text: string): HTMLElement {
+  const words = document.createElement("span");
+  words.className = "quiet";
+  words.textContent = text;
+  return words;
+}
+
 /** Typed words as a notice quotes them; nothing for an answer given by a button. */
 export const quoted = (text?: string) => text === undefined ? "" : tr(`「${text}」`, ` “${text}”`);
 
@@ -190,7 +199,7 @@ export class WaitReply {
         this.busy(true);
         // Its call has not returned: that asks for the status then.
         if (this.outstanding.has(requestId)) return;
-        this.feedback.textContent = tr("正在查询回复状态", "Checking reply status");
+        this.feedback.replaceChildren(quiet(tr("正在查询回复状态", "Checking reply status")));
         void this.poll(agent.name, requestId, this.epoch, identity);
       }
     } catch {
@@ -348,7 +357,7 @@ export class WaitReply {
     this.busy(true);
     setSending(true);
     this.outstanding.add(requestId);
-    this.feedback.textContent = submitting();
+    this.feedback.replaceChildren(quiet(submitting()));
     // The person answered this wait (the Answer drawer counts it, #393), unless it turns out not to go in.
     noteButtonAnswer(agent.name, agent.wait_id);
     void invoke<Phase>("reply_to_wait", { name: agent.name, sessionId: agent.session_id, paneId: agent.pane_id,
@@ -436,7 +445,7 @@ export class WaitReply {
 
   private showPhase(phase: Phase, name: string, requestId: string, epoch: number, identity: string): void {
     const visible = epoch === this.epoch && identity === this.identity && this.current();
-    if (visible) this.feedback.textContent = message(phase);
+    if (visible) this.feedback.replaceChildren(pending(phase) || phase === "received" ? quiet(message(phase)) : message(phase));
     if (phase === "cancelled") {
       // Given back: it answered nothing (the identity is name, session, pane, wait id).
       dropButtonAnswer(name, JSON.parse(identity)[3]);
