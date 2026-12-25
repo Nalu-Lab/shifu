@@ -110,6 +110,7 @@ import { LimitsBar } from "./limitsbar";
 import { PowerButton } from "./power";
 import { RemoteButton } from "./remote";
 import { handleRemoteControlMenu, leaveRemoteController } from "./remotecontrol";
+import { keepDrafts } from "./keptdrafts";
 import {
   getActiveAgent,
   getAgentOrder,
@@ -756,6 +757,7 @@ async function main() {
     renameBot: botRename,
     openBot: (bot, anchor) => void openBot(bot, anchor).catch(reportError),
   });
+  keepDrafts();
   try {
     const bots = await botList();
     if (bots) sidebar.setBots(bots);

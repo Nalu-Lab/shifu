@@ -5,8 +5,9 @@ import { createServer } from "vite";
 const connector = process.env.SHIFU_TEST_CONNECTOR;
 
 /** Serves src/update.ts on a page whose IPC `mock` (page source, run with `mockIPC`) answers the backend, puts its
- *  toolbar entry in a <nav>, keeps the menu item as `window.menu`, and hands the page to `run`. */
-async function updatePage(mock, run) {
+ *  toolbar entry in a <nav>, keeps the menu item as `window.menu`, and hands the page to `run`. `channel`: the source of
+ *  a stand-in for the connection to another Mac. */
+async function updatePage(mock, run, channel) {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
     configFile: false,
@@ -17,8 +18,10 @@ async function updatePage(mock, run) {
     plugins: [{
       name: "update-unused-crypto",
       enforce: "pre",
-      resolveId: (id) => (id.endsWith("/crypto/pkg/shifu_channel.js") ? "\0update-unused-crypto" : undefined),
-      load: (id) => (id === "\0update-unused-crypto" ? "export default function init() {} export class Channel {}" : undefined),
+      resolveId: (id) => (id.endsWith("/crypto/pkg/shifu_channel.js") ? "\0update-unused-crypto"
+        : channel && id.endsWith("/remote/channel") ? "\0update-remote-channel" : undefined),
+      load: (id) => (id === "\0update-unused-crypto" ? "export default function init() {} export class Channel {}"
+        : id === "\0update-remote-channel" ? channel : undefined),
     }],
   });
   try {
@@ -36,6 +39,8 @@ async function updatePage(mock, run) {
       window.startUpdateChecks = update.startUpdateChecks;
       document.querySelector("nav").append(update.updateButton());
       window.store = await import("/src/store.ts");
+      window.kept = await import("/src/keptdrafts.ts");
+      window.kept.keepDrafts();
     })()`);
     await run(page);
   } finally {
@@ -267,7 +272,7 @@ it.skipIf(!connector)("asks before the restart drops what was typed and not sent
     await types(page, ["reply", "claude-1", "修复登录", "可以"], ["drawer", "claude-1", "修复登录", "先等等"], ["remote", "加州 Mac/x", "加州 Mac", "跑测试"]);
     await page.locator("nav button").click();
     await go.click();
-    expect(await status.textContent()).toBe("写了还没发送或保存：修复登录（2 处）、加州 Mac。重启后这些字就没有了。先发送、保存或复制，再更新。");
+    expect(await status.textContent()).toBe("写了还没发送或保存：修复登录（2 处）、加州 Mac。最好先发送或保存。现在就更新的话，重启后这些字在侧栏的通知里。");
     expect(await go.textContent()).toBe("仍要更新");
     // Not named, though the name is the same: other text in the same place, the same text in another, another thing.
     for (const other of [["reply", "claude-1", "修复登录", "先跑测试"], ["drawer", "claude-1", "修复登录", "先跑测试"], ["drawer", "claude-2", "修复登录", "先跑测试"]]) {
@@ -275,7 +280,7 @@ it.skipIf(!connector)("asks before the restart drops what was typed and not sent
       await types(page, other);
       await page.locator("nav button").click();
       await go.click();
-      expect([await installs(), await status.textContent()]).toEqual([0, "写了还没发送或保存：修复登录。重启后这些字就没有了。先发送、保存或复制，再更新。"]);
+      expect([await installs(), await status.textContent()]).toEqual([0, "写了还没发送或保存：修复登录。最好先发送或保存。现在就更新的话，重启后这些字在侧栏的通知里。"]);
     }
     await go.click();
     expect([await installs(), await status.textContent()]).toEqual([1, "正在连接…"]);
@@ -303,6 +308,28 @@ it.skipIf(!connector)("goes on at once when some of what it named is gone and no
   });
 }, 30000);
 
+it.skipIf(!connector)("promises the text after the restart only when it is written down, and asks again when that changed", async () => {
+  await updatePage(offered, async (page) => {
+    await page.evaluate(() => {
+      window.store.addDraftSource(() => window.typed);
+      window.writes = Storage.prototype.setItem;
+      Storage.prototype.setItem = () => { throw new Error("full"); };
+    });
+    await types(page, ["reply", "a", "a", "later"]);
+    await page.locator("nav button").click();
+    const go = page.locator(".update-actions button"), status = page.locator(".update-status");
+    const installs = () => page.evaluate(() => window.installs);
+    await go.click();
+    expect(await status.textContent()).toBe("写了还没发送或保存：a。没能暂存，重启后这些字就没有了。先发送、保存或复制，再更新。");
+    await page.evaluate(() => { Storage.prototype.setItem = window.writes; });
+    await go.click();
+    expect([await installs(), await status.textContent()]).toEqual([0, "写了还没发送或保存：a。最好先发送或保存。现在就更新的话，重启后这些字在侧栏的通知里。"]);
+    expect((await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).sort().map((key) => localStorage[key]))).join()).toContain("later");
+    await go.click();
+    expect(await installs()).toBe(1);
+  });
+}, 30000);
+
 it.skipIf(!connector)("Enter held down asks and does not answer; pressed again it does", async () => {
   await updatePage(offered, async (page) => {
     await page.evaluate(() => window.store.addDraftSource(() => window.typed));
@@ -319,30 +346,50 @@ it.skipIf(!connector)("Enter held down asks and does not answer; pressed again i
 }, 30000);
 
 it.skipIf(!connector)("knows of a goal being edited and of a reply to another Mac", async () => {
-  await updatePage(`(cmd) => cmd === "remote_macs_load"
+  await updatePage(`(cmd, args) => cmd === "task_goal_save" ? new Promise((ok) => { window.goalSaved = () => ok({ saved: true, goal: { path: "/g", text: args.text } }); })
+    : cmd === "remote_macs_load"
     ? [{ name: "加州 Mac", relay: "https://127.0.0.1:1", host: "1".repeat(32), credential: { id: "2".repeat(32), key: "3".repeat(64) } }] : null`, async (page) => {
     const typed = () => page.evaluate(() => window.store.drafts().map((d) => [d.label, d.text]));
     await page.evaluate(`(async () => { window.progressPage = await import("/src/progress.ts"); window.remote = await import("/src/remotecontrol.ts"); })()`);
     await page.evaluate(() => {
-      const task = { id: "t-1", project: "/w", name: "求职", auto_name: false, created_at: 0, agents: [] };
-      window.goals = new window.progressPage.ProgressPage(() => {}, () => [task]);
+      const tasks = [["t-1", "求职"], ["t-2", "搬家"]].map(([id, name]) => ({ id, project: "/w", name, auto_name: false, created_at: 0, agents: [] }));
+      window.goals = new window.progressPage.ProgressPage(() => {}, () => tasks);
       window.goals.element.hidden = false;
       document.body.append(window.goals.element);
-      window.goals.setTaskGoals({ "t-1": { path: "/g/t-1.md", text: "# 终点\r\n拿到 offer\r\n" } });
+      window.goals.setTaskGoals({ "t-1": { path: "/g/t-1.md", text: "# 终点\r\n拿到 offer\r\n" }, "t-2": { path: "/g/t-2.md", text: "# 终点\n搬完\n" } });
       window.store.addDraftSource(() => window.goals.drafts);
     });
-    await page.locator(".goal-head").click();
+    await page.locator(".goal-head", { hasText: "求职" }).click();
     await page.getByRole("button", { name: "编辑" }).click();
     expect(await typed()).toEqual([]);
     // A conversation writes a note to the file meanwhile: nothing was typed.
-    await page.evaluate(() => window.goals.setTaskGoals({ "t-1": { path: "/g/t-1.md", text: "# 终点\r\n拿到 offer\r\n# 记录\r\n- 投了三家\r\n" } }));
+    await page.evaluate(() => window.goals.setTaskGoals({ "t-1": { path: "/g/t-1.md", text: "# 终点\r\n拿到 offer\r\n# 记录\r\n- 投了三家\r\n" }, "t-2": { path: "/g/t-2.md", text: "# 终点\n搬完\n" } }));
     expect(await typed()).toEqual([]);
     const area = page.locator(".goal-editor-text");
     await area.press("End");
     await area.pressSequentially("x");
     expect(await typed()).toEqual([["「求职」的目标", await area.inputValue()]]);
-    await page.getByRole("button", { name: "取消" }).click();
+    // Another goal is opened in the editor: what was typed in this one is in a notice.
+    await page.evaluate(() => { window.told = []; window.store.onError((text, keep) => { if (keep) window.told.push(text); }); });
+    const before = await area.inputValue();
+    await page.locator(".goal-head", { hasText: "搬家" }).click();
+    await page.getByRole("button", { name: "编辑" }).last().click();
+    expect(await page.evaluate(() => window.told)).toEqual([`还没发送或保存（「求职」的目标）：${before}`]);
     expect(await typed()).toEqual([]);
+    await area.press("End");
+    await area.pressSequentially("y");
+    const kept = async () => (await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).sort().map((key) => localStorage[key]))).join();
+    await expect.poll(kept).toContain("「搬家」的目标");
+    await page.getByRole("button", { name: "保存" }).click();
+    await expect.poll(() => page.evaluate(() => !!window.goalSaved)).toBe(true);
+    expect(await kept()).toContain("「搬家」的目标");
+    // Saved, it is forgotten at once: read before the next look can come.
+    expect(await page.evaluate(async () => {
+      window.goalSaved();
+      while (document.querySelector(".goal-editor")) await new Promise((ok) => setTimeout(ok));
+      return Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).sort().map((key) => localStorage[key]);
+    })).toEqual([]);
+    expect(await page.evaluate(() => window.told.length)).toBe(1);
 
     await page.evaluate(() => {
       document.body.append(Object.assign(document.createElement("div"), { id: "app" }));
@@ -358,4 +405,84 @@ it.skipIf(!connector)("knows of a goal being edited and of a reply to another Ma
     await type("  ");
     expect(await typed()).toEqual([]);
   });
+}, 30000);
+
+it.skipIf(!connector)("a reply typed while a conversation is created on another Mac is in a notice once that one opens, or once it is disconnected; one it asked about is not", async () => {
+  await updatePage(`(cmd) => cmd === "remote_macs_load"
+    ? [{ name: "加州 Mac", relay: "https://127.0.0.1:1", host: "1".repeat(32), credential: { id: "2".repeat(32), key: "3".repeat(64) } }] : null`, async (page) => {
+    await page.evaluate(`(async () => {
+      // On this bare page the terminal and what holds it would make each other larger without end.
+      window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+      window.remote = await import("/src/remotecontrol.ts");
+      window.told = [];
+      window.store.onError((text, keep) => { if (keep) window.told.push(text); });
+      window.confirm = (text) => { window.asked = text; return true; };
+      document.body.append(Object.assign(document.createElement("div"), { id: "app" }));
+      window.remote.showRemoteController(document.querySelector("nav button"), () => {}, () => {});
+    })()`);
+    await page.getByRole("button", { name: "加州 Mac" }).click();
+    const reply = page.locator(".remote-control-workspace textarea[aria-label='回复远端会话']");
+    await page.locator(".remote-control-rows button[data-name=far]").click();
+    await expect.poll(() => reply.isEnabled()).toBe(true);
+    await reply.fill("先跑测试");
+    const kept = async () => (await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).sort().map((key) => localStorage[key]))).join();
+    await expect.poll(kept).toContain("先跑测试");
+    expect(await page.evaluate(async () => {
+      document.querySelector(".remote-control-reply").requestSubmit();
+      const field = document.querySelector(".remote-control-reply textarea");
+      while (field.value) await new Promise((ok) => setTimeout(ok));
+      return Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).sort().map((key) => localStorage[key]);
+    })).toEqual([]);
+    // `null`: nothing is typed after the question. The same words typed again are not those it asked about.
+    for (const [asked, later, told] of [["旧的", null, []], ["", "先跑测试", ["还没发送或保存（远程 Mac「加州 Mac」）：先跑测试"]], ["好的", "好的", ["还没发送或保存（远程 Mac「加州 Mac」）：好的"]]]) {
+      await page.evaluate(() => { window.told.length = 0; });
+      await reply.fill(asked);
+      await page.locator(".remote-control-sessions > button").first().click();
+      const create = page.locator(".remote-control-create button[type=submit]");
+      await expect.poll(() => create.isEnabled()).toBe(true);
+      await create.click();
+      await expect.poll(() => page.evaluate(() => !!window.creates)).toBe(true);
+      expect(await page.evaluate(() => !!window.asked)).toBe(!!asked);
+      if (later !== null) await reply.fill(later);
+      await page.evaluate(() => { window.creates(); window.creates = window.asked = null; });
+      await expect.poll(() => reply.inputValue()).toBe("");
+      expect(await page.evaluate(() => window.told)).toEqual(told);
+    }
+    // Disconnected before the other Mac has answered.
+    for (const [asked, later, told] of [["旧的", null, []], ["旧的", "再跑一次", ["还没发送或保存（远程 Mac「加州 Mac」）：再跑一次"]]]) {
+      await page.evaluate(() => { window.told.length = 0; window.creates = null; });
+      if (!await reply.count()) {
+        await page.evaluate(() => { window.remote.showRemoteController(document.querySelector("nav button"), () => {}, () => {}); });
+        await page.getByRole("button", { name: "加州 Mac" }).click();
+        await page.locator(".remote-control-rows button[data-name=far]").click();
+        await expect.poll(() => reply.isEnabled()).toBe(true);
+      }
+      await reply.fill(asked);
+      await page.locator(".remote-control-sessions > button").first().click();
+      const create = page.locator(".remote-control-create button[type=submit]");
+      await expect.poll(() => create.isEnabled()).toBe(true);
+      await create.click();
+      await expect.poll(() => page.evaluate(() => !!window.creates)).toBe(true);
+      if (later !== null) await reply.fill(later);
+      await page.locator(".remote-control-disconnect").click();
+      await expect.poll(() => reply.count()).toBe(0);
+      expect(await page.evaluate(() => window.told)).toEqual(told);
+    }
+  }, `export const parsePairLink = () => null;
+    export class RemoteChannel {
+      authorized = true; supportsSessionCreate = true; made = [];
+      constructor(target, credential, temporary, store, said) { this.target = target; setTimeout(() => said("")); }
+      async list() { return ["far", ...this.made].map((name) => ({ name, title: name, kind: "claude", task: null, status: "running", cwd: "/w" })); }
+      async catalog() { return { projects: [{ name: "w", path: "/w" }], agents: [{ name: "Claude", kind: "claude", installed: true }] }; }
+      create() { const name = "new-" + this.made.length; return new Promise((ok) => { window.creates = () => { this.made.push(name); ok(name); }; }); }
+      open() {
+        const socket = { close() {}, send(raw) {
+          const { type, id } = JSON.parse(raw);
+          if (type === "paste") setTimeout(() => socket.onmessage({ data: JSON.stringify({ type: "sent", id }) }));
+        } };
+        setTimeout(() => socket.onmessage({ data: JSON.stringify({ type: "ready", cols: 80, rows: 24 }) }));
+        return socket;
+      }
+      close() {} fail() {}
+    }`);
 }, 30000);

@@ -479,6 +479,8 @@ scene("the strip from the keyboard: Tab goes down it, Enter and Space press, and
   await expect.poll(() => number(page)).toBe("8");
   const labels = await strip(page).locator("button:visible").evaluateAll((all) => all.map((b) => b.getAttribute("aria-label")));
   expect(labels.slice(0, 4)).toEqual(["Projects", "8 waiting for you", "Search conversations", "Progress"]);
+  // The terminal takes the keyboard once it is attached, as at every start: not in the middle of this.
+  await expect.poll(() => focused(page)).toBe("Terminal input");
   await first(page).focus();
   const passed = [await focused(page)];
   while (passed.length < labels.length) {
