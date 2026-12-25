@@ -3,6 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isChinese, tr } from "./i18n";
+import { saveDrafts } from "./keptdrafts";
 import { drafts, type Draft } from "./store";
 
 export interface UpdateCheck {
@@ -241,16 +242,19 @@ function showAvailable(check: UpdateCheck): void {
     // The restart moves what is typed and not sent to a notice (keptdrafts.ts), where it can only be copied from, so the
     // card names it before anything is installed, and "Update Anyway" is for the drafts it named and no other, in this one
     // attempt. A double click, or Enter held down, does not answer.
-    let named = new Set<string>();
+    let named = new Set<string>(), promised = false;
     const go = button(tr("更新并重启", "Update and Restart"), true, (click) => {
-      const typed = drafts();
-      if (!typed.length || (click.detail < 2 && typed.every((d) => named.has(draftKey(d))))) { void install(); return; }
+      const typed = drafts(), kept = saveDrafts();
+      if (!typed.length || (click.detail < 2 && kept === promised && typed.every((d) => named.has(draftKey(d))))) { void install(); return; }
       named = new Set(typed.map(draftKey));
+      promised = kept;
       status.hidden = false;
       status.classList.add("error");
       const names = draftNames(typed);
-      status.textContent = tr(`写了还没发送或保存：${names}。最好先发送或保存。现在就更新的话，重启后这些字在侧栏的通知里。`,
-        `Typed and not sent or saved yet: ${names}. Best send or save it first. If you update now, it is in a sidebar notice after the restart.`);
+      status.textContent = kept ? tr(`写了还没发送或保存：${names}。最好先发送或保存。现在就更新的话，重启后这些字在侧栏的通知里。`,
+        `Typed and not sent or saved yet: ${names}. Best send or save it first. If you update now, it is in a sidebar notice after the restart.`)
+        : tr(`写了还没发送或保存：${names}。没能暂存，重启后这些字就没有了。先发送、保存或复制，再更新。`,
+          `Typed and not sent or saved yet: ${names}. It could not be kept, so the restart loses it. Send, save or copy it first.`);
       go.textContent = tr("仍要更新", "Update Anyway");
     });
     go.addEventListener("keydown", (e) => { if (e.repeat) e.preventDefault(); });

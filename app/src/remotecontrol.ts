@@ -9,6 +9,7 @@ import { specOf } from "./models";
 import { markFor, vendorIcon } from "./vendoricons";
 import { remoteAgents, remoteTaskGroups, remoteStatus, type RemoteAgent as Agent } from "./remoteagents";
 import { tr } from "./i18n";
+import { leaveInNotice } from "./keptdrafts";
 import { addDraftSource, type Draft } from "./store";
 
 const button = (text: string) => Object.assign(document.createElement("button"), {type: "button", className: "btn", textContent: text});
@@ -169,6 +170,7 @@ class RemoteView {
   private async createSession() {
     if (this.createButton.disabled) return;
     if (this.reply.value && !confirm(tr("新建并进入远端会话会清空未发送的回复，继续吗？", "Creating and opening a remote conversation clears your unsent reply. Continue?"))) return;
+    const dropped = this.reply.value;
     this.creating = true; this.creationText(""); this.controls();
     let created = false;
     try {
@@ -180,6 +182,8 @@ class RemoteView {
       this.renderRows(values);
       const agent = values.find(a => a.name === name);
       if (!agent) {this.creationText(tr("会话已创建，请刷新会话列表后进入。", "Conversation created. Refresh the list to open it.")); return;}
+      // Typed while it was created, so nobody was asked about it.
+      if (this.reply.value !== dropped) leaveInNotice(this.drafts);
       this.open(agent, true); this.createForm.hidden = true;
     } catch (error) {if (!this.disposed) this.creationText(created ? tr("会话已创建，连接恢复后请刷新会话列表进入。", "Conversation created. Once the connection is back, refresh the list to open it.") : error instanceof Error ? error.message : String(error));}
     finally {this.creating = false; this.controls();}

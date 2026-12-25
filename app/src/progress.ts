@@ -2,6 +2,7 @@
 import { taskGoalAssign, taskGoalSave, taskGoalTell, type GoalNotification } from "./api";
 import { type AgentView, agentLabel, statusLabel, viewKey, sortAgents } from "./format";
 import { type Draft, getAgentOrder, reportError } from "./store";
+import { leaveInNotice, saveDrafts } from "./keptdrafts";
 import { inDraggedOrder, projectName, type Task, taskAgents, taskLabel } from "./tasks";
 import { tr } from "./i18n";
 
@@ -557,6 +558,8 @@ export class ProgressPage {
     };
     button(isWritten ? tr("编辑", "Edit") : tr("自己写", "Write It Myself"), () => {
       const { form, area } = this.editor(id, this.taskGoals[id]?.text ?? "");
+      // Another goal may be open in the editor: what was typed there is not dropped with it.
+      leaveInNotice(this.drafts);
       // As the field has it: without \r\n.
       this.editing = { id, form, area, clean: area.value };
       this.render();
@@ -586,6 +589,8 @@ export class ProgressPage {
       if (this.editing?.form !== form) return;
       this.editing = null;
       this.render();
+      // Saved or cancelled: a quit right after must not tell it as unsaved.
+      saveDrafts();
     };
     cancel.addEventListener("click", done);
     // The file the typing is on top of. The task's conversations tick and annotate the same file.

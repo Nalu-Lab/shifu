@@ -1737,6 +1737,8 @@ export class Sidebar {
     const drop = () => void (this.pointing ? window.setTimeout(drop, ERROR_SHOW_MS) : this.dropError(id));
     if (!keep) window.setTimeout(drop, ERROR_SHOW_MS);
     this.renderErrors();
+    // Not below notices that stay until they are closed: it goes by itself, seen or not.
+    if (!keep) this.errorBox.scrollTop = this.errorBox.scrollHeight;
   }
 
   private dropError(id: number): void {

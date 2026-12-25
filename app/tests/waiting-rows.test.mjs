@@ -93,7 +93,7 @@ async function start(browser, server, agents, { width = 1440, height = 900, scal
         case "seen_load": return {};
         case "tasks_load": return copy(state.file);
         case "task_set_current": state.file.current = args.id; return copy(state.file);
-        case "reply_to_wait": works(waits(args)); return "queued";
+        case "reply_to_wait": if (state.replyError) throw state.replyError; works(waits(args)); return "queued";
         case "answer_ask": {
           const agent = state.agents.find((a) => a.name === args.name);
           if (agent?.ask?.id !== args.askId) throw "already_answered";
@@ -1321,10 +1321,10 @@ scene("what was typed and not sent is in a notice after a restart, until the per
   await type(page, "Push notifications", "No, only errors");
   await expect.poll(() => kept(page)).toContain("wait for CI");
   await expect.poll(() => kept(page)).toContain("only errors");
-  // Sent, and erased: neither is told as unsent.
+  // Sent: it is not told as unsent.
   await row(page, "Push notifications").locator(".wait-reply-form input").press("Enter");
   await expect.poll(() => kept(page)).not.toContain("only errors");
-  const told = "Not sent or saved when Shifu closed (Fix login redirect): No, wait for CI";
+  const told = "Not sent or saved (Fix login redirect): No, wait for CI";
   for (let i = 0; i < 2; i++) {
     page = await restart(page);
     // The second time it is the notice that was open, as it was.
@@ -1333,6 +1333,23 @@ scene("what was typed and not sent is in a notice after a restart, until the per
     expect(JSON.parse(await kept(page))).toEqual([told]);
     expect(await calls(page, "reply_to_wait")).toEqual([]);
   }
+  // Refused, or cancelled later, with nothing else typed: it is a draft again, or in a notice, and written down again.
+  await page.locator(".sidebar-error-close").click();
+  await expect.poll(() => kept(page)).toBeNull();
+  await page.evaluate("void (window.__state.replyError = 'stale_wait')");
+  await type(page, "Push notifications", "No, only errors");
+  await row(page, "Push notifications").locator(".wait-reply-form input").press("Enter");
+  await expect.poll(() => calls(page, "reply_to_wait")).toHaveLength(1);
+  await expect.poll(() => kept(page), { timeout: 3000 }).toContain("only errors");
+  page = await restart(page);
+  await expect.poll(() => notices(page)).toEqual(["Not sent or saved (Push notifications): No, only errors"]);
+  await page.evaluate("void (window.__state.outcome = 'cancelled')");
+  await type(page, "Fix login redirect", "No, use Lax");
+  await page.locator(".sidebar-error-close").click();
+  await row(page, "Fix login redirect").locator(".wait-reply-form input").press("Enter");
+  await expect.poll(() => kept(page), { timeout: 8000 }).toContain("use Lax");
+  page = await restart(page);
+  await expect.poll(async () => (await notices(page)).join()).toContain("use Lax");
   await type(page, "Fix login redirect", "x");
   await expect.poll(async () => JSON.parse(await kept(page)).length).toBe(2);
   await row(page, "Fix login redirect").locator(".wait-reply-form input").fill("");
@@ -1340,18 +1357,25 @@ scene("what was typed and not sent is in a notice after a restart, until the per
   await expect.poll(() => kept(page)).toBeNull();
 });
 
-scene("a long goal in a notice keeps its lines and hides no other notice", async (open) => {
-  const reply = "Not sent or saved when Shifu closed (Fix login redirect): No, wait for CI", goal = ["# Goal", ...Array.from({ length: 40 }, (_, i) => `- [ ] step ${i + 1}`)].join("\n");
-  const page = await open(sample(), { storage: { "shifu.unsentDrafts": JSON.stringify([reply, goal]) } });
-  const [short, long] = [0, 1].map((i) => page.locator(".sidebar-errors .sidebar-error").nth(i));
-  await long.waitFor();
+scene("a long goal in a notice keeps its lines and hides no other notice, nor an error that comes later", async (open) => {
+  const reply = "Not sent or saved (Fix login redirect): No, wait for CI", goal = ["# Goal", ...Array.from({ length: 40 }, (_, i) => `- [ ] step ${i + 1}`)].join("\n");
+  const page = await open(sample(), { storage: { "shifu.unsentDrafts": JSON.stringify([goal, reply, `${reply} as well`, `${reply}, then tag it`]) } });
+  const notice = (i) => page.locator(".sidebar-errors .sidebar-error").nth(i);
+  await notice(3).waitFor();
   await shot(page, "kept-notices");
-  for (const notice of [short, long]) expect(await notice.evaluate((e) => e.scrollHeight - e.clientHeight)).toBe(0);
-  const list = await page.locator(".sidebar-errors").evaluate((e) => { const { top, bottom } = e.getBoundingClientRect(); return { top, bottom, scrolls: e.scrollHeight > e.clientHeight }; });
-  const { top, bottom } = await box(short);
-  expect([top >= list.top, bottom <= list.bottom, list.scrolls]).toEqual([true, true, true]);
-  // As it is copied.
-  expect(await long.locator("span").evaluate((e) => { getSelection().selectAllChildren(e); return getSelection().toString(); })).toBe(goal);
+  const inView = (i) => notice(i).evaluate((e) => {
+    const { top, bottom } = e.getBoundingClientRect(), list = e.parentElement.getBoundingClientRect();
+    return top >= list.top && bottom <= list.bottom + 1 && e.scrollHeight - e.clientHeight <= 0;
+  });
+  expect(await inView(1)).toBe(true);
+  // As it is copied, and closed from its end.
+  expect(await notice(0).locator("span").evaluate((e) => { getSelection().selectAllChildren(e); return getSelection().toString(); })).toBe(goal);
+  await notice(0).evaluate((e) => { e.scrollTop = e.scrollHeight; });
+  const close = notice(0).locator(".sidebar-error-close");
+  expect(await close.evaluate((e) => { const { left, top } = e.getBoundingClientRect(); return document.elementFromPoint(left + 3, top + 3) === e; })).toBe(true);
+  await page.evaluate(`import("/src/store.ts").then((store) => store.reportError("The conversation could not be opened."))`);
+  await notice(4).waitFor();
+  expect(await inView(4)).toBe(true);
 });
 
 scene("what became of an answer is told also once its row has gone from under the pointer", async (open) => {
