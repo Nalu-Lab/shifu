@@ -60,8 +60,8 @@ class RemoteView {
   private createNotice = document.createElement("p");
   private versionNotice = document.createElement("p");
   private creating = false;
-  /** The reply the person was asked about, and gave up, when that conversation was asked for. */
-  private givenUp = "";
+  /** The person was asked about the reply in the field, and gave it up. Not what they type after that. */
+  private givenUp = false;
   private catalogBusy = false;
   private local = Array.from(document.querySelectorAll<HTMLElement>(".app-body, .statusbar, .side-toggle"), element => ({element, inert: element.inert}));
 
@@ -123,7 +123,7 @@ class RemoteView {
     const form = document.createElement("form"); form.className = "remote-control-reply";
     const tools = document.createElement("div"); tools.className = "remote-control-tools";
     tools.append(keys, Object.assign(document.createElement("span"), {className: "remote-control-send-hint", textContent: tr("⌘ Enter 发送", "⌘ Enter to send")}));
-    this.reply.setAttribute("aria-label", tr("回复远端会话", "Reply to remote conversation")); this.reply.placeholder = tr("回复远端会话", "Reply to remote conversation"); this.reply.oninput = () => this.controls(); this.send.type = "submit";
+    this.reply.setAttribute("aria-label", tr("回复远端会话", "Reply to remote conversation")); this.reply.placeholder = tr("回复远端会话", "Reply to remote conversation"); this.reply.oninput = () => {this.givenUp = false; this.controls();}; this.send.type = "submit";
     this.send.classList.add("primary"); form.append(tools, this.reply, this.send); form.onsubmit = e => {e.preventDefault(); this.submit();};
     this.reply.onkeydown = e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) {e.preventDefault(); this.submit();} };
     pane.append(paneHead, viewport, this.notice, form); body.append(side, pane); this.root.append(head, body);
@@ -172,7 +172,7 @@ class RemoteView {
   private async createSession() {
     if (this.createButton.disabled) return;
     if (this.reply.value && !confirm(tr("新建并进入远端会话会清空未发送的回复，继续吗？", "Creating and opening a remote conversation clears your unsent reply. Continue?"))) return;
-    this.givenUp = this.reply.value;
+    this.givenUp = true;
     this.creating = true; this.creationText(""); this.controls();
     let created = false;
     try {
@@ -190,7 +190,7 @@ class RemoteView {
     finally {this.creating = false; this.controls();}
   }
   /** What was typed while a conversation was being created: nobody was asked about it. */
-  private leaveTyped() {if (this.reply.value !== this.givenUp) leaveInNotice(this.drafts);}
+  private leaveTyped() {if (!this.givenUp) leaveInNotice(this.drafts);}
   private cancelPending() {
     if (this.pending) this.noticeText(tr("发送结果未确认，请查看远端终端后再决定是否重发。", "Delivery not confirmed. Check the remote terminal before sending again."));
     this.pending = null; clearTimeout(this.ackTimer); this.controls();

@@ -93,7 +93,7 @@ async function start(browser, server, agents, { width = 1440, height = 900, scal
         case "seen_load": return {};
         case "tasks_load": return copy(state.file);
         case "task_set_current": state.file.current = args.id; return copy(state.file);
-        case "reply_to_wait": if (state.replyError) throw state.replyError; works(waits(args)); return "queued";
+        case "reply_to_wait": if (state.replyError) { await new Promise((ok) => setTimeout(ok, 100)); throw state.replyError; } works(waits(args)); return "queued";
         case "answer_ask": {
           const agent = state.agents.find((a) => a.name === args.name);
           if (agent?.ask?.id !== args.askId) throw "already_answered";
@@ -1318,6 +1318,13 @@ scene("what was typed and not sent is in a notice after a restart, until the per
     await click(page);
     await row(page, title).locator(".wait-reply-form input").fill(text);
   };
+  /** What is stored at every change of the page: a text that comes back is there with it, not a look later. */
+  const watch = (page) => page.evaluate(`(() => {
+    window.__stored = [];
+    new MutationObserver(() => window.__stored.push({ sending: !!document.querySelector(".wait-reply-form input:disabled"), notices: document.querySelectorAll(".sidebar-error > span").length,
+      texts: Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).map((key) => localStorage[key]).join() })).observe(document.body, { subtree: true, childList: true, attributes: true });
+  })()`);
+  const stored = (page) => page.evaluate("window.__stored");
   let page = await open(sample());
   await type(page, "Fix login redirect", "No, wait for CI");
   await type(page, "Push notifications", "No, only errors");
@@ -1335,21 +1342,33 @@ scene("what was typed and not sent is in a notice after a restart, until the per
     expect(await kept(page)).toEqual([told]);
     expect(await calls(page, "reply_to_wait")).toEqual([]);
   }
-  // Refused, or cancelled later, with nothing else typed: it is a draft again, or in a notice, and written down again.
-  await page.locator(".sidebar-error-close").click();
-  await expect.poll(() => kept(page)).toEqual([]);
-  await page.evaluate("void (window.__state.replyError = 'stale_wait')");
-  await type(page, "Push notifications", "No, only errors");
-  await row(page, "Push notifications").locator(".wait-reply-form input").press("Enter");
-  await expect.poll(() => calls(page, "reply_to_wait")).toHaveLength(1);
-  await expect.poll(() => said(page), { timeout: 3000 }).toContain("only errors");
-  page = await restart(page);
-  await expect.poll(() => notices(page)).toEqual(["Not sent or saved (Push notifications): No, only errors"]);
-  await page.evaluate("void (window.__state.outcome = 'cancelled')");
+  // No answer, refused, or cancelled later, with nothing else typed: it is a draft again, or in a notice, and written down again.
+  for (const [error, text] of [["no answer", "No, only failures"], ["stale_wait", "No, only errors"]]) {
+    await page.locator(".sidebar-error-close").click();
+    await expect.poll(() => kept(page)).toEqual([]);
+    await page.evaluate(`void (window.__state.replyError = ${JSON.stringify(error)})`);
+    await type(page, "Push notifications", text);
+    await watch(page);
+    await row(page, "Push notifications").locator(".wait-reply-form input").press("Enter");
+    await expect.poll(() => calls(page, "reply_to_wait")).toHaveLength(1);
+    await expect.poll(async () => (await stored(page)).at(-1)?.sending).toBe(false);
+    const at = await stored(page);
+    expect(at.some((then) => then.sending && !then.texts)).toBe(true);
+    expect([error, at[at.findLastIndex((then) => then.sending) + 1].texts]).toEqual([error, `Not sent or saved (Push notifications): ${text}`]);
+    page = await restart(page);
+    await expect.poll(() => notices(page)).toEqual([`Not sent or saved (Push notifications): ${text}`]);
+  }
+  await page.evaluate("void (window.__state.outcome = 'written')");
   await type(page, "Fix login redirect", "No, use Lax");
   await page.locator(".sidebar-error-close").click();
+  await watch(page);
   await row(page, "Fix login redirect").locator(".wait-reply-form input").press("Enter");
-  await expect.poll(() => said(page), { timeout: 8000 }).toContain("use Lax");
+  await expect.poll(() => kept(page)).toEqual([]);
+  await page.evaluate("void (window.__state.outcome = 'cancelled')");
+  // From when it was sent and nothing was stored: the first change that brings a notice.
+  const cancelled = async () => { const at = await stored(page); return at.slice(at.findIndex((then) => !then.texts)).find((then) => then.notices); };
+  await expect.poll(async () => !!await cancelled(), { timeout: 8000 }).toBe(true);
+  expect((await cancelled()).texts).toContain("use Lax");
   page = await restart(page);
   await expect.poll(async () => (await notices(page)).join()).toContain("use Lax");
   await type(page, "Fix login redirect", "x");

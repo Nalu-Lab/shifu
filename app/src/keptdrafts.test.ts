@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const listeners = new Map<string, (e: unknown) => void>();
-const reply = (text: string) => ({ field: "reply", of: "a", label: "Login", text });
+const reply = (text: string, of = text) => ({ field: "reply", of, label: "Login", text });
 
 /** A fresh window over `store`, with its notices and the drafts in it. */
 async function start(store: Map<string, string>, setItem = (key: string, value: string) => void store.set(key, value), ended = true) {
@@ -13,7 +13,7 @@ async function start(store: Map<string, string>, setItem = (key: string, value: 
   const { keepDrafts, leaveInNotice, saveDrafts } = await import("./keptdrafts");
   const typed: ReturnType<typeof reply>[] = [], notices: string[] = [], errors: string[] = [];
   onError((message, keep) => void (keep ? notices : errors).push(message));
-  addDraftSource(() => typed);
+  addDraftSource(() => typed.map((draft) => ({ ...draft })));
   addDraftSource(() => notices.map((text, i) => ({ field: "notice", of: String(i), label: "a notice", text })));
   expect(saveDrafts()).toBe(false);
   keepDrafts({ get length() { return store.size; }, key: (i) => [...store.keys()][i] ?? null,
@@ -175,9 +175,10 @@ it("writes what is new in the room of what went", async () => {
   const { typed, saveDrafts, errors } = await start(store, (key, value) => { if (store.size) throw new Error("full"); store.set(key, value); });
   typed.push(reply("go"));
   expect(saveDrafts()).toBe(true);
-  typed[0].text = "go on";
+  // Sent, and something else typed for another conversation.
+  typed[0] = reply("no, wait");
   expect([saveDrafts(), errors]).toEqual([true, []]);
-  expect([...store.values()].join()).toContain("go on");
+  expect([...store.values()].join()).toContain("no, wait");
 });
 
 it("writes a text that stays in its field or notice once", async () => {
@@ -198,4 +199,31 @@ it("shows one text that two copies of the app left once, and forgets both with i
   notices.length = 0;
   happens("click");
   expect([...store.keys()]).toEqual(["shifu.other"]);
+});
+
+it("keeps the copy it has while what is to replace it is refused", async () => {
+  type Window = Awaited<ReturnType<typeof start>>;
+  for (const [what, change] of Object.entries<(w: Window) => void>({
+    "a new title": ({ typed }) => { typed[0].label = "Fix login redirect"; },
+    "typed on": ({ typed }) => { typed[0].text = "wait for CI, then tag it"; },
+    "one letter erased": ({ typed }) => { typed[0].text = "wait for C"; },
+    "in a notice that says more": ({ typed, notices }) => { typed.length = 0; notices.push("Your reply “wait for CI” was cancelled."); },
+  })) {
+    const store = new Map<string, string>();
+    let full = false;
+    const first = await start(store, (key, value) => { if (full) throw new Error("full"); store.set(key, value); });
+    first.typed.push(reply("wait for CI", "a"));
+    expect(first.saveDrafts()).toBe(true);
+    const before = [...store.values()];
+    full = true;
+    change(first);
+    expect([what, first.saveDrafts(), first.saveDrafts(), [...store.values()]]).toEqual([what, false, false, before]);
+    // There is room again: only what is there now is told.
+    full = false;
+    expect([what, first.saveDrafts(), store.size, [...store.values()].join() === before.join()]).toEqual([what, true, 1, false]);
+    // Sent, it goes, also while nothing can be written.
+    full = true;
+    first.typed.length = first.notices.length = 0;
+    expect([what, first.saveDrafts(), store.size]).toEqual([what, true, 0]);
+  }
 });

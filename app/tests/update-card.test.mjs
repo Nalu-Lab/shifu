@@ -433,7 +433,9 @@ it.skipIf(!connector)("a reply typed while a conversation is created on another 
       while (field.value) await new Promise((ok) => setTimeout(ok));
       return Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).sort().map((key) => localStorage[key]);
     })).toEqual([]);
-    for (const [asked, later, told] of [["旧的", "旧的", []], ["", "先跑测试", ["还没发送或保存（远程 Mac「加州 Mac」）：先跑测试"]]]) {
+    // `null`: nothing is typed after the question. The same words typed again are not those it asked about.
+    for (const [asked, later, told] of [["旧的", null, []], ["", "先跑测试", ["还没发送或保存（远程 Mac「加州 Mac」）：先跑测试"]], ["好的", "好的", ["还没发送或保存（远程 Mac「加州 Mac」）：好的"]]]) {
+      await page.evaluate(() => { window.told.length = 0; });
       await reply.fill(asked);
       await page.locator(".remote-control-sessions > button").first().click();
       const create = page.locator(".remote-control-create button[type=submit]");
@@ -441,13 +443,13 @@ it.skipIf(!connector)("a reply typed while a conversation is created on another 
       await create.click();
       await expect.poll(() => page.evaluate(() => !!window.creates)).toBe(true);
       expect(await page.evaluate(() => !!window.asked)).toBe(!!asked);
-      await reply.fill(later);
+      if (later !== null) await reply.fill(later);
       await page.evaluate(() => { window.creates(); window.creates = window.asked = null; });
       await expect.poll(() => reply.inputValue()).toBe("");
       expect(await page.evaluate(() => window.told)).toEqual(told);
     }
     // Disconnected before the other Mac has answered.
-    for (const [asked, later, told] of [["旧的", "旧的", []], ["旧的", "再跑一次", ["还没发送或保存（远程 Mac「加州 Mac」）：再跑一次"]]]) {
+    for (const [asked, later, told] of [["旧的", null, []], ["旧的", "再跑一次", ["还没发送或保存（远程 Mac「加州 Mac」）：再跑一次"]]]) {
       await page.evaluate(() => { window.told.length = 0; window.creates = null; });
       if (!await reply.count()) {
         await page.evaluate(() => { window.remote.showRemoteController(document.querySelector("nav button"), () => {}, () => {}); });
@@ -461,7 +463,7 @@ it.skipIf(!connector)("a reply typed while a conversation is created on another 
       await expect.poll(() => create.isEnabled()).toBe(true);
       await create.click();
       await expect.poll(() => page.evaluate(() => !!window.creates)).toBe(true);
-      await reply.fill(later);
+      if (later !== null) await reply.fill(later);
       await page.locator(".remote-control-disconnect").click();
       await expect.poll(() => reply.count()).toBe(0);
       expect(await page.evaluate(() => window.told)).toEqual(told);

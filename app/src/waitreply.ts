@@ -4,6 +4,7 @@ import { type AgentView, displayKey } from "./format";
 import { tr } from "./i18n";
 import { getAgents, reportError, reportKept } from "./store";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
+import { saveDrafts } from "./keptdrafts";
 import { MOVED, bindPress, movedText, takePress } from "./onetap";
 
 let nextReply = 0;
@@ -401,6 +402,7 @@ export class WaitReply {
         setSending(false);
         typed?.redraw(true);
         this.onDraft();
+        saveDrafts();
         if (epoch !== this.epoch || identity !== this.identity) return;
         this.busy(false);
         if (!this.current()) {
@@ -429,6 +431,7 @@ export class WaitReply {
       else if (epoch === this.epoch) this.feedback.textContent = answered();
       typed?.redraw(true);
       this.onDraft();
+      saveDrafts();
     });
   }
 
@@ -449,6 +452,7 @@ export class WaitReply {
         `Delivery of your reply${quoted(text)} to “${name}” is unconfirmed. Open the original conversation to check.`)
       : tr(`给「${name}」的回复${quoted(text)}已取消，请打开原对话查看。`,
         `Your reply${quoted(text)} to “${name}” was cancelled. Open the original conversation to check.`));
+    if (text !== undefined) saveDrafts();
   }
 
   private showPhase(phase: Phase, name: string, requestId: string, epoch: number, identity: string): void {
