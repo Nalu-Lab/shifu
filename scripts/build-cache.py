@@ -68,6 +68,7 @@ def metadata(path, common):
     try:
         valid = (data['version'] == 1 and data['repository'] == str(common)
                  and data['kind'] in KINDS and math.isfinite(data['last_used'])
+                 and all(isinstance(p, str) and '\0' not in p for p in (data['source'], data['gitdir']))
                  and cache_key(data['source'], data['gitdir'], data['kind']) == path.name
                  and (path / 'CACHEDIR.TAG').read_text().startswith(TAG.splitlines()[0]))
     except (KeyError, TypeError) as error:
@@ -90,6 +91,23 @@ def open_files():
 
 def source_worktrees():
     return [Path(field[9:]).resolve() for field in git('worktree', 'list', '--porcelain', '-z').split('\0') if field.startswith('worktree ')]
+
+
+def retired_worktree(data, common, sources):
+    # A move keeps Git's registration. A missing mount can hide the source.
+    # Only retire a linked worktree when both paths and the listing agree.
+    source, gitdir = Path(data['source']), Path(data['gitdir'])
+    if not source.is_absolute() or gitdir.parent != common / 'worktrees' or source in sources:
+        return False
+    for path in (gitdir, source):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
 
 
 def occupied(path, files, sources):
@@ -126,10 +144,13 @@ def plan(base, common, budget, idle_days, protected=()):
                 bytes_used = size(path)
             except (OSError, subprocess.SubprocessError, ValueError):
                 reason, bytes_used = 'size-unavailable', 0
+            retired = reason is None and retired_worktree(data, common, sources)
             entries.append({'path': str(path), 'kind': data['kind'], 'bytes': bytes_used,
-                            'last_used': data['last_used'], 'action': 'keep', 'reason': reason})
+                            'last_used': data['last_used'], 'action': 'remove' if retired else 'keep',
+                            'reason': 'retired-worktree' if retired else reason})
     total = sum(row['bytes'] for row in entries)
-    remaining = total
+    # Account for retired caches first, before evicting a reusable cache.
+    remaining = sum(row['bytes'] for row in entries if row['action'] == 'keep')
     for row in sorted(entries, key=lambda row: row['last_used']):
         if row['reason'] is not None:
             continue
@@ -155,8 +176,10 @@ def prune(base, common, budget, idle_days, apply=False, protected=()):
         with lock(base, path.name) as acquired:
             try:
                 data = metadata(path, common)
-                reason = ('building' if not acquired else
-                          occupied(path, open_files(), source_worktrees()))
+                sources = source_worktrees()
+                reason = 'building' if not acquired else occupied(path, open_files(), sources)
+                if not reason and row['reason'] == 'retired-worktree' and not retired_worktree(data, common, sources):
+                    reason = 'worktree-changed'
                 if data['last_used'] != row['last_used']:
                     reason = 'used-since-plan'
                 if reason:
@@ -269,6 +292,11 @@ def main():
     if args.action == 'path':
         print(base / cache_key(source, gitdir, args.kind))
         return 0
+    if args.action == 'run' and (args.budget_gib > DEFAULT_BUDGET_GIB or args.idle_days > DEFAULT_IDLE_DAYS):
+        args.budget_gib = min(args.budget_gib, DEFAULT_BUDGET_GIB)
+        args.idle_days = min(args.idle_days, DEFAULT_IDLE_DAYS)
+        print(f'构建不能放宽缓存回收条件，实际使用 {args.budget_gib:g} GiB、闲置 {args.idle_days:g} 天。',
+              file=sys.stderr)
     args.budget_bytes = int(args.budget_gib * 1024 ** 3)
     if args.action == 'run':
         if args.timeout_seconds == 0:

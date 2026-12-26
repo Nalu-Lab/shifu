@@ -131,6 +131,47 @@ for key in ['SHIFU_REMOTE_BUILD_DIR','SHIFU_CRYPTO_BUILD_DIR','SHIFU_REMOTE_TOOL
         self.build()
         self.assertTrue((self.path() / 'artifact').exists())
 
+    def test_build_cannot_silently_extend_retention(self):
+        self.build()
+        old = self.path()
+        marker = old / '.shifu-cache.json'
+        data = json.loads(marker.read_text())
+        data['last_used'] -= 4 * 86400
+        marker.write_text(json.dumps(data))
+        overrides = ('--budget-gib', '256', '--idle-days', '3650')
+        preview = json.loads(self.command('plan', *overrides).stdout)
+        self.assertEqual(preview['entries'][0]['reason'], 'reusable')
+        out = self.build('remote', *overrides)
+        report = json.loads((old.parent / 'last-cleanup.json').read_text())
+        self.assertEqual(report['budget_bytes'], 8 * 1024 ** 3)
+        self.assertEqual(report['removed'], [str(old)])
+        self.assertIn('8 GiB', out.stderr)
+        self.assertTrue(self.path('remote').exists())
+
+    def test_retired_worktree_cache_is_reclaimed_only_after_removal(self):
+        child = Path(self.temp.name) / 'finished'
+        self.git('worktree', 'add', '-b', 'finished', str(child))
+        target = self.path(cwd=child)
+        self.command('run', '--kind', 'cli', '--', sys.executable, '-c', WRITE, cwd=child)
+        self.build()
+        self.assertTrue(target.exists())
+        moved = child.with_name('moved')
+        self.git('worktree', 'move', str(child), str(moved))
+        self.assertEqual(json.loads(self.command('prune', '--apply').stdout)['removed'], [])
+        self.git('worktree', 'remove', str(moved))
+        child.mkdir()
+        self.assertEqual(json.loads(self.command('prune', '--apply').stdout)['removed'], [])
+        child.rmdir()
+        with (target / 'artifact').open():
+            self.assertEqual(json.loads(self.command('prune', '--apply').stdout)['removed'], [])
+        preview = json.loads(self.command('plan').stdout)
+        self.assertEqual([r['reason'] for r in preview['entries'] if r['action'] == 'remove'],
+                         ['retired-worktree'])
+        self.assertTrue(target.exists())
+        self.build()
+        self.assertFalse(target.exists())
+        self.assertTrue((self.path() / 'artifact').is_file())
+
     def test_idle_expiry_is_independent_of_budget(self):
         self.build()
         target = self.path()
@@ -214,11 +255,25 @@ for key in ['SHIFU_REMOTE_BUILD_DIR','SHIFU_CRYPTO_BUILD_DIR','SHIFU_REMOTE_TOOL
         scripts = self.root / 'scripts'
         scripts.mkdir()
         shutil.copy2(PREPARE, scripts / PREPARE.name)
+        (scripts / 'build-tmux.sh').write_text(
+            'set -eu\nmkdir -p "$CARGO_TARGET_DIR/licenses"\n'
+            'echo license > "$CARGO_TARGET_DIR/licenses/COPYING"\n'
+            'echo tmux > "$CARGO_TARGET_DIR/tmux"\necho "$CARGO_TARGET_DIR/tmux"\n')
         tools = self.root / 'fake-tools'
         tools.mkdir()
         for tool, body in {
             'npm': '#!/bin/sh\nexit 0\n',
-            'cargo': '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do if [ "$1" = --target-dir ]; then shift; target=$1; fi; shift; done\nmkdir -p "$target/release"\nprintf program > "$target/release/shifu-remote"\n',
+            'cargo': '''#!/bin/sh
+set -eu
+target=$CARGO_TARGET_DIR
+binary=shifu
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --target-dir ]; then shift; target=$1; binary=shifu-remote; fi
+  shift
+done
+mkdir -p "$target/release"
+printf program > "$target/release/$binary"
+''',
         }.items():
             path = tools / tool
             path.write_text(body)
