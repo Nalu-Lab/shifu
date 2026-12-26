@@ -272,7 +272,9 @@ scene("a change while a task is being dragged in the list, even held still, does
 scene("at the narrowest sidebar a long name keeps its room: the age on the right, the state word below", async (open) => {
   for (const chinese of [false, true]) {
     if (shots) await shot(await open({ current: "t20", chinese }), `wide-${chinese ? "zh" : "en"}`);
-    const page = await open({ current: "t20", chinese, width: 180 });
+    const state = backend("t20");
+    Object.assign(state.agents.find((a) => a.name === "lead"), { status: "exited", exited: true });
+    const page = await open({ state, chinese, width: 180 });
     const row = page.locator('.task[data-task-id="t20"] .row-task');
     await shot(page, `narrow-${chinese ? "zh" : "en"}`);
     // The first line's right side is the age alone.
@@ -284,8 +286,12 @@ scene("at the narrowest sidebar a long name keeps its room: the age on the right
     expect(await row.locator(".row-words").textContent()).toBe(chinese ? "停着 · Bump RN" : "Stopped · Bump RN");
     // A title that nearly repeats the name is left out; the state word stays.
     expect(await page.locator('.task[data-task-id="t1"] .row .row-words').textContent()).toBe(chinese ? "运行中" : "Running");
-    // A team keeps its "+3" line.
-    expect(await page.locator('.task[data-task-id="team"] .task-fold-plus').textContent()).toBe("+3");
+    // A folded team keeps the arrow, with the counts available only on hover or to a screen reader.
+    const team = page.locator('.task[data-task-id="team"] .task-row');
+    expect((await team.boundingBox()).height).toBe(25);
+    expect((await team.innerText()).trim()).toBe("Release team");
+    expect(await team.getAttribute("aria-label")).toContain(chinese ? "已退出  +3" : "Exited  +3");
+    expect(await team.locator(".task-disclosure").isVisible()).toBe(true);
   }
 });
 

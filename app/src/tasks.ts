@@ -199,16 +199,12 @@ export function taskDoor(task: Task, agents: readonly AgentView[], order?: reado
   return taskAgents(task, agents).find(needsYou) ?? taskLead(task, agents, order);
 }
 
-/** A folded task with several conversations, in one line (#355): one of them and its state, then how many of
- *  the others are in each state, most urgent first. `text` says it in words (the line's tooltip and what a screen
- *  reader reads), e.g. "Running  +3: 1 needs your approval, 2 done". Null for a task of one conversation. */
+/** A folded task's hover text and accessible description (#355). Null for a task of one conversation. */
 export interface Folded {
   /** Whom it speaks of, and a click on it opens: a Team task's lead; in a Simple one who asks the person something that
    *  they did not put aside, else who works. When nobody does, its first, and not `opens`: the task opens as it was left. */
   lead: AgentView;
   opens: boolean;
-  leadKey: ViewKey;
-  counts: [ViewKey, number][];
   text: string;
 }
 
@@ -227,10 +223,10 @@ export function folded(task: Task, agents: readonly AgentView[], order: readonly
   const counts = [...byKey].sort(([a], [b]) => FOLD_RANK.indexOf(a) - FOLD_RANK.indexOf(b));
   const leadKey = rowKey(lead, nowSecs);
   const parts = counts.map(([key, n]) => `${n} ${statusLabel(key).toLowerCase()}`);
-  return { lead, opens: !!door, leadKey, counts, text: `${statusLabel(leadKey)}  +${others.length}${tr("：", ": ")}${parts.join(tr("，", ", "))}` };
+  return { lead, opens: !!door, text: `${statusLabel(leadKey)}  +${others.length}${tr("：", ": ")}${parts.join(tr("，", ", "))}` };
 }
 
-/** Most urgent first in a folded line. */
+/** Most urgent first in the task's description. */
 const FOLD_RANK: ViewKey[] = ["needs_approval", "asked", "new", "unready", "running", "starting", "idle", "parked", "asleep", "exited"];
 
 /** A task stays active while any member works; attention ordering belongs to the child rows. */
