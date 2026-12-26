@@ -100,6 +100,30 @@ class BuildCacheTests(unittest.TestCase):
                 proc.kill()
                 proc.communicate()
 
+    def test_worktree_added_during_the_final_open_file_scan_is_kept(self):
+        self.build()
+        target = self.path()
+        embedded = target / 'new-worktree'
+        tools = self.root / 'scan-tools'
+        tools.mkdir()
+        probe = tools / 'lsof'
+        probe.write_text('''#!/bin/sh
+set -eu
+if [ -e first-scan ]; then
+  git -c core.hooksPath=/dev/null worktree add --quiet -b new "$EMBEDDED"
+else
+  touch first-scan
+fi
+''')
+        probe.chmod(0o755)
+        out = subprocess.run([sys.executable, str(SCRIPT), 'prune', '--apply', '--budget-gib', '0'],
+                             cwd=self.root, capture_output=True, text=True, timeout=15,
+                             env={**os.environ, 'EMBEDDED': str(embedded),
+                                  'PATH': str(tools) + os.pathsep + os.environ['PATH']})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout)['entries'][0]['reason'], 'source-worktree')
+        self.assertTrue((embedded / 'source.txt').is_file())
+
     def test_corrupt_metadata_and_embedded_source_are_never_deleted(self):
         target = self.path()
         self.build()

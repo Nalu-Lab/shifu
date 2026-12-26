@@ -174,10 +174,14 @@ def prune(base, common, budget, idle_days, apply=False, protected=()):
             continue
         path = Path(row['path'])
         with lock(base, path.name) as acquired:
+            if not acquired:
+                row.update(action='keep', reason='building')
+                continue
             try:
                 data = metadata(path, common)
-                sources = source_worktrees()
-                reason = 'building' if not acquired else occupied(path, open_files(), sources)
+                # A worktree can appear inside the cache during the slower lsof scan.
+                files, sources = open_files(), source_worktrees()
+                reason = occupied(path, files, sources)
                 if not reason and row['reason'] == 'retired-worktree' and not retired_worktree(data, common, sources):
                     reason = 'worktree-changed'
                 if data['last_used'] != row['last_used']:
