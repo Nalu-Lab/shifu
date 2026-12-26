@@ -158,23 +158,27 @@ const agents = () => [
 ];
 const state = () => ({ agents: agents(), file: { current: "t-solo", tasks: [release, docs, solo] } });
 
-scene("a folded task of several names the conversation that needs the person, else the lead's state and the others'", async (open) => {
+scene("a folded task keeps its name and held messages on one line, with waiting and status details on hover", async (open) => {
   const page = await open(state());
-  const fold = taskEl(page, "t-release").locator(".task-fold");
+  const heading = taskEl(page, "t-release").locator(".task-row");
   const needs = "Review release PR: Needs your approval for an action";
-  await expect.poll(() => fold.innerText()).toBe(needs);
-  expect(await fold.getAttribute("aria-label")).toBe(`${needs}. Click to open the lead.`);
+  await expect.poll(() => heading.getAttribute("aria-label")).toContain(needs);
+  expect(await heading.getAttribute("title")).toContain("Click to open the lead");
+  expect((await heading.boundingBox()).height).toBe(25);
+  expect(await heading.innerText()).not.toContain(needs);
   // Approved: it goes back to work.
   await page.evaluate(`(() => {
     window.__state.agents.find((a) => a.name === "codex-r").status = "running";
     return import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: 1e6, agents: window.__state.agents }));
   })()`);
-  await expect.poll(() => fold.getAttribute("aria-label")).toBe("Lead Release plan: Running  +3: 1 running, 1 idle, 1 stopped. Click to open the lead.");
-  expect(await fold.locator(".task-fold-counts .dot").evaluateAll((dots) => dots.map((d) => d.className))).toEqual(["dot s-running", "dot s-idle", "dot s-parked"]);
-  expect(await taskEl(page, "t-docs").locator(".task-fold").textContent()).toBe("Idle+11");
-  // Folded: none of its conversation rows are shown, and a task of one has no folded line.
+  await expect.poll(() => heading.getAttribute("aria-label")).toContain("Release plan: Running  +3: 1 running, 1 idle, 1 stopped");
+  expect((await heading.boundingBox()).height).toBe(25);
+  expect(await heading.innerText()).not.toContain("+3");
+  const docs = taskEl(page, "t-docs").locator(".task-row");
+  expect(await docs.getAttribute("title")).toContain("Idle  +1");
+  expect(await docs.innerText()).not.toContain("+1");
   expect(await taskEl(page, "t-release").locator(".task-agents .row").count()).toBe(0);
-  expect(await taskEl(page, "t-solo").locator(".task-fold").isHidden()).toBe(true);
+  expect(await taskEl(page, "t-solo").locator(".row-task").isVisible()).toBe(true);
   // Messages held for a folded conversation still show on the task's row, naming it (#328).
   const envelope = taskEl(page, "t-release").locator(".task-row .row-held");
   expect(await envelope.isVisible()).toBe(true);
@@ -191,7 +195,7 @@ scene("opening a task lands on its lead, one tab, and what another conversation 
   expect(await taskEl(page, "t-docs").locator(".task-agents").isHidden()).toBe(true);
   // One window per task (#369): the lead's tab alone, even while another conversation needs the person; that one
   // is named in the lead's window instead.
-  await taskEl(page, "t-release").locator(".task-fold").click();
+  await taskEl(page, "t-release").locator(".task-row").click();
   await frontIs(page, "Release plan");
   expect(await page.evaluate("[...document.querySelectorAll('.dv-tab')].map((t) => t.textContent)")).toEqual(["Release plan"]);
   await expect.poll(() => page.locator(".team-asks").isVisible()).toBe(true);
@@ -236,13 +240,12 @@ const tabTitles = (page) => page.evaluate("[...document.querySelectorAll('.dv-ta
 
 scene("a task with no mode recorded is Simple: no lead, team bar or drawer, every conversation a tab", async (open) => {
   const page = await open(simple());
-  // Folded until it is opened, its second line names who works, no lead; clicking it opens it unfolded, its rows in
-  // their dragged order with no Lead tag.
-  expect(await taskEl(page, "t-docs").locator(".task-fold").getAttribute("aria-label")).toBe("Docs examples: Running  +1: 1 idle");
+  // A Simple task names the working conversation on hover. Opening it unfolds its rows without a Lead tag.
+  expect(await taskEl(page, "t-docs").locator(".task-row").getAttribute("aria-label")).toContain("Docs examples: Running  +1: 1 idle");
   await taskEl(page, "t-release").locator(".task-row").click();
   const rows = taskEl(page, "t-release").locator(".task-agents .row");
   await expect.poll(() => rows.count()).toBe(4);
-  expect(await taskEl(page, "t-release").locator(".task-fold").isHidden()).toBe(true);
+  expect(await taskEl(page, "t-release").locator(".task-disclosure").getAttribute("aria-expanded")).toBe("true");
   expect(await taskEl(page, "t-release").locator(".row-lead:visible").count()).toBe(0);
   // Every conversation opens as a tab, as before #369, and there is no team bar or line about who waits.
   await expect.poll(() => tabTitles(page), { timeout: 5000 }).toHaveLength(4);
@@ -264,7 +267,7 @@ scene("a task with no mode recorded is Simple: no lead, team bar or drawer, ever
   await expect.poll(() => page.locator(".team-reports").isVisible(), { timeout: 5000 }).toBe(true);
   expect(await page.locator(".team-chip").count()).toBe(0);
   await expect.poll(() => page.locator(".dv-tab .agent-tab.lead .dv-default-tab-content").allTextContents()).toEqual(["Changelog"]);
-  await expect.poll(() => taskEl(page, "t-release").locator(".task-fold").isVisible(), { timeout: 5000 }).toBe(true);
+  await expect.poll(() => taskEl(page, "t-release").locator(".task-disclosure").getAttribute("aria-expanded"), { timeout: 5000 }).toBe("false");
   await taskEl(page, "t-release").locator(".task-row").click();
   await expect.poll(() => rows.first().getAttribute("data-agent", { timeout: 1000 }).catch(() => null), { timeout: 5000 }).toBe("kimi-r");
   expect(await rows.first().locator(".row-lead").isVisible()).toBe(true);
@@ -282,7 +285,7 @@ scene("a Simple task unfolds as it is opened, and opening another folds nothing"
 
 scene("turning Team mode off moves a teammate open in the drawer to a tab of its own", async (open) => {
   const page = await open(state());
-  await taskEl(page, "t-release").locator(".task-fold").click();
+  await taskEl(page, "t-release").locator(".task-row").click();
   await frontIs(page, "Release plan");
   await taskEl(page, "t-release").locator(".task-row").click();
   await taskEl(page, "t-release").locator('.task-agents .row[data-agent="codex-r"]').click();
@@ -326,8 +329,8 @@ scene("once after updating, the Team mode pop-up turns Team back on with the sto
   expect(await page.evaluate("window.__calls.task_make_lead?.length ?? 0")).toBe(0);
   expect(await page.evaluate("window.__state.teamDefault")).toBeUndefined();
   // Folded: the docs name their new lead, the release the one that needs the person.
-  await expect.poll(() => taskEl(page, "t-docs").locator(".task-fold").getAttribute("aria-label")).toMatch(/^Lead Docs examples: /);
-  expect(await taskEl(page, "t-release").locator(".task-fold").getAttribute("aria-label")).toMatch(/^Review release PR: /);
+  await expect.poll(() => taskEl(page, "t-docs").locator(".task-row").getAttribute("aria-label")).toContain("Docs examples: Running");
+  expect(await taskEl(page, "t-release").locator(".task-row").getAttribute("aria-label")).toContain("Review release PR: ");
   // Next start: not again by itself.
   const again = await open({ ...simple(), introSeen: true });
   await expect.poll(() => again.evaluate("window.__calls.team_intro_seen_get?.length")).toBe(1);
