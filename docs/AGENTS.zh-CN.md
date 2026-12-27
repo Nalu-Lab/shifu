@@ -47,7 +47,7 @@
 - **事件对应：** 插件初始化 → `SessionStart`（空闲）；新建主会话 `session.created` → `SessionStart`（记下会话 id）；`session.status` 变忙 → `UserPromptSubmit`（运行中）；`session.idle` → `Stop`，带最后一条助手回复（回复以问句结尾时显示为「在问你」）；`permission.asked` → `PermissionRequest`（等你批准，显示权限名和命令）；`permission.replied` → `PermissionResult`；`question.asked` / `question.replied` → 提问工具；`session.error` 为中止时发 `Interrupt`，其他错误在 `Stop` 里带 `Error: …`。子代理会话（有 `parentID`）的事件不算。
 - **恢复：** 有会话 id 用 `--session <id>`，没有用 `--continue`。**模型：** `-m provider/model`；App 用 `opencode models` 列出可选模型。
 - **权限：** 「免确认」加 `--auto`：自动批准所有没被你明确 `deny` 的权限，你写的 `deny` 仍然有效。「按 Agent 自己的设置」什么都不加。opencode 默认本来就不问 bash，想要批准要在自己的配置里写 `"permission": {"bash": "ask"}`。
-- **注意：** 如果你自己也设置了 `OPENCODE_CONFIG_CONTENT`，Shifu 启动的会话里它会被 Shifu 的这份替换。opencode 自己会往 `~/.config/opencode` 装 `@opencode-ai/plugin`（`node_modules`、`package.json`）；不经 Shifu 直接开 opencode 也一样，不是 Shifu 写的。`--pure` 会关掉外部插件，状态也就没了。
+- **注意：** 如果你自己也设置了 `OPENCODE_CONFIG_CONTENT`，Shifu 启动的会话里它会被 Shifu 的这份替换，写在里面的权限规则（`ask`、`deny`）也随之失效，请写进 opencode 的配置文件。opencode 自己会往 `~/.config/opencode` 装 `@opencode-ai/plugin`（`node_modules`、`package.json`）；不经 Shifu 直接开 opencode 也一样，不是 Shifu 写的。`--pure` 会关掉外部插件，状态也就没了。
 
 ## Pi（`@mariozechner/pi-coding-agent`，命令 `pi`，按 0.73.1 验证）
 

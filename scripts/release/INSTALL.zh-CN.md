@@ -12,12 +12,13 @@
 
 1. 在下载目录运行 `shasum -a 256 -c SHA256SUMS`，解压后在本目录再次运行同一命令。
 2. 通过 Finder 将 `Shifu.app` 放到 `~/Applications`，首次安装需创建该目录。
-3. 可选：要在终端里直接用 `shifu` 命令时，在本目录安装匹配 CLI。App 自带同版命令行（`Shifu.app/Contents/Resources/bin/shifu`），对话状态、提醒和项目经理不需要这一步。这一段会先重新校验（目录要完整：`Shifu.app` 是拷走的，不是移走的），校验不过就什么都不改；已有的 `web` 先改名备份，不删除：
+3. 可选：要在终端里直接用 `shifu` 命令时，在本目录安装匹配 CLI。App 自带同版命令行（`Shifu.app/Contents/Resources/bin/shifu`），对话状态、提醒和项目经理不需要这一步。这一段会先重新校验（目录要完整：`Shifu.app` 是拷走的，不是移走的），校验不过就什么都不改；已有的 `shifu` 先复制一份，已有的 `web` 先改名，两样都留作备份：
 
    ```sh
    shasum -a 256 -c SHA256SUMS && (
      set -e
      mkdir -p "$HOME/.cargo/bin"
+     if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
      install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
      if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
      ditto bin/web "$HOME/.cargo/bin/web"

@@ -23,6 +23,7 @@
 
    ```sh
    mkdir -p "$HOME/.cargo/bin"
+   if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
    install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
    ```
 
@@ -56,7 +57,7 @@ docker compose -f remote/compose.yaml up -d --build
 
 双方使用本版本后，本地连接远端，可点「新建会话」，选择远端已登记项目及已安装的 Claude/Codex，再点「创建并进入」。没有项目时先在远端 Shifu 打开项目；没有 Agent 时先安装并登录。模型及思考档位沿用远端 CLI 默认值。
 
-「断开并返回本机」只断开当前访问；远端 Mac 开机联网、tmux 与 Agent 正常运行时，任务会继续。网络重连不会自动重发输入或重新创建会话；发送或创建结果未确认时，先回看终端或刷新会话列表。重启、断电和系统睡眠与网络断线不同，不能保证原进程继续。
+「断开并返回本机」只断开当前访问；远端 Mac 开机联网、tmux 与 Agent 正常运行时，任务会继续。网络重连不会自动重发输入或重新创建会话；发送或创建结果未确认时，先回看终端或刷新会话列表。重启、断电和系统睡眠与网络断线不同，不能保证原进程继续。重启远端 Mac 以前，先把 Agent 输入框里没发出的字发出去或复制下来，这些字不会保留。
 
 远端需保持运行和联网。杯子菜单可设置保持运行；合盖运行和系统重启后的解锁、登录及服务恢复需要在该机上另行确认。
 
@@ -76,7 +77,7 @@ docker compose -f remote/compose.yaml up -d --build
 |---|---|
 | `shifu remote agents [--all]` | 列出远端会话及状态（`--all` 含已退出的） |
 | `shifu remote new 项目 [claude\|codex]` | 在远端已有项目里新开会话 |
-| `shifu remote tell 会话 文字… [--done [秒]]` | 发文字并回车；`--done` 等它停下再返回屏幕 |
+| `shifu remote tell 会话 文字… [--done [秒]]` | 发文字并回车。不能用来答复批准请求，那要用 `keys`（现在的 Claude Code 会把文字留作一条消息，换成别的 Agent，回车可能直接批准）。它自己的输入框里没发出的字会一起发出去。`--done` 等它停下再返回屏幕 |
 | `shifu remote keys 会话 键… [--done [秒]]` | 按键回答确认框：enter esc tab up down left right space backspace ctrl-c 或单个字符 |
 | `shifu remote wait 会话… [--all] [--timeout 秒]` | 等一个或多个会话停下（等回复、待批准或退出）再返回屏幕 |
 | `shifu remote read 会话` | 读取当前一屏 |

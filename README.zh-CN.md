@@ -30,7 +30,7 @@
 
 支持 **Claude Code · Codex · Kimi · CodeBuddy · Antigravity · opencode · Pi**，以及可选的 **StepFun** 和 **Qwen Code**；自己的 CLI 可以写进 [`agents.json`](docs/AGENTS.zh-CN.md)。
 
-> **早期版本。** 目前主要在 Apple Silicon Mac 上使用，可下载 Apple Silicon 预发布包或从源码编译；下载包用 Apple 开发者证书签名并经 Apple 公证。第一次开对话前 Shifu 会问一次 Agent 的权限，默认选「按 Agent 自己的设置」；只有你选「免确认（全权）」时，Claude、Codex、CodeBuddy、Kimi、Qwen Code 和 opencode 修改文件、执行命令才不再逐项询问（从旧版升级的保持原来的设置，见[权限模式](docs/INSTALL.zh-CN.md)）；安装前请读[启动说明](#快速开始)和[已知问题](#已知问题)。
+> **早期版本。** 目前主要在 Apple Silicon Mac 上使用，可下载 Apple Silicon 预发布包或从源码编译；下载包用 Apple 开发者证书签名并经 Apple 公证。第一次开对话前 Shifu 会问一次 Agent 的权限，默认选「按 Agent 自己的设置」；只有你选「免确认（全权）」时，Claude、Codex、CodeBuddy、Kimi、Qwen Code 和 opencode 修改文件、执行命令才不再逐项询问（从旧版升级的保持原来的设置，见[权限模式](docs/INSTALL.zh-CN.md)），Antigravity 的工具调用这时也自动批准。Pi 和 StepFun 根本没有批准提示；在终端里用 `shifu` 开的 Agent 有自己的权限设置。安装前请读[启动说明](#快速开始)和[已知问题](#已知问题)。
 
 ## 快速开始
 
@@ -52,7 +52,7 @@
 ### 方式 B：自己装
 
 1. 从 [Release remote-v0.4.40-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.40-preview.1) 下载 ZIP 和 `SHA256SUMS`，在下载目录运行 `shasum -a 256 -c SHA256SUMS`，看到 `OK` 再解压。
-2. 已经装着 Shifu 的，先做好[「升级」](docs/INSTALL.zh-CN.md#升级)里列的事，再退出它。把 `Shifu.app` **拷贝**（不是移动）到 `~/Applications`：在 Finder 里选中它按 ⌘C，到 `~/Applications` 按 ⌘V；或在解压后的文件夹里运行 `ditto Shifu.app ~/Applications/Shifu.app`。没有这个文件夹就先建一个：`mkdir -p ~/Applications`，或在 Finder 里按 ⇧⌘H 打开个人文件夹，新建名为 `Applications` 的文件夹。解压后的文件夹先留着：另装终端 `shifu` 时要用它完整校验。
+2. 已经装着 Shifu 的，先做好[「升级」](docs/INSTALL.zh-CN.md#升级)里列的事，再退出它，在 Finder 里把旧的 `Shifu.app` 压缩一份作备份，然后移到废纸篓（用 `ditto` 盖上去会在里面留下旧文件）。把 `Shifu.app` **拷贝**（不是移动）到 `~/Applications`：在 Finder 里选中它按 ⌘C，到 `~/Applications` 按 ⌘V；或在解压后的文件夹里运行 `ditto Shifu.app ~/Applications/Shifu.app`。没有这个文件夹就先建一个：`mkdir -p ~/Applications`，或在 Finder 里按 ⇧⌘H 打开个人文件夹，新建名为 `Applications` 的文件夹。解压后的文件夹先留着：另装终端 `shifu` 时要用它完整校验。
 3. 打开 Shifu。下载包经 Apple 公证，macOS 只问一次是否打开。
 4. 第一屏会找出这台 Mac 上的 Agent 和项目：勾选项目，点「开始」，每个项目建一个任务并打开第一条对话。缺 Agent 时点这一屏的「安装」，在 Shifu 的终端标签里运行（用 npm 装的 Agent 在没有 Node.js 的 Mac 上，Shifu 先从 nodejs.org 下载一份自己用的，放在 `~/.shifu/runtime`，不用管理员密码；少数 Agent 只给安装说明链接）；Claude 和 Codex 没登录时可以点「登录」；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见 [StepFun](docs/STEPFUN.md) 和 [Qwen](docs/QWEN.md) 的说明）。也可以「跳过」，之后在空白页点「添加项目」。
 
@@ -73,12 +73,13 @@ App 自带同版命令行（`Shifu.app/Contents/Resources/bin/shifu`），对话
 shasum -a 256 -c SHA256SUMS
 ```
 
-再安装命令行。这一段会先重新校验，校验不过就什么都不改；已有的 `web` 目录（`shifu web` 的运行文件）先改名备份，不直接删除：
+再安装命令行。这一段会先重新校验，校验不过就什么都不改；已有的 `shifu` 先复制一份，已有的 `web` 目录（`shifu web` 的运行文件）先改名，两样都留作备份：
 
 ```bash
 shasum -a 256 -c SHA256SUMS && (
   set -e
   mkdir -p "$HOME/.cargo/bin"
+  if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
   install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
   if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
   ditto bin/web "$HOME/.cargo/bin/web"
@@ -88,7 +89,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 - 终端版用你自己装的 tmux，没有时用 `Shifu.app` 自带的，不用另装。
 - PATH 设置只对当前终端生效。新终端尚未配置该路径时，可运行 `"$HOME/.cargo/bin/shifu"`，或自行将该目录加入 shell 配置。
-- 只想用命令行：`shifu` 打开工作台，`shifu new claude ~/proj` 开一个 Agent，`shifu ls` 列出会话，`shifu agents` 看这台 Mac 上找到哪些 Agent CLI（自己的 CLI 可写进 `~/.shifu/app/agents.json`，见 [docs/AGENTS.zh-CN.md](docs/AGENTS.zh-CN.md)），`shifu jump` 跳到等待处理的会话。
+- 只想用命令行：`shifu` 打开工作台，`shifu new claude ~/proj` 开一个 Agent，`shifu ls` 列出会话，`shifu agents` 看这台 Mac 上找到哪些 Agent CLI（自己的 CLI 可写进 `~/.shifu/app/agents.json`，见 [docs/AGENTS.zh-CN.md](docs/AGENTS.zh-CN.md)），`shifu jump` 跳到等待处理的会话。这样开的 Agent 有[自己的权限设置](docs/INSTALL.zh-CN.md)。
 
 </details>
 
@@ -127,9 +128,9 @@ shifu new codex ~/Workspace/game --task 游戏 --project ~/Workspace
 
 在 Shifu 里的 Codex 等对话中，先用 `shifu tree` 查目标任务，再用 `shifu move --task <ID>` 把当前对话移到普通任务，用 `shifu where` 核对。「我的 Bot」里的对话也可以这样移出。Bot 入口和其他对话保留，移走最后一条后再点 Bot 会开启新对话。移出的对话继续在原目录运行。在 Shifu 外使用时需指定对话名。
 
-`shifu end <对话名>` 结束应用里的一个对话并把它移出任务，和在应用里点叉再选「结束」一样，标签会关上，不抢键盘。终端工作台里的对话（`shifu status` 单独列在一个标题下）不归它管。对话只能结束同一个任务里的其他对话，所以主理可以自己收掉做完的帮手；你在自己的终端里可以结束应用里的任何对话。对方在干活、正在启动、在等你、有电脑操作授权、有没送到的消息、输入框里有没发出的草稿，或者有后台任务、定时唤醒时会拒绝，并说明原因。后台任务和定时唤醒只有它的 Agent 报告过的 Shifu 才知道；它启动的进程不管报告过没有，都会跟着结束，和应用里的「结束」一样。Shifu 只能读 Claude 和 Codex 的输入框，所以别的 Agent 还在运行时也会拒绝，请在应用里点「结束」。它的 tmux 会话里还有别的窗格或窗口时同样拒绝；应用里的「结束」会把它们一起关掉。会话记录、文件夹和工作区都保留，你在应用里给它打了还没发出的回复也会留着。Agent 存下了会话时，命令会打印怎样接回来。
+`shifu end <对话名>` 结束应用里的一个对话并把它移出任务，和在应用里点叉再选「结束」一样，标签会关上，不抢键盘。终端工作台里的对话（`shifu status` 单独列在一个标题下）不归它管。对话只能结束同一个任务里的其他对话，所以主理可以自己收掉做完的帮手；你在自己的终端里可以结束应用里的任何对话。对方在干活、正在启动、在等你、有电脑操作授权、有没送到的消息、输入框里有没发出的草稿，或者有后台任务、定时唤醒时会拒绝，并说明原因。后台任务和定时唤醒只有它的 Agent 报告过的 Shifu 才知道；它启动的进程不管报告过没有，都会跟着结束，和应用里的「结束」一样。Shifu 只能读 Claude 和 Codex 的输入框，所以别的 Agent 还在运行时也会拒绝：先把它输入框里没发出的字发出去或复制下来，再在应用里点「结束」，「结束」不看输入框。它的 tmux 会话里还有别的窗格或窗口时同样拒绝；应用里的「结束」会把它们一起关掉。会话记录、文件夹和工作区都保留，你在应用里给它打了还没发出的回复也会留着。Agent 存下了会话时，命令会打印怎样接回来。
 
-命令行也能单独使用：`shifu` 打开工作台，`shifu new claude ~/proj` 开一个 Agent，`shifu ls` 列出会话，`shifu jump` 跳到等待处理的会话。设计见[架构说明](docs/ARCHITECTURE.md)。
+命令行也能单独使用：`shifu` 打开工作台，`shifu new claude ~/proj` 开一个 Agent，`shifu ls` 列出会话，`shifu jump` 跳到等待处理的会话。这样开的 Agent 有[自己的权限设置](docs/INSTALL.zh-CN.md)。设计见[架构说明](docs/ARCHITECTURE.md)。
 
 <details>
 <summary><strong>快捷键</strong></summary>
@@ -258,6 +259,7 @@ Shifu 不提供公共托管账号，不收集遥测。状态、任务、布局�
 ```bash
 brew install tmux
 git clone https://github.com/Nalu-Lab/shifu && cd shifu
+if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
 cargo install --path .
 cd app && npm install
 npm run build:desktop -- --debug
@@ -275,7 +277,7 @@ cargo build --release && bash scripts/smoke.sh       # 冒烟：专用 socket、
 python3 tests/test_autopilot.py                     # 后台托管：临时数据与隔离 CLI，不派发真实任务
 cd app && npm test && npm run build                  # 前端单测和类型检查
 cd app/src-tauri && cargo test                       # 桌面版后端
-cd app && npm run tauri dev                          # 开发模式
+cd app && SHIFU_APP_HOME=/tmp/shifu-dev SHIFU_APP_SOCKET=shifu-app-dev npm run tauri dev  # 开发模式
 ```
 
 开发构建缓存默认按 8 GiB / 3 天回收，详见[构建缓存说明](docs/BUILD-CACHE.md)。

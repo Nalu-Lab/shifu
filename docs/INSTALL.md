@@ -10,7 +10,9 @@ Use the download for ordinary sessions; source-build instructions are in the dev
 **Permission mode:** Before your first conversation, Shifu asks once how agents may act, with Agent's own settings preselected; change it any time under Permissions in the new-task form. On the first-run screen this is the No confirmation switch, off by default (Agent's own settings) and saved when you press Start; if you skip that screen, Shifu asks before the first agent starts. With Agent's own settings, Shifu adds no approval-bypass flags and your agent's own configuration decides when it asks. Upgrades are not asked and keep their setting (0.4.3 and earlier default to no confirmation if it was never changed).
 <!-- /permission-mode -->
 
-With no confirmation, Claude, Codex, CodeBuddy, Kimi, Qwen Code and opencode start with flags such as `--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox` and `--yolo` (opencode with `--auto`, which still honours rules you explicitly deny). After a change, conversations started or resumed use the new setting. Pi has no approval prompts, so the setting does not affect it. Codex is also told, for that conversation only, that Shifu's own status hooks are trusted, so it does not ask you to review them; your own and a project's hooks still ask.
+With no confirmation, Claude, Codex, CodeBuddy, Kimi, Qwen Code and opencode start with flags such as `--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox` and `--yolo` (opencode with `--auto`, which still honours rules you explicitly deny). After a change, conversations started or resumed use the new setting; those already running keep the old one until you start them again (send or copy what you typed in their input box first; it is not kept). Antigravity's tool calls are approved automatically with no confirmation too. Pi and StepFun have no approval prompts: whatever you choose, they edit files and run commands without asking. Codex is also told, for that conversation only, that Shifu's own status hooks are trusted, so it does not ask you to review them; your own and a project's hooks still ask.
+
+Agents you start in a terminal of your own (the `shifu` workbench, `shifu new` without `--task`, `shifu qwen`) have a setting of their own: `agent_permissions` in `~/.shifu/settings.json`, `"own"` or `"bypass"`. With nothing saved there they ask, except where an earlier version already started agents in a terminal and the app is not set to Agent's own settings: that keeps no confirmation. Versions before 0.4.40 could save `"bypass"` there by themselves although you had chosen Agent's own settings in the app, so if you have used these commands, look once, and change it to `"own"` to be asked.
 
 The app is signed with Apple's Developer ID and notarized by Apple, so macOS asks only once whether to open it. For upgrades from older versions, see [Upgrading](#upgrading).
 
@@ -36,7 +38,7 @@ Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and doc
 ### Option B: install it yourself
 
 1. Download the ZIP and `SHA256SUMS` from [release remote-v0.4.40-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.40-preview.1). In the download folder, run `shasum -a 256 -c SHA256SUMS` and extract the ZIP once it says `OK`.
-2. If Shifu is already installed, do what [Upgrading](INSTALL.md#upgrading) lists first, then quit it. **Copy** (do not move) `Shifu.app` to `~/Applications`: select it in Finder and press ⌘C, then ⌘V in `~/Applications`; or run `ditto Shifu.app ~/Applications/Shifu.app` in the extracted folder. If that folder does not exist yet, create it: `mkdir -p ~/Applications`, or press ⇧⌘H in Finder to open your home folder and make a new folder named `Applications`. Keep the extracted folder: installing the optional terminal `shifu` verifies all of it.
+2. If Shifu is already installed, do what [Upgrading](INSTALL.md#upgrading) lists first, then quit it, compress the old `Shifu.app` in Finder as a backup and move it to the Trash (`ditto` over it would leave old files inside). **Copy** (do not move) `Shifu.app` to `~/Applications`: select it in Finder and press ⌘C, then ⌘V in `~/Applications`; or run `ditto Shifu.app ~/Applications/Shifu.app` in the extracted folder. If that folder does not exist yet, create it: `mkdir -p ~/Applications`, or press ⇧⌘H in Finder to open your home folder and make a new folder named `Applications`. Keep the extracted folder: installing the optional terminal `shifu` verifies all of it.
 3. Open Shifu. The package is notarized by Apple, so macOS asks only once whether to open it.
 4. The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (on a Mac without Node.js, Shifu first downloads its own copy from nodejs.org into `~/.shifu/runtime` for agents installed with npm, with no admin password; a few only have an install link); Claude and Codex can sign in from the first screen with Sign In; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](STEPFUN.md#english) and [Qwen](QWEN.md#english) guides). Or press Skip and use Add Project on the empty page later.
 
@@ -57,12 +59,13 @@ Verify on its own first, and continue only when every line says `OK`:
 shasum -a 256 -c SHA256SUMS
 ```
 
-Then install the CLI. This block verifies again and changes nothing if verification fails; an existing `web` folder, which `shifu web` runs from, is renamed as a backup, not deleted:
+Then install the CLI. This block verifies again and changes nothing if verification fails; an existing `shifu` is copied and an existing `web` folder, which `shifu web` runs from, is renamed, so both stay as backups:
 
 ```bash
 shasum -a 256 -c SHA256SUMS && (
   set -e
   mkdir -p "$HOME/.cargo/bin"
+  if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
   install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
   if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
   ditto bin/web "$HOME/.cargo/bin/web"
@@ -72,7 +75,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 - The terminal CLI uses your own tmux if you have one, otherwise the one inside `Shifu.app`; nothing to install.
 - The PATH command applies to the current terminal. In a new terminal without that PATH setting, use `"$HOME/.cargo/bin/shifu"` or add that directory to your shell configuration.
-- CLI only: `shifu` opens the workbench, `shifu new claude ~/proj` starts an agent, `shifu ls` lists sessions, `shifu agents` shows which agent CLIs this Mac has (add your own CLI in `~/.shifu/app/agents.json`, see [docs/AGENTS.md](AGENTS.md)), and `shifu jump` opens a waiting conversation.
+- CLI only: `shifu` opens the workbench, `shifu new claude ~/proj` starts an agent, `shifu ls` lists sessions, `shifu agents` shows which agent CLIs this Mac has (add your own CLI in `~/.shifu/app/agents.json`, see [docs/AGENTS.md](AGENTS.md)), and `shifu jump` opens a waiting conversation. Agents started this way have [a permission setting of their own](INSTALL.md).
 
 </details>
 
@@ -86,6 +89,7 @@ Requires Rust and Node 20.19 or 22.12+.
 ```bash
 brew install tmux
 git clone https://github.com/Nalu-Lab/shifu && cd shifu
+if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
 cargo install --path .
 cd app && npm install
 npm run build:desktop -- --debug
@@ -163,7 +167,7 @@ cargo test && scripts/dev/clippy.sh                 # CLI and hooks
 cargo build --release && bash scripts/smoke.sh       # smoke test: own socket, temp folder, fake agents
 cd app && npm test && npm run build                  # frontend tests and type check
 cd app/src-tauri && cargo test                       # app backend
-cd app && npm run tauri dev                          # dev mode
+cd app && SHIFU_APP_HOME=/tmp/shifu-dev SHIFU_APP_SOCKET=shifu-app-dev npm run tauri dev  # dev mode
 ```
 
 Set `SHIFU_APP_HOME` and `SHIFU_APP_SOCKET` while developing so test data stays apart from the agents you are using.

@@ -45,7 +45,7 @@ python3 scripts/autopilot.py --config /absolute/path/to/reviewed-config.json --s
 python3 scripts/autopilot.py --config /absolute/path/to/reviewed-config.json --stop
 ```
 
-`--start` 在后台登记成功后返回，关闭主控终端仍继续；没有安装常驻系统服务。`--status` 只读运行状态、目标动作、次数、耗时与 Codex 实际报告的 token，不调用模型。`--stop` 和截止时间结束本轮控制器及其判断子进程，项目 Agent 和 App 继续运行。截止时间阻止新的派发，不会强行终止已交给项目 Agent 的任务。
+`--start` 在后台登记成功后返回，关闭主控终端仍继续；没有安装常驻系统服务。`--status` 只读运行状态、目标动作、次数、耗时与 Codex 实际报告的 token，不调用模型。`--stop` 和截止时间结束本轮控制器及其判断子进程，项目 Agent 和 App 继续运行。截止时间阻止新的派发，不会强行终止已交给项目 Agent 的任务。还在排队的派发消息可能在停止以后才送到：运行 `shifu inbox <对话名>` 查看，用 `--cancel` 取消。
 
 同时执行同一配置的 `--start` 会返回同一个后台进程。启动途中执行的 `--stop` 会等进程就绪并停止它。
 
@@ -61,7 +61,7 @@ python3 scripts/autopilot.py --config /absolute/path/to/reviewed-config.json --s
 
 这两项已包含在 [0.3.7 预发布包](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.3.7-preview.1)的配套 App、CLI 和脚本中；0.3.6 及更早的包不含这些功能。安装不会自动开启托管或修改正在进行的任务目标。
 
-向原有 Codex/Claude 会话追加输入时，明确使用队列；普通 `tell` 仍只发给停下的会话：
+向原有 Codex/Claude 会话追加输入时，明确使用队列；普通 `tell` 也会发给正在工作的 Claude 或 Codex（等输入框空了）；发给其他 Agent 时会连同输入框里没发出的字一起发出，先处理好那些字：
 
 ```sh
 shifu tell exact-agent-name --queue --id batch-01-note --expires-at 1800000000 '已批准任务的补充要求'
@@ -138,7 +138,7 @@ The independent `scripts/autopilot.py` follows up on one or two existing Codex a
 
 Save the JSON template above outside the repository in a private run directory, replacing every placeholder. Pin the exact internal agent name, session ID and working directory from the existing Shifu agent record. `authorized_user` must reference a user task the controller has reviewed and confirmed as authorization. The module's `latest_user_turn(transcript_path, session_id)` returns the latest complete user's offset and content hash; a pause or human takeover is not authorization. Set allowed edit paths, required text artifacts, preservation instructions and a fresh deadline. These constrain dispatch scope; they are not an OS sandbox.
 
-Use the start/status/stop commands above with that reviewed configuration. Start returns once the detached process registers. Status is read-only and makes no model call. Stop and expiry end the controller and its own judgment children, leaving project agents and the app running. Expiry prevents new dispatches; it does not forcibly terminate work already assigned to a project agent. No system service is installed.
+Use the start/status/stop commands above with that reviewed configuration. Start returns once the detached process registers. Status is read-only and makes no model call. Stop and expiry end the controller and its own judgment children, leaving project agents and the app running. Expiry prevents new dispatches; it does not forcibly terminate work already assigned to a project agent. A dispatch still in the queue can arrive after the stop: look with `shifu inbox <name>` and cancel it with `--cancel`. No system service is installed.
 
 Simultaneous starts of the same run return the same process ID. A stop requested during startup waits for that process to register and then stops it.
 
@@ -167,7 +167,7 @@ Optional `supervisor` pins the original controller with the same identity and re
 
 These additions are included in the matching app, CLI and script in the [0.3.7 preview package](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.3.7-preview.1). Packages 0.3.6 and earlier do not include them. Installation does not start a run or change an active task goal.
 
-The queue commands above pin the original Codex/Claude session, directory and pane. Ordinary `tell` retains its idle-only behavior. The app waits for a recognized empty native composer (`›` for Codex, `❯` for Claude), preserving drafts and approval prompts. Unrecognized versions/screens wait rather than forcing input. Stable message IDs make identical retries idempotent; conflicting content is rejected. Receipt phases distinguish queued, delivering, written and native received. Written bytes do not prove receipt, and receipt does not prove task completion. Ambiguous/interrupted sends become unknown and are never automatically resent. Only unsent queued entries can be cancelled. Optional absolute `--stop-file` and Unix-seconds `--expires-at` prevent pending submissions, without retracting input already submitted.
+The queue commands above pin the original Codex/Claude session, directory and pane. Ordinary `tell` also reaches a working Claude or Codex, once its input box is empty; for other agents it is sent together with any unsent text in the box, so deal with that first. The app waits for a recognized empty native composer (`›` for Codex, `❯` for Claude), preserving drafts and approval prompts. Unrecognized versions/screens wait rather than forcing input. Stable message IDs make identical retries idempotent; conflicting content is rejected. Receipt phases distinguish queued, delivering, written and native received. Written bytes do not prove receipt, and receipt does not prove task completion. Ambiguous/interrupted sends become unknown and are never automatically resent. Only unsent queued entries can be cancelled. Optional absolute `--stop-file` and Unix-seconds `--expires-at` prevent pending submissions, without retracting input already submitted.
 
 With an existing pinned supervisor, optional `queue_supervisor: true` also queues outcome-stall notices while that original controller is working. The default remains false. Stop/expiry blocks pending notices; they are not marked delivered until native acceptance is confirmed.
 

@@ -249,7 +249,7 @@
         </p>
         <p>
           
-          <span>Restarting the Mac does end the agent processes; when you open a conversation afterwards, <a href="#agents">agents that support it</a> resume their saved session.</span>
+          <span>Restarting the Mac does end the agent processes, and what you typed in their input boxes is lost; when you open a conversation afterwards, <a href="#agents">agents that support it</a> resume their saved session.</span>
         </p>
         <p class="flow" role="img" aria-label="Agents run in Shifu&#x27;s own tmux server; the window only attaches to display them, and closing it does not stop them.">
           <span aria-hidden="true"><code>claude · codex · kimi …</code></span>
@@ -426,7 +426,7 @@
         <h3 id="route-manual-title"><span>Manual installation</span></h3>
         <p>
           
-          <span>Download and verify the package, copy the app to <code>~/Applications</code> (create the folder if needed), open it, tick your projects and press Start. If Shifu is already installed, do what <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">Upgrading</a> lists first.</span>
+          <span>If Shifu is already installed, do what <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">Upgrading</a> lists first. Download and verify the package, copy the app to <code>~/Applications</code> (create the folder if needed), open it, tick your projects and press Start.</span>
         </p>
         <div class="route-actions">
           <!-- Opens the release in a new tab; main.js also opens the steps below. -->
@@ -438,7 +438,7 @@
         </div>
         <details class="route-more" id="manual-details">
           <summary><span>Installation steps</span></summary>
-          <ol class="install-steps"><li><p>Download the ZIP and <code>SHA256SUMS</code> from <a href="https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.40-preview.1">release remote-v0.4.40-preview.1</a>. In the download folder, run <code>shasum -a 256 -c SHA256SUMS</code> and extract the ZIP once it says <code>OK</code>.</p></li><li><p>If Shifu is already installed, do what <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">Upgrading</a> lists first, then quit it. <b>Copy</b> (do not move) <code>Shifu.app</code> to <code>~/Applications</code>: select it in Finder and press ⌘C, then ⌘V in <code>~/Applications</code>; or run <code>ditto Shifu.app ~/Applications/Shifu.app</code> in the extracted folder. If that folder does not exist yet, create it: <code>mkdir -p ~/Applications</code>, or press ⇧⌘H in Finder to open your home folder and make a new folder named <code>Applications</code>. Keep the extracted folder: installing the optional terminal <code>shifu</code> verifies all of it.</p></li><li><p>Open Shifu. The package is notarized by Apple, so macOS asks only once whether to open it.</p></li><li><p>The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (on a Mac without Node.js, Shifu first downloads its own copy from nodejs.org into <code>~/.shifu/runtime</code> for agents installed with npm, with no admin password; a few only have an install link); Claude and Codex can sign in from the first screen with Sign In; other agents follow their own setup (StepFun and Qwen need an API key first, see the <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/STEPFUN.md#english">StepFun</a> and <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/QWEN.md#english">Qwen</a> guides). Or press Skip and use Add Project on the empty page later.</p></li></ol>
+          <ol class="install-steps"><li><p>Download the ZIP and <code>SHA256SUMS</code> from <a href="https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.40-preview.1">release remote-v0.4.40-preview.1</a>. In the download folder, run <code>shasum -a 256 -c SHA256SUMS</code> and extract the ZIP once it says <code>OK</code>.</p></li><li><p>If Shifu is already installed, do what <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">Upgrading</a> lists first, then quit it, compress the old <code>Shifu.app</code> in Finder as a backup and move it to the Trash (<code>ditto</code> over it would leave old files inside). <b>Copy</b> (do not move) <code>Shifu.app</code> to <code>~/Applications</code>: select it in Finder and press ⌘C, then ⌘V in <code>~/Applications</code>; or run <code>ditto Shifu.app ~/Applications/Shifu.app</code> in the extracted folder. If that folder does not exist yet, create it: <code>mkdir -p ~/Applications</code>, or press ⇧⌘H in Finder to open your home folder and make a new folder named <code>Applications</code>. Keep the extracted folder: installing the optional terminal <code>shifu</code> verifies all of it.</p></li><li><p>Open Shifu. The package is notarized by Apple, so macOS asks only once whether to open it.</p></li><li><p>The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (on a Mac without Node.js, Shifu first downloads its own copy from nodejs.org into <code>~/.shifu/runtime</code> for agents installed with npm, with no admin password; a few only have an install link); Claude and Codex can sign in from the first screen with Sign In; other agents follow their own setup (StepFun and Qwen need an API key first, see the <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/STEPFUN.md#english">StepFun</a> and <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/QWEN.md#english">Qwen</a> guides). Or press Skip and use Add Project on the empty page later.</p></li></ol>
           <p class="after-install">
             
             <span>The app carries its matching <code>shifu</code> CLI; to use it in a terminal, see “Use shifu in a terminal (optional)” in the <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md">install guide</a>.</span>
@@ -556,7 +556,7 @@
         <summary><span>What happens when I close or quit Shifu?</span></summary>
         <div class="a">
           
-          <span>Agents keep running in Shifu's own tmux server, even if Shifu crashes. Reopen it and tasks and split layouts come back. With 0.4.36 or earlier, <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">save what you typed</a> before you close it. Restarting the Mac ends the agent processes; when you open a conversation afterwards, agents that support it resume their saved session (Gemini CLI starts fresh). The × on a tab lets you hide it and keep it running, or end it.</span>
+          <span>Agents keep running in Shifu's own tmux server, even if Shifu crashes. Reopen it and tasks and split layouts come back. With 0.4.36 or earlier, <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">save what you typed</a> before you close it. Restarting the Mac ends the agent processes, and what you typed in their input boxes is lost; when you open a conversation afterwards, agents that support it resume their saved session (Gemini CLI starts fresh). The × on a tab lets you hide it and keep it running, or end it.</span>
         </div>
       </details>
       <details>
@@ -577,7 +577,7 @@
         <summary><span>Can I use only the CLI?</span></summary>
         <div class="a">
           
-          <span>Yes. <code>shifu</code> opens the workbench, <code>shifu new claude ~/proj</code> starts an agent, <code>shifu ls</code> lists sessions and <code>shifu jump</code> opens a waiting one. The CLI uses its own socket and folder (<code>~/.shifu</code>).</span>
+          <span>Yes. <code>shifu</code> opens the workbench, <code>shifu new claude ~/proj</code> starts an agent, <code>shifu ls</code> lists sessions and <code>shifu jump</code> opens a waiting one. The CLI uses its own socket and folder (<code>~/.shifu</code>), and a permission setting of its own, in <code>settings.json</code> there.</span>
         </div>
       </details>
     </div>

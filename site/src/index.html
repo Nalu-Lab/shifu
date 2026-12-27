@@ -259,8 +259,8 @@
           <span data-l="en">Agents run in Shifu's own tmux server, not in the window. Quitting and reopening Shifu, or even a Shifu crash, does not stop them, and tasks and split layouts come back. With 0.4.36 or earlier, <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">save what you typed</a> before you close it.</span>
         </p>
         <p>
-          <span data-l="zh">重启 Mac 会结束 Agent 进程；之后点开对话，<a href="#agents">支持恢复的 Agent</a> 会接回保存的会话。</span>
-          <span data-l="en">Restarting the Mac does end the agent processes; when you open a conversation afterwards, <a href="#agents">agents that support it</a> resume their saved session.</span>
+          <span data-l="zh">重启 Mac 会结束 Agent 进程，它们输入框里没发出的字也不会保留；之后点开对话，<a href="#agents">支持恢复的 Agent</a> 会接回保存的会话。</span>
+          <span data-l="en">Restarting the Mac does end the agent processes, and what you typed in their input boxes is lost; when you open a conversation afterwards, <a href="#agents">agents that support it</a> resume their saved session.</span>
         </p>
         <p class="flow" data-zh-aria-label="Agent 运行在 Shifu 专用的 tmux 服务里，窗口只是连上去显示，关掉它 Agent 也不停。" data-en-aria-label="Agents run in Shifu's own tmux server; the window only attaches to display them, and closing it does not stop them." role="img">
           <span aria-hidden="true"><code>claude · codex · kimi …</code></span>
@@ -431,8 +431,8 @@
       <article class="route" aria-labelledby="route-manual-title">
         <h3 id="route-manual-title"><span data-l="zh">手动安装</span><span data-l="en">Manual installation</span></h3>
         <p>
-          <span data-l="zh">下载并核对安装包，把 App 拷贝到 <code>~/Applications</code>（没有就先建这个文件夹），打开后勾选项目点「开始」。已经装着 Shifu 的，先做好<a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.zh-CN.md#升级">「升级」</a>里列的事。</span>
-          <span data-l="en">Download and verify the package, copy the app to <code>~/Applications</code> (create the folder if needed), open it, tick your projects and press Start. If Shifu is already installed, do what <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">Upgrading</a> lists first.</span>
+          <span data-l="zh">已经装着 Shifu 的，先做好<a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.zh-CN.md#升级">「升级」</a>里列的事。下载并核对安装包，把 App 拷贝到 <code>~/Applications</code>（没有就先建这个文件夹），打开后勾选项目点「开始」。</span>
+          <span data-l="en">If Shifu is already installed, do what <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">Upgrading</a> lists first. Download and verify the package, copy the app to <code>~/Applications</code> (create the folder if needed), open it, tick your projects and press Start.</span>
         </p>
         <div class="route-actions">
           <!-- Opens the release in a new tab; main.js also opens the steps below. -->
@@ -563,8 +563,8 @@
       <details>
         <summary><span data-l="zh">关掉窗口或退出 Shifu 后会怎样？</span><span data-l="en">What happens when I close or quit Shifu?</span></summary>
         <div class="a">
-          <span data-l="zh">Agent 继续在 Shifu 专用的 tmux 服务里运行，Shifu 崩溃也一样。重新打开时任务和分屏布局恢复。用 0.4.36 或更早的版本时，关掉之前<a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.zh-CN.md#升级">先保存写好的字</a>。重启 Mac 会结束 Agent 进程；之后点开对话，支持恢复的 Agent 会接回保存的会话（Gemini CLI 会重新开始）。标签上的 × 可以选择「收起，继续运行」或「结束」。</span>
-          <span data-l="en">Agents keep running in Shifu's own tmux server, even if Shifu crashes. Reopen it and tasks and split layouts come back. With 0.4.36 or earlier, <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">save what you typed</a> before you close it. Restarting the Mac ends the agent processes; when you open a conversation afterwards, agents that support it resume their saved session (Gemini CLI starts fresh). The × on a tab lets you hide it and keep it running, or end it.</span>
+          <span data-l="zh">Agent 继续在 Shifu 专用的 tmux 服务里运行，Shifu 崩溃也一样。重新打开时任务和分屏布局恢复。用 0.4.36 或更早的版本时，关掉之前<a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.zh-CN.md#升级">先保存写好的字</a>。重启 Mac 会结束 Agent 进程，它们输入框里没发出的字也不会保留；之后点开对话，支持恢复的 Agent 会接回保存的会话（Gemini CLI 会重新开始）。标签上的 × 可以选择「收起，继续运行」或「结束」。</span>
+          <span data-l="en">Agents keep running in Shifu's own tmux server, even if Shifu crashes. Reopen it and tasks and split layouts come back. With 0.4.36 or earlier, <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">save what you typed</a> before you close it. Restarting the Mac ends the agent processes, and what you typed in their input boxes is lost; when you open a conversation afterwards, agents that support it resume their saved session (Gemini CLI starts fresh). The × on a tab lets you hide it and keep it running, or end it.</span>
         </div>
       </details>
       <details>
@@ -584,8 +584,8 @@
       <details>
         <summary><span data-l="zh">可以只用命令行吗？</span><span data-l="en">Can I use only the CLI?</span></summary>
         <div class="a">
-          <span data-l="zh">可以。<code>shifu</code> 打开工作台，<code>shifu new claude ~/proj</code> 开一个 Agent，<code>shifu ls</code> 列出会话，<code>shifu jump</code> 跳到等待中的会话。命令行版用自己的 socket 和目录（<code>~/.shifu</code>）。</span>
-          <span data-l="en">Yes. <code>shifu</code> opens the workbench, <code>shifu new claude ~/proj</code> starts an agent, <code>shifu ls</code> lists sessions and <code>shifu jump</code> opens a waiting one. The CLI uses its own socket and folder (<code>~/.shifu</code>).</span>
+          <span data-l="zh">可以。<code>shifu</code> 打开工作台，<code>shifu new claude ~/proj</code> 开一个 Agent，<code>shifu ls</code> 列出会话，<code>shifu jump</code> 跳到等待中的会话。命令行版用自己的 socket 和目录（<code>~/.shifu</code>），权限设置也是自己的，在那里的 <code>settings.json</code>。</span>
+          <span data-l="en">Yes. <code>shifu</code> opens the workbench, <code>shifu new claude ~/proj</code> starts an agent, <code>shifu ls</code> lists sessions and <code>shifu jump</code> opens a waiting one. The CLI uses its own socket and folder (<code>~/.shifu</code>), and a permission setting of its own, in <code>settings.json</code> there.</span>
         </div>
       </details>
     </div>

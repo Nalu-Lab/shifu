@@ -23,6 +23,7 @@ Install your chosen Claude Code or Codex separately, and sign into the agent on 
 
    ```sh
    mkdir -p "$HOME/.cargo/bin"
+   if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
    install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
    ```
 
@@ -56,7 +57,7 @@ Each Mac generates its own identity; do not copy another machine's `~/.shifu` di
 
 With this version on both Macs, connect locally and choose “新建会话”, select a registered remote project and installed Claude/Codex, then “创建并进入”. Register a project in remote Shifu first; install and sign into any missing agent. Model and thinking options use that remote CLI's defaults.
 
-“断开并返回本机” closes the current connection. Tasks keep running while the remote Mac, tmux and agent remain running. Reconnection does not automatically resend input or repeat session creation. If an input or creation result is uncertain, inspect the terminal or refresh the session list first. A reboot, power loss or system sleep differs from a network disconnection and may end or suspend the process.
+“断开并返回本机” closes the current connection. Tasks keep running while the remote Mac, tmux and agent remain running. Reconnection does not automatically resend input or repeat session creation. If an input or creation result is uncertain, inspect the terminal or refresh the session list first. A reboot, power loss or system sleep differs from a network disconnection and may end or suspend the process. Before you restart the remote Mac, send or copy what you typed in the agents' input boxes; it is not kept.
 
 Keep the remote Mac running and online. The cup menu can keep it awake; closed-lid operation and unlocking, login and service recovery after reboot need separate confirmation on that machine.
 
@@ -76,7 +77,7 @@ Once a remote Mac is paired in the desktop app, the same computer can control it
 |---|---|
 | `shifu remote agents [--all]` | List remote sessions and their status (`--all` includes exited ones) |
 | `shifu remote new <project> [claude\|codex]` | Start a session in an existing remote project |
-| `shifu remote tell <session> <text…> [--done [s]]` | Send text and press Enter; `--done` waits until it stops and returns the screen |
+| `shifu remote tell <session> <text…> [--done [s]]` | Send text and press Enter. It does not answer an approval: use `keys` for that (current Claude Code keeps the text as a message; in another agent Enter may approve). Unsent text in the session's own input box goes with it. `--done` waits until it stops and returns the screen |
 | `shifu remote keys <session> <key…> [--done [s]]` | Press keys to answer prompts: enter esc tab up down left right space backspace ctrl-c or a single character |
 | `shifu remote wait <session…> [--all] [--timeout s]` | Wait for one or more sessions to stop (needs reply, needs approval or exited) and return their screens |
 | `shifu remote read <session>` | Read the current screen |

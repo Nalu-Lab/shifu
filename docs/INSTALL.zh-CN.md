@@ -10,7 +10,9 @@ Shifu 提供 [Apple Silicon 预发布包](https://github.com/Nalu-Lab/shifu/rele
 **权限模式：**第一次开对话前，Shifu 会问一次 Agent 的权限，默认选「按 Agent 自己的设置」；以后在新建任务的「权限」里随时能改。第一次打开的引导里就是一个「免确认」开关，默认关着（即「按 Agent 自己的设置」），点「开始」时保存；跳过引导的，第一个 Agent 启动前再问一次。选「按 Agent 自己的设置」时 Shifu 不加免确认参数，什么时候请求批准由 Agent 自己的配置决定。从旧版升级的不会被问，保持原来的设置（0.4.3 及更早的版本没改过的是免确认）。
 <!-- /permission-mode -->
 
-选「免确认（全权）」时，Claude、Codex、CodeBuddy、Kimi、Qwen Code 和 opencode 用免确认参数启动（opencode 加 `--auto`，你明确 deny 的规则仍然有效；如 `--dangerously-skip-permissions`、`--dangerously-bypass-approvals-and-sandbox`、`--yolo`）。改了设置后，新开或恢复的对话按新的设置启动。Pi 本身不弹批准，这个开关对它不起作用。Codex 还会在这次对话里把 Shifu 自己的状态 hooks 当作已信任，不再让你检查它们；你自己的和项目里的 hooks 仍会让你检查。
+选「免确认（全权）」时，Claude、Codex、CodeBuddy、Kimi、Qwen Code 和 opencode 用免确认参数启动（opencode 加 `--auto`，你明确 deny 的规则仍然有效；如 `--dangerously-skip-permissions`、`--dangerously-bypass-approvals-and-sandbox`、`--yolo`）。改了设置后，新开或恢复的对话按新的设置启动；正在运行的仍用旧设置，重新启动以后才变（先把输入框里没发出的字发出去或复制下来，这些字不会保留）。选「免确认（全权）」时，Antigravity 的工具调用也自动批准。Pi 和 StepFun 没有批准提示：不管怎么选，它们都会不经询问就改文件、执行命令。Codex 还会在这次对话里把 Shifu 自己的状态 hooks 当作已信任，不再让你检查它们；你自己的和项目里的 hooks 仍会让你检查。
+
+在自己的终端里开的 Agent（`shifu` 工作台、不带 `--task` 的 `shifu new`、`shifu qwen`）有自己的设置：`~/.shifu/settings.json` 里的 `agent_permissions`，写 `"own"` 或 `"bypass"`。那里没存过时，它们会询问；只有旧版已经在终端里开过 Agent、而 App 里又没有选「按 Agent 自己的设置」时，才保持免确认。0.4.40 以前的版本可能自己在那里写上 `"bypass"`，哪怕你在 App 里选的是「按 Agent 自己的设置」：用过这些命令的，请看一次，想要它询问就改成 `"own"`。
 
 应用用 Apple 开发者证书（Developer ID）签名并经 Apple 公证，首次打开时 macOS 只问一次是否打开。从旧版升级要注意的见[升级](#升级)。
 
@@ -36,7 +38,7 @@ Shifu 提供 [Apple Silicon 预发布包](https://github.com/Nalu-Lab/shifu/rele
 ### 方式 B：自己装
 
 1. 从 [Release remote-v0.4.40-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.40-preview.1) 下载 ZIP 和 `SHA256SUMS`，在下载目录运行 `shasum -a 256 -c SHA256SUMS`，看到 `OK` 再解压。
-2. 已经装着 Shifu 的，先做好[「升级」](INSTALL.zh-CN.md#升级)里列的事，再退出它。把 `Shifu.app` **拷贝**（不是移动）到 `~/Applications`：在 Finder 里选中它按 ⌘C，到 `~/Applications` 按 ⌘V；或在解压后的文件夹里运行 `ditto Shifu.app ~/Applications/Shifu.app`。没有这个文件夹就先建一个：`mkdir -p ~/Applications`，或在 Finder 里按 ⇧⌘H 打开个人文件夹，新建名为 `Applications` 的文件夹。解压后的文件夹先留着：另装终端 `shifu` 时要用它完整校验。
+2. 已经装着 Shifu 的，先做好[「升级」](INSTALL.zh-CN.md#升级)里列的事，再退出它，在 Finder 里把旧的 `Shifu.app` 压缩一份作备份，然后移到废纸篓（用 `ditto` 盖上去会在里面留下旧文件）。把 `Shifu.app` **拷贝**（不是移动）到 `~/Applications`：在 Finder 里选中它按 ⌘C，到 `~/Applications` 按 ⌘V；或在解压后的文件夹里运行 `ditto Shifu.app ~/Applications/Shifu.app`。没有这个文件夹就先建一个：`mkdir -p ~/Applications`，或在 Finder 里按 ⇧⌘H 打开个人文件夹，新建名为 `Applications` 的文件夹。解压后的文件夹先留着：另装终端 `shifu` 时要用它完整校验。
 3. 打开 Shifu。下载包经 Apple 公证，macOS 只问一次是否打开。
 4. 第一屏会找出这台 Mac 上的 Agent 和项目：勾选项目，点「开始」，每个项目建一个任务并打开第一条对话。缺 Agent 时点这一屏的「安装」，在 Shifu 的终端标签里运行（用 npm 装的 Agent 在没有 Node.js 的 Mac 上，Shifu 先从 nodejs.org 下载一份自己用的，放在 `~/.shifu/runtime`，不用管理员密码；少数 Agent 只给安装说明链接）；Claude 和 Codex 没登录时可以点「登录」；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见 [StepFun](STEPFUN.md) 和 [Qwen](QWEN.md) 的说明）。也可以「跳过」，之后在空白页点「添加项目」。
 
@@ -57,12 +59,13 @@ App 自带同版命令行（`Shifu.app/Contents/Resources/bin/shifu`），对话
 shasum -a 256 -c SHA256SUMS
 ```
 
-再安装命令行。这一段会先重新校验，校验不过就什么都不改；已有的 `web` 目录（`shifu web` 的运行文件）先改名备份，不直接删除：
+再安装命令行。这一段会先重新校验，校验不过就什么都不改；已有的 `shifu` 先复制一份，已有的 `web` 目录（`shifu web` 的运行文件）先改名，两样都留作备份：
 
 ```bash
 shasum -a 256 -c SHA256SUMS && (
   set -e
   mkdir -p "$HOME/.cargo/bin"
+  if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
   install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
   if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
   ditto bin/web "$HOME/.cargo/bin/web"
@@ -72,7 +75,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 - 终端版用你自己装的 tmux，没有时用 `Shifu.app` 自带的，不用另装。
 - PATH 设置只对当前终端生效。新终端尚未配置该路径时，可运行 `"$HOME/.cargo/bin/shifu"`，或自行将该目录加入 shell 配置。
-- 只想用命令行：`shifu` 打开工作台，`shifu new claude ~/proj` 开一个 Agent，`shifu ls` 列出会话，`shifu agents` 看这台 Mac 上找到哪些 Agent CLI（自己的 CLI 可写进 `~/.shifu/app/agents.json`，见 [docs/AGENTS.zh-CN.md](AGENTS.zh-CN.md)），`shifu jump` 跳到等待处理的会话。
+- 只想用命令行：`shifu` 打开工作台，`shifu new claude ~/proj` 开一个 Agent，`shifu ls` 列出会话，`shifu agents` 看这台 Mac 上找到哪些 Agent CLI（自己的 CLI 可写进 `~/.shifu/app/agents.json`，见 [docs/AGENTS.zh-CN.md](AGENTS.zh-CN.md)），`shifu jump` 跳到等待处理的会话。这样开的 Agent 有[自己的权限设置](INSTALL.zh-CN.md)。
 
 </details>
 
@@ -86,6 +89,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 ```bash
 brew install tmux
 git clone https://github.com/Nalu-Lab/shifu && cd shifu
+if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
 cargo install --path .
 cd app && npm install
 npm run build:desktop -- --debug
@@ -163,7 +167,7 @@ cargo test && scripts/dev/clippy.sh                 # 命令行和 hooks
 cargo build --release && bash scripts/smoke.sh       # 冒烟：专用 socket、临时目录、假 agent
 cd app && npm test && npm run build                  # 前端单测和类型检查
 cd app/src-tauri && cargo test                       # 桌面版后端
-cd app && npm run tauri dev                          # 开发模式
+cd app && SHIFU_APP_HOME=/tmp/shifu-dev SHIFU_APP_SOCKET=shifu-app-dev npm run tauri dev  # 开发模式
 ```
 
 开发时设 `SHIFU_APP_HOME`、`SHIFU_APP_SOCKET`，测试数据就不会和正在用的混在一起。

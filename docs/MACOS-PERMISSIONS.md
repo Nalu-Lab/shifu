@@ -31,7 +31,7 @@ macOS remembers folder and privacy permissions (Desktop, Documents, Full Disk Ac
 Choose **Shifu → Check Folder Access** and the affected folder. Confirm to run two checks, one from the app and another through the running local tmux server. Each lists the folder without reporting names, writes and reads a small temporary file, then removes it. macOS may ask for access. No check runs at startup.
 
 - If both pass, check the original file and the agent’s own restrictions. A new test file does not exercise an existing file’s permissions.
-- If only the terminal fails, save work and let tasks finish before closing all local sessions. Open one local chat and check again. A different startup version is a clue, not proof of a permission problem.
+- If only the terminal fails, save work, let tasks finish, and send or copy what you typed in the agents' input boxes (it is not kept) before closing all local sessions. Open one local chat and check again. A different startup version is a clue, not proof of a permission problem.
 - If the server does not answer, check that a local chat is running. No response does not establish denial.
 - If the app cannot list the folder, verify the path and System Settings → Privacy & Security → Files and Folders. A failed write leaves content reading untested.
 
@@ -39,12 +39,12 @@ The session count includes retained sessions. No chat is closed by the check. Ol
 
 ## How to recover from the signing change (for users)
 
-1. Do what [Upgrading](INSTALL.md#upgrading) lists for older versions, then quit Shifu and **restart the Mac** once. This stops every program the old version started.
+1. Do what [Upgrading](INSTALL.md#upgrading) lists for older versions, let running work finish, and send or copy what you typed in the agents' own input boxes: it is not kept. Then quit Shifu and **restart the Mac** once. This stops every program the old version started.
 2. Open Shifu. Allow each prompt once; each protected area asks only once.
 3. Optional, to stop folder prompts altogether: System Settings → Privacy & Security → **Full Disk Access**. Remove the old Shifu entry with −, add Shifu again with +, then choose Quit & Reopen.
 4. Accessibility and Screen Recording for Shifu Computer Use: same steps on those two pages.
 
-Chats resume when you click them, because each one reopens its saved agent session.
+Chats with a saved agent session resume when you click them. Terminals, and agents Shifu cannot resume (Gemini, Aider, your own CLIs), start anew.
 
 ## How other apps handle this
 
@@ -60,7 +60,7 @@ Chats resume when you click them, because each one reopens its saved agent sessi
 
 1. **One signing identity for `dev.longado.shifu`.** Every build given to anyone, including ourselves, is signed with the Developer ID and notarized. Local development or test builds use a different bundle id (for example `dev.longado.shifu.dev`, like the existing `.accept` and `.signtest` builds), so their grants never mix with the real app's.
 2. **Don't leave extra `.app` copies with the production bundle id on disk.** Keep install backups as archives (zip), or unregister them with `lsregister -u`.
-3. **Background programs must not outlive a build change unnoticed.** On launch, Shifu reads its own signing authority and compares it with the one saved in `~/.shifu/app/signature.json`. When it differs, Shifu stops the browser helpers and the Shifu Computer Use helper left under launchd (agent browser sessions in them end; they start again when next used), restarts the remote server's launchd job, and, if the chats' tmux server predates the change, shows a sidebar notice with the number of chats. "Restart chats" ends the tmux server: work in progress stops and each chat comes back when it is opened. "Not now" hides the notice for that server. When nothing was saved yet (the first launch of a build with this check), the previous signer is unknown, so nothing is stopped: programs older than this install (the app folder's change time) only produce the notice, whose button does the same cleanup. Same-signature updates change nothing.
+3. **Background programs must not outlive a build change unnoticed.** On launch, Shifu reads its own signing authority and compares it with the one saved in `~/.shifu/app/signature.json`. When it differs, Shifu stops the browser helpers and the Shifu Computer Use helper left under launchd (agent browser sessions in them end; they start again when next used), restarts the remote server's launchd job, and, if the chats' tmux server predates the change, shows a sidebar notice with the number of chats. "Restart chats" ends the tmux server: work in progress stops, what you typed in the agents' input boxes is lost, and each chat comes back when it is opened. "Not now" hides the notice for that server. When nothing was saved yet (the first launch of a build with this check), the previous signer is unknown, so nothing is stopped: programs older than this install (the app folder's change time) only produce the notice, whose button does the same cleanup. Same-signature updates change nothing.
 4. **A release that changes the signature says so in its notes**, including the recovery steps above.
 5. **When debugging a permission prompt, check which signature the saved grant belongs to before asking the user to click again.** List every process started before the install time whose parent is launchd, stop them all in one go, and only then ask the user to Allow once.
 
@@ -70,6 +70,6 @@ When Claude Code asks to read a file outside the project, right-click the conver
 
 For the current request, choose Claude’s option to allow reading the folder for this session. New or resumed Claude Code conversations opened from the same working directory receive a read rule. Other working directories do not inherit it. The rule does not grant shell, edit or macOS privacy permissions. Claude’s own restrictions still apply. Use **Agent’s own settings** for scoped access. **No confirmation (full access)** is a separate, broader setting.
 
-To revoke the rule, right-click a Claude Code conversation in that directory and choose **Manage Read Folders… → Forget Folder**. Save work and restart already-running conversations to drop their launch-time rule. A missing or replaced folder must be selected again before new or resumed conversations get the rule. A conversation that is already running keeps its rule for the folder's path until it restarts, even if the folder is replaced meanwhile.
+To revoke the rule, right-click a Claude Code conversation in that directory and choose **Manage Read Folders… → Forget Folder**. To drop the launch-time rule of conversations that are already running, save work, send or copy what you typed in their input box (it is not kept) and restart them. A missing or replaced folder must be selected again before new or resumed conversations get the rule. A conversation that is already running keeps its rule for the folder's path until it restarts, even if the folder is replaced meanwhile.
 
 Codex handles hook trust separately. With **Agent's own settings**, if **Hooks need review** appears, inspect the commands before deciding whether to trust them. Shifu does not answer for you. Changing the hook command or the path of the Shifu executable may require another review. With **No confirmation (full access)** you have already given every conversation full access, and the hooks are Shifu's own `shifu hook codex <event>` commands, so Shifu starts Codex with a trust record for each of those seven hooks, for that conversation only: Codex runs them without asking and saves nothing. Your own hooks and a project's hooks are not covered and still ask for review. A Codex that records trust differently from Codex 0.177 still asks.

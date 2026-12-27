@@ -12,12 +12,13 @@ Later upgrades: from this version on Shifu updates itself (Shifu → Check for U
 
 1. Run `shasum -a 256 -c SHA256SUMS` next to the downloaded archive; unzip and run it again inside this directory.
 2. Use Finder to copy `Shifu.app` into `~/Applications`; create that folder for a first installation.
-3. Optional: to use the `shifu` command in your own terminal, install the matching CLI from this directory. The app carries the same CLI inside (`Shifu.app/Contents/Resources/bin/shifu`), so conversation status, notifications and the project manager (项目经理) work without this step. The block verifies again, so this folder must be complete (`Shifu.app` copied out, not moved), and changes nothing if that fails; a `web` that is there already is renamed as a backup, not deleted:
+3. Optional: to use the `shifu` command in your own terminal, install the matching CLI from this directory. The app carries the same CLI inside (`Shifu.app/Contents/Resources/bin/shifu`), so conversation status, notifications and the project manager (项目经理) work without this step. The block verifies again, so this folder must be complete (`Shifu.app` copied out, not moved), and changes nothing if that fails; a `shifu` that is there already is copied and a `web` is renamed, so both stay as backups:
 
    ```sh
    shasum -a 256 -c SHA256SUMS && (
      set -e
      mkdir -p "$HOME/.cargo/bin"
+     if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
      install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
      if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
      ditto bin/web "$HOME/.cargo/bin/web"

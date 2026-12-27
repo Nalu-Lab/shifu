@@ -30,7 +30,7 @@
 
 Works with **Claude Code · Codex · Kimi · CodeBuddy · Antigravity · opencode · Pi**, plus optional **StepFun** and **Qwen Code**. Your own CLI can be added in [`agents.json`](docs/AGENTS.md).
 
-> **Early version.** Primarily used on Apple Silicon Macs, available as an Apple Silicon preview package (signed with Apple's Developer ID and notarized by Apple) or source build. Before the first conversation Shifu asks once how agents may act, with each agent's own settings preselected. Only if you choose no-confirmation mode do Claude, Codex, CodeBuddy, Kimi, Qwen Code and opencode edit files and run commands without individual approval (upgrades keep their existing setting, see [permission mode](docs/INSTALL.md)). Read the [launch instructions](#quick-start) and [known issues](#known-issues) before installing.
+> **Early version.** Primarily used on Apple Silicon Macs, available as an Apple Silicon preview package (signed with Apple's Developer ID and notarized by Apple) or source build. Before the first conversation Shifu asks once how agents may act, with each agent's own settings preselected. Only if you choose no-confirmation mode do Claude, Codex, CodeBuddy, Kimi, Qwen Code and opencode edit files and run commands without individual approval (upgrades keep their existing setting, see [permission mode](docs/INSTALL.md)); Antigravity's tool calls are then approved automatically too. Pi and StepFun have no approval prompts at all, and agents you start with `shifu` in a terminal have a setting of their own. Read the [launch instructions](#quick-start) and [known issues](#known-issues) before installing.
 
 ## Quick start
 
@@ -52,7 +52,7 @@ Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and doc
 ### Option B: install it yourself
 
 1. Download the ZIP and `SHA256SUMS` from [release remote-v0.4.40-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.40-preview.1). In the download folder, run `shasum -a 256 -c SHA256SUMS` and extract the ZIP once it says `OK`.
-2. If Shifu is already installed, do what [Upgrading](docs/INSTALL.md#upgrading) lists first, then quit it. **Copy** (do not move) `Shifu.app` to `~/Applications`: select it in Finder and press ⌘C, then ⌘V in `~/Applications`; or run `ditto Shifu.app ~/Applications/Shifu.app` in the extracted folder. If that folder does not exist yet, create it: `mkdir -p ~/Applications`, or press ⇧⌘H in Finder to open your home folder and make a new folder named `Applications`. Keep the extracted folder: installing the optional terminal `shifu` verifies all of it.
+2. If Shifu is already installed, do what [Upgrading](docs/INSTALL.md#upgrading) lists first, then quit it, compress the old `Shifu.app` in Finder as a backup and move it to the Trash (`ditto` over it would leave old files inside). **Copy** (do not move) `Shifu.app` to `~/Applications`: select it in Finder and press ⌘C, then ⌘V in `~/Applications`; or run `ditto Shifu.app ~/Applications/Shifu.app` in the extracted folder. If that folder does not exist yet, create it: `mkdir -p ~/Applications`, or press ⇧⌘H in Finder to open your home folder and make a new folder named `Applications`. Keep the extracted folder: installing the optional terminal `shifu` verifies all of it.
 3. Open Shifu. The package is notarized by Apple, so macOS asks only once whether to open it.
 4. The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (on a Mac without Node.js, Shifu first downloads its own copy from nodejs.org into `~/.shifu/runtime` for agents installed with npm, with no admin password; a few only have an install link); Claude and Codex can sign in from the first screen with Sign In; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](docs/STEPFUN.md#english) and [Qwen](docs/QWEN.md#english) guides). Or press Skip and use Add Project on the empty page later.
 
@@ -73,12 +73,13 @@ Verify on its own first, and continue only when every line says `OK`:
 shasum -a 256 -c SHA256SUMS
 ```
 
-Then install the CLI. This block verifies again and changes nothing if verification fails; an existing `web` folder, which `shifu web` runs from, is renamed as a backup, not deleted:
+Then install the CLI. This block verifies again and changes nothing if verification fails; an existing `shifu` is copied and an existing `web` folder, which `shifu web` runs from, is renamed, so both stay as backups:
 
 ```bash
 shasum -a 256 -c SHA256SUMS && (
   set -e
   mkdir -p "$HOME/.cargo/bin"
+  if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
   install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
   if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
   ditto bin/web "$HOME/.cargo/bin/web"
@@ -88,7 +89,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 - The terminal CLI uses your own tmux if you have one, otherwise the one inside `Shifu.app`; nothing to install.
 - The PATH command applies to the current terminal. In a new terminal without that PATH setting, use `"$HOME/.cargo/bin/shifu"` or add that directory to your shell configuration.
-- CLI only: `shifu` opens the workbench, `shifu new claude ~/proj` starts an agent, `shifu ls` lists sessions, `shifu agents` shows which agent CLIs this Mac has (add your own CLI in `~/.shifu/app/agents.json`, see [docs/AGENTS.md](docs/AGENTS.md)), and `shifu jump` opens a waiting conversation.
+- CLI only: `shifu` opens the workbench, `shifu new claude ~/proj` starts an agent, `shifu ls` lists sessions, `shifu agents` shows which agent CLIs this Mac has (add your own CLI in `~/.shifu/app/agents.json`, see [docs/AGENTS.md](docs/AGENTS.md)), and `shifu jump` opens a waiting conversation. Agents started this way have [a permission setting of their own](docs/INSTALL.md).
 
 </details>
 
@@ -127,9 +128,9 @@ Creating the same named task again returns its ID. Use that ID with `--task` if 
 
 In a Shifu conversation, including Codex in **My Bots**, run `shifu tree` to find a regular task, then `shifu move --task <ID>` to move just this tab. Verify with `shifu where`. The bot stays pinned and its other conversations stay put. If you move its last tab, opening the bot starts a new conversation. The moved process keeps its original working directory. Outside Shifu, specify the conversation name.
 
-`shifu end <conversation>` ends a conversation of the app and takes it off its task, as × then **End** does there; its tab closes without taking the keyboard. Conversations of the terminal workbench, which `shifu status` lists under a heading of their own, are not ended by it. A conversation can end only others in its own task, so a lead can close its finished helpers; from a terminal of your own you can end any in the app. It refuses, and says why, while the conversation is working, starting or waiting on you, holds a computer-use approval, or has undelivered messages, an unsent draft in its input box, or background tasks or scheduled wakeups. Those last two are known only as far as its agent reports them: processes it started, reported or not, end with it, as they do with **End**. Shifu reads the input box of Claude and Codex only, so a live conversation of any other agent is refused too; use **End** in the app for those. One whose tmux session holds other panes or windows is also refused, and **End** in the app closes those as well. The transcript, folder and workspace are kept, and so is a reply you typed for it in the app and did not send. If the agent has saved the session, the command prints how to resume it.
+`shifu end <conversation>` ends a conversation of the app and takes it off its task, as × then **End** does there; its tab closes without taking the keyboard. Conversations of the terminal workbench, which `shifu status` lists under a heading of their own, are not ended by it. A conversation can end only others in its own task, so a lead can close its finished helpers; from a terminal of your own you can end any in the app. It refuses, and says why, while the conversation is working, starting or waiting on you, holds a computer-use approval, or has undelivered messages, an unsent draft in its input box, or background tasks or scheduled wakeups. Those last two are known only as far as its agent reports them: processes it started, reported or not, end with it, as they do with **End**. Shifu reads the input box of Claude and Codex only, so a live conversation of any other agent is refused too; use **End** in the app for those, after sending or copying what you typed in the input box: End does not look at it. One whose tmux session holds other panes or windows is also refused, and **End** in the app closes those as well. The transcript, folder and workspace are kept, and so is a reply you typed for it in the app and did not send. If the agent has saved the session, the command prints how to resume it.
 
-The CLI works on its own too: `shifu` opens the workbench, `shifu new claude ~/proj` starts an agent, `shifu ls` lists sessions and `shifu jump` goes to the one that is waiting. Design notes in [Architecture](docs/ARCHITECTURE.md) (Chinese).
+The CLI works on its own too: `shifu` opens the workbench, `shifu new claude ~/proj` starts an agent, `shifu ls` lists sessions and `shifu jump` goes to the one that is waiting. Agents started this way have [a permission setting of their own](docs/INSTALL.md). Design notes in [Architecture](docs/ARCHITECTURE.md) (Chinese).
 
 <details>
 <summary><strong>Shortcuts</strong></summary>
@@ -189,7 +190,7 @@ Conversation search, quotas and process usage live in the same window. The rest 
 | View daily analysis | Daily Analysis, an icon at the left edge, with your own data sources; [scheduling and missed-report catch-up](docs/DAILY-ANALYSIS.md#english) |
 | Follow up on existing Codex sessions while away | [Bounded background follow-up](docs/AUTOPILOT.md#english), a script requiring reviewed goals, authorization and a deadline; also included in the preview package |
 | Add the daily analysis, or give a task a lead the others report to (Team mode) | Turn on **Appearance → Show Team mode and the daily analysis** first (it is on already if you use either). Daily Analysis is then in My Bots, under **Add Bots**, and **Turn On Team Mode** on a task's menu |
-| Add input to a working conversation and track actual batch outcomes | A durable input queue and receipt-based task progress, with stalled outcomes reported to the original controller. [Setup and limits](docs/AUTOPILOT.md#queued-input-and-outcome-progress-037-preview); needs the matching app and CLI |
+| Add input to a working conversation and track actual batch outcomes | A durable input queue and receipt-based task progress, with stalled outcomes reported to the original controller. [Setup and limits](docs/AUTOPILOT.md#queued-input-and-outcome-progress-037-preview); needs the matching app and CLI ([before you update](docs/INSTALL.md#upgrading)) |
 | Record Git worktree handoffs or restore an exited session | [`workspace` / `resume`](docs/WORKSPACES.md) |
 | Use Bailian Token Plan with Qwen Code | [Qwen setup](docs/QWEN.md#english), requiring your own Qwen CLI and key |
 | Use a Step Plan subscription with StepFun | [StepFun setup](docs/STEPFUN.md#english), with Node/Pi and your own key |
@@ -258,6 +259,7 @@ Requires Rust and Node 20.19 or 22.12+.
 ```bash
 brew install tmux
 git clone https://github.com/Nalu-Lab/shifu && cd shifu
+if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
 cargo install --path .
 cd app && npm install
 npm run build:desktop -- --debug
@@ -275,7 +277,7 @@ cargo build --release && bash scripts/smoke.sh       # smoke test: own socket, t
 python3 tests/test_autopilot.py                     # isolated controller fixtures; no live dispatch
 cd app && npm test && npm run build                  # frontend tests and type check
 cd app/src-tauri && cargo test                       # app backend
-cd app && npm run tauri dev                          # dev mode
+cd app && SHIFU_APP_HOME=/tmp/shifu-dev SHIFU_APP_SOCKET=shifu-app-dev npm run tauri dev  # dev mode
 ```
 
 Developer build caches default to 8 GiB / 3 idle days; see [build-cache documentation](docs/BUILD-CACHE.md).
