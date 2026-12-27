@@ -44,7 +44,7 @@
 帮我安装 Shifu（https://github.com/Nalu-Lab/shifu）。先读 README.zh-CN.md 和 docs/INSTALL.zh-CN.md。
 1. 确认当前 Mac 使用 Apple Silicon，看看我要用的 Agent 装了没有。不用装 tmux（App 自带）；Agent 没装或没登录也不用先处理：多数 Agent 能在 Shifu 第一屏安装；Claude 和 Codex 能在第一屏登录；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见它们的说明）。
 2. 从 Release remote-v0.4.40-preview.1（https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.40-preview.1）下载 ZIP 和 SHA256SUMS，不要用别的 Release；核对下载文件及解压后的文件校验。默认使用现成 App 和 CLI，无需安装 Rust 或从源码编译。
-3. 按包内说明，将 Shifu.app 拷贝（不是移动）到 ~/Applications（没有这个文件夹就先建），保留解压后的文件夹。App 自带同版命令行，对话状态、提醒和项目经理用它，不必另装；问我要不要在终端里用 shifu，要的话再将同包 bin/shifu 装到 ~/.cargo/bin/shifu，将 ~/.cargo/bin 加入当前终端 PATH，验证 shifu --help，并说明新终端可用完整路径运行。已有 Shifu 时先说明升级需要短暂退出，保留旧 App、CLI 和会话；退出之前，提醒我把写了还没发送的回复发出去或复制下来，保存正在编辑的任务目标，如果我用的是 0.4.34 或更早的版本，再把想留的电脑操作截图从 ~/.shifu/computer/screenshots/ 复制到 ~/.shifu 以外、我自己的文件夹，等我说好了再退出；不要覆盖运行中的 App。
+3. 已经装着 Shifu 的，先让我做完下面这些，等我说好了再往下做：把写了还没发送的回复发出去或复制下来，Shifu 里和手机网页上的都算（不要为了找字在网页上点开对话），保存正在编辑的任务目标，如果我用的是 0.4.34 或更早的版本，再把想留的电脑操作截图从 ~/.shifu/computer/screenshots/ 复制到 ~/.shifu 以外、我自己的文件夹。然后按包内说明，将 Shifu.app 拷贝（不是移动）到 ~/Applications（没有这个文件夹就先建），保留解压后的文件夹。App 自带同版命令行，对话状态、提醒和项目经理用它，不必另装；问我要不要在终端里用 shifu，要的话再将同包 bin/shifu 装到 ~/.cargo/bin/shifu，将 ~/.cargo/bin 加入当前终端 PATH，验证 shifu --help，并说明新终端可用完整路径运行。已有 Shifu 时先说明升级需要短暂退出，保留旧 App、CLI 和会话；不要覆盖运行中的 App。
 4. 告诉我：下载包经 Apple 公证，首次打开时 macOS 只问一次是否打开；第一次开对话前，Shifu 会问一次 Agent 的权限，默认选「按 Agent 自己的设置」；以后在新建任务的「权限」里随时能改。系统安全提示由我处理。StepFun、电脑操作、远程中继和后台托管仅在我要求时另行配置。
 5. 打开后第一屏会找出 Agent 和项目：让我自己勾选项目、决定「免确认」开关（默认关，即「按 Agent 自己的设置」），再点「开始」；首次启动 Codex 时如果提示检查 hooks（选「按 Agent 自己的设置」会提示；选「免确认」时 Codex 不会为 Shifu 自己的 hooks 提示），让我读过后再决定是否信任。
 ```
@@ -64,6 +64,8 @@
 <summary><strong>在终端里用 shifu（可选）</strong></summary>
 
 App 自带同版命令行（`Shifu.app/Contents/Resources/bin/shifu`），对话状态、提醒和项目经理用它，不用另装。只有想在终端里敲 `shifu` 时，才在解压后的包目录里装一份；这个目录要完整（`Shifu.app` 是拷走的，不是移走的），下面的校验才能通过。
+
+**这台 Mac 上已有旧版 Shifu 的，** 更新、重启它或安装更新的 `shifu` 命令之前，先做好[「升级」](docs/INSTALL.zh-CN.md#升级)里列的事。
 
 先单独校验，看到每一行都是 `OK` 再继续：
 
@@ -93,11 +95,11 @@ export PATH="$HOME/.cargo/bin:$PATH"
 <details>
 <summary><strong>升级</strong></summary>
 
-**更新或退出旧版 Shifu 之前：**
+**更新、退出或重启旧版 Shifu，或安装更新的 `shifu` 命令之前：**
 
-- 用的是 0.4.36 或更早的版本：把写了还没发送的回复都发出去，或复制到别的 App 里，正在编辑的任务目标先保存。那些版本关闭时不会问，这些字就没有了。
-- 用的是 0.4.37 或更早的版本，又用手机网页：网页上写的回复也一样处理。怎么做，包括字已经看不见的时候，见[更新说明](docs/UPDATES.md)。
-- 用的是 0.4.34 或更早的版本：把想留的电脑操作截图从 `~/.shifu/computer/screenshots/` 复制到 `~/.shifu` 以外、你自己的文件夹。从 0.4.35 起，超过 7 天的会永久删除。
+- 回复和目标：0.4.36 及更早的版本关闭时不会问，写好的字就没有了。先把写了还没发送的回复都发出去，或复制到别的 App 里，正在编辑的任务目标先保存。
+- 手机网页：重新载入会清掉上面写的字，0.4.37 及更早的版本退出登录也会。先把那些回复发出去或复制下来，停止远程入口之前也一样。字已经看不见的，不要点开对话去找：0.4.40 的说明里写了[怎么取回](docs/UPDATES.md#0440-预发布--2026-12-27)。
+- 电脑操作截图：从 0.4.35 起，App 和 `shifu` 命令会永久删除超过 7 天的。从 0.4.34 或更早的版本来的，先把想留的从 `~/.shifu/computer/screenshots/` 复制到 `~/.shifu` 以外、你自己的文件夹。
 
 从 0.4.4 起 Shifu 能在 App 里更新自己：菜单 Shifu →「检查更新…」，打开后每天也会悄悄查一次；点「更新并重启」即可，Agent 对话在 tmux 里继续运行。App 自带的 CLI 和已装的电脑操作组件一起更新。0.4.3 及更早的版本要最后手动下载一次（按上面的方式 B），之后就在 App 里更新；0.4.4 及更早的版本还要自己装 tmux，0.4.5 起 App 自带。从 0.4.6 及更早的版本升级上来，电脑操作组件要重新授权一次辅助功能和屏幕录制。详见[安装说明的「升级」](docs/INSTALL.zh-CN.md#升级)。
 
@@ -112,7 +114,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 | 按 ⌘J，或点击一条等待中的会话 | 跳到对应任务，激活原来的终端 |
 | 把标签拖到另一个面板的侧边或底部 | 将终端左右或上下并排，保留各自的交互方式 |
 | 点开终端里的文件路径 | 在 Shifu、默认程序或 Finder 中打开。支持中文编码、Markdown 链接、带空格或括号的文件名、折行长路径，以及带本机主机名的终端文件链接。 |
-| 关掉 Shifu 再打开 | Agent 继续运行，任务与分屏布局恢复 |
+| 关掉 Shifu 再打开 | Agent 继续运行，任务与分屏布局恢复。0.4.36 及更早的版本，[先保存写好的字](docs/INSTALL.zh-CN.md#升级) |
 
 **用命令管理桌面侧栏。** 箭头代表项目目录，下面是它的任务。用 `shifu tree` 查看目录、任务 ID 和对话名。在对话里运行 `shifu where --json` 可以核对所属任务和工作目录。假设下面两个目录都已存在，可以把任务放在 Workspace 下，让对话在子目录里工作。
 
@@ -121,7 +123,7 @@ shifu task create 游戏 --project ~/Workspace
 shifu new codex ~/Workspace/game --task 游戏 --project ~/Workspace
 ```
 
-同一目录下重复创建同名任务会返回已有 ID。遇到重名时，给 `--task` 传任务 ID。用 `shifu move <对话名> --task <ID>` 移动已有对话，进程和工作目录保持不变，再用 `shifu where <对话名>` 核对。`shifu task rename <ID> <新名称>` 给任务改名，并打印旧名和新名；侧栏稍后自动更新，不会弹出窗口。桌面会话启动时未指定 `--task`，仍按工作目录自动分组。这些命令需要先打开过一次 Shifu 桌面版；旧版桌面版改写过任务列表后会拒绝执行（重启 Shifu 即可；重启之前，先把写了还没发送的回复发出去或复制下来）。
+同一目录下重复创建同名任务会返回已有 ID。遇到重名时，给 `--task` 传任务 ID。用 `shifu move <对话名> --task <ID>` 移动已有对话，进程和工作目录保持不变，再用 `shifu where <对话名>` 核对。`shifu task rename <ID> <新名称>` 给任务改名，并打印旧名和新名；侧栏稍后自动更新，不会弹出窗口。桌面会话启动时未指定 `--task`，仍按工作目录自动分组。这些命令需要先打开过一次 Shifu 桌面版；旧版桌面版改写过任务列表后会拒绝执行（先做好[「升级」](docs/INSTALL.zh-CN.md#升级)里列的事，再退出旧版、打开新版即可）。
 
 在 Shifu 里的 Codex 等对话中，先用 `shifu tree` 查目标任务，再用 `shifu move --task <ID>` 把当前对话移到普通任务，用 `shifu where` 核对。「我的 Bot」里的对话也可以这样移出。Bot 入口和其他对话保留，移走最后一条后再点 Bot 会开启新对话。移出的对话继续在原目录运行。在 Shifu 外使用时需指定对话名。
 
@@ -187,7 +189,7 @@ shifu new codex ~/Workspace/game --task 游戏 --project ~/Workspace
 | 查看每日分析 | 左侧「每日分析」，数据来源按自己的环境配置；[定时触发与漏跑补偿](docs/DAILY-ANALYSIS.md) |
 | 离开后按已批准目标跟进现有 Codex 会话 | [轻量后台托管](docs/AUTOPILOT.md)，脚本配置目标、授权与截止时间；新预发布包也包含该入口 |
 | 添加每日分析，或让一个任务有组长、其他对话向它汇报（团队模式） | 先在「外观」勾选「显示团队模式和每日分析」（已经在用其中一个的，本来就勾着）。之后「每日分析」在「我的 Bot」的「添加 Bot」里，「打开团队模式」在任务的右键菜单里 |
-| 给正在工作的原会话追加输入、查看本轮实际成果 | 持久输入队列和按回执统计的任务进度；停滞时提醒原总控调整。[配置与限制](docs/AUTOPILOT.md#追加输入与成果进度037-预发布)；需配套更新 App/CLI |
+| 给正在工作的原会话追加输入、查看本轮实际成果 | 持久输入队列和按回执统计的任务进度；停滞时提醒原总控调整。[配置与限制](docs/AUTOPILOT.md#追加输入与成果进度037-预发布)；需配套更新 App/CLI（[更新前先看](docs/INSTALL.zh-CN.md#升级)） |
 | 记录 Git 工作区接续、恢复已退出的会话 | [`workspace` / `resume`](docs/WORKSPACES.md) |
 | 使用百炼 Token Plan 运行 Qwen Code | [Qwen 设置](docs/QWEN.md)，需另备 Qwen CLI 和自己的密钥 |
 | 使用 Step Plan 订阅运行 StepFun | [StepFun 设置](docs/STEPFUN.md)，需另备 Node/Pi 和自己的密钥 |
@@ -250,6 +252,8 @@ Shifu 不提供公共托管账号，不收集遥测。状态、任务、布局�
 <summary><strong>从源码构建</strong></summary>
 
 需要 Rust，以及 Node 20.19 或 22.12 以上版本。
+
+**这台 Mac 上已有旧版 Shifu 的，** 更新、重启它或安装更新的 `shifu` 命令之前，先做好[「升级」](docs/INSTALL.zh-CN.md#升级)里列的事。
 
 ```bash
 brew install tmux

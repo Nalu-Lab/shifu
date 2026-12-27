@@ -50,7 +50,9 @@ sudo systemctl reload caddy
 
 ## 升级、停止和回退
 
-升级前先把网页上写了还没发送的回复发出去或复制下来，升级后重新载入网页会清掉它们。再记下`readlink -f /opt/shifu-remote/current`的结果，保留该版本。把新包解压到新的`releases/<版本>`目录，先在新目录执行`sha256sum --check SHA256SUMS`，检查`BUILD-INFO`、glibc和`bin/shifu-remote relay help`，通过后再停止旧服务切换；不要覆盖`/var/lib/shifu-remote`或现有Caddy数据。
+**网页上写了还没发送的回复，** 升级、停止或回退之前先发出去或复制下来，重新载入网页会清掉它们；看不见的怎么取回，见[「升级」](https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.zh-CN.md#升级)。
+
+升级前记下`readlink -f /opt/shifu-remote/current`的结果，保留该版本。把新包解压到新的`releases/<版本>`目录，先在新目录执行`sha256sum --check SHA256SUMS`，检查`BUILD-INFO`、glibc和`bin/shifu-remote relay help`，通过后再停止旧服务切换；不要覆盖`/var/lib/shifu-remote`或现有Caddy数据。
 
 ```sh
 sudo systemctl stop shifu-relay

@@ -28,7 +28,7 @@ Paste this into Claude Code or Codex:
 Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and docs/INSTALL.md first.
 1. Confirm this is an Apple Silicon Mac and check which agents I have installed. Do not install tmux (the app carries its own); a missing or signed-out agent needs nothing up front: most agents install from Shifu's first screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see their guides).
 2. Download the ZIP and SHA256SUMS from release remote-v0.4.40-preview.1 (https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.40-preview.1), not any other release. Verify the download and extracted-file checksums. Use the packaged app and CLI by default; do not install Rust or build from source.
-3. Follow the package instructions: copy (do not move) Shifu.app into ~/Applications (create the folder if it does not exist) and keep the extracted folder. The app carries its matching CLI for conversation status, notifications and the project manager, so nothing else is needed. Ask me whether I want shifu in a terminal; if so, install the package's bin/shifu to ~/.cargo/bin/shifu, add ~/.cargo/bin to the current shell PATH, verify shifu --help, and explain the full-path option for new terminals. For an existing installation, explain the brief quit needed for the upgrade and preserve the old app, CLI and sessions. Before I quit, tell me to send or copy replies I typed and have not sent, to save a goal I am editing, and, if I have 0.4.34 or earlier, to copy the computer-use screenshots I want to keep from ~/.shifu/computer/screenshots/ to a folder of my own outside ~/.shifu; wait until I say that is done. Do not overwrite a running app.
+3. If Shifu is already installed, first have me do the following, and wait until I say it is done: send or copy the replies I typed and have not sent, in Shifu and on its phone page (without opening a conversation there to look for one), save a goal I am editing, and, if I have 0.4.34 or earlier, copy the computer-use screenshots I want to keep from ~/.shifu/computer/screenshots/ to a folder of my own outside ~/.shifu. Then follow the package instructions: copy (do not move) Shifu.app into ~/Applications (create the folder if it does not exist) and keep the extracted folder. The app carries its matching CLI for conversation status, notifications and the project manager, so nothing else is needed. Ask me whether I want shifu in a terminal; if so, install the package's bin/shifu to ~/.cargo/bin/shifu, add ~/.cargo/bin to the current shell PATH, verify shifu --help, and explain the full-path option for new terminals. For an existing installation, explain the brief quit needed for the upgrade and preserve the old app, CLI and sessions. Do not overwrite a running app.
 4. Tell me that the package is notarized by Apple, so macOS only asks once whether to open it, and that: Before your first conversation, Shifu asks once how agents may act, with Agent's own settings preselected; change it any time under Permissions in the new-task form. Leave system security prompts to me. Configure StepFun, computer use, a remote relay or background follow-up only if I request them.
 5. When it opens, the first screen finds agents and projects: let me tick the projects and decide on the No confirmation switch (off by default, which is Agent's own settings) before pressing Start. If Codex asks to review hooks on first launch (with Agent's own settings it does; with No confirmation it does not ask about Shifu's own), let me read them before deciding whether to trust them.
 ```
@@ -48,6 +48,8 @@ Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and doc
 <summary><strong>Use shifu in a terminal (optional)</strong></summary>
 
 The app carries its matching CLI (`Shifu.app/Contents/Resources/bin/shifu`) for conversation status, notifications and the project manager, so nothing else is needed. Install a copy only to type `shifu` in a terminal, from the extracted package folder; the folder must be complete (`Shifu.app` copied out, not moved) for the checksum below to pass.
+
+**With an older Shifu on this Mac,** do what [Upgrading](INSTALL.md#upgrading) lists before you update or restart it or install a newer `shifu` command.
 
 Verify on its own first, and continue only when every line says `OK`:
 
@@ -79,6 +81,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 Requires Rust and Node 20.19 or 22.12+.
 
+**With an older Shifu on this Mac,** do what [Upgrading](INSTALL.md#upgrading) lists before you update or restart it or install a newer `shifu` command.
+
 ```bash
 brew install tmux
 git clone https://github.com/Nalu-Lab/shifu && cd shifu
@@ -92,11 +96,11 @@ npm run build:desktop -- --debug
 
 ## Upgrading
 
-**Before you update or quit an older Shifu:**
+**Before you update, quit or restart an older Shifu, or install a newer `shifu` command:**
 
-- From 0.4.36 or earlier: send every reply you typed and have not sent, or copy it to another app, and save a goal you are editing. Those versions close without asking and lose them.
-- From 0.4.37 or earlier, if you use the phone page: do the same for replies typed there. The [release notes](UPDATES.md) say how, also for one that is out of sight.
-- From 0.4.34 or earlier: copy the computer-use screenshots you want to keep from `~/.shifu/computer/screenshots/` to a folder of your own, outside `~/.shifu`. Since 0.4.35 Shifu deletes those older than 7 days for good.
+- Replies and goals: 0.4.36 and earlier close without asking and lose them. Send every reply you typed and have not sent, or copy it to another app, and save a goal you are editing.
+- The phone page: loading it again clears what is typed there, and so does signing out in 0.4.37 and earlier. Send or copy those replies first, also before you stop remote access. Do not open a conversation to look for a reply that is out of sight: the 0.4.40 notes say [how to get it back](UPDATES.md#0440-preview--december-27-2026).
+- Computer-use screenshots: since 0.4.35 the app and the `shifu` command delete those older than 7 days for good. Coming from 0.4.34 or earlier, first copy the ones you want to keep from `~/.shifu/computer/screenshots/` to a folder of your own, outside `~/.shifu`.
 
 From 0.4.4 on, Shifu updates itself from inside the app. 0.4.3 and earlier do not have this yet and need one last manual download: do the above, quit Shifu, back up the old `Shifu.app` and any separately installed CLI, replace `Shifu.app` as in Option B above (reinstall a separate CLI as in "Use shifu in a terminal"), then update in the app from then on.
 

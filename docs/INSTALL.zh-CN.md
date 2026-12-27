@@ -28,7 +28,7 @@ Shifu 提供 [Apple Silicon 预发布包](https://github.com/Nalu-Lab/shifu/rele
 帮我安装 Shifu（https://github.com/Nalu-Lab/shifu）。先读 README.zh-CN.md 和 docs/INSTALL.zh-CN.md。
 1. 确认当前 Mac 使用 Apple Silicon，看看我要用的 Agent 装了没有。不用装 tmux（App 自带）；Agent 没装或没登录也不用先处理：多数 Agent 能在 Shifu 第一屏安装；Claude 和 Codex 能在第一屏登录；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见它们的说明）。
 2. 从 Release remote-v0.4.40-preview.1（https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.40-preview.1）下载 ZIP 和 SHA256SUMS，不要用别的 Release；核对下载文件及解压后的文件校验。默认使用现成 App 和 CLI，无需安装 Rust 或从源码编译。
-3. 按包内说明，将 Shifu.app 拷贝（不是移动）到 ~/Applications（没有这个文件夹就先建），保留解压后的文件夹。App 自带同版命令行，对话状态、提醒和项目经理用它，不必另装；问我要不要在终端里用 shifu，要的话再将同包 bin/shifu 装到 ~/.cargo/bin/shifu，将 ~/.cargo/bin 加入当前终端 PATH，验证 shifu --help，并说明新终端可用完整路径运行。已有 Shifu 时先说明升级需要短暂退出，保留旧 App、CLI 和会话；退出之前，提醒我把写了还没发送的回复发出去或复制下来，保存正在编辑的任务目标，如果我用的是 0.4.34 或更早的版本，再把想留的电脑操作截图从 ~/.shifu/computer/screenshots/ 复制到 ~/.shifu 以外、我自己的文件夹，等我说好了再退出；不要覆盖运行中的 App。
+3. 已经装着 Shifu 的，先让我做完下面这些，等我说好了再往下做：把写了还没发送的回复发出去或复制下来，Shifu 里和手机网页上的都算（不要为了找字在网页上点开对话），保存正在编辑的任务目标，如果我用的是 0.4.34 或更早的版本，再把想留的电脑操作截图从 ~/.shifu/computer/screenshots/ 复制到 ~/.shifu 以外、我自己的文件夹。然后按包内说明，将 Shifu.app 拷贝（不是移动）到 ~/Applications（没有这个文件夹就先建），保留解压后的文件夹。App 自带同版命令行，对话状态、提醒和项目经理用它，不必另装；问我要不要在终端里用 shifu，要的话再将同包 bin/shifu 装到 ~/.cargo/bin/shifu，将 ~/.cargo/bin 加入当前终端 PATH，验证 shifu --help，并说明新终端可用完整路径运行。已有 Shifu 时先说明升级需要短暂退出，保留旧 App、CLI 和会话；不要覆盖运行中的 App。
 4. 告诉我：下载包经 Apple 公证，首次打开时 macOS 只问一次是否打开；第一次开对话前，Shifu 会问一次 Agent 的权限，默认选「按 Agent 自己的设置」；以后在新建任务的「权限」里随时能改。系统安全提示由我处理。StepFun、电脑操作、远程中继和后台托管仅在我要求时另行配置。
 5. 打开后第一屏会找出 Agent 和项目：让我自己勾选项目、决定「免确认」开关（默认关，即「按 Agent 自己的设置」），再点「开始」；首次启动 Codex 时如果提示检查 hooks（选「按 Agent 自己的设置」会提示；选「免确认」时 Codex 不会为 Shifu 自己的 hooks 提示），让我读过后再决定是否信任。
 ```
@@ -48,6 +48,8 @@ Shifu 提供 [Apple Silicon 预发布包](https://github.com/Nalu-Lab/shifu/rele
 <summary><strong>在终端里用 shifu（可选）</strong></summary>
 
 App 自带同版命令行（`Shifu.app/Contents/Resources/bin/shifu`），对话状态、提醒和项目经理用它，不用另装。只有想在终端里敲 `shifu` 时，才在解压后的包目录里装一份；这个目录要完整（`Shifu.app` 是拷走的，不是移走的），下面的校验才能通过。
+
+**这台 Mac 上已有旧版 Shifu 的，** 更新、重启它或安装更新的 `shifu` 命令之前，先做好[「升级」](INSTALL.zh-CN.md#升级)里列的事。
 
 先单独校验，看到每一行都是 `OK` 再继续：
 
@@ -79,6 +81,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 需要 Rust，以及 Node 20.19 或 22.12 以上版本。
 
+**这台 Mac 上已有旧版 Shifu 的，** 更新、重启它或安装更新的 `shifu` 命令之前，先做好[「升级」](INSTALL.zh-CN.md#升级)里列的事。
+
 ```bash
 brew install tmux
 git clone https://github.com/Nalu-Lab/shifu && cd shifu
@@ -92,11 +96,11 @@ npm run build:desktop -- --debug
 
 ## 升级
 
-**更新或退出旧版 Shifu 之前：**
+**更新、退出或重启旧版 Shifu，或安装更新的 `shifu` 命令之前：**
 
-- 用的是 0.4.36 或更早的版本：把写了还没发送的回复都发出去，或复制到别的 App 里，正在编辑的任务目标先保存。那些版本关闭时不会问，这些字就没有了。
-- 用的是 0.4.37 或更早的版本，又用手机网页：网页上写的回复也一样处理。怎么做，包括字已经看不见的时候，见[更新说明](UPDATES.md)。
-- 用的是 0.4.34 或更早的版本：把想留的电脑操作截图从 `~/.shifu/computer/screenshots/` 复制到 `~/.shifu` 以外、你自己的文件夹。从 0.4.35 起，超过 7 天的会永久删除。
+- 回复和目标：0.4.36 及更早的版本关闭时不会问，写好的字就没有了。先把写了还没发送的回复都发出去，或复制到别的 App 里，正在编辑的任务目标先保存。
+- 手机网页：重新载入会清掉上面写的字，0.4.37 及更早的版本退出登录也会。先把那些回复发出去或复制下来，停止远程入口之前也一样。字已经看不见的，不要点开对话去找：0.4.40 的说明里写了[怎么取回](UPDATES.md#0440-预发布--2026-12-27)。
+- 电脑操作截图：从 0.4.35 起，App 和 `shifu` 命令会永久删除超过 7 天的。从 0.4.34 或更早的版本来的，先把想留的从 `~/.shifu/computer/screenshots/` 复制到 `~/.shifu` 以外、你自己的文件夹。
 
 从 0.4.4 起 Shifu 能在 App 里更新自己。0.4.3 及更早的版本还没有这个功能，要最后手动下载一次：先做好上面几件事，再退出 Shifu，备份旧的 `Shifu.app` 和另装的 CLI，再按上面的方式 B 替换 `Shifu.app`（另装的 CLI 按「在终端里用 shifu」重装），之后就在 App 里更新。
 

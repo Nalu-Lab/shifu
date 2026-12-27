@@ -44,7 +44,7 @@ Paste this into Claude Code or Codex:
 Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and docs/INSTALL.md first.
 1. Confirm this is an Apple Silicon Mac and check which agents I have installed. Do not install tmux (the app carries its own); a missing or signed-out agent needs nothing up front: most agents install from Shifu's first screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see their guides).
 2. Download the ZIP and SHA256SUMS from release remote-v0.4.40-preview.1 (https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.40-preview.1), not any other release. Verify the download and extracted-file checksums. Use the packaged app and CLI by default; do not install Rust or build from source.
-3. Follow the package instructions: copy (do not move) Shifu.app into ~/Applications (create the folder if it does not exist) and keep the extracted folder. The app carries its matching CLI for conversation status, notifications and the project manager, so nothing else is needed. Ask me whether I want shifu in a terminal; if so, install the package's bin/shifu to ~/.cargo/bin/shifu, add ~/.cargo/bin to the current shell PATH, verify shifu --help, and explain the full-path option for new terminals. For an existing installation, explain the brief quit needed for the upgrade and preserve the old app, CLI and sessions. Before I quit, tell me to send or copy replies I typed and have not sent, to save a goal I am editing, and, if I have 0.4.34 or earlier, to copy the computer-use screenshots I want to keep from ~/.shifu/computer/screenshots/ to a folder of my own outside ~/.shifu; wait until I say that is done. Do not overwrite a running app.
+3. If Shifu is already installed, first have me do the following, and wait until I say it is done: send or copy the replies I typed and have not sent, in Shifu and on its phone page (without opening a conversation there to look for one), save a goal I am editing, and, if I have 0.4.34 or earlier, copy the computer-use screenshots I want to keep from ~/.shifu/computer/screenshots/ to a folder of my own outside ~/.shifu. Then follow the package instructions: copy (do not move) Shifu.app into ~/Applications (create the folder if it does not exist) and keep the extracted folder. The app carries its matching CLI for conversation status, notifications and the project manager, so nothing else is needed. Ask me whether I want shifu in a terminal; if so, install the package's bin/shifu to ~/.cargo/bin/shifu, add ~/.cargo/bin to the current shell PATH, verify shifu --help, and explain the full-path option for new terminals. For an existing installation, explain the brief quit needed for the upgrade and preserve the old app, CLI and sessions. Do not overwrite a running app.
 4. Tell me that the package is notarized by Apple, so macOS only asks once whether to open it, and that: Before your first conversation, Shifu asks once how agents may act, with Agent's own settings preselected; change it any time under Permissions in the new-task form. Leave system security prompts to me. Configure StepFun, computer use, a remote relay or background follow-up only if I request them.
 5. When it opens, the first screen finds agents and projects: let me tick the projects and decide on the No confirmation switch (off by default, which is Agent's own settings) before pressing Start. If Codex asks to review hooks on first launch (with Agent's own settings it does; with No confirmation it does not ask about Shifu's own), let me read them before deciding whether to trust them.
 ```
@@ -64,6 +64,8 @@ Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and doc
 <summary><strong>Use shifu in a terminal (optional)</strong></summary>
 
 The app carries its matching CLI (`Shifu.app/Contents/Resources/bin/shifu`) for conversation status, notifications and the project manager, so nothing else is needed. Install a copy only to type `shifu` in a terminal, from the extracted package folder; the folder must be complete (`Shifu.app` copied out, not moved) for the checksum below to pass.
+
+**With an older Shifu on this Mac,** do what [Upgrading](docs/INSTALL.md#upgrading) lists before you update or restart it or install a newer `shifu` command.
 
 Verify on its own first, and continue only when every line says `OK`:
 
@@ -93,11 +95,11 @@ export PATH="$HOME/.cargo/bin:$PATH"
 <details>
 <summary><strong>Upgrading</strong></summary>
 
-**Before you update or quit an older Shifu:**
+**Before you update, quit or restart an older Shifu, or install a newer `shifu` command:**
 
-- From 0.4.36 or earlier: send every reply you typed and have not sent, or copy it to another app, and save a goal you are editing. Those versions close without asking and lose them.
-- From 0.4.37 or earlier, if you use the phone page: do the same for replies typed there. The [release notes](docs/UPDATES.md) say how, also for one that is out of sight.
-- From 0.4.34 or earlier: copy the computer-use screenshots you want to keep from `~/.shifu/computer/screenshots/` to a folder of your own, outside `~/.shifu`. Since 0.4.35 Shifu deletes those older than 7 days for good.
+- Replies and goals: 0.4.36 and earlier close without asking and lose them. Send every reply you typed and have not sent, or copy it to another app, and save a goal you are editing.
+- The phone page: loading it again clears what is typed there, and so does signing out in 0.4.37 and earlier. Send or copy those replies first, also before you stop remote access. Do not open a conversation to look for a reply that is out of sight: the 0.4.40 notes say [how to get it back](docs/UPDATES.md#0440-preview--december-27-2026).
+- Computer-use screenshots: since 0.4.35 the app and the `shifu` command delete those older than 7 days for good. Coming from 0.4.34 or earlier, first copy the ones you want to keep from `~/.shifu/computer/screenshots/` to a folder of your own, outside `~/.shifu`.
 
 From 0.4.4 on, Shifu updates itself: Shifu → Check for Updates…, plus a quiet check once a day after opening; Update and Restart does the rest while agent conversations keep running in tmux. The CLI inside the app and an installed Computer Use helper come along. 0.4.3 and earlier need one last manual download (Option B above), then update in the app from then on; 0.4.4 and earlier also need tmux installed separately, which the app carries from 0.4.5 on. Coming from 0.4.6 or earlier, the Computer Use helper needs Accessibility and Screen Recording granted once more. See [Upgrading in the install guide](docs/INSTALL.md#upgrading).
 
@@ -112,7 +114,7 @@ From 0.4.4 on, Shifu updates itself: Shifu → Check for Updates…, plus a quie
 | Press ⌘J, or click a waiting conversation | Opens its task and activates the original terminal |
 | Drag a tab to the side or bottom of another panel | Puts terminals side by side or above each other, each keeping its own controls |
 | Click a file path in a terminal | Open it in Shifu, the default app or Finder. Encoded names, Markdown links, quoted names with spaces or brackets, wrapped paths and terminal links that include this Mac's hostname all work. |
-| Quit Shifu and reopen it | Finds the agents still running and restores tasks and split layouts |
+| Quit Shifu and reopen it | Finds the agents still running and restores tasks and split layouts. With 0.4.36 or earlier, [save what you typed first](docs/INSTALL.md#upgrading) |
 
 **Desktop sidebar from the CLI.** Each folder (arrow) contains its tasks. Run `shifu tree` for their paths, IDs and conversation names. Inside a conversation, `shifu where --json` reports its task and working directory. To work in a subfolder while keeping a task under its parent, use two existing directories:
 
@@ -121,7 +123,7 @@ shifu task create Games --project ~/Workspace
 shifu new codex ~/Workspace/game --task Games --project ~/Workspace
 ```
 
-Creating the same named task again returns its ID. Use that ID with `--task` if names repeat. `shifu move <conversation> --task <ID>` changes membership without restarting the conversation or changing its directory. Verify with `shifu where <conversation>`. `shifu task rename <ID> <name>` renames a task and prints the old and new names; the sidebar shows it within a moment, with no window opening. Without `--task`, desktop launches keep their usual folder-based grouping. These commands need the Shifu app to have been opened at least once, and refuse after an older version of the app has rewritten the task list (restart Shifu to fix that; send or copy replies you have not sent before you do).
+Creating the same named task again returns its ID. Use that ID with `--task` if names repeat. `shifu move <conversation> --task <ID>` changes membership without restarting the conversation or changing its directory. Verify with `shifu where <conversation>`. `shifu task rename <ID> <name>` renames a task and prints the old and new names; the sidebar shows it within a moment, with no window opening. Without `--task`, desktop launches keep their usual folder-based grouping. These commands need the Shifu app to have been opened at least once, and refuse after an older version of the app has rewritten the task list (to fix that, do what [Upgrading](docs/INSTALL.md#upgrading) lists, then quit the older app and open the newer one).
 
 In a Shifu conversation, including Codex in **My Bots**, run `shifu tree` to find a regular task, then `shifu move --task <ID>` to move just this tab. Verify with `shifu where`. The bot stays pinned and its other conversations stay put. If you move its last tab, opening the bot starts a new conversation. The moved process keeps its original working directory. Outside Shifu, specify the conversation name.
 
@@ -250,6 +252,8 @@ Issues and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) describ
 <summary><strong>Build from source</strong></summary>
 
 Requires Rust and Node 20.19 or 22.12+.
+
+**With an older Shifu on this Mac,** do what [Upgrading](docs/INSTALL.md#upgrading) lists before you update or restart it or install a newer `shifu` command.
 
 ```bash
 brew install tmux

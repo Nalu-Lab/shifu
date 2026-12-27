@@ -1,10 +1,10 @@
 # Shifu {{VERSION}} preview · Apple Silicon
 
-**Before you update or quit an older Shifu:**
+**Before you update, quit or restart an older Shifu, or install a newer `shifu` command:**
 
-- From 0.4.36 or earlier: send every reply you typed and have not sent, or copy it to another app, and save a goal you are editing. Those versions close without asking and lose them.
-- From 0.4.37 or earlier, if you use the phone page: do the same for replies typed there. The [release notes](docs/UPDATES.md) say how, also for one that is out of sight.
-- From 0.4.34 or earlier: copy the computer-use screenshots you want to keep from `~/.shifu/computer/screenshots/` to a folder of your own, outside `~/.shifu`. Since 0.4.35 Shifu deletes those older than 7 days for good.
+- Replies and goals: 0.4.36 and earlier close without asking and lose them. Send every reply you typed and have not sent, or copy it to another app, and save a goal you are editing.
+- The phone page: loading it again clears what is typed there, and so does signing out in 0.4.37 and earlier. Send or copy those replies first, also before you stop remote access. Do not open a conversation to look for a reply that is out of sight: the 0.4.40 notes say [how to get it back](docs/UPDATES.md#0440-preview--december-27-2026).
+- Computer-use screenshots: since 0.4.35 the app and the `shifu` command delete those older than 7 days for good. Coming from 0.4.34 or earlier, first copy the ones you want to keep from `~/.shifu/computer/screenshots/` to a folder of your own, outside `~/.shifu`.
 
 The app, CLI and optional Computer Use helper are a matching set. Quit Shifu before replacing it and back up the old app and CLI. Keep existing session and settings directories.
 

@@ -4,7 +4,9 @@
 
 ## 中文
 
-当前源码在新建任务和添加会话中提供 Qwen Code，支持模型选择、运行状态和继续原会话。已有下载包尚未包含此入口；从源码使用时应配套更新 App 和 CLI。
+**这台 Mac 上已有旧版 Shifu 的，** 更新、重启它或安装更新的 `shifu` 命令之前，先做好[「升级」](INSTALL.zh-CN.md#升级)里列的事。
+
+新建任务和添加会话时可选 Qwen Code，支持模型选择、运行状态和继续原会话。下载包已包含此入口；App 和 CLI 应配套更新。
 
 先安装并准备自己的 Qwen Code CLI；本次集成使用 0.27.4。Shifu 不分发 Qwen 程序或订阅密钥。入口固定使用百炼 Token Plan 地址 `https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`，不回退到按量接口，也不允许用额外启动参数替换鉴权或地址。
 
@@ -29,7 +31,9 @@ shifu qwen --model qwen3.8-flash
 
 ## English
 
-The current source adds Qwen Code to the new-task and add-session pickers, including model selection, lifecycle status and exact-session resume. Existing release packages do not include it yet; update the app and CLI together when building from source.
+**With an older Shifu on this Mac,** do what [Upgrading](INSTALL.md#upgrading) lists before you update or restart it or install a newer `shifu` command.
+
+The new-task and add-session pickers offer Qwen Code, including model selection, lifecycle status and exact-session resume. The release package includes it; update the app and CLI together.
 
 Provide your own Qwen Code CLI and subscription. This integration uses Qwen Code 0.27.4 and pins the Bailian Token Plan endpoint `https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`. It does not fall back to a pay-as-you-go endpoint or accept credential/base-URL overrides in extra launch arguments.
 

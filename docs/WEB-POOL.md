@@ -4,6 +4,8 @@
 
 ## 安装与启动
 
+**这台 Mac 上已有旧版 Shifu 的，** 更新、重启它或安装更新的 `shifu` 命令之前，先做好[「升级」](INSTALL.zh-CN.md#升级)里列的事。
+
 需要 Node.js 18+，以及一个本机已在运行的 Playwright 无界面 Chromium 服务端（例如 `chromium.launchServer({ headless: true, port: 9339, wsPath: 'pw' })`）。`shifu web` 不自行下载或启动浏览器。
 
 ```bash

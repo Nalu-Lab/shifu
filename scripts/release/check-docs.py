@@ -119,21 +119,64 @@ def check_package_guides():
             fail(f"{rel}: the block that installs the CLI in ~/.cargo/bin is not docs/INSTALL.md's; copy it from there, whole")
 
 
-def check_before_update():
-    """A guide that tells people to quit or update Shifu lists first what an older version loses by it: the install
-    guide's own list, word for word (links differ only by the docs/ prefix), right at the start of the steps."""
-    plain = lambda rel: re.sub(r"\]\(docs/", "](", read(rel))
-    for guide, head, places in [
-        ("docs/INSTALL.md", "**Before you update or quit an older Shifu:**", [
-            ("docs/INSTALL.md", "## Upgrading\n\n{}"), ("README.md", "<summary><strong>Upgrading</strong></summary>\n\n{}"),
-            ("scripts/release/INSTALL.en.md", "Apple Silicon\n\n{}"), ("docs/REMOTE-RELAY.md", "{}\n1. ")]),
-        ("docs/INSTALL.zh-CN.md", "**更新或退出旧版 Shifu 之前：**", [
-            ("docs/INSTALL.zh-CN.md", "## 升级\n\n{}"), ("README.zh-CN.md", "<summary><strong>升级</strong></summary>\n\n{}"),
-            ("scripts/release/INSTALL.zh-CN.md", "Apple Silicon\n\n{}"), ("docs/REMOTE-RELAY.zh-CN.md", "{}\n1. ")])]:
-        found = re.search(re.escape(head) + r"\n\n(?:- .+\n)+", plain(guide))
-        for rel, where in places:
-            if not found or where.format(found.group(0)) not in plain(rel):
-                fail(f"{rel}: the list of what to save before quitting or updating is not {guide}'s, or not before the steps; copy it from there")
+# Closing an older Shifu loses replies and goals, loading its phone page again loses what is typed there, and a newer app or
+# command deletes old screenshots. The whole list is the install guide's, under Upgrading; each word stands for one of them.
+UPGRADE_LISTS = [
+    ("docs/INSTALL.md", "## Upgrading\n\n", ["repl", "goal", "phone page", "~/.shifu/computer/screenshots/"],
+     ["README.md", "scripts/release/INSTALL.en.md", "docs/REMOTE-RELAY.md"]),
+    ("docs/INSTALL.zh-CN.md", "## 升级\n\n", ["回复", "目标", "手机网页", "~/.shifu/computer/screenshots/"],
+     ["README.zh-CN.md", "scripts/release/INSTALL.zh-CN.md", "docs/REMOTE-RELAY.zh-CN.md"]),
+]
+LEADS_TO_LOSS = re.compile(
+    r"Update and Restart|更新并重启|[Qq]uit (Shifu|the (old|older) app)|退出 ?(Shifu|旧 ?App|旧版)|[Rr]estart Shifu|重启 ?Shifu|cargo/bin/shifu\"|"
+    r"cargo install --path|install-remote\.sh|[Uu]pdate (Shifu|the app and)|(配套|成对)更新|remote stop|stop shifu-relay|“退出”撤销")
+SAYS_IT = re.compile(r"#(upgrading|升级)\)|^\*\*(Before you update, quit or restart|更新、退出或重启旧版)")
+FOR_DEVELOPERS = {"docs/ARCHITECTURE.md", "docs/BUILD-CACHE.md", "docs/DEV-TEAM.md", "docs/ONBOARDING.md", "docs/RELEASING.md"}
+OLD_NOTES = {"docs/UPDATES.md"}  # each version's own words
+
+
+def from_root(rel):
+    """The file with its relative links as paths from the repository's root. A guide in scripts/release/ is written for the
+    root of the package, where docs/ is as here."""
+    base = "" if rel.startswith("scripts/release/") else os.path.dirname(rel)
+
+    def link(m):
+        path, hash_, anchor = m.group(1).partition("#")
+        if not path or ":" in path:
+            return m.group(0)
+        path = os.path.normpath(os.path.join(base, path)).replace(os.sep, "/")
+        if not os.path.exists(os.path.join(ROOT, path)):
+            fail(f"{rel}: links to {path}, which does not exist")
+        return f"]({path}{hash_}{anchor})"
+    return re.sub(r"\]\(([^)\s]+)\)", link, read(rel))
+
+
+def check_before_upgrading():
+    """A guide that has people close, replace or reload an older Shifu says first what they lose by it: with the install
+    guide's list, word for word, or with a link to it."""
+    for guide, heading, words, copies in UPGRADE_LISTS:
+        found = re.search(re.escape(heading) + r"(\*\*.+\*\*\n\n(?:- .+\n)+)", from_root(guide))
+        if not found or any(w not in found.group(1) for w in words):
+            fail(f"{guide}: its upgrade section does not begin with what to save first ({', '.join(words)})")
+            continue
+        for rel in copies:
+            if found.group(1) not in from_root(rel):
+                fail(f"{rel}: what to save before quitting or updating is not {guide}'s list; copy it from there")
+        prompt = re.search(r"```text\n(.*?)\n```", read(guide), re.S)  # README's is the same (check_install_texts)
+        for w in words:
+            if not prompt or w not in prompt.group(1):
+                fail(f"{guide}: the Option A prompt does not say what to save first ({w})")
+    listed = subprocess.run(["git", "-C", ROOT, "ls-files", "README*.md", "docs/*.md", "scripts/release/INSTALL.*.md", "remote/deploy/README.md"],
+                            capture_output=True, text=True, check=True).stdout.split()
+    for rel in listed:
+        if rel in FOR_DEVELOPERS | OLD_NOTES or rel.count("/") > 1 and not rel.startswith(("scripts/", "remote/")):
+            continue
+        for n, line in enumerate(read(rel).split("\n"), 1):
+            if SAYS_IT.search(line):
+                break
+            if LEADS_TO_LOSS.search(line):
+                fail(f"{rel}:{n}: has people close, replace or reload Shifu before it says what to save; link to docs/INSTALL.md#upgrading first")
+                break
 
 
 def app_bundles_cli(tag, use_tree):
@@ -267,7 +310,7 @@ def main():
     check_links(tag)
     check_install_texts()
     check_package_guides()
-    check_before_update()
+    check_before_upgrading()
     bundles = app_bundles_cli(tag, use_tree=bool(args.tag))
     check_cli_step(bundles, version)
     check_permission(build, version)
