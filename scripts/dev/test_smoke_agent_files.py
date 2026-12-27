@@ -325,7 +325,23 @@ class SmokeAgentFiles(unittest.TestCase):
             self.assertTrue(path.exists())
 
 
-HELPER = HERE.parents[1] / "target/debug/examples/smoke_helper"
+def smoke_helper():
+    root = HERE.parents[1]
+    example = Path("debug/examples/smoke_helper")
+    target = os.environ.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_BUILD_TARGET_DIR")
+    if target:
+        return Path(target) / example
+    local = root / "target" / example
+    if not (root / ".git").exists():
+        return local
+    # Isolated checks and ordinary cargo builds can both have produced a helper in this checkout.
+    managed = subprocess.check_output([sys.executable, str(HERE.parent / "build-cache.py"), "path", "--kind", "cli"],
+                                      cwd=root, text=True, timeout=30).strip()
+    return max((p for p in (Path(managed) / example, local) if p.is_file()),
+               key=lambda p: p.stat().st_mtime_ns, default=local)
+
+
+HELPER = smoke_helper()
 
 
 @unittest.skipUnless(HELPER.exists(), "the helper is built by cargo build --example smoke_helper (and by cargo test)")

@@ -23,6 +23,56 @@ if [ $# -eq 0 ]; then
   echo 'usage: scripts/dev/isolated-test.sh <command...>' >&2
   exit 2
 fi
+
+# A bare cargo test/check used to leave a second target in every checkout, outside the cache budget.
+# Only route Shifu's own standard checks. Keep explicit build locations and other commands as given.
+check_component() {
+  case "$1" in
+    cargo) case "${2-}" in test|check|clippy) ;; *) return 1 ;; esac ;;
+    scripts/dev/clippy.sh|./scripts/dev/clippy.sh) ;;
+    *) return 1 ;;
+  esac
+  [ -z "${CARGO_TARGET_DIR+x}${CARGO_BUILD_TARGET_DIR+x}${CARGO_BUILD_BUILD_DIR+x}" ] || return 1
+  root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd) || return 1
+  [ -e "$root/.git" ] && [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$root" ] || return 1
+  # Cargo merges files from the working directory's ancestors and CARGO_HOME. Leave that
+  # precedence (including included files and nonstandard output paths) to Cargo itself.
+  config_dir=${CARGO_HOME:-$HOME/.cargo}
+  [ ! -f "$config_dir/config" ] && [ ! -f "$config_dir/config.toml" ] || return 1
+  dir=$(pwd -P) || return 1
+  while :; do
+    [ ! -f "$dir/.cargo/config" ] && [ ! -f "$dir/.cargo/config.toml" ] || return 1
+    [ -n "$dir" ] || break
+    dir=${dir%/*}
+  done
+  manifest=Cargo.toml
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --) break ;;
+      --target-dir|--target-dir=*|--config|--config=*) return 1 ;;
+      --manifest-path) shift; manifest=${1-} ;;
+      --manifest-path=*) manifest=${1#*=} ;;
+    esac
+    shift || return 1
+  done
+  [ "${manifest##*/}" = Cargo.toml ] && [ -f "$manifest" ] || return 1
+  folder=$(CDPATH= cd -P "$(dirname "$manifest")" && pwd) || return 1
+  case "$folder" in
+    "$root") echo cli ;;
+    "$root/app/src-tauri") echo desktop ;;
+    "$root/remote") echo remote ;;
+    *) return 1 ;;
+  esac
+}
+
+# Run isolation *inside* the cache lock: the second invocation sees CARGO_TARGET_DIR, and strips
+# the manager's SHIFU_* variables along with the original ones before starting the test.
+if component=$(check_component "$@"); then
+  : "${CARGO_PROFILE_DEV_DEBUG:=line-tables-only}" "${CARGO_PROFILE_DEV_INCREMENTAL:=false}"
+  export CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_INCREMENTAL
+  exec python3 "$(dirname "$0")/../build-cache.py" run --kind "$component" --timeout-seconds 3600 -- /bin/sh "$0" "$@"
+fi
+
 t=$(mktemp -d "${TMPDIR:-/tmp}/shifu-iso.XXXXXX") || exit 1
 # A socket path has about 100 characters to live in, and macOS's own temporary folder uses half of them: the tmux
 # folder gets a short path of its own.
