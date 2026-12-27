@@ -56,6 +56,8 @@ async function start(browser, server, state, again) {
     if (state.behind) document.hasFocus = () => false;
     window.__state = state;
     window.__calls = {};
+    const output = await import("/tests/pty-output.mjs");
+    window.__out = output.send;
     const copy = (v) => JSON.parse(JSON.stringify(v));
     const held = {};
     window.__hold = (cmd) => { held[cmd] ??= []; };
@@ -140,6 +142,7 @@ async function start(browser, server, state, again) {
         case "task_set_current": state.file.current = args.id; return copy(state.file);
         // Each conversation's terminal gets its own PTY id, so a test can tell who receives a key.
         case "term_attach": return { "claude-r": 1, "codex-r": 2, "kimi-r": 3, "qwen-r": 4 }[args.name] ?? 9;
+        case "pty_read": return output.read(args.id);
         case "agent_peek": {
           state.peeks = (state.peeks ?? 0) + 1;
           state.reading = (state.reading ?? 0) + 1;

@@ -12,19 +12,37 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
-#[derive(Clone, Serialize)]
-struct PtyData {
-    id: u32,
-    data: String,
-    /// Bytes emitted for this PTY so far, this event included. The page hands it back through `pty_ack` once its
-    /// terminal has taken the text in (`Ptys::ack`).
-    seq: u64,
+/// The normal invoke path delivers raw bytes. Only a small ready notice travels as an event.
+#[derive(Debug, PartialEq)]
+pub enum Batch {
+    Data(Vec<u8>),
+    Idle,
+    Exit(Option<u32>),
 }
 
-#[derive(Clone, Serialize)]
-struct PtyExit {
-    id: u32,
-    code: Option<u32>,
+impl tauri::ipc::IpcResponse for Batch {
+    fn body(self) -> tauri::Result<tauri::ipc::InvokeResponseBody> {
+        #[derive(Serialize)]
+        struct Exit { code: Option<u32> }
+        match self {
+            Self::Data(bytes) => Ok(tauri::ipc::InvokeResponseBody::Raw(bytes)),
+            Self::Idle => ().body(),
+            Self::Exit(code) => Exit { code }.body(),
+        }
+    }
+}
+
+/// A client may exit before the page reads its last output, even before attach returns.
+/// Keep only its bounded tail and status, releasing its PTY and every handle to the child.
+enum Attachment {
+    Live(Arc<Session>),
+    Ended(Arc<Flow>, Option<u32>),
+}
+
+impl Attachment {
+    fn live(&self) -> Option<&Arc<Session>> {
+        if let Self::Live(session) = self { Some(session) } else { None }
+    }
 }
 
 /// A started attachment not yet registered.
@@ -60,11 +78,11 @@ struct Session {
     owner: String,
 }
 
-/// All live PTYs, keyed by the id handed to the frontend.
+/// Live PTYs and tails awaiting their final read, keyed by the id handed to the frontend.
 #[derive(Default, Clone)]
 pub struct Ptys {
     next_id: Arc<AtomicU32>,
-    sessions: Arc<Mutex<HashMap<u32, Arc<Session>>>>,
+    sessions: Arc<Mutex<HashMap<u32, Attachment>>>,
     inputs: Arc<Mutex<HashMap<String, Arc<PaneGate>>>>,
     /// The page instance whose attachments are live, with when its document's navigation started. A reloaded page
     /// is a new instance with a later start.
@@ -85,14 +103,13 @@ impl Ptys {
         owner: &str,
     ) -> Result<u32, String> {
         let (id, Pumped { reader, mut child, flow }) = self.register(owner, self.start(program, args, size, cwd, env, pane, owner)?)?;
-        let sessions = Arc::clone(&self.sessions);
+        let ptys = self.clone();
         std::thread::spawn(move || {
-            pump_output(reader, &flow, |data, seq| {
-                let _ = app.emit("pty-data", PtyData { id, data, seq });
-            });
+            pump_output(reader, &flow, || { let _ = app.emit("pty-ready", id); });
             let code = child.wait().ok().map(|s| s.exit_code());
-            sessions.lock().unwrap().remove(&id);
-            let _ = app.emit("pty-exit", PtyExit { id, code });
+            if ptys.finish(id, code) {
+                let _ = app.emit("pty-ready", id);
+            }
         });
         Ok(id)
     }
@@ -143,7 +160,7 @@ impl Ptys {
         };
         // Flow-controlled from the start: the page owns this PTY from the moment it asked for it, so even a quiet
         // PTY that later floods stays within the window before the terminal's first write completes.
-        let flow = Arc::new(Flow::controlled());
+        let flow = Arc::new(Flow::default());
         let session = Session {
             master: Mutex::new(pair.master),
             writer,
@@ -175,7 +192,7 @@ impl Ptys {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let Started { session, reader, child, flow } = started;
-        self.sessions.lock().unwrap().insert(id, Arc::new(session));
+        self.sessions.lock().unwrap().insert(id, Attachment::Live(Arc::new(session)));
         Ok((id, Pumped { reader, child, flow }))
     }
 
@@ -198,8 +215,11 @@ impl Ptys {
             }
             *current = Some((owner.to_string(), navigated_at));
             let mut sessions = self.sessions.lock().unwrap();
-            let old: Vec<u32> = sessions.iter().filter(|(_, s)| s.owner != owner).map(|(id, _)| *id).collect();
-            old.iter().filter_map(|id| sessions.remove(id)).collect()
+            let old: Vec<u32> = sessions.iter().filter(|(_, s)| s.live().is_none_or(|s| s.owner != owner)).map(|(id, _)| *id).collect();
+            old.iter().filter_map(|id| match sessions.remove(id)? {
+                Attachment::Live(s) => Some(s),
+                Attachment::Ended(..) => None,
+            }).collect()
         };
         for s in retired {
             s.flow.close();
@@ -211,7 +231,7 @@ impl Ptys {
     }
 
     fn session(&self, id: u32) -> Result<Arc<Session>, String> {
-        self.sessions.lock().unwrap().get(&id).cloned().ok_or_else(|| "no such pty".into())
+        self.sessions.lock().unwrap().get(&id).and_then(Attachment::live).cloned().ok_or_else(|| "no such pty".into())
     }
 
     fn input_lock(&self, pane: &str) -> Arc<PaneGate> {
@@ -239,15 +259,36 @@ impl Ptys {
     }
 
     fn is_current(&self, id: u32, s: &Arc<Session>) -> bool {
-        self.sessions.lock().unwrap().get(&id).is_some_and(|current| Arc::ptr_eq(current, s))
+        self.sessions.lock().unwrap().get(&id).and_then(Attachment::live).is_some_and(|current| Arc::ptr_eq(current, s))
     }
 
-    /// The page has taken in this PTY's output up to `seq` (see `PtyData::seq`). An unknown id is a terminal that
-    /// already ended: nothing waits on its acknowledgements.
-    pub fn ack(&self, id: u32, seq: u64) {
-        if let Ok(s) = self.session(id) {
-            s.flow.ack(seq);
+    /// Detaching or reloading can have removed the client while it drained. Never put it back.
+    fn finish(&self, id: u32, code: Option<u32>) -> bool {
+        let mut sessions = self.sessions.lock().unwrap();
+        let Some(entry) = sessions.get_mut(&id) else { return false };
+        let Attachment::Live(s) = entry else { return false };
+        *entry = Attachment::Ended(s.flow.clone(), code);
+        true
+    }
+
+    /// Read after the last completed terminal write. A retry at the same position returns the same
+    /// batch. A read can race an exit or a detach, so handle the empty tail under the registry lock.
+    pub fn read(&self, id: u32, written: u64) -> Result<Batch, String> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let (flow, exit) = match sessions.get(&id) {
+            Some(Attachment::Live(s)) => (&s.flow, None),
+            Some(Attachment::Ended(flow, code)) => (flow, Some(*code)),
+            None => return Ok(Batch::Exit(None)),
+        };
+        let bytes = flow.read(written)?;
+        if !bytes.is_empty() {
+            return Ok(Batch::Data(bytes));
         }
+        if let Some(code) = exit {
+            sessions.remove(&id);
+            return Ok(Batch::Exit(code));
+        }
+        Ok(Batch::Idle)
     }
 
     /// All attachments of a pane share its final composer-check/paste/submit gate.
@@ -280,7 +321,8 @@ impl Ptys {
     }
 
     pub fn kill(&self, id: u32) -> Result<(), String> {
-        let s = self.sessions.lock().unwrap().remove(&id).ok_or("no such pty")?;
+        let Some(entry) = self.sessions.lock().unwrap().remove(&id) else { return Err("no such pty".into()) };
+        let Attachment::Live(s) = entry else { return Ok(()) };
         // Its panel is gone: the pump must not wait for acknowledgements while the client drains and exits.
         s.flow.close();
         s.killer.lock().unwrap().kill().map_err(|e| e.to_string())
@@ -383,23 +425,18 @@ impl InputQueue {
     }
 }
 
-/// Reads the PTY on one thread and emits on another, merging what arrives within `COALESCE` of the previous read
-/// into one event. A TUI repaint arrives as many small reads; each event is a hop through the main thread into
-/// the page, so one per read kept the main thread busy while agents streamed (Orca batches the same way, 2 ms).
+/// A single repaint arrives as many small reads. Coalesce them before waking the page so a
+/// short burst usually takes just one notification and one terminal write.
 const COALESCE: Duration = Duration::from_millis(3);
-const MAX_EVENT_BYTES: usize = 64 * 1024;
+const BATCH_TARGET: usize = 64 * 1024;
 const READ_BYTES: usize = 16 * 1024;
-/// Reads held between the reader and the emitter. When it is full the reader stops reading, the kernel's PTY
+/// Reads held between the reader and the pump. When it is full the reader stops reading, the kernel's PTY
 /// buffer fills, and the program writing (the `tmux attach` client) waits: output never piles up in this process.
 const READ_QUEUE: usize = 8;
-/// The most output emitted and not yet acknowledged by the page, never exceeded: the emitter sends only what fits
-/// and otherwise waits for the terminal to catch up, however long that takes (the reader pauses meanwhile, and a
-/// kill ends the wait). Ten full events: ordinary output never comes near it, and a page that keeps up never waits.
-const IN_FLIGHT: u64 = 10 * MAX_EVENT_BYTES as u64;
+/// The pump never holds more than this much unacknowledged output. While the window is full
+/// the bounded read queue fills, then the PTY itself, and the writer waits.
+const IN_FLIGHT: usize = 10 * BATCH_TARGET;
 
-/// Flow control between the emitter and the page. `sent` counts emitted bytes; the page acknowledges the `seq` of the
-/// last event its terminal has written. A `Flow::default()` waits for nothing until its first acknowledgement; the
-/// app's PTYs start `controlled`, as if 0 had been acknowledged.
 #[derive(Default)]
 struct Flow {
     state: Mutex<FlowState>,
@@ -408,66 +445,61 @@ struct Flow {
 
 #[derive(Default)]
 struct FlowState {
-    sent: u64,
-    acked: Option<u64>,
+    written: u64,
     closed: bool,
+    /// The batch offered to xterm stays unchanged until its write completes, even across retries.
+    offered: Vec<u8>,
+    /// Output produced in the meantime. Neither buffer survives its acknowledgement.
+    pending: Vec<u8>,
+}
+
+impl FlowState {
+    fn room(&self) -> usize {
+        IN_FLIGHT - self.offered.len() - self.pending.len()
+    }
 }
 
 impl Flow {
-    fn controlled() -> Self {
-        Flow { state: Mutex::new(FlowState { acked: Some(0), ..FlowState::default() }), changed: Condvar::new() }
-    }
-
-    /// Records `bytes` more emitted; returns the event's `seq`.
-    fn sent(&self, bytes: usize) -> u64 {
-        let mut s = self.state.lock().unwrap();
-        s.sent += bytes as u64;
-        s.sent
-    }
-
-    fn ack(&self, seq: u64) {
-        let mut s = self.state.lock().unwrap();
-        let seq = seq.min(s.sent);
-        if s.acked.is_none_or(|acked| seq > acked) {
-            s.acked = Some(seq);
-            self.changed.notify_all();
+    /// Wake the page only on the transition from quiet to ready. While there is output the page
+    /// keeps reading after each write. Split between characters even at the edge of a full window.
+    fn queue(&self, mut text: &str, mut wake: impl FnMut()) {
+        while let Some(first) = text.chars().next() {
+            let state = self.state.lock().unwrap();
+            let mut s = self.changed.wait_while(state, |s| !s.closed && s.room() < first.len_utf8()).unwrap();
+            if s.closed { return }
+            let notify = s.offered.is_empty() && s.pending.is_empty();
+            let mut end = text.len().min(s.room());
+            while !text.is_char_boundary(end) { end -= 1; }
+            s.pending.extend_from_slice(&text.as_bytes()[..end]);
+            drop(s);
+            if notify { wake(); }
+            text = &text[end..];
         }
+    }
+
+    fn read(&self, written: u64) -> Result<Vec<u8>, String> {
+        let mut s = self.state.lock().unwrap();
+        if written != s.written {
+            if written != s.written + s.offered.len() as u64 {
+                return Err("terminal write did not end at a batch boundary".into());
+            }
+            s.written = written;
+            s.offered = Vec::new();
+            self.changed.notify_one();
+        }
+        if s.offered.is_empty() {
+            s.offered = std::mem::take(&mut s.pending);
+        }
+        Ok(s.offered.clone())
     }
 
     fn close(&self) {
         self.state.lock().unwrap().closed = true;
         self.changed.notify_all();
     }
-
-    /// How many more bytes may be emitted without more than `limit` unacknowledged; `u64::MAX` when nothing is
-    /// limited (no flow control yet, or the PTY was killed).
-    fn room_now(s: &FlowState, limit: u64) -> u64 {
-        match s.acked {
-            Some(acked) if !s.closed => limit.saturating_sub(s.sent - acked),
-            _ => u64::MAX,
-        }
-    }
-
-    /// Waits until at least `at_least` bytes fit in the window (for at most `give_up`, if given), and returns the
-    /// room there is. `None` when it gave up.
-    fn room(&self, limit: u64, at_least: u64, give_up: Option<Duration>) -> Option<u64> {
-        let short = |s: &mut FlowState| Self::room_now(s, limit) < at_least;
-        let state = self.state.lock().unwrap();
-        let state = match give_up {
-            None => self.changed.wait_while(state, short).unwrap(),
-            Some(limit_time) => {
-                let (state, waited) = self.changed.wait_timeout_while(state, limit_time, short).unwrap();
-                if waited.timed_out() {
-                    return None;
-                }
-                state
-            }
-        };
-        Some(Self::room_now(&state, limit))
-    }
 }
 
-/// The next event's bytes: one read, plus whatever follows within `window` of the previous one, up to `max` bytes.
+/// Coalesce reads until a gap of `window` or the accumulated size reaches `max`.
 /// `None` once the reader has finished and everything it read was taken.
 fn next_batch(reads: &Receiver<Vec<u8>>, window: Duration, max: usize) -> Option<Vec<u8>> {
     let mut batch = reads.recv().ok()?;
@@ -480,9 +512,9 @@ fn next_batch(reads: &Receiver<Vec<u8>>, window: Duration, max: usize) -> Option
     Some(batch)
 }
 
-/// Runs until the PTY's output ends: reads on a second thread into a bounded queue, and hands each coalesced,
-/// UTF-8-whole piece to `emit` with its `seq`, first waiting while the page is behind.
-fn pump_output(mut reader: Box<dyn Read + Send>, flow: &Flow, mut emit: impl FnMut(String, u64)) {
+/// Read on a second thread into a bounded queue. The pump coalesces reads and feeds complete UTF-8
+/// into the window, waiting only on this attachment when its terminal falls behind.
+fn pump_output(mut reader: Box<dyn Read + Send>, flow: &Flow, mut wake: impl FnMut()) {
     let (tx, rx) = sync_channel::<Vec<u8>>(READ_QUEUE);
     std::thread::spawn(move || {
         let mut buf = [0u8; READ_BYTES];
@@ -490,7 +522,7 @@ fn pump_output(mut reader: Box<dyn Read + Send>, flow: &Flow, mut emit: impl FnM
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    // Blocks while the queue is full: the PTY is not read until the emitter catches up.
+                    // Blocks while the queue is full: the PTY is not read until the pump catches up.
                     if tx.send(buf[..n].to_vec()).is_err() {
                         break;
                     }
@@ -499,31 +531,10 @@ fn pump_output(mut reader: Box<dyn Read + Send>, flow: &Flow, mut emit: impl FnM
         }
     });
     let mut chunker = Utf8Chunker::default();
-    let mut send = |data: String| {
-        if !data.is_empty() {
-            let seq = flow.sent(data.len());
-            emit(data, seq);
-        }
-    };
-    // Each piece is sent only once the window has room for all of it: a batch larger than the room left goes out
-    // in parts, cut between characters.
-    let mut send_within = |data: String| {
-        let mut rest = data.as_str();
-        while let Some(first) = rest.chars().next() {
-            let room = flow.room(IN_FLIGHT, first.len_utf8() as u64, None).unwrap_or(0);
-            let mut cut = rest.len().min(usize::try_from(room).unwrap_or(usize::MAX));
-            while !rest.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            send(rest[..cut].to_string());
-            rest = &rest[cut..];
-        }
-    };
-    // Ends when the reader thread has hit EOF and dropped its sender.
-    while let Some(batch) = next_batch(&rx, COALESCE, MAX_EVENT_BYTES) {
-        send_within(chunker.push(&batch));
+    while let Some(batch) = next_batch(&rx, COALESCE, BATCH_TARGET) {
+        flow.queue(&chunker.push(&batch), &mut wake);
     }
-    send_within(chunker.finish());
+    flow.queue(&chunker.finish(), wake);
 }
 
 /// Turns a byte stream read in arbitrary chunks into Strings without splitting a
@@ -610,11 +621,11 @@ mod tests {
             let child = pair.slave.spawn_command(CommandBuilder::new("cat")).unwrap();
             drop(pair.slave);
             let writer = input_writer(&*pair.master).unwrap();
-            ptys.sessions.lock().unwrap().insert(id, Arc::new(Session {
+            ptys.sessions.lock().unwrap().insert(id, Attachment::Live(Arc::new(Session {
                 master: Mutex::new(pair.master), writer: InputQueue::spawn(writer),
                 killer: Mutex::new(child.clone_killer()), input: ptys.input_lock(pane), pane: pane.to_string(),
                 flow: Arc::default(), owner: "page".into(),
-            }));
+            })));
             children.push(child);
         }
         let (same_tx, same_rx) = std::sync::mpsc::channel();
@@ -719,6 +730,56 @@ mod backpressure {
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{channel, Sender};
 
+    #[test]
+    fn reading_is_not_writing_and_a_lost_reply_is_replayable() {
+        let flow = Flow::default();
+        assert_eq!(flow.read(0).unwrap(), b"");
+        let a = "a你😀";
+        let mut wakes = 0;
+        flow.queue(a, || wakes += 1);
+        assert_eq!(flow.read(0).unwrap(), a.as_bytes());
+        flow.queue("new", || wakes += 1);
+        flow.queue("est", || wakes += 1);
+        assert_eq!(wakes, 1);
+        assert_eq!(flow.read(0).unwrap(), a.as_bytes());
+        let n = a.len() as u64;
+        assert!(flow.read(n - 1).is_err());
+        assert!(flow.read(n + 6).is_err());
+        assert_eq!(flow.state.lock().unwrap().room(), IN_FLIGHT - a.len() - 6);
+        assert_eq!(flow.read(n).unwrap(), b"newest");
+        assert!(flow.read(0).is_err());
+        assert_eq!(flow.read(n).unwrap(), b"newest");
+        assert_eq!(flow.read(n + 6).unwrap(), b"");
+        assert_eq!(flow.state.lock().unwrap().room(), IN_FLIGHT);
+        flow.queue("x", || wakes += 1);
+        flow.close();
+        flow.queue("discarded", || wakes += 1);
+        assert_eq!(wakes, 2);
+    }
+
+    #[test]
+    fn a_full_window_needs_one_notice_and_releases_its_buffers_after_catching_up() {
+        let flow = Flow::default();
+        let text = "🧵".repeat(IN_FLIGHT / 4);
+        let mut wakes = 0;
+        pump_output(Box::new(std::io::Cursor::new(text.clone())), &flow, || wakes += 1);
+        assert_eq!(wakes, 1);
+        assert_eq!(flow.read(0).unwrap(), text.as_bytes());
+        assert_eq!(flow.state.lock().unwrap().room(), 0);
+        assert_eq!(flow.read(IN_FLIGHT as u64).unwrap(), b"");
+        let state = flow.state.lock().unwrap();
+        assert_eq!((state.offered.capacity(), state.pending.capacity()), (0, 0));
+    }
+
+    #[test]
+    fn data_is_binary_and_idle_and_exit_are_distinct_even_without_an_exit_code() {
+        use tauri::ipc::{InvokeResponseBody, IpcResponse};
+        let text = "中文\u{1b}[m".as_bytes();
+        assert!(matches!(Batch::Data(text.to_vec()).body().unwrap(), InvokeResponseBody::Raw(b) if b == text));
+        assert!(matches!(Batch::Idle.body().unwrap(), InvokeResponseBody::Json(j) if j == "null"));
+        assert!(matches!(Batch::Exit(None).body().unwrap(), InvokeResponseBody::Json(j) if j == r#"{"code":null}"#));
+    }
+
     /// Endless-looking output of `total` bytes, counting how much has been read so far.
     struct Flood {
         left: usize,
@@ -735,43 +796,45 @@ mod backpressure {
         }
     }
 
+    /// Catch up using the actual page protocol, including retries at the last written position.
+    fn drain(flow: &Flow, pump: std::thread::JoinHandle<()>, total: usize) {
+        let mut written = 0;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while written < total {
+            assert!(Instant::now() < deadline, "stalled at {written}");
+            let batch = flow.read(written as u64).unwrap();
+            if batch.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            assert_eq!(flow.read(written as u64).unwrap(), batch);
+            assert!(batch.len() <= IN_FLIGHT && batch.iter().all(|b| *b == b'x'));
+            written += batch.len();
+        }
+        pump.join().unwrap();
+        assert_eq!(written, total);
+        assert!(flow.read(written as u64).unwrap().is_empty());
+    }
+
     #[test]
     fn a_flood_is_not_read_ahead_of_a_page_that_has_fallen_behind() {
         const TOTAL: usize = 16 * 1024 * 1024;
         let read = Arc::new(AtomicUsize::new(0));
         let flow = Arc::new(Flow::default());
-        // The page has acknowledged once (it does flow control) and then stops keeping up.
-        flow.ack(0);
-        let emitted = Arc::new(AtomicUsize::new(0));
         let pump = {
-            let (reader, flow, emitted) = (Flood { left: TOTAL, read: read.clone() }, flow.clone(), emitted.clone());
-            std::thread::spawn(move || {
-                let mut last = 0;
-                pump_output(Box::new(reader), &flow, |data, seq| {
-                    assert_eq!(seq, last + data.len() as u64);
-                    last = seq;
-                    emitted.fetch_add(data.len(), Ordering::SeqCst);
-                });
-            })
+            let reader = Flood { left: TOTAL, read: read.clone() };
+            let flow = flow.clone();
+            std::thread::spawn(move || pump_output(Box::new(reader), &flow, || {}))
         };
         std::thread::sleep(Duration::from_millis(300));
-        // Emitted: up to the window; read: that plus one batch being cut and what the bounded queue and reader hold.
-        let bound = IN_FLIGHT as usize + MAX_EVENT_BYTES + (READ_QUEUE + 2) * READ_BYTES;
-        let (got, out) = (read.load(Ordering::SeqCst), emitted.load(Ordering::SeqCst));
-        assert!(out <= IN_FLIGHT as usize, "emitted {out} without acknowledgement");
+        // One window plus the batch being cut and what the bounded queue and reader hold.
+        let bound = IN_FLIGHT + BATCH_TARGET + (READ_QUEUE + 2) * READ_BYTES;
+        let got = read.load(Ordering::SeqCst);
+        assert!(flow.read(0).unwrap().len() <= IN_FLIGHT);
         assert!(got <= bound, "read {got} bytes ahead of a page that is behind (bound {bound})");
         assert!(got < TOTAL);
-        // The page catches up: the rest comes through, every byte once.
-        let catch_up = {
-            let flow = flow.clone();
-            std::thread::spawn(move || while !pump.is_finished() {
-                flow.ack(u64::MAX);
-                std::thread::sleep(Duration::from_millis(1));
-            })
-        };
-        catch_up.join().unwrap();
+        drain(&flow, pump, TOTAL);
         assert_eq!(read.load(Ordering::SeqCst), TOTAL);
-        assert_eq!(emitted.load(Ordering::SeqCst), TOTAL);
     }
 
     /// Output that starts after a quiet spell.
@@ -791,99 +854,83 @@ mod backpressure {
     fn a_stalled_page_never_has_more_than_the_window_unacknowledged_and_everything_flows_after() {
         const TOTAL: usize = 2 * 1024 * 1024;
         let read = Arc::new(AtomicUsize::new(0));
-        // As `Ptys::spawn` makes it: no acknowledgement has arrived yet, and none will for over two old stall periods.
-        let flow = Arc::new(Flow::controlled());
-        let emitted = Arc::new(AtomicUsize::new(0));
+        let flow = Arc::new(Flow::default());
         let pump = {
-            let (reader, flow, emitted) = (QuietThenFlood(Flood { left: TOTAL, read: read.clone() }, false), flow.clone(), emitted.clone());
-            std::thread::spawn(move || {
-                let mut last = 0;
-                pump_output(Box::new(reader), &flow, |data, seq| {
-                    assert_eq!(seq, last + data.len() as u64);
-                    last = seq;
-                    emitted.fetch_add(data.len(), Ordering::SeqCst);
-                });
-            })
+            let reader = QuietThenFlood(Flood { left: TOTAL, read: read.clone() }, false);
+            let flow = flow.clone();
+            std::thread::spawn(move || pump_output(Box::new(reader), &flow, || {}))
         };
         let stalled = Instant::now();
         let mut most = 0;
         while stalled.elapsed() < Duration::from_millis(4500) {
-            most = most.max(emitted.load(Ordering::SeqCst));
-            assert!(most <= IN_FLIGHT as usize, "{most} bytes delivered and unacknowledged at {:?}", stalled.elapsed());
+            let s = flow.state.lock().unwrap();
+            most = most.max(s.pending.len() + s.offered.len());
+            drop(s);
+            assert!(most <= IN_FLIGHT, "{most} bytes unacknowledged at {:?}", stalled.elapsed());
             std::thread::sleep(Duration::from_millis(20));
         }
-        // The window filled exactly, the reader paused, and the pump is still alive.
-        assert_eq!(most, IN_FLIGHT as usize);
+        assert_eq!(most, IN_FLIGHT);
         assert!(read.load(Ordering::SeqCst) < TOTAL, "the reader kept reading for a stalled page");
         assert!(!pump.is_finished());
-        // The terminal writes again: everything comes through, once, and the output ends normally.
-        while !pump.is_finished() {
-            flow.ack(u64::MAX);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        pump.join().unwrap();
+        drain(&flow, pump, TOTAL);
         assert_eq!(read.load(Ordering::SeqCst), TOTAL);
-        assert_eq!(emitted.load(Ordering::SeqCst), TOTAL);
     }
 
     #[test]
     fn a_batch_bigger_than_the_room_left_is_cut_between_characters() {
-        // Room for 5 bytes: "ab" then half of a 4-byte character would overshoot, so only "ab你" (5 bytes) goes.
-        let flow = Arc::new(Flow::controlled());
-        flow.sent(IN_FLIGHT as usize - 5);
-        let pieces = Arc::new(Mutex::new(Vec::new()));
+        let flow = Arc::new(Flow::default());
+        let padding = IN_FLIGHT - 7;
+        flow.queue(&"x".repeat(padding), || {});
         let pump = {
-            let (flow, pieces) = (flow.clone(), pieces.clone());
-            let reader: Box<dyn Read + Send> = Box::new(std::io::Cursor::new("ab你😀z".as_bytes().to_vec()));
-            std::thread::spawn(move || pump_output(reader, &flow, |data, _| pieces.lock().unwrap().push(data)))
+            let flow = flow.clone();
+            let reader = std::io::Cursor::new("ab你😀z".as_bytes());
+            std::thread::spawn(move || pump_output(Box::new(reader), &flow, || {}))
         };
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(*pieces.lock().unwrap(), ["ab你"]);
-        flow.ack(u64::MAX);
+        // Only two bytes left before a four-byte character. A fetch by itself must not release it.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while flow.state.lock().unwrap().pending.len() == padding {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let first = flow.read(0).unwrap();
+        assert_eq!(&first[padding..], "ab你".as_bytes());
+        assert!(!pump.is_finished());
+        let n = first.len() as u64;
+        flow.read(n).unwrap();
         pump.join().unwrap();
-        assert_eq!(pieces.lock().unwrap().concat(), "ab你😀z");
-    }
-
-    #[test]
-    fn nothing_waits_until_the_page_first_acknowledges() {
-        let flow = Flow::default();
-        flow.sent(10 * IN_FLIGHT as usize);
-        assert_eq!(flow.room(IN_FLIGHT, 1, Some(Duration::from_secs(5))), Some(u64::MAX));
-        flow.ack(0);
-        assert_eq!(flow.room(IN_FLIGHT, 1, Some(Duration::from_millis(50))), None, "behind after the first acknowledgement");
+        assert_eq!(flow.read(n).unwrap(), "😀z".as_bytes());
     }
 
     #[test]
     fn an_acknowledgement_or_a_kill_releases_the_waiting_emitter() {
-        for release in [|f: &Flow| f.ack(u64::MAX), |f: &Flow| f.close()] {
+        for close in [false, true] {
             let flow = Arc::new(Flow::default());
-            flow.sent(2 * IN_FLIGHT as usize);
-            flow.ack(0);
-            let waiter = { let flow = flow.clone(); std::thread::spawn(move || flow.room(IN_FLIGHT, 1, None)) };
+            flow.queue(&"x".repeat(IN_FLIGHT), || {});
+            let waiter = {
+                let flow = flow.clone();
+                std::thread::spawn(move || flow.queue("!", || {}))
+            };
+            assert_eq!(flow.read(0).unwrap().len(), IN_FLIGHT);
+            assert!(flow.read(IN_FLIGHT as u64 + 1).is_err());
             std::thread::sleep(Duration::from_millis(30));
-            release(&flow);
-            assert!(waiter.join().unwrap().is_some_and(|room| room > 0));
+            assert!(!waiter.is_finished());
+            if close { flow.close(); } else { flow.read(IN_FLIGHT as u64).unwrap(); }
+            waiter.join().unwrap();
+            assert_eq!(flow.state.lock().unwrap().pending.len(), usize::from(!close));
         }
-        // An acknowledgement past what was sent, or an older one, cannot open the window wider than real.
-        let flow = Flow::default();
-        flow.sent(100);
-        flow.ack(1_000_000);
-        flow.ack(5);
-        flow.sent(IN_FLIGHT as usize);
-        assert_eq!(flow.room(IN_FLIGHT, 1, Some(Duration::from_millis(10))), None);
     }
 
     #[test]
-    fn reads_close_together_become_one_event_up_to_the_cap() {
+    fn nearby_reads_share_a_batch_until_the_target_is_reached() {
         let (tx, rx) = sync_channel(READ_QUEUE);
         for _ in 0..3 { tx.send(vec![b'a'; 1000]).unwrap(); }
-        assert_eq!(next_batch(&rx, Duration::from_millis(50), MAX_EVENT_BYTES).unwrap().len(), 3000);
+        assert_eq!(next_batch(&rx, Duration::from_millis(50), BATCH_TARGET).unwrap().len(), 3000);
         for _ in 0..5 { tx.send(vec![b'b'; 1000]).unwrap(); }
-        // The cap ends an event; the rest starts the next one.
+        // Reaching the target ends the batch. The remaining reads start the next one.
         assert_eq!(next_batch(&rx, Duration::from_millis(50), 2500).unwrap().len(), 3000);
         assert_eq!(next_batch(&rx, Duration::from_millis(50), 2500).unwrap().len(), 2000);
         drop(tx);
-        assert_eq!(next_batch(&rx, Duration::from_millis(50), MAX_EVENT_BYTES), None);
+        assert_eq!(next_batch(&rx, Duration::from_millis(50), BATCH_TARGET), None);
     }
 
     /// A terminal that has stopped reading: each write waits until the test lets it through.
@@ -934,10 +981,10 @@ mod backpressure {
         let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).unwrap();
         let mut child = pair.slave.spawn_command(CommandBuilder::new("cat")).unwrap();
         drop(pair.slave);
-        ptys.sessions.lock().unwrap().insert(1, Arc::new(Session {
+        ptys.sessions.lock().unwrap().insert(1, Attachment::Live(Arc::new(Session {
             master: Mutex::new(pair.master), writer: InputQueue::spawn(Stuck(held, wrote)),
             killer: Mutex::new(child.clone_killer()), input: ptys.input_lock("%7"), pane: "%7".into(), flow: Arc::default(), owner: "page".into(),
-        }));
+        })));
         std::thread::scope(|threads| {
             let (holding, held_now) = channel();
             let ptys = &ptys;
@@ -963,10 +1010,10 @@ mod backpressure {
         let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).unwrap();
         let mut child = pair.slave.spawn_command(CommandBuilder::new("cat")).unwrap();
         drop(pair.slave);
-        ptys.sessions.lock().unwrap().insert(1, Arc::new(Session {
+        ptys.sessions.lock().unwrap().insert(1, Attachment::Live(Arc::new(Session {
             master: Mutex::new(pair.master), writer: InputQueue::spawn(Stuck(held, wrote)),
             killer: Mutex::new(child.clone_killer()), input: ptys.input_lock("%9"), pane: "%9".into(), flow: Arc::default(), owner: "page".into(),
-        }));
+        })));
         // The keystroke's caller gives up; its bytes are still on their way and keep the pane.
         assert!(ptys.write_within(1, "typed", Duration::from_millis(50)).is_err());
         // The agents watcher defers this pane and still serves another.
@@ -1003,10 +1050,10 @@ mod owners {
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
         let writer = InputQueue::spawn(input_writer(&*pair.master).unwrap());
-        ptys.sessions.lock().unwrap().insert(id, Arc::new(Session {
+        ptys.sessions.lock().unwrap().insert(id, Attachment::Live(Arc::new(Session {
             master: Mutex::new(pair.master), writer, killer: Mutex::new(child.clone_killer()),
-            input: ptys.input_lock("%1"), pane: "%1".into(), flow: Arc::new(Flow::controlled()), owner: owner.into(),
-        }));
+            input: ptys.input_lock("%1"), pane: "%1".into(), flow: Arc::new(Flow::default()), owner: owner.into(),
+        })));
         child
     }
 
@@ -1022,8 +1069,8 @@ mod owners {
         let mut stalled = attach(&ptys, 2, "page-1", "cat", &[]);
         // Its page stopped acknowledging with the window full: its pump would wait for good.
         let flow = Arc::clone(&ptys.session(2).unwrap().flow);
-        flow.sent(IN_FLIGHT as usize);
-        let waiting = { let flow = Arc::clone(&flow); std::thread::spawn(move || flow.room(IN_FLIGHT, 1, None)) };
+        flow.queue(&"x".repeat(IN_FLIGHT), || {});
+        let waiting = { let flow = Arc::clone(&flow); std::thread::spawn(move || flow.queue("!", || {})) };
         // The same page attaching again keeps what it has.
         ptys.claim("page-1", 1.0).unwrap();
         assert_eq!(ptys.sessions.lock().unwrap().len(), 2);
@@ -1032,13 +1079,39 @@ mod owners {
         ptys.claim("page-2", 2.0).unwrap();
         assert!(started.elapsed() < Duration::from_secs(1), "retiring waited on a pump");
         assert!(ptys.sessions.lock().unwrap().is_empty());
-        assert!(waiting.join().unwrap().is_some(), "the stalled pump was not released");
+        waiting.join().unwrap();
         assert!(exits(&mut quiet) && exits(&mut stalled), "an old client is still attached");
         assert!(ptys.write(1, "x").is_err());
     }
 
     fn start(ptys: &Ptys, owner: &str, program: &str, args: &[&str]) -> Started {
         start_with(ptys, owner, program, args, &[])
+    }
+
+    #[test]
+    fn a_short_lived_client_keeps_its_tail_until_the_terminal_has_written_it() {
+        let ptys = Ptys::default();
+        ptys.claim("first", 1.0).unwrap();
+        for end in ["read", "close", "reload"] {
+            let started = start(&ptys, "first", "/bin/sh", &["-c", "printf '早到😀'; exit 7"]);
+            let (id, Pumped { reader, mut child, flow }) = ptys.register("first", started).unwrap();
+            pump_output(reader, &flow, || {});
+            let code = child.wait().unwrap().exit_code();
+            assert!(ptys.finish(id, Some(code)));
+            assert!(ptys.session(id).is_err(), "no input or kill handle after exit");
+            let expected = "早到😀".as_bytes();
+            assert_eq!(ptys.read(id, 0).unwrap(), Batch::Data(expected.to_vec()));
+            match end {
+                "read" => {
+                    assert_eq!(ptys.read(id, 0).unwrap(), Batch::Data(expected.to_vec()));
+                    assert_eq!(ptys.read(id, expected.len() as u64).unwrap(), Batch::Exit(Some(7)));
+                }
+                "close" => ptys.kill(id).unwrap(),
+                _ => ptys.claim("second", 2.0).unwrap(),
+            }
+            assert!(!ptys.finish(id, Some(code)));
+            assert!(ptys.sessions.lock().unwrap().is_empty());
+        }
     }
 
     /// `start`, with `env` added to the program's environment.

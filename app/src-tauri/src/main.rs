@@ -89,11 +89,10 @@ async fn with_state<T: Send + 'static>(app: AppHandle, work: impl FnOnce(&Config
     off_main(move || work(&app.state::<Config>(), &app.state::<Tasks>(), &app.state::<bots::Bots>())).await?
 }
 
-/// The page's terminal has written this PTY's output up to `seq` (flow control, see `pty::Flow`).
+/// Output after the bytes already written by xterm. The next read acknowledges the previous batch.
 #[tauri::command]
-async fn pty_ack(ptys: State<'_, Ptys>, id: u32, seq: u64) -> Result<(), String> {
-    ptys.ack(id, seq);
-    Ok(())
+async fn pty_read(ptys: State<'_, Ptys>, id: u32, written: u64) -> Result<pty::Batch, String> {
+    ptys.read(id, written)
 }
 
 /// A newly loaded page (`owner`: its instance id; `navigated_at`: its `performance.timeOrigin`) retires the
@@ -1253,7 +1252,7 @@ fn main() {
             power_lid,
             power_lid_setup,
             pty_write,
-            pty_ack,
+            pty_read,
             pty_claim,
             pty_resize,
             pty_kill,

@@ -393,7 +393,7 @@ scene("a message Shifu delivers to the conversation being answered (a report or 
   // attributes, cursor position, a colour). Those answers go out to the program but are not the person answering.
   const writes = () => page.evaluate("(window.__calls.pty_write ?? []).filter((w) => w.id === 2).length");
   const before = await writes();
-  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("pty-data", { id: 2, seq: 900, data: "\x1b[c\x1b[>c\x1b[6n\x1b]11;?\x07" }))`);
+  await page.evaluate(`window.__out(2, "\x1b[c\x1b[>c\x1b[6n\x1b]11;?\x07")`);
   await expect.poll(writes).toBeGreaterThan(before);
   // The person has not typed yet when the lead's shifu tell is pasted into the empty input box and starts a turn.
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), last_message: null } : a`);
@@ -438,7 +438,7 @@ scene("going back to the latest output, or typing or pasting a draft and erasing
     } else {
       // The program asked for bracketed paste; two lines pasted (xterm.js sends their new line as CR inside the
       // brackets), then erased.
-      await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("pty-data", { id: 2, seq: 901, data: "\\x1b[?2004h" }))`);
+      await page.evaluate(`window.__out(2, "\\x1b[?2004h")`);
       await typeInDrawer(page, "x");
       await page.keyboard.press("Backspace");
       const sent = () => page.evaluate("(window.__calls.pty_write ?? []).filter((w) => w.id === 2).map((w) => w.data).join('')");

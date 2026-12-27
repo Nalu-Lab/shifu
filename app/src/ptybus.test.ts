@@ -1,469 +1,241 @@
-import { beforeAll, expect, it, vi } from "vitest";
-import { ACK_BYTES, ACK_LAZY_MS, EARLY_LIMIT, beginPtyAttach, register, startPtyBus, unregister } from "./ptybus";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { register, startPtyBus, unregister } from "./ptybus";
 import { PAGE_OWNER, termAttach } from "./api";
 
-type Payload = { id: number; data?: string; seq?: number; code?: number | null };
-const listeners = vi.hoisted(() => new Map<string, (e: { payload: Payload }) => void>());
-const invoked = vi.hoisted(() => [] as [string, unknown][]);
-const failing = vi.hoisted(() => ({ acks: 0, attempts: [] as unknown[] }));
-/** While set, an acknowledgement is not answered until this resolves. */
-const slow = vi.hoisted(() => ({ until: null as Promise<void> | null }));
+type Batch = ArrayBuffer | number[] | { code: number | null } | null;
+const ipc = vi.hoisted(() => ({
+  listen: new Map<string, (e: {payload: number}) => void>(),
+  read: vi.fn<(id: number, written: number) => Promise<Batch>>(),
+  attach: vi.fn(),
+}));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: async (name: string, fn: (e: { payload: Payload }) => void) => listeners.set(name, fn),
+  listen: async (name: string, fn: (e: {payload: number}) => void) => ipc.listen.set(name, fn),
 }));
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: async (cmd: string, args: unknown) => {
-    if (cmd === "pty_ack" && failing.acks > 0) {
-      failing.acks--;
-      failing.attempts.push(args);
-      throw new Error("ipc dropped");
-    }
-    invoked.push([cmd, args]);
-    if (cmd === "pty_ack" && slow.until) await slow.until;
+  invoke: async (cmd: string, args: {id: number; written: number}) => {
+    if (cmd === "pty_read") return ipc.read(args.id, args.written);
+    if (cmd === "term_attach") return ipc.attach(args);
+    if (cmd !== "pty_claim") throw new Error(cmd);
   },
 }));
-beforeAll(startPtyBus);
-const sent = new Map<number, number>();
-const data = (id: number, text: string) => {
-  const seq = (sent.get(id) ?? 0) + text.length;
-  sent.set(id, seq);
-  listeners.get("pty-data")!({ payload: { id, data: text, seq } });
-};
-const exit = (id: number, code: number | null = 0) => listeners.get("pty-exit")!({ payload: { id, code } });
-const recorder = () => {
-  const events: (string | number | null)[] = [];
-  return { events, data: (s: string) => events.push(s), exit: (code: number | null) => events.push(code) };
-};
 
-it("delivers early output and exit in order when simultaneous attach replies come back out of order", () => {
-  const first = beginPtyAttach();
-  const second = beginPtyAttach();
-  const a = recorder(), b = recorder();
-  data(1, "早");
-  data(2, "hello");
-  register(2, b);
-  second();
-  data(1, "到");
-  exit(1, 7);
-  register(1, a);
-  first();
-  data(2, " again");
-  exit(2, null);
-  expect(a.events).toEqual(["早", "到", 7]);
-  expect(b.events).toEqual(["hello", " again", null]);
-});
+const bytes = (s: string) => new TextEncoder().encode(s).buffer;
+const ready = (id: number) => ipc.listen.get("pty-ready")!({payload: id});
+const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+const terminals = new Set<number>();
+function open(id: number, immediate = false) {
+  const output: (string | number | null)[] = [];
+  const pending: (() => void)[] = [];
+  terminals.add(id);
+  register(id, {
+    data: (data, done) => {
+      output.push(new TextDecoder("utf-8", { ignoreBOM: true, fatal: true }).decode(data));
+      if (immediate) done(); else pending.push(done);
+    },
+    exit: (code) => output.push(code),
+  });
+  return { output, written: () => pending.shift()!() };
+}
 
-it("discards detached output while another attach still needs early events", () => {
-  const a = recorder(), b = recorder();
-  register(3, a);
-  data(3, "live");
-  unregister(3);
-  const finish = beginPtyAttach();
-  data(3, "flushing");
-  exit(3);
-  data(4, "early");
-  register(4, b);
-  finish();
-  // Probing the old id detects any orphan queue still held by the bus.
-  const probe = recorder();
-  register(3, probe);
-  expect(probe.events).toEqual([]);
-  expect(a.events).toEqual(["live"]);
-  expect(b.events).toEqual(["early"]);
-  exit(3);
-  exit(4);
-});
-
-it("releases events for a failed attach and ignores output arriving while no id is expected", () => {
-  const failed = beginPtyAttach();
-  data(5, "no owner");
-  failed();
-  data(6, "between attachments");
-  const finish = beginPtyAttach();
-  const a = recorder(), b = recorder();
-  register(5, a);
-  register(6, b);
-  finish();
-  expect(a.events).toEqual([]);
-  expect(b.events).toEqual([]);
-  exit(5);
-  exit(6);
-});
-
-it("disposes clients that ended before their panel received the attach reply", () => {
-  const finish = beginPtyAttach();
-  data(7, "before teardown");
-  exit(7);
-  unregister(7);
-  data(8, "pending");
-  unregister(8);
-  data(8, "flushing");
-  exit(8);
-  const a = recorder(), b = recorder();
-  register(7, a);
-  register(8, b);
-  finish();
-  expect(a.events).toEqual([]);
-  expect(b.events).toEqual([]);
-  exit(7);
-  exit(8);
-});
-
-it("acknowledges output once the terminal has written it, batched to the highest seq per PTY", async () => {
-  // Let acknowledgements left by earlier tests go out on the real clock first.
-  await new Promise((r) => setTimeout(r, 20));
+beforeEach(async () => {
   vi.useFakeTimers();
-  try {
-    invoked.length = 0;
-    const done: (() => void)[] = [];
-    register(20, { data: (_d, ok) => done.push(ok), exit: () => undefined });
-    data(20, "aaaa");
-    data(20, "bb");
-    await vi.advanceTimersByTimeAsync(50);
-    // Not written yet: only the registration's opt-in, so the native side may hold the PTY back.
-    expect(invoked).toEqual([["pty_ack", { id: 20, seq: 0 }]]);
-    invoked.length = 0;
-    done.forEach((ok) => ok());
-    await vi.advanceTimersByTimeAsync(ACK_LAZY_MS);
-    expect(invoked).toEqual([["pty_ack", { id: 20, seq: 6 }]]);
-    exit(20);
-  } finally {
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
+  ipc.read.mockReset().mockResolvedValue(null);
+  await startPtyBus();
+});
+afterEach(() => {
+  for (const id of terminals) unregister(id);
+  terminals.clear();
+  vi.useRealTimers();
+});
+
+it("reads an early burst after registration and waits for the terminal before acknowledging bytes or exit", async () => {
+  const text = "\uFEFF中文\x1b[31m😀\x1b[m";
+  ipc.read.mockResolvedValueOnce(bytes(text)).mockResolvedValueOnce(bytes("last")).mockResolvedValueOnce({code: 7});
+  const panel = open(1);
+  await tick(5000);
+  expect(panel.output).toEqual([text]);
+  expect(ipc.read.mock.calls).toEqual([[1, 0]]);
+  for (let i = 0; i < 500; i++) ready(1);
+  await tick(5000);
+  expect(ipc.read).toHaveBeenCalledTimes(1);
+  panel.written();
+  await tick();
+  const n = bytes(text).byteLength;
+  expect(ipc.read.mock.calls).toEqual([[1, 0], [1, n]]);
+  expect(panel.output).toEqual([text, "last"]);
+  panel.written();
+  await tick();
+  expect(panel.output).toEqual([text, "last", 7]);
+  expect(ipc.read).toHaveBeenLastCalledWith(1, n + 4);
+  ready(1);
+  await tick();
+  expect(ipc.read).toHaveBeenCalledTimes(3);
+});
+
+it("takes one follow-up when many notices beat an idle reply, then stays asleep", async () => {
+  let quiet!: (batch: Batch) => void;
+  ipc.read.mockImplementationOnce(() => new Promise((resolve) => { quiet = resolve; }))
+    .mockResolvedValueOnce(bytes("burst"));
+  const panel = open(2, true);
+  for (let i = 0; i < 500; i++) ready(2);
+  await tick(100);
+  expect(ipc.read).toHaveBeenCalledTimes(1);
+  quiet(null);
+  await tick(60 * 60 * 1000);
+  expect(panel.output).toEqual(["burst"]);
+  expect(ipc.read.mock.calls).toEqual([[2, 0], [2, 0], [2, 5]]);
+});
+
+it("reads early data and exit independently when attaches resolve in reverse order", async () => {
+  const streams = new Map<number, Batch[]>([[3, [bytes("早到"), {code: null}]], [4, [bytes("live"), null]]]);
+  ipc.read.mockImplementation(async id => streams.get(id)?.shift() ?? null);
+  ready(3);
+  ready(4);
+  ready(99); // No panel ever registered this one.
+  expect(ipc.read).not.toHaveBeenCalled();
+  const b = open(4);
+  const a = open(3, true);
+  await tick();
+  expect(a.output).toEqual(["早到", null]);
+  expect(b.output).toEqual(["live"]);
+  expect(ipc.read.mock.calls).toEqual([[4, 0], [3, 0], [3, 6]]);
+  streams.get(4)!.push(bytes("again"));
+  b.written();
+  await tick();
+  ready(4);
+  await tick();
+  expect(b.output).toEqual(["live", "again"]);
+});
+
+it("retries from the same byte boundary even if the reply to an acknowledgement was lost", async () => {
+  ipc.read.mockResolvedValueOnce(bytes("中文")).mockRejectedValueOnce(new Error("reply lost"))
+    .mockResolvedValueOnce(bytes("😀")).mockResolvedValueOnce({code: 0});
+  const panel = open(5, true);
+  await tick(5000);
+  expect(ipc.read.mock.calls).toEqual([[5, 0], [5, 6], [5, 6], [5, 10]]);
+  expect(panel.output).toEqual(["中文", "😀", 0]);
+});
+
+it("backs off separately, never queues retries per notice, and stops on disposal", async () => {
+  let slow = 0;
+  ipc.read.mockImplementation(async id => {
+    if (id === 6) { slow++; throw new Error("offline"); }
+    return null;
+  });
+  open(6);
+  open(7);
+  for (let i = 0; i < 100; i++) {
+    ready(6);
+    ready(7);
+    await tick(50);
+  }
+  expect(slow).toBeGreaterThan(1);
+  expect(slow).toBeLessThan(12);
+  expect(ipc.read.mock.calls.filter(([id]) => id === 7).length).toBeGreaterThanOrEqual(100);
+  unregister(6);
+  const calls = slow;
+  ready(6);
+  await tick(60000);
+  expect(slow).toBe(calls);
+});
+
+it("ignores reads, write callbacks and exits from disposed panels", async () => {
+  for (const late of [bytes("old"), {code: 9}, null]) {
+    let finish!: (batch: Batch) => void;
+    ipc.read.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const a = open(8);
+    unregister(8);
+    ipc.read.mockResolvedValueOnce(bytes("new"));
+    const b = open(8);
+    finish(late);
+    await tick();
+    expect(a.output).toEqual([]);
+    expect(b.output).toEqual(["new"]);
+    unregister(8);
+    const count = ipc.read.mock.calls.length;
+    b.written();
+    ready(8);
+    await tick(5000);
+    expect(ipc.read).toHaveBeenCalledTimes(count);
   }
 });
 
-it("acknowledges at once output that no terminal will write, so it never holds a PTY back", async () => {
-  // Let acknowledgements left by earlier tests go out on the real clock first.
-  await new Promise((r) => setTimeout(r, 20));
-  vi.useFakeTimers();
-  try {
-    invoked.length = 0;
-    register(21, recorder());
-    unregister(21);
-    data(21, "after the panel closed");
-    data(22, "nobody attaching");
-    await vi.advanceTimersByTimeAsync(50);
-    expect(invoked).toContainEqual(["pty_ack", { id: 21, seq: sent.get(21) }]);
-    expect(invoked).toContainEqual(["pty_ack", { id: 22, seq: sent.get(22) }]);
-    exit(21);
-  } finally {
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
+it("acknowledges the whole burst only from the write callback, without dropping or splitting text", async () => {
+  const text = "😀".repeat(160 * 1024);
+  const chunks = [text, "abc", "☃", "👩🏽‍💻", "\x1b[0m\uFEFF"];
+  let offset = 0, index = 0;
+  ipc.read.mockImplementation(async () => index < chunks.length ? bytes(chunks[index++]) : {code: 3});
+  const panel = open(9);
+  for (const chunk of chunks) {
+    await tick();
+    expect(panel.output.at(-1)).toBe(chunk);
+    expect(ipc.read).toHaveBeenLastCalledWith(9, offset);
+    offset += bytes(chunk).byteLength;
+    panel.written();
   }
+  await tick();
+  expect(ipc.read).toHaveBeenLastCalledWith(9, offset);
+  expect(panel.output).toEqual([...chunks, 3]);
 });
 
-it("holds output for a pending attach unacknowledged until xterm writes it, within a bound", async () => {
-  await new Promise((r) => setTimeout(r, 20));
-  vi.useFakeTimers();
-  try {
-    invoked.length = 0;
-    const acked = (id: number) => invoked.filter(([, a]) => (a as { id: number }).id === id).map(([, a]) => (a as { seq: number }).seq);
-    const finish = beginPtyAttach();
-    data(30, "0123456789");
-    await vi.advanceTimersByTimeAsync(50);
-    // Only the opt-in (seq 0): the held text is not acknowledged, so the native pump waits for the terminal.
-    expect(acked(30)).toEqual([0]);
-
-    // A slow attach: the queue never grows past its bound; what it drops is acknowledged.
-    const chunk = "x".repeat(EARLY_LIMIT / 4);
-    for (let i = 0; i < 8; i++) data(31, chunk);
-    await vi.advanceTimersByTimeAsync(50);
-    expect(Math.max(...acked(31))).toBeGreaterThan(0);
-
-    const written: string[] = [];
-    const done: (() => void)[] = [];
-    const writer = { data: (d: string, ok: () => void) => { written.push(d); done.push(ok); }, exit: () => undefined };
-    register(30, writer);
-    expect(written).toEqual(["0123456789"]);
-    await vi.advanceTimersByTimeAsync(50);
-    expect(acked(30)).not.toContain(10);
-    done.forEach((ok) => ok());
-    await vi.advanceTimersByTimeAsync(ACK_LAZY_MS);
-    expect(acked(30)).toContain(10);
-
-    written.length = 0;
-    register(31, writer);
-    expect(written.join("").length).toBeLessThanOrEqual(EARLY_LIMIT);
-    finish();
-    exit(30);
-    exit(31);
-  } finally {
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
-  }
-});
-
-it("acknowledges held output that no attach claims once the attaches settle", async () => {
-  await new Promise((r) => setTimeout(r, 20));
-  vi.useFakeTimers();
-  try {
-    invoked.length = 0;
-    const finish = beginPtyAttach();
-    data(32, "unclaimed");
-    finish();
-    await vi.advanceTimersByTimeAsync(50);
-    expect(invoked).toContainEqual(["pty_ack", { id: 32, seq: sent.get(32) }]);
-  } finally {
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
-  }
-});
-
-it("turns flow control on when a quiet PTY is registered, before any output or write", async () => {
-  await new Promise((r) => setTimeout(r, 20));
-  vi.useFakeTimers();
-  try {
-    invoked.length = 0;
-    const finish = beginPtyAttach();
-    register(40, { data: () => undefined, exit: () => undefined });
-    finish();
-    await vi.advanceTimersByTimeAsync(50);
-    expect(invoked).toEqual([["pty_ack", { id: 40, seq: 0 }]]);
-    // Streaming then starts: nothing more is acknowledged until the terminal writes it.
-    data(40, "a".repeat(4096));
-    await vi.advanceTimersByTimeAsync(50);
-    expect(invoked).toEqual([["pty_ack", { id: 40, seq: 0 }]]);
-    exit(40);
-  } finally {
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
-  }
-});
-
-it("claims this page's terminals at startup and attaches under the same owner", async () => {
-  // startPtyBus ran in beforeAll: its claim was the first call.
-  invoked.length = 0;
+it("attaches under the same page owner", async () => {
   await termAttach("claude-a", 80, 24);
-  expect(invoked).toEqual([["term_attach", { name: "claude-a", cols: 80, rows: 24, owner: PAGE_OWNER }]]);
+  expect(ipc.attach).toHaveBeenCalledWith({ name: "claude-a", cols: 80, rows: 24, owner: PAGE_OWNER });
   expect(PAGE_OWNER).toMatch(/\S{8,}/);
 });
 
-it("keeps a failed acknowledgement and retries it until the native side has the latest seq", async () => {
-  await new Promise((r) => setTimeout(r, 20));
-  vi.useFakeTimers();
-  try {
-    invoked.length = 0;
-    failing.attempts.length = 0;
-    const done: (() => void)[] = [];
-    register(60, { data: (_d, ok) => done.push(ok), exit: () => undefined });
-    await vi.advanceTimersByTimeAsync(50);
-    invoked.length = 0;
-    data(60, "abc");
-    done.splice(0).forEach((ok) => ok());
-    failing.acks = 1;
-    await vi.advanceTimersByTimeAsync(ACK_LAZY_MS);
-    expect(failing.attempts).toEqual([{ id: 60, seq: 3 }]);
-    expect(invoked).toEqual([]);
-    // That was the last output: without a retry the native side would wait for it for good.
-    await vi.advanceTimersByTimeAsync(100);
-    expect(invoked).toEqual([["pty_ack", { id: 60, seq: 3 }]]);
-    // Output resumes; a failure while more is written is retried with the latest seq.
-    failing.acks = 1;
-    data(60, "defg");
-    done.splice(0).forEach((ok) => ok());
-    await vi.advanceTimersByTimeAsync(ACK_LAZY_MS);
-    data(60, "h");
-    done.splice(0).forEach((ok) => ok());
-    await vi.advanceTimersByTimeAsync(ACK_LAZY_MS);
-    expect(invoked.at(-1)).toEqual(["pty_ack", { id: 60, seq: 8 }]);
-    // Confirmed: nothing more is sent.
-    const sent = invoked.length;
-    await vi.advanceTimersByTimeAsync(3000);
-    expect(invoked).toHaveLength(sent);
-    exit(60);
-  } finally {
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
-  }
+it("writes a byte array from Tauri's postMessage fallback as terminal data", async () => {
+  const text = "中文\x1b[0m";
+  const data = Array.from(new TextEncoder().encode(text));
+  ipc.read.mockResolvedValueOnce(data).mockResolvedValueOnce({code: 0});
+  const panel = open(10, true);
+  await tick();
+  expect(panel.output).toEqual([text, 0]);
+  expect(ipc.read.mock.calls).toEqual([[10, 0], [10, data.length]]);
 });
 
-it("acknowledges a working conversation's small updates about once a second, not one by one", async () => {
-  await new Promise((r) => setTimeout(r, 20));
-  vi.useFakeTimers();
-  try {
-    register(80, { data: (_d, ok) => ok(), exit: () => undefined });
-    register(81, { data: (_d, ok) => ok(), exit: () => undefined });
-    await vi.advanceTimersByTimeAsync(50);
-    invoked.length = 0;
-    // Two conversations, ten spinner updates a second each, for ten seconds.
-    for (let i = 0; i < 100; i++) {
-      data(80, "x".repeat(200));
-      data(81, "y".repeat(200));
-      await vi.advanceTimersByTimeAsync(100);
+it("never reads past a completed terminal write across a walk of notices, replies, retries and reconnects", async () => {
+  type Read = { written: number; reply: (batch: Batch) => void; fail: () => void };
+  const pending: Read[] = [];
+  ipc.read.mockImplementation((_, written) => new Promise((reply, fail) => pending.push({ written, reply, fail })));
+  let seed = 617, id = 100;
+  let panel = open(id);
+  let written = 0, writing = 0;
+  const states = new Set<string>();
+  const received: (string | number | null)[] = [];
+  for (let step = 0; step < 600; step++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const action = seed >>> 28;
+    if (action < 5) {
+      ready(id);
+    } else if (action === 5) {
+      unregister(id);
+      pending.shift()?.reply(bytes("stale"));
+      if (writing) panel.written();
+      await tick();
+      expect(panel.output).toEqual(received);
+      panel = open(++id);
+      written = writing = received.length = 0;
+    } else if (writing) {
+      written += writing;
+      writing = 0;
+      panel.written();
+    } else if (pending.length) {
+      const read = pending.shift()!;
+      if (action === 6) read.fail();
+      else if (action < 9) read.reply(null);
+      else {
+        const text = "中😀" + step;
+        received.push(text);
+        writing = bytes(text).byteLength;
+        read.reply(bytes(text));
+      }
     }
-    // Before: 200, one per update.
-    expect(invoked.length).toBeGreaterThanOrEqual(18);
-    expect(invoked.length).toBeLessThanOrEqual(24);
-    // Quiet again: the last update is acknowledged too, and then nothing more is sent.
-    await vi.advanceTimersByTimeAsync(ACK_LAZY_MS);
-    for (const id of [80, 81]) expect(invoked.filter(([, a]) => (a as { id: number }).id === id).at(-1)).toEqual(["pty_ack", { id, seq: 20000 }]);
-    const count = invoked.length;
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(invoked).toHaveLength(count);
-    exit(80);
-    exit(81);
-  } finally {
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
+    await tick(action === 15 ? 2500 : 3);
+    expect(panel.output, "step " + step).toEqual(received);
+    expect(pending.length).toBeLessThanOrEqual(writing ? 0 : 1);
+    if (pending.length) expect(pending[0].written).toBe(written);
+    states.add(writing ? "writing" : pending.length ? "reading" : vi.getTimerCount() ? "retry" : "idle");
   }
-});
-
-it("acknowledges a flood as it is written, so the native side never waits for the once-a-second one", async () => {
-  await new Promise((r) => setTimeout(r, 20));
-  vi.useFakeTimers();
-  try {
-    register(82, { data: (_d, ok) => ok(), exit: () => undefined });
-    await vi.advanceTimersByTimeAsync(50);
-    invoked.length = 0;
-    // What the native side may have unacknowledged at most is ten times this (IN_FLIGHT, pty.rs).
-    const acked = () => (invoked.at(-1)?.[1] as { seq: number } | undefined)?.seq ?? 0;
-    const event = 16 * 1024;
-    let behind = 0;
-    for (let i = 0; i < 200; i++) {
-      data(82, "z".repeat(event));
-      await vi.advanceTimersByTimeAsync(6);
-      behind = Math.max(behind, sent.get(82)! - acked());
-    }
-    expect(behind).toBeLessThanOrEqual(2 * ACK_BYTES);
-    // A small update waiting for its second does not hold back a burst that comes right after it.
-    await vi.advanceTimersByTimeAsync(ACK_LAZY_MS);
-    data(82, "small");
-    await vi.advanceTimersByTimeAsync(10);
-    data(82, "z".repeat(ACK_BYTES));
-    await vi.advanceTimersByTimeAsync(10);
-    expect(acked()).toBe(sent.get(82));
-    exit(82);
-  } finally {
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
-  }
-});
-
-it("a flood in one terminal does not make a quiet one acknowledge at its pace", async () => {
-  await new Promise((r) => setTimeout(r, 20));
-  vi.useFakeTimers();
-  try {
-    register(84, { data: (_d, ok) => ok(), exit: () => undefined });
-    register(85, { data: (_d, ok) => ok(), exit: () => undefined });
-    await vi.advanceTimersByTimeAsync(50);
-    invoked.length = 0;
-    for (let i = 0; i < 100; i++) {
-      data(84, "x".repeat(200));
-      data(85, "y".repeat(ACK_BYTES));
-      await vi.advanceTimersByTimeAsync(100);
-    }
-    const calls = (id: number) => invoked.filter(([, args]) => (args as { id: number }).id === id).length;
-    expect(calls(84)).toBeLessThanOrEqual(12);
-    expect(calls(84)).toBeGreaterThanOrEqual(9);
-    expect(calls(85)).toBeGreaterThanOrEqual(99);
-    exit(84);
-    exit(85);
-  } finally {
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
-  }
-});
-
-it("acknowledgements that keep failing for one terminal do not slow another down, before or after it is closed", async () => {
-  await new Promise((r) => setTimeout(r, 20));
-  vi.useFakeTimers();
-  try {
-    register(86, { data: (_d, ok) => ok(), exit: () => undefined });
-    await vi.advanceTimersByTimeAsync(50);
-    data(86, "z".repeat(ACK_BYTES));
-    failing.acks = 12;
-    await vi.advanceTimersByTimeAsync(6000);
-    // It is backing off by seconds now; nothing it does fails any more, but nothing has gone through yet either.
-    failing.acks = 0;
-    for (const id of [87, 88]) {
-      register(id, { data: (_d, ok) => ok(), exit: () => undefined });
-      await vi.advanceTimersByTimeAsync(50);
-      invoked.length = 0;
-      data(id, "f".repeat(ACK_BYTES));
-      await vi.advanceTimersByTimeAsync(20);
-      expect(invoked).toContainEqual(["pty_ack", { id, seq: ACK_BYTES }]);
-      // The second round: the failing one has been closed.
-      if (id === 87) unregister(86);
-    }
-    for (const id of [86, 87, 88]) exit(id);
-  } finally {
-    failing.acks = 0;
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
-  }
-});
-
-it("acknowledges what was written while an acknowledgement was on its way, though nothing follows it", async () => {
-  await new Promise((r) => setTimeout(r, 20));
-  vi.useFakeTimers();
-  try {
-    register(83, { data: (_d, ok) => ok(), exit: () => undefined });
-    await vi.advanceTimersByTimeAsync(50);
-    invoked.length = 0;
-    let answer = () => {};
-    slow.until = new Promise((r) => (answer = r));
-    data(83, "abc");
-    await vi.advanceTimersByTimeAsync(ACK_LAZY_MS);
-    expect(invoked).toEqual([["pty_ack", { id: 83, seq: 3 }]]);
-    // The app takes its time; the last output there will be comes meanwhile, and its second passes too.
-    data(83, "de");
-    await vi.advanceTimersByTimeAsync(3 * ACK_LAZY_MS);
-    expect(invoked).toHaveLength(1);
-    slow.until = null;
-    answer();
-    await vi.advanceTimersByTimeAsync(ACK_LAZY_MS);
-    expect(invoked).toEqual([["pty_ack", { id: 83, seq: 3 }], ["pty_ack", { id: 83, seq: 5 }]]);
-    exit(83);
-  } finally {
-    slow.until = null;
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
-  }
-});
-
-it("stops retrying acknowledgements for a PTY no longer attached here", async () => {
-  await new Promise((r) => setTimeout(r, 20));
-  vi.useFakeTimers();
-  try {
-    invoked.length = 0;
-    failing.attempts.length = 0;
-    failing.acks = 100;
-    data(61, "nobody");
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(failing.attempts).toHaveLength(1);
-    failing.acks = 0;
-  } finally {
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
-  }
-});
-
-it("stops retrying a rejected acknowledgement once its panel is disposed", async () => {
-  await new Promise((r) => setTimeout(r, 20));
-  vi.useFakeTimers();
-  try {
-    invoked.length = 0;
-    failing.attempts.length = 0;
-    const done: (() => void)[] = [];
-    register(70, { data: (_d, ok) => done.push(ok), exit: () => undefined });
-    data(70, "last words");
-    done.splice(0).forEach((ok) => ok());
-    failing.acks = 1000;
-    await vi.advanceTimersByTimeAsync(ACK_LAZY_MS + 100);
-    const whileLive = failing.attempts.length;
-    expect(whileLive).toBeGreaterThan(1);
-    unregister(70);
-    await vi.advanceTimersByTimeAsync(5000);
-    // At most the call already on its way when the panel went; then nothing.
-    expect(failing.attempts.length).toBeLessThanOrEqual(whileLive + 1);
-    exit(70);
-    const atExit = failing.attempts.length;
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(failing.attempts.length).toBe(atExit);
-    failing.acks = 0;
-  } finally {
-    vi.runOnlyPendingTimers();
-    vi.useRealTimers();
-  }
+  expect([...states].sort()).toEqual(["idle", "reading", "retry", "writing"]);
 });
