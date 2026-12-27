@@ -350,9 +350,18 @@ export class MemoryBar {
       this.render(true);
       void this.sleepIdle(r);
     }, (title, body) => this.actions.notify(title, body), findAgent);
-    const refresh = () => void this.feed.refresh().catch(reportError);
-    refresh();
-    whileShown(refresh, REFRESH_MS, HIDDEN_REFRESH_MS);
+    // A process scan can outlast many timer ticks. Skip those ticks instead of queuing more
+    // native scans. Closing or sleeping a conversation still requests its own fresh reading.
+    let polling = false;
+    const poll = async () => {
+      if (polling) return;
+      polling = true;
+      try { await this.feed.refresh(); }
+      catch (error) { reportError(error); }
+      finally { polling = false; }
+    };
+    void poll();
+    whileShown(poll, REFRESH_MS, HIDDEN_REFRESH_MS);
   }
 
   /** The saved task is on screen after startup: the first look for conversations to sleep runs now (#361). */

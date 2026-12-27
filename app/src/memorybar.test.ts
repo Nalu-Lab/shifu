@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { agentCloseIdle, resourcesGet } from "./api";
 import type { Status } from "./format";
 import { MemoryBar, type Resources } from "./memory";
+import { reportError } from "./store";
 
 /** The conversations the page knows, as `findAgent` answers; a test changes them to stand for a store update. */
 const known: { name: string; label: null; title: null; status: Status; exited: boolean; rev: number; session_id: string; turn_done: boolean; status_since?: number }[] = [];
@@ -10,9 +11,9 @@ vi.mock("./api", () => ({ resourcesGet: vi.fn(), agentCloseIdle: vi.fn() }));
 vi.mock("./store", () => ({
   findAgent: (name: string) => known.find((a) => a.name === name),
   getTasks: () => [],
-  reportError: (e: unknown) => {
+  reportError: vi.fn((e: unknown) => {
     throw e;
-  },
+  }),
 }));
 
 const GB = 1024 ** 3;
@@ -71,8 +72,8 @@ async function openBar(answers: Resources[]) {
   const bar = new MemoryBar({ focusAgent: () => {}, openAgent: () => {}, notify: () => {}, visibleAgents: () => [] });
   await settle();
   bar.unfold();
-  const tick = async () => {
-    polls.forEach((poll) => poll());
+  const tick = async (count = 1) => {
+    for (let i = 0; i < count; i++) polls.forEach((poll) => poll());
     await settle();
   };
   return { root: bar.element as unknown as Element, dom, tick };
@@ -83,7 +84,35 @@ describe("memory bar", () => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     vi.mocked(agentCloseIdle).mockReset();
+    vi.mocked(resourcesGet).mockReset();
     known.length = 0;
+  });
+
+  it("keeps only one slow scan across an hour of timer ticks and resumes without a backlog", async () => {
+    const { tick } = await openBar([]);
+    let finish!: (r: Resources) => void;
+    const scan = new Promise<Resources>((resolve) => { finish = resolve; });
+    const get = vi.mocked(resourcesGet).mockClear().mockReturnValue(scan);
+    await tick();
+    await tick(720);
+    expect(get).toHaveBeenCalledTimes(1);
+    finish(res());
+    await scan;
+    await new Promise((done) => setTimeout(done));
+    expect(get).toHaveBeenCalledTimes(1);
+    await tick();
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports a failed reading once and tries again at the next tick", async () => {
+    const { tick } = await openBar([]);
+    const failure = new Error("scan failed");
+    vi.mocked(reportError).mockImplementationOnce(() => {});
+    const get = vi.mocked(resourcesGet).mockClear().mockRejectedValueOnce(failure);
+    await tick();
+    expect(reportError).toHaveBeenCalledWith(failure);
+    await tick();
+    expect(get).toHaveBeenCalledTimes(2);
   });
 
   it("tries a refused sleep again an hour later, its record unchanged (#513)", async () => {
