@@ -12,6 +12,35 @@ const nowhere = vi.fn(async (files: { name: string }[]) => files.map(() => null)
 afterEach(() => setChinese(true));
 
 describe("saveDroppedFiles", () => {
+  it("finishes saving one file before reading the next, even in a large batch", async () => {
+    let active = 0;
+    let peak = 0;
+    const batch = Array.from({ length: 30 }, (_, i) => {
+      const { file, arrayBuffer } = stub(`${i}.png`, MAX_DROP);
+      arrayBuffer.mockImplementation(async () => {
+        peak = Math.max(peak, ++active);
+        return new ArrayBuffer(1);
+      });
+      return file;
+    });
+    const result = await saveDroppedFiles(batch, async (name) => {
+      await Promise.resolve();
+      active--;
+      return `/drops/${name}`;
+    }, nowhere);
+    expect(peak).toBe(1);
+    expect(result.paths).toEqual(batch.map((file) => `/drops/${file.name}`));
+  });
+
+  it("does not read or copy the rest of a batch after a save fails", async () => {
+    const first = stub("first.png", 10);
+    const later = stub("later.png", 10);
+    const copy = save().mockRejectedValueOnce(new Error("disk full"));
+    await expect(saveDroppedFiles([first.file, later.file], copy, nowhere)).rejects.toThrow("disk full");
+    expect(later.arrayBuffer).not.toHaveBeenCalled();
+    expect(copy).toHaveBeenCalledOnce();
+  });
+
   it("refuses an oversized drop it cannot locate, before reading any file, and says how to paste its path", async () => {
     setChinese(false);
     const small = stub("a.png", 10);
