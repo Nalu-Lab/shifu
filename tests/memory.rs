@@ -83,6 +83,12 @@ fn sleeper() {
         use std::io::Write;
         std::io::stdout().flush().unwrap();
     }
+    if let Ok(text) = std::env::var("SHIFU_TEST_CODEX_COMPOSER") {
+        use std::io::Write;
+        let rule = "─".repeat(67);
+        print!("\n{rule}\n\x1b[1m›\x1b[0m {text}\n{rule}\n  ? for shortcuts");
+        std::io::stdout().flush().unwrap();
+    }
     write_new(&ready, "");
     std::thread::sleep(Duration::from_secs(600));
 }
@@ -639,6 +645,39 @@ fn closing_stops_when_the_conversation_or_its_process_changes() {
 
 fn seen_of(a: &Agent) -> app_session::Seen {
     app_session::Seen { name: a.name.clone(), session_id: a.session_id.clone().unwrap_or_default(), rev: a.rev, sleep: false }
+}
+
+#[test]
+fn codex_bordered_box_sleeps_only_when_empty_and_alone() {
+    let Some(_ending) = in_private_tmux("codex_bordered_box_sleeps_only_when_empty_and_alone") else { return };
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    server(&socket);
+    let hint = "\x1b[2mAsk Codex to do anything\x1b[0m";
+    for (name, text, alone) in [
+        ("codex-draft", "Ask Codex to do anything", true),
+        ("codex-busy", hint, false),
+        ("codex-empty", hint, true),
+    ] {
+        let screen = format!("SHIFU_TEST_CODEX_COMPOSER={text}");
+        let mut env = vec![screen.as_str()];
+        if alone { env.push("SHIFU_TEST_ALONE=1"); }
+        let (agent, pid) = conversation_env(&socket, &home, name, Status::NeedsReply, Some("saved-codex"), &env);
+        agent::save(&Agent { kind: Kind::Codex, command: "codex".into(), ..agent }).unwrap();
+        let before = agent::load(name).unwrap().unwrap();
+        let result = app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&before) }, &|_| Ok(()));
+        if name == "codex-empty" {
+            result.unwrap();
+            wait_for("the empty agent did not sleep", || !alive(pid));
+            let after = agent::load(name).unwrap().unwrap();
+            assert!(after.asleep);
+            assert_eq!(after.session_id, before.session_id);
+        } else {
+            assert!(result.is_err(), "{name}");
+            assert!(alive(pid));
+            assert_eq!(agent::load(name).unwrap().unwrap(), before);
+        }
+    }
 }
 
 /// Shifu's own sleep of a waiting conversation (#361): it ends as the close by hand does and is marked asleep, which

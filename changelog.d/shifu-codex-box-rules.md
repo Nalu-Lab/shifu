@@ -1,0 +1,2 @@
+- 使用 `shifu end` 或自动休眠时，师傅能识别新版 Codex 上下有横线的空输入框。框里有未发送的文字时，这两种操作仍会保留对话。
+- `shifu end` and automatic sleep recognize the empty input box between two rules in current Codex. Both still leave the conversation open if it has a draft.
