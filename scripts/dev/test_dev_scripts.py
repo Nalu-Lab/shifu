@@ -75,7 +75,10 @@ set -eu
 test -f package.json && test -f ../remote/crypto/pkg/output || exit 2
 echo "$1" >> "$TRACE"
 case "$1" in
-  ci) mkdir node_modules ;;
+  ci) if test "${NODE_ENV-}" = production; then
+        case " $* " in *" --include=dev "*) ;; *) exit 18 ;; esac
+      fi
+      mkdir node_modules ;;
   test) test -d node_modules; exit "$TEST_STATUS" ;;
   run) test "$2" = build; mkdir dist; echo built > dist/index.html ;;
   *) exit 3 ;;
@@ -98,11 +101,17 @@ esac
         result = self.check(explicit=False)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_git_environment_from_a_caller_cannot_select_another_checkout(self):
+        self.env.update(GIT_DIR=str(self.root / ".git"), GIT_WORK_TREE=str(self.root))
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_success_and_failure_leave_only_the_original_outputs(self):
         other = self.root / "app"
         other.mkdir()
         # A caller can have a different app/ on the shell's directory search path.
         self.env["CDPATH"] = str(self.root)
+        self.env["NODE_ENV"] = "production"
         keep = self.repo / "app/node_modules/keep"
         keep.parent.mkdir()
         keep.write_text("original")

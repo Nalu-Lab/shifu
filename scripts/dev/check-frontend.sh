@@ -19,6 +19,9 @@ if [[ ! -f "$bindgen" || ! -x "$bindgen" ]]; then
 fi
 [[ "$bindgen" == /* ]] || bindgen="$PWD/$bindgen"
 cd "$root"
+# A Git hook may have exported the caller's repository or index. Use this checkout throughout.
+local_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r name; do unset "$name"; done <<< "$local_vars"
 commit=$(git rev-parse --verify HEAD)
 changes=$(git status --porcelain --untracked-files=normal)
 if [[ -n "$changes" ]]; then
@@ -37,7 +40,7 @@ exec scripts/dev/isolated-test.sh /bin/bash -euo pipefail -c '
   unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
   bash scripts/build-remote-crypto.sh
   cd "$HOME/snapshot/app"
-  npm ci --prefer-offline --no-audit --no-fund
+  npm ci --include=dev --prefer-offline --no-audit --no-fund
   npm test -- --maxWorkers=2
   npm run build
   test -s dist/index.html
