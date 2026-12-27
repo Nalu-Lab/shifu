@@ -1,4 +1,5 @@
 import { type AgentView, agentLabel } from "./format";
+import { latestWriter } from "./nav";
 import { projectName, type Task, taskLabel } from "./tasks";
 
 /** Mirrors `Hit` in app/src-tauri/src/search.rs: an agent whose conversation mentions the query. */
@@ -7,6 +8,27 @@ export interface Hit {
   count: number;
   snippet: string;
   user: boolean;
+}
+
+/** Wait 200 ms after the last key. A disk read may outlast many edits. Keep just the newest waiting
+ *  query, and invalidate even that one immediately on the next edit or clear. */
+export function transcriptSearch(load: (query: string) => Promise<Hit[]>, apply: (hits: Hit[]) => void, failed: (e: unknown) => void) {
+  let sequence = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const run = latestWriter(async ({ id, query }: { id: number; query: string }) => {
+    if (id !== sequence) return;
+    try {
+      const hits = await load(query);
+      if (id === sequence) apply(hits);
+    } catch (error) {
+      if (id === sequence) throw error;
+    }
+  }, failed);
+  return (query: string) => {
+    clearTimeout(timer);
+    const id = ++sequence;
+    if (query.trim()) timer = setTimeout(() => void run({ id, query }), 200);
+  };
 }
 
 export interface Found {

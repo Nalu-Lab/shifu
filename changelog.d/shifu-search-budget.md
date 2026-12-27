@@ -1,0 +1,2 @@
+- 师傅为搜索保留的对话文本有了内存上限，超出部分在搜索时从原记录读取。上一次查询还没结束时，师傅只保留最新的搜索词。
+- Shifu limits how much conversation text search keeps in memory. It reads the rest from the transcript on demand. While you edit a search, only the latest query waits in line.

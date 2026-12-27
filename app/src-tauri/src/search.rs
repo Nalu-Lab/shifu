@@ -1,19 +1,58 @@
 //! Search what was said in each live agent's conversation (the user's messages and the agent's replies; tool calls
-//! and their output are left out). Transcripts can be 100 MB (Codex), so each file's messages are kept in memory
-//! and only the bytes written since the last search are read.
+//! and their output are left out). Keep a bounded prefix of each conversation in memory. The watcher reads only
+//! appended bytes. A search that needs more text reads the recorded ranges of the original transcript.
 
 use serde::Serialize;
 use serde_json::Value;
 use shifu::codex_questions::{MAX_LINE, PendingQuestions, strict_questions};
 pub use shifu::codex_questions::PendingQuestion;
-use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct Msg {
     pub user: bool,
     pub text: String,
+}
+
+const TEXT_BUDGET: usize = 16 << 20;
+const PER_TRANSCRIPT: usize = 2 << 20;
+const MAX_RANGES: usize = 1024;
+const RECENT_REPLIES: usize = 32;
+
+/// Account for both strings and message slots, including spare vector capacity. A removed transcript can
+/// still have a reader. Its reservation lives until the last reader lets go, even across a concurrent search.
+#[derive(Default)]
+struct Reservation {
+    total: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Reservation {
+    fn admit(&mut self, messages: &mut Vec<Msg>, text_bytes: usize) -> bool {
+        let grow = if messages.len() == messages.capacity() { messages.len().max(4) } else { 0 };
+        let cost = text_bytes + grow * size_of::<Msg>();
+        if self.bytes + cost > PER_TRANSCRIPT {
+            return false;
+        }
+        if self.total.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |used| (used + cost <= TEXT_BUDGET).then_some(used + cost)).is_err() {
+            return false;
+        }
+        self.bytes += cost;
+        messages.reserve_exact(grow);
+        true
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -23,7 +62,88 @@ struct FileIdx {
     file: Option<(u64, u64, i64, i64)>,
     offset: u64,
     msgs: Vec<Msg>,
+    reservation: Reservation,
+    /// Message lines past the cached prefix. Coalesce adjacent lines and cap the number of gaps skipped.
+    ranges: Vec<Range<u64>>,
+    /// Resolving a link only needs the latest assistant replies, even after the text budget fills.
+    replies: VecDeque<Range<u64>>,
     questions: PendingQuestions,
+}
+
+impl FileIdx {
+    fn new(total: Arc<AtomicUsize>) -> Self {
+        Self { reservation: Reservation { total, bytes: 0 }, ..Self::default() }
+    }
+
+    fn remember(&mut self, msg: Msg, span: Range<u64>) {
+        if self.ranges.is_empty() && self.reservation.admit(&mut self.msgs, msg.text.capacity()) {
+            self.msgs.push(msg);
+            return;
+        }
+        if !msg.user {
+            if self.replies.len() == RECENT_REPLIES {
+                self.replies.pop_front();
+            }
+            self.replies.push_back(span.clone());
+        }
+        let full = self.ranges.len() == MAX_RANGES;
+        if let Some(last) = self.ranges.last_mut()
+            && (full || last.end == span.start)
+        {
+            last.end = span.end;
+        } else {
+            self.ranges.push(span);
+        }
+    }
+
+    fn search(&self, file: Option<&File>, query: &Query) -> Option<(usize, String, bool)> {
+        let cached = find(&self.msgs, query);
+        if self.ranges.is_empty() {
+            return cached;
+        }
+        let file = file?;
+        let mut count = cached.as_ref().map_or(0, |hit| hit.0);
+        let mut latest = None;
+        for span in &self.ranges {
+            if !read_lines(file, span.clone(), Some(query), |_, _, message| {
+                if let Some(msg) = message
+                    && let Some(at) = query.position(msg.text.as_bytes())
+                {
+                    count += 1;
+                    latest = Some((msg, at));
+                }
+            }) {
+                return None;
+            }
+        }
+        match latest {
+            Some((msg, at)) => Some((count, snippet(&msg.text, at, query.text.len()), msg.user)),
+            None => cached,
+        }
+    }
+
+    /// Newest first, with the same limit across the disk and memory portions. A failed read can hide a
+    /// conflicting label, so the caller must discard the result in that case.
+    fn recent(&self, file: Option<&File>, mut visit: impl FnMut(&str)) -> bool {
+        for span in self.replies.iter().rev() {
+            let Some(file) = file else { return false };
+            let mut seen = false;
+            if !read_lines(file, span.clone(), None, |range, _, message| {
+                if let Some(msg) = message
+                    && !msg.user && range == *span
+                {
+                    seen = true;
+                    visit(&msg.text);
+                }
+            }) || !seen {
+                return false;
+            }
+        }
+        for message in self.msgs.iter().rev().filter(|m| !m.user).take(RECENT_REPLIES - self.replies.len()) {
+            visit(&message.text);
+        }
+        true
+    }
 }
 
 /// Messages per transcript, plus where each session's transcript was found.
@@ -31,11 +151,12 @@ struct FileIdx {
 /// Locks: `files` and `paths` guard only their maps and are held for a lookup or an insert, never while a folder
 /// or a transcript is read. Each transcript has its own lock, held while it is caught up and while the caller
 /// looks at its messages, so the offset and the messages always move together: two callers on the same transcript
-/// take turns, and the second finds the first's work done (nothing read twice, nothing skipped), while a search of
+/// take turns, and the second finds the first's indexing done (nothing counted twice or skipped), while a search of
 /// one transcript no longer waits behind 100 MB of another being read. No caller holds two transcripts' locks, or
 /// a map's lock together with a transcript's; `keep_only` takes `paths` then `files`, the only place two are held.
 #[derive(Default)]
 pub struct SearchCache {
+    retained: Arc<AtomicUsize>,
     files: Mutex<HashMap<PathBuf, Arc<Mutex<FileIdx>>>>,
     /// By CLI and session id: two CLIs may use the same id for different conversations.
     paths: Mutex<HashMap<(String, String), Lookup>>,
@@ -108,40 +229,53 @@ pub fn said(line: &str) -> Option<Msg> {
     (!text.is_empty()).then_some(Msg { user, text })
 }
 
-/// Read what was appended since `idx.offset`, up to the last complete line, one line at a time: memory is one line
-/// (at most `MAX_LINE`), not everything appended, which for a transcript read for the first time is the whole file.
-/// A longer line is passed over without being held, so what it says is not searched. Only what the file held when
-/// it was opened is read, so a transcript being written to cannot keep one call going. `false` when the file is no
-/// longer there.
-fn catch_up(path: &Path, idx: &mut FileIdx) -> bool {
-    use std::io::BufRead;
+/// Incrementally update questions and message locations. Give the caller the very same open file so that
+/// a rename cannot make a search look up offsets in a different conversation.
+fn catch_up(path: &Path, idx: &mut FileIdx) -> std::io::Result<File> {
     use std::os::unix::fs::MetadataExt;
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
-    };
-    let Ok(meta) = f.metadata() else { return true };
+    let f = File::open(path)?;
+    let meta = f.metadata()?;
     let len = meta.len();
     let (file, changed) = ((meta.dev(), meta.ino()), (meta.mtime(), meta.mtime_nsec()));
     // Shorter, another file, or modified with nothing appended: not the file the offset was into.
     let replaced = idx.file.is_some_and(|(dev, ino, sec, nsec)| (dev, ino) != file || (len == idx.offset && (sec, nsec) != changed));
     if len < idx.offset || replaced {
-        *idx = FileIdx::default();
+        *idx = FileIdx::new(idx.reservation.total.clone());
     }
     idx.file = Some((file.0, file.1, changed.0, changed.1));
-    if len == idx.offset || f.seek(SeekFrom::Start(idx.offset)).is_err() {
+    read_lines(&f, idx.offset..len, None, |span, text, message| {
+        idx.offset = span.end;
+        if let Some(text) = text {
+            idx.questions.observe(text);
+        }
+        if let Some(message) = message {
+            idx.remember(message, span);
+        }
+    });
+    Ok(f)
+}
+
+/// Read a fixed range one complete line at a time. An overlong line advances the offset without being
+/// held. An incomplete line is retried on the next poll. Searches use the same parser and size limit.
+fn read_lines(mut file: &File, span: Range<u64>, query: Option<&Query>, mut visit: impl FnMut(Range<u64>, Option<&[u8]>, Option<Msg>)) -> bool {
+    if span.is_empty() {
         return true;
     }
+    if file.seek(SeekFrom::Start(span.start)).is_err() {
+        return false;
+    }
+    let mut offset = span.start;
+    let len = span.end - offset;
     // Most of a transcript is tool calls and their output; every message carries a role, so only lines with one
     // are parsed (a few hundred of Codex's 6000).
     let role = memchr::memmem::Finder::new(b"\"role\"");
-    let mut reader = std::io::BufReader::with_capacity(256 * 1024, f.take(len - idx.offset));
+    let mut reader = std::io::BufReader::with_capacity(len.min(256 * 1024) as usize, file.take(len));
     let mut line = Vec::new();
     loop {
         line.clear();
-        let Ok(mut got) = (&mut reader).take(MAX_LINE + 1).read_until(b'\n', &mut line) else { return true };
+        let Ok(mut got) = (&mut reader).take(MAX_LINE + 1).read_until(b'\n', &mut line) else { return false };
         if got == 0 {
-            return true;
+            return offset == span.end;
         }
         let mut whole = line.last() == Some(&b'\n');
         let long = !whole && got as u64 > MAX_LINE;
@@ -157,20 +291,19 @@ fn catch_up(path: &Path, idx: &mut FileIdx) -> bool {
         }
         // A line still being written is read next time, from the same offset.
         if !whole {
-            return true;
+            return false;
         }
-        // The offset moves with the messages, line by line: a read that fails part-way has counted nothing twice.
-        idx.offset += got as u64;
+        let start = offset;
+        offset += got as u64;
         if long {
+            visit(start..offset, None, None);
             continue;
         }
         let text = &line[..line.len() - 1];
-        idx.questions.observe(text);
-        if role.find(text).is_some()
-            && let Some(m) = std::str::from_utf8(text).ok().and_then(said)
-        {
-            idx.msgs.push(m);
-        }
+        let message = role.find(text)
+            .filter(|_| query.is_none_or(|q| q.may_match(text)))
+            .and_then(|_| std::str::from_utf8(text).ok().and_then(said));
+        visit(start..offset, Some(text), message);
     }
 }
 
@@ -193,16 +326,50 @@ pub fn snippet(text: &str, at: usize, len: usize) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// ASCII letters match either case; byte offsets stay those of the original text.
-pub fn find(msgs: &[Msg], query: &str) -> Option<(usize, String, bool)> {
-    let q = query.to_ascii_lowercase();
+/// ASCII letters match either case. Keep byte offsets in the original text and avoid a lower-case copy
+/// of every message when a direct byte search suffices.
+struct Query {
+    text: String,
+    letter: Option<u8>,
+}
+
+impl Query {
+    fn new(query: &str) -> Self {
+        let text = query.to_ascii_lowercase();
+        let letter = text.bytes().find(u8::is_ascii_alphabetic);
+        Self { text, letter }
+    }
+
+    fn position(&self, bytes: &[u8]) -> Option<usize> {
+        let needle = self.text.as_bytes();
+        let Some(first) = self.letter else { return memchr::memmem::find(bytes, needle) };
+        if needle[0] == first {
+            let at = memchr::memchr2(first, first.to_ascii_uppercase(), bytes)?;
+            if bytes.get(at..at + needle.len())?.eq_ignore_ascii_case(needle) {
+                return Some(at);
+            }
+        }
+        memchr::memmem::find(&bytes.to_ascii_lowercase(), needle)
+    }
+
+    // A miss in plain JSON rules out a hit. Escapes or a newline joining two text parts require decoding.
+    // Even on a hit, only the parsed message can match, never a tool call, metadata or injected context.
+    fn may_match(&self, line: &[u8]) -> bool {
+        match self.letter {
+            Some(first) => memchr::memchr3(first, first.to_ascii_uppercase(), b'\\', line).is_some(),
+            None => self.text.contains('\n') || memchr::memchr(b'\\', line).is_some() || self.position(line).is_some(),
+        }
+    }
+}
+
+fn find(msgs: &[Msg], query: &Query) -> Option<(usize, String, bool)> {
     let mut count = 0;
     let mut newest = None;
     for m in msgs.iter().rev() {
-        if let Some(at) = m.text.to_ascii_lowercase().find(&q) {
+        if let Some(at) = query.position(m.text.as_bytes()) {
             count += 1;
             if newest.is_none() {
-                newest = Some((snippet(&m.text, at, q.len()), m.user));
+                newest = Some((snippet(&m.text, at, query.text.len()), m.user));
             }
         }
     }
@@ -462,9 +629,9 @@ fn reject_conflicting_file_labels(text: &str, labels: &mut [CodexFileLink]) {
 }
 
 impl SearchCache {
-    /// Read each transcript up to now, so the first search does not wait for 100 MB (run at start-up).
+    /// Index the existing transcripts once at startup.
     pub fn warm(&self, sessions: &[Session]) {
-        self.each(sessions, |_, _| {});
+        self.each(sessions, |_, _, _| {});
     }
 
     pub fn search(&self, sessions: &[Session], query: &str) -> Vec<Hit> {
@@ -477,8 +644,9 @@ impl SearchCache {
         if query.is_empty() {
             return hits;
         }
-        self.each_in(roots, sessions, |s, idx| {
-            if let Some((count, snippet, user)) = find(&idx.msgs, query) {
+        let query = Query::new(query);
+        self.each_in(roots, sessions, |s, idx, file| {
+            if let Some((count, snippet, user)) = idx.search(file, &query) {
                 hits.push(Hit { agent: s.agent.to_string(), count, snippet, user });
             }
         });
@@ -497,13 +665,13 @@ impl SearchCache {
         }
         let mut labels = Vec::new();
         let mut others = Vec::new();
-        self.each(std::slice::from_ref(session), |_, idx| {
-            for message in idx.msgs.iter().rev().filter(|m| !m.user).take(32) {
-                file_link_labels(&message.text, &mut labels);
-                other_link_labels(&message.text, &mut others);
-            }
-            for message in idx.msgs.iter().rev().filter(|m| !m.user).take(32) {
-                reject_conflicting_file_labels(&message.text, &mut labels);
+        self.each(std::slice::from_ref(session), |_, idx, file| {
+            if !idx.recent(file, |text| {
+                file_link_labels(text, &mut labels);
+                other_link_labels(text, &mut others);
+            }) || !idx.recent(file, |text| reject_conflicting_file_labels(text, &mut labels)) {
+                labels.clear();
+                others.clear();
             }
         });
         // A title also used for something else has lost its file (`reject_conflicting_file_labels`): it comes once,
@@ -519,7 +687,7 @@ impl SearchCache {
     /// Questions in these Codex sessions still waiting for an explicit answer, even while work continues.
     pub fn pending_questions(&self, sessions: &[Session<'_>]) -> HashMap<String, Vec<PendingQuestion>> {
         let mut pending = HashMap::new();
-        self.each(sessions, |session, idx| {
+        self.each(sessions, |session, idx, _| {
             if session.kind == "codex" {
                 let questions = idx.questions.items();
                 if !questions.is_empty() { pending.insert(session.session_id.to_string(), questions); }
@@ -548,7 +716,7 @@ impl SearchCache {
     fn questions_at(&self, path: &Path) -> usize {
         let slot = self.slot(path);
         let mut idx = slot.lock().unwrap_or_else(|e| e.into_inner());
-        catch_up(path, &mut idx);
+        catch_up(path, &mut idx).unwrap();
         idx.questions.items().len()
     }
 
@@ -563,7 +731,8 @@ impl SearchCache {
 
     /// The messages kept for the transcript at `path`, behind that transcript's own lock.
     fn slot(&self, path: &Path) -> Arc<Mutex<FileIdx>> {
-        self.files.lock().unwrap_or_else(|e| e.into_inner()).entry(path.to_path_buf()).or_default().clone()
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).entry(path.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(FileIdx::new(self.retained.clone())))).clone()
     }
 
     /// The transcript at `path` is gone: forget where this session's was and what it said, so the next call looks
@@ -583,7 +752,7 @@ impl SearchCache {
     }
 
     /// Each session's messages, caught up with its transcript.
-    fn each(&self, sessions: &[Session], f: impl FnMut(&Session, &FileIdx)) {
+    fn each(&self, sessions: &[Session], f: impl FnMut(&Session, &FileIdx, Option<&File>)) {
         self.each_in(&Roots::from_env(), sessions, f);
     }
 
@@ -617,17 +786,18 @@ impl SearchCache {
         Some(path)
     }
 
-    fn each_in(&self, roots: &Roots, sessions: &[Session], mut f: impl FnMut(&Session, &FileIdx)) {
+    fn each_in(&self, roots: &Roots, sessions: &[Session], mut f: impl FnMut(&Session, &FileIdx, Option<&File>)) {
         for s in sessions {
             let Some(path) = self.path_of(roots, s, std::time::Instant::now()) else { continue };
             let slot = self.slot(&path);
             let mut idx = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if !catch_up(&path, &mut idx) {
+            let file = catch_up(&path, &mut idx);
+            if file.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
                 drop(idx);
                 self.forget(s, &path, &slot);
                 continue;
             }
-            f(s, &idx);
+            f(s, &idx, file.ok().as_ref());
         }
     }
 }
@@ -892,6 +1062,134 @@ mod tests {
         format!("{}\n", serde_json::json!({"type":"user","message":{"role":"user","content":text}}))
     }
 
+    fn retained_messages(cache: &SearchCache) -> usize {
+        let slots: Vec<_> = cache.files.lock().unwrap().values().cloned().collect();
+        slots.iter().map(|slot| {
+            let idx = slot.lock().unwrap();
+            idx.msgs.capacity() * std::mem::size_of::<Msg>() + idx.msgs.iter().map(|m| m.text.capacity()).sum::<usize>()
+        }).sum()
+    }
+
+    #[test]
+    fn long_conversations_share_one_text_budget_and_stay_searchable() {
+        let scratch = Scratch::new("search-budget");
+        let roots = scratch.roots();
+        let cache = SearchCache::default();
+        let names: Vec<_> = (0..12).map(|n| format!("tab{n}")).collect();
+        let sessions: Vec<_> = names.iter().map(|name| Session { agent: name, kind: "claude", session_id: name }).collect();
+        let line = user_line(&format!("early needle {}", "a".repeat(256 * 1024)));
+        let text = line.repeat(8) + &user_line("最后 NEEDLE");
+        for name in &names {
+            scratch.write(&format!(".claude/projects/-w/{name}.jsonl"), &text);
+        }
+        // Simultaneous first reads compete for the same allowance without holding the map lock during I/O.
+        std::thread::scope(|scope| {
+            for session in &sessions {
+                let (cache, roots) = (&cache, &roots);
+                scope.spawn(move || {
+                    let hits = cache.search_in(roots, std::slice::from_ref(session), "needle");
+                    assert_eq!(hits[0].count, 9);
+                });
+            }
+        });
+        for _ in 0..2 {
+            let hits = cache.search_in(&roots, &sessions, "needle");
+            assert_eq!(hits.len(), sessions.len());
+            assert!(hits.iter().all(|h| h.count == 9 && h.user && h.snippet == "最后 NEEDLE"));
+            let retained = retained_messages(&cache);
+            assert_eq!(retained, cache.retained.load(Ordering::Relaxed));
+            assert!(retained <= 16 * 1024 * 1024, "cached {retained} bytes of messages");
+        }
+        let reader = cache.files.lock().unwrap().values().find(|s| !s.lock().unwrap().msgs.is_empty()).unwrap().clone();
+        cache.keep_only(&[]);
+        assert_eq!(retained_messages(&cache), 0);
+        assert!(cache.retained.load(Ordering::Relaxed) > 0, "the outstanding reader still holds its messages");
+        drop(reader);
+        assert_eq!(cache.retained.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn one_busy_transcript_cannot_fill_the_shared_message_budget() {
+        let scratch = Scratch::new("busy-transcript");
+        let cache = SearchCache::default();
+        let session = Session { agent: "busy", kind: "codex", session_id: "a" };
+        let link = |text: &str| format!("{}\n", serde_json::json!({"type":"assistant","message":{"role":"assistant","content":text}}));
+        let text = link("[Old](old.md)") + &user_line(&"x".repeat(3 * 1024 * 1024)) + &asked("waiting")
+            + &link("[New](new.md) NEEDLE");
+        let path = scratch.write("test.jsonl", &text);
+        cache.paths.lock().unwrap().insert(("codex".into(), "a".into()), Lookup::Found(path.clone()));
+        let sessions = std::slice::from_ref(&session);
+        cache.warm(sessions);
+        assert_eq!(cache.pending_questions(sessions)["a"].len(), 1);
+        assert_eq!(cache.search(sessions, "needle")[0].snippet, "[New](new.md) NEEDLE");
+        assert_eq!(cache.codex_file_link_labels(&session).iter().map(|l| l.label.clone()).collect::<Vec<_>>(), ["New", "Old"]);
+        assert!(retained_messages(&cache) <= 2 * 1024 * 1024);
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, question_answer("request_user_input_async", "waiting", &[0]).as_bytes()).unwrap();
+        assert_eq!(cache.pending_questions(sessions)["a"].len(), 1, "partial answer");
+        std::io::Write::write_all(&mut file, format!("\n{}{}", link("[Old](https://example.org)"), user_line("newer needle")).as_bytes()).unwrap();
+        assert!(cache.pending_questions(sessions).is_empty());
+        let hit = cache.search(sessions, "needle").pop().unwrap();
+        assert_eq!((hit.count, hit.snippet.as_str(), hit.user), (2, "newer needle", true));
+        assert_eq!(cache.codex_file_link_labels(&session).iter().map(|l| l.label.clone()).collect::<Vec<_>>(), ["New"]);
+        assert!(retained_messages(&cache) <= 2 * 1024 * 1024);
+        // Roll even the link window off disk, then replace the file. Neither old text nor its budget survives.
+        std::io::Write::write_all(&mut file, link("plain").repeat(32).as_bytes()).unwrap();
+        assert!(cache.codex_file_link_labels(&session).is_empty());
+        let replacement = scratch.write("replacement", &user_line("replacement"));
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(cache.search(sessions, "needle").is_empty());
+        assert_eq!(cache.search(sessions, "replacement")[0].count, 1);
+        assert_eq!(retained_messages(&cache), cache.retained.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn skipped_tool_output_does_not_make_an_unbounded_list_of_ranges() {
+        let scratch = Scratch::new("range-limit");
+        let roots = scratch.roots();
+        let cache = SearchCache::default();
+        let session = Session { agent: "log", kind: "claude", session_id: "sparse" };
+        let line = user_line("needle") + "{\"type\":\"tool_output\",\"data\":\"needle\"}\n";
+        let text = user_line(&"x".repeat(PER_TRANSCRIPT + 1)) + &line.repeat(MAX_RANGES * 2) + &user_line("newest Needle");
+        let path = scratch.write(".claude/projects/-w/sparse.jsonl", &text);
+        for _ in 0..2 {
+            let hit = cache.search_in(&roots, std::slice::from_ref(&session), "needle").pop().unwrap();
+            assert_eq!((hit.count, hit.snippet.as_str()), (MAX_RANGES * 2 + 1, "newest Needle"));
+            let slot = cache.slot(&path);
+            let idx = slot.lock().unwrap();
+            assert!(idx.ranges.len() <= MAX_RANGES);
+            assert_eq!(idx.offset, text.len() as u64);
+        }
+    }
+
+    #[test]
+    fn cold_search_matches_decoded_messages_even_with_escapes_and_joined_text() {
+        let scratch = Scratch::new("decoded-search");
+        let transcript = [
+            r#"{"type":"message","role":"assistant","content":[{"type":"text","text":"  One "},{"type":"text","text":" Two  "}]}"#,
+            r#"{"type":"message","role":"user","content":"\u4f60\u597d \u0043oDeX \\ \" \t \nNEXT"}"#,
+            r#"{"type":"message","role":"user","content":"查找 codex in 中文"}"#,
+            r#"{"type":"message","role":"assistant","content":"<system> not a hit"}"#,
+            r#"{"type":"message","role":"user","content":"a visible message","hidden":"not a hit"}"#,
+            r#"{"type":"message","role":"assistant","content":"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn needle"}"#,
+        ];
+        let path = scratch.write("test.jsonl", &(transcript.join("\n") + "\n"));
+        let mut idx = FileIdx::new(Arc::new(AtomicUsize::new(TEXT_BUDGET)));
+        let file = catch_up(&path, &mut idx).unwrap();
+        assert!(idx.msgs.is_empty());
+        let msgs: Vec<_> = transcript.iter().filter_map(|line| said(line)).collect();
+        for term in ["one\ntWo", "你好", "CODEX", "\\", "\"", "\t", "NEXT", "中文", "查找 Codex", "not a hit",
+            "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn NEEdle", "neeDLE", "a visible message", "message", "role"]
+        {
+            let hits: Vec<_> = msgs.iter().filter_map(|msg| {
+                let at = msg.text.to_ascii_lowercase().find(&term.to_ascii_lowercase())?;
+                Some((snippet(&msg.text, at, term.len()), msg.user))
+            }).collect();
+            let expected = hits.last().map(|(text, user)| (hits.len(), text.clone(), *user));
+            assert_eq!(idx.search(Some(&file), &Query::new(term)), expected, "{term:?}");
+        }
+    }
+
     #[test]
     fn a_search_of_one_transcript_does_not_wait_for_another_being_read() {
         let scratch = Scratch::new("per-file-lock");
@@ -906,7 +1204,7 @@ mod tests {
         std::thread::scope(|scope| {
             // One caller is in the middle of the slow transcript, holding whatever lock that takes.
             scope.spawn(move || {
-                cache.each_in(roots, &[Session { agent: "slow", kind: "claude", session_id: "slow" }], |_, _| {
+                cache.each_in(roots, &[Session { agent: "slow", kind: "claude", session_id: "slow" }], |_, _, _| {
                     entered.send(()).unwrap();
                     let _ = released.recv_timeout(std::time::Duration::from_secs(20));
                 });
@@ -953,7 +1251,7 @@ mod tests {
         let long = user_line(&format!("oversized {}", "x".repeat(MAX_LINE as usize)));
         std::fs::write(&path, format!("{}{long}{}{}", user_line("before"), user_line("after"), "{\"type\":\"user\",\"mess")).unwrap();
         let mut idx = FileIdx::default();
-        assert!(catch_up(&path, &mut idx));
+        catch_up(&path, &mut idx).unwrap();
         assert_eq!(idx.msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["before", "after"]);
         let unfinished = "{\"type\":\"user\",\"mess".len() as u64;
         assert_eq!(idx.offset, std::fs::metadata(&path).unwrap().len() - unfinished);
@@ -962,13 +1260,13 @@ mod tests {
         let rest = user_line(&"y".repeat(MAX_LINE as usize + 10));
         let (first, second) = rest.split_at(rest.len() - 5);
         std::io::Write::write_all(&mut growing, format!("age\":{{\"role\":\"user\",\"content\":\"third\"}}}}\n{first}").as_bytes()).unwrap();
-        assert!(catch_up(&path, &mut idx));
+        catch_up(&path, &mut idx).unwrap();
         let held = idx.offset;
         assert_eq!(idx.msgs.last().unwrap().text, "third");
-        assert!(catch_up(&path, &mut idx));
+        catch_up(&path, &mut idx).unwrap();
         assert_eq!(idx.offset, held);
         std::io::Write::write_all(&mut growing, format!("{second}{}", user_line("last")).as_bytes()).unwrap();
-        assert!(catch_up(&path, &mut idx));
+        catch_up(&path, &mut idx).unwrap();
         assert_eq!(idx.msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["before", "after", "third", "last"]);
         assert_eq!(idx.offset, std::fs::metadata(&path).unwrap().len());
     }
@@ -1479,8 +1777,8 @@ mod tests {
             Msg { user: false, text: "nothing here".into() },
             Msg { user: false, text: "later the SHIFU sidebar".into() },
         ];
-        assert_eq!(find(&msgs, "shifu"), Some((2, "later the SHIFU sidebar".into(), false)));
-        assert_eq!(find(&msgs, "absent"), None);
+        assert_eq!(find(&msgs, &Query::new("shifu")), Some((2, "later the SHIFU sidebar".into(), false)));
+        assert_eq!(find(&msgs, &Query::new("absent")), None);
     }
 
     #[test]
@@ -1498,14 +1796,14 @@ mod tests {
         let f = dir.join("t.jsonl");
         std::fs::write(&f, "{\"type\":\"message\",\"role\":\"user\",\"content\":\"one\"}\n{\"type\":\"message\",\"role\"").unwrap();
         let mut idx = FileIdx::default();
-        catch_up(&f, &mut idx);
+        catch_up(&f, &mut idx).unwrap();
         assert_eq!(idx.msgs.len(), 1);
         // The half-written line is finished later and read then, once.
         let mut all = std::fs::read_to_string(&f).unwrap();
         all.push_str(":\"assistant\",\"content\":\"two\"}\n");
         std::fs::write(&f, all).unwrap();
-        catch_up(&f, &mut idx);
-        catch_up(&f, &mut idx);
+        catch_up(&f, &mut idx).unwrap();
+        catch_up(&f, &mut idx).unwrap();
         assert_eq!(idx.msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["one", "two"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }

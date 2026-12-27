@@ -7,7 +7,7 @@ import { botNameError, type PickerRole, showBotPicker } from "./botpicker";
 import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
 import { AGENT_MIME, appName, searchConversations, type BotId, type BotProfile, type ResidentBot } from "./api";
-import { findAgents, type Found, highlight, type Hit } from "./search";
+import { findAgents, type Found, highlight, type Hit, transcriptSearch } from "./search";
 import { type AgentView, agentLabel, ageText, heldSummary, heldText, rowSubline, shownAsk, statusHint, statusLabel, waitSince } from "./format";
 import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
@@ -172,8 +172,6 @@ class PinnedRow {
 const ERROR_SHOW_MS = 8000;
 
 const waitingText = (n: number): string => tr(`${n} 件事等你`, `${n} waiting for you`);
-/** Wait this long after the last key before reading transcripts. */
-const SEARCH_DEBOUNCE_MS = 200;
 const REFRESH_AGE_MS = 15000;
 const KIND_NAMES: Record<string, string> = { claude: "Claude", codex: "Codex", codebuddy: "CodeBuddy", kimi: "Kimi", antigravity: "Antigravity", stepfun: "StepFun", qwen: "Qwen Code", opencode: "opencode", pi: "Pi", "minimax-code": "MiniMax Code" };
 
@@ -1097,8 +1095,10 @@ export class Sidebar {
   private readonly searchInput = el("input", "side-search-input");
   private query = "";
   private hits: Hit[] = [];
-  private searchSeq = 0;
-  private searchTimer: number | undefined;
+  private readonly searchText = transcriptSearch(searchConversations, (hits) => {
+    this.hits = hits;
+    this.render();
+  }, reportError);
   /** Brings the current task's row into view when the current task changes (#423), and its icon if it is a role's or a
    *  bot's. */
   private readonly reveal: CurrentRowReveal;
@@ -1272,18 +1272,7 @@ export class Sidebar {
     this.hits = [];
     this.results.scrollTop = 0;
     this.render();
-    window.clearTimeout(this.searchTimer);
-    if (!query.trim()) return;
-    const seq = ++this.searchSeq;
-    this.searchTimer = window.setTimeout(() => {
-      searchConversations(query)
-        .then((hits) => {
-          if (seq !== this.searchSeq) return;
-          this.hits = hits;
-          this.render();
-        })
-        .catch(reportError);
-    }, SEARCH_DEBOUNCE_MS);
+    this.searchText(query);
   }
 
   private renderResults(found: Found[]): void {
