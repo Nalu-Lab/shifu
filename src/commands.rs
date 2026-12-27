@@ -550,6 +550,8 @@ pub fn cmd_act(args: &[String]) -> Res<()> {
 }
 
 pub fn cmd_open() -> Res<()> {
+    // Before the workbench writes anything into the home: a home this version has not seen is judged by what is in it.
+    crate::launch::settle_permissions();
     let tmux = Tmux::from_env();
     let cwd = std::env::current_dir().map_err(|e| crate::trf!("取不到当前目录: {e}", "Cannot get the current directory: {e}"))?;
     {

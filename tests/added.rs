@@ -46,9 +46,14 @@ fn reporting_never_initializes_an_unused_home_or_migrates_legacy_settings() {
     assert!(String::from_utf8(default_help.stdout).unwrap().contains("用法"));
     fs::create_dir(f.home()).unwrap();
     fs::write(f.home().join("settings.json"), "{\"language\": \"en\"}").unwrap();
+    assert_eq!(f.report(&["--json"])["permissions"], "own", "settings written by hand say nothing about earlier use");
+    fs::create_dir(f.home().join("agents")).unwrap();
+    fs::write(f.home().join("agents/.lock"), "").unwrap();
+    assert_eq!(f.report(&["--json"])["permissions"], "own", "opening the workbench leaves a lock, not a conversation");
+    fs::write(f.home().join("agents/claude-x.json"), "{}").unwrap();
     assert_eq!(f.report(&["--json"])["permissions"], "bypass");
     assert_eq!(fs::read_to_string(f.home().join("settings.json")).unwrap(), "{\"language\": \"en\"}");
-    assert_eq!(fs::read_dir(f.home()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(f.home()).unwrap().count(), 2);
     fs::write(f.home().join("settings.json"), "{broken").unwrap();
     assert_eq!(f.report(&["--json"])["permissions"], "own");
     assert_eq!(fs::read_to_string(f.home().join("settings.json")).unwrap(), "{broken");

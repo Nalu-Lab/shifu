@@ -88,6 +88,8 @@ pub fn run(args: &[String]) -> Res<()> {
         cmd.args(["run", "Qwen · Shifu", "--"]).arg(executable).arg("qwen").args(args);
         return execute(cmd);
     }
+    // Before anything is written into the home, as every other way of starting an agent does (#621).
+    let perms = crate::launch::permissions();
     let home = shifu_home().join("qwen");
     std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
     let config = home.join("shifu-settings.json");
@@ -100,7 +102,7 @@ pub fn run(args: &[String]) -> Res<()> {
         .env("QWEN_RUNTIME_DIR", &home)
         .env("QWEN_CODE_SYSTEM_SETTINGS_PATH", &config)
         .env("OPENAI_BASE_URL", BASE_URL);
-    cmd.args(approval_args(args, crate::launch::permissions()));
+    cmd.args(approval_args(args, perms));
     cmd.args(args);
     if !args.iter().any(|a| a == "--model" || a == "-m" || a.starts_with("--model=")) {
         cmd.args(["--model", "auto"]);

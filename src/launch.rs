@@ -401,13 +401,13 @@ pub fn settle_permissions() -> Option<Permissions> {
 /// - settings.json there but unreadable (cannot be read, not JSON, not an object) or `agent_permissions` holding a
 ///   value this version does not know: `Own`, and nothing is written over it. A damaged file is not taken as
 ///   permission to skip every approval (until 12-01 it gave `Bypass`).
-/// - Otherwise the home is seen by this version for the first time. Anything already in it (agent records,
-///   settings, the shell PATH cache, ...) means an earlier version was used, which started agents with `Bypass`
-///   when nothing was saved: `Bypass` is saved, so an upgrade changes nothing. An empty or missing home is a fresh
-///   install: `permissions_ask` is saved and `None` returned.
+/// - Otherwise the home is seen by this version for the first time. What starting agents leaves in it (`USED`)
+///   means an earlier version was used, which started agents with `Bypass` when nothing was saved: `Bypass` is
+///   saved, so an upgrade changes nothing. Without that it is a fresh install: `permissions_ask` is saved and
+///   `None` returned.
 ///
-/// The terminal edition's `~/.shifu` holds the app's home `app/`; that alone does not count as use. Hidden files
-/// (`.DS_Store`) do not count either.
+/// The terminal edition's `~/.shifu` holds the app's home `app/`. A choice made there that is not `Bypass`, or not
+/// made yet, is never overruled by an earlier use of the terminal edition: it too is then asked for (#621).
 /// `settle_permissions_in` for a writer that is about to put something visible into `home` (`shifu task create`):
 /// fails when a choice that needed saving could not be saved, since the write would then make the app's first start
 /// take the home for an earlier version's and save Bypass.
@@ -454,18 +454,25 @@ fn read_permission_choice(home: &std::path::Path) -> (Option<Permissions>, bool)
     if settings.as_ref().is_some_and(|v| v[ASK_KEY] == json!(true)) {
         return (None, false);
     }
-    (used_before(home).then_some(Permissions::Bypass), true)
+    let app = home.join("app");
+    // Only an app that is not there has nothing to say; one that cannot be looked at may have chosen to ask.
+    let no_app = app.join("settings.json").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let app_asks = !no_app && read_permission_choice(&app).0 != Some(Permissions::Bypass);
+    ((used_before(home) && !app_asks).then_some(Permissions::Bypass), true)
 }
 
-/// Whether an earlier version left anything in `home`; see `settle_permissions_in`.
+/// What starting agents leaves in a home. Only these count as an earlier version's use: `~/.shifu` also holds
+/// folders that the app and other commands make without starting one (`computer`, `browser`, `runtime`, `remote`,
+/// `qwen`, ...) and settings written by hand, and none of them says that agents may act without asking (#621). Nor does
+/// `agents` with only hidden files: opening the workbench takes the lock in it before there is any conversation.
+const USED: [&str; 3] = ["claude-hooks.json", "shell-path", "tasks.json"];
+
+/// Whether an earlier version started agents from `home`; see `settle_permissions_in`.
 fn used_before(home: &std::path::Path) -> bool {
-    std::fs::read_dir(home).is_ok_and(|entries| {
-        entries.filter_map(Result::ok).any(|e| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            !name.starts_with('.') && name != "app"
+    USED.iter().any(|name| home.join(name).symlink_metadata().is_ok())
+        || std::fs::read_dir(home.join("agents")).is_ok_and(|entries| {
+            entries.filter_map(Result::ok).any(|e| !e.file_name().to_string_lossy().starts_with('.'))
         })
-    })
 }
 
 /// Saves the choice, keeping any other setting in the file.
@@ -900,7 +907,8 @@ mod tests {
 
     #[test]
     fn a_fresh_install_is_asked_and_starts_with_own_until_it_answers() {
-        for (tag, prepare) in [("missing", None), ("empty", Some(&[][..])), ("hidden", Some(&[".DS_Store"][..])), ("cli", Some(&["app"][..]))] {
+        for (tag, prepare) in [("missing", None), ("empty", Some(&[][..])), ("hidden", Some(&[".DS_Store"][..])), ("cli", Some(&["app"][..])),
+            ("shared", Some(&["app", "app-dev", "backups", "browser", "computer", "qwen", "remote", "runtime", "signing", "web"][..]))] {
             let home = temp_home(tag);
             if let Some(entries) = prepare {
                 std::fs::create_dir_all(&home).unwrap();
@@ -926,19 +934,68 @@ mod tests {
 
     #[test]
     fn a_home_used_by_an_earlier_version_keeps_bypass_without_asking() {
-        for (tag, file) in [("agents", "agents/claude-x.json"), ("settings", "settings.json"), ("cache", "shell-path")] {
+        for (tag, file) in [("agents", "agents/claude-x.json"), ("hooks", "claude-hooks.json"), ("cache", "shell-path"), ("tasks", "tasks.json")] {
             let home = temp_home(tag);
             std::fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
-            std::fs::write(home.join(file), if file == "settings.json" { r#"{"guide_done": true}"# } else { "{}" }).unwrap();
+            std::fs::write(home.join(file), "{}").unwrap();
             assert_eq!(settle_permissions_in(&home), Some(Permissions::Bypass), "{tag}");
             assert_eq!(settings(&home)["agent_permissions"], json!("bypass"), "{tag}");
             assert!(settings(&home).get("permissions_ask").is_none(), "{tag}");
             // Saved now, so emptying the home later does not change it.
             std::fs::remove_dir_all(home.join("agents")).ok();
-            std::fs::remove_file(home.join("shell-path")).ok();
+            for file in USED { std::fs::remove_file(home.join(file)).ok(); }
             assert_eq!(settle_permissions_in(&home), Some(Permissions::Bypass), "{tag}");
             std::fs::remove_dir_all(&home).unwrap();
         }
+    }
+
+    #[test]
+    fn settings_written_by_hand_and_the_record_lock_are_no_permission_to_skip_approvals() {
+        let home = temp_home("by-hand");
+        std::fs::create_dir_all(home.join("agents")).unwrap();
+        std::fs::write(home.join("agents/.lock"), "").unwrap();
+        std::fs::write(home.join("settings.json"), r#"{"computer_foreground": "never"}"#).unwrap();
+        assert_eq!(settle_permissions_in(&home), None);
+        assert_eq!(settings(&home), json!({"computer_foreground": "never", "permissions_ask": true}));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn an_earlier_use_of_the_terminal_edition_does_not_overrule_the_app_s_choice() {
+        for (app, expected) in [
+            (Some(r#"{"agent_permissions": "own"}"#), None),
+            (Some(r#"{"permissions_ask": true}"#), None),
+            (Some("not json"), None),
+            (Some(r#"{"agent_permissions": "bypass"}"#), Some(Permissions::Bypass)),
+            (None, Some(Permissions::Bypass)),
+        ] {
+            let home = temp_home("beside-app");
+            std::fs::create_dir_all(home.join("agents")).unwrap();
+            std::fs::write(home.join("agents/claude-x.json"), "{}").unwrap();
+            std::fs::create_dir_all(home.join("app")).unwrap();
+            let file = home.join("app/settings.json");
+            if let Some(text) = app { std::fs::write(&file, text).unwrap(); }
+            assert_eq!(permissions_readonly(&home), expected.unwrap_or_default(), "{app:?}");
+            assert_eq!(settle_permissions_in(&home), expected, "{app:?}");
+            assert_eq!(settle_permissions_in(&home), expected, "{app:?} the second time");
+            assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), app, "the app's own file is left alone");
+            // A choice saved for the terminal edition itself still wins.
+            save_permissions_in(&home.join("settings.json"), Permissions::Bypass).unwrap();
+            assert_eq!(settle_permissions_in(&home), Some(Permissions::Bypass), "{app:?}");
+            std::fs::remove_dir_all(&home).unwrap();
+        }
+        // An app folder that cannot be looked at may hold a choice to ask.
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home("closed-app");
+        std::fs::create_dir_all(home.join("agents")).unwrap();
+        std::fs::write(home.join("agents/claude-x.json"), "{}").unwrap();
+        std::fs::create_dir_all(home.join("app")).unwrap();
+        std::fs::set_permissions(home.join("app"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let closed = std::fs::read_dir(home.join("app")).is_err();
+        let choice = settle_permissions_in(&home);
+        std::fs::set_permissions(home.join("app"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if closed { assert_eq!(choice, None); }
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
