@@ -3,9 +3,10 @@
 // in the parts of the "shifu web runtime" job (.github/workflows/checks.yml), each part on a runner of its own, the
 // files of a part one at a time (they share app/'s Vite dependency cache).
 //
-// Each file is listed with the seconds it took on CI, the mean of six runs of 2026-12-18 (job "shifu web runtime",
-// runs 50335310083, 50334983722, 50332468520, 50325576838, 50318196281, 50317901818). The parts are balanced by those
-// seconds; team-bar has a part of its own, and has grown since (#575). The last part also runs web/'s own tests (about
+// Each file is listed with the seconds it took on CI, the mean of eight runs of 2026-12-25 to 2026-12-27 (job "shifu web
+// runtime", runs 51800409629, 51800466930, 51801745233, 51804245433, 51891844802, 51912281475, 52048255938, 52048268436).
+// team-bar, waiting-answers and waiting-later were one file until #579, and have the seconds of their pull request's
+// first run (52118494494). The parts are balanced by those seconds, and the last one also runs web/'s own tests (about
 // 25 s). A new scene file goes in the part with the fewest seconds, with its time from the CI log ("✓ tests/<file> (n
 // tests) <ms>ms"); a part over BUDGET is split, and the matrix in checks.yml given one more part.
 //
@@ -16,47 +17,42 @@ import { fileURLToPath } from "node:url";
 
 export const parts = [
   {
-    // The rows of Waiting for you: 110 in its pull request's run, and an estimate for the scene of 50 s on a Mac that came
-    // after it.
-    "tests/waiting-rows.test.mjs": 160,
-    // With #406's scenes. An estimate: 33 of the 39 took 105 in that pull request's run, by the measure of the rest of
-    // this part, and the others are added in proportion to a run on a Mac.
-    "tests/computer-watch.test.mjs": 115,
+    "tests/waiting-rows.test.mjs": 283,
+  },
+  {
+    "tests/waiting-later.test.mjs": 204,
+    "tests/bell.test.mjs": 39,
+    "tests/task-lead.test.mjs": 18,
+  },
+  {
+    "tests/waiting-answers.test.mjs": 198,
+    "tests/project-rows.test.mjs": 52,
+    "tests/since-looked.test.mjs": 8,
+  },
+  {
+    "tests/codex-title-real-bytes.test.mjs": 147,
+    "tests/computer-watch.test.mjs": 119,
+  },
+  {
+    "tests/sidebar-resize.test.mjs": 141,
+    "tests/team-bar.test.mjs": 98,
+    "tests/idle-animations.test.mjs": 18,
+  },
+  {
+    "tests/end-command.test.mjs": 60,
+    "tests/sidebar-current-row.test.mjs": 57,
+    "tests/question-stays.test.mjs": 32,
+    "tests/preview-sandbox.test.mjs": 30,
+    "tests/sleep-idle.test.mjs": 15,
+    "tests/team-daily-switch.test.mjs": 14,
+    "tests/phone-reply.test.mjs": 9,
+    "tests/update-card.test.mjs": 6,
+    "tests/image-beside.test.mjs": 5,
+    "tests/guide-recorded.test.mjs": 4,
     "tests/task-record.test.mjs": 3,
     "tests/large-drop.test.mjs": 2,
     "tests/composition-wrap.test.mjs": 2,
-    "tests/update-card.test.mjs": 1,
-    // Not in CI's list before #501, so not measured there; about a second on a Mac.
     "tests/new-task-agent.test.mjs": 1,
-  },
-  {
-    "tests/sidebar-resize.test.mjs": 137,
-    "tests/codex-title-real-bytes.test.mjs": 130,
-    "tests/since-looked.test.mjs": 9,
-    // The phone page's reply field (#602), an estimate from a Mac.
-    "tests/phone-reply.test.mjs": 15,
-  },
-  {
-    "tests/team-bar.test.mjs": 281,
-  },
-  {
-    "tests/sidebar-current-row.test.mjs": 55,
-    "tests/preview-sandbox.test.mjs": 31,
-    "tests/task-lead.test.mjs": 20,
-    "tests/sleep-idle.test.mjs": 15,
-    "tests/idle-animations.test.mjs": 11,
-    // The switch for Team mode and the daily analysis, from its pull request's run.
-    "tests/team-daily-switch.test.mjs": 15,
-    "tests/image-beside.test.mjs": 5,
-    "tests/guide-recorded.test.mjs": 5,
-    // New with #548: nineteen of its scenes took 57 s on CI, and the other three take 6 s on a Mac.
-    "tests/end-command.test.mjs": 63,
-    // New with #563, from its pull request's run.
-    "tests/question-stays.test.mjs": 9,
-    // The sidebar's two views and the icon strip, from its pull request's run.
-    "tests/bell.test.mjs": 33,
-    // The rows under the projects, from its pull request's run.
-    "tests/project-rows.test.mjs": 32,
   },
 ];
 
@@ -83,9 +79,9 @@ export function testFiles(app = APP) {
   return found.sort();
 }
 
-/** The scene files among `tests`: those that name SHIFU_TEST_CONNECTOR. */
+/** The scene files among `tests`: those that name SHIFU_TEST_CONNECTOR, or team-app.mjs, which reads it for them. */
 export function sceneFiles(app = APP, tests = testFiles(app)) {
-  return tests.filter((path) => readFileSync(app + path, "utf8").includes("SHIFU_TEST_CONNECTOR"));
+  return tests.filter((path) => /SHIFU_TEST_CONNECTOR|team-app\.mjs/.test(readFileSync(app + path, "utf8")));
 }
 
 /** What is wrong with `list` as the parts of `scenes`, run as `count` parts, when Vitest would run `tests`: one line

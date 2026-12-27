@@ -78,15 +78,23 @@ class WebRuntimeParts(unittest.TestCase):
 
     def test_the_scenes_run_in_parts_on_runners_of_their_own(self):
         job = self.job("web")
-        self.assertRegex(job, r"(?m)^    strategy:\n      # .*\n      fail-fast: false\n      matrix:\n        part: \[1, 2, 3, 4\]$")
+        self.assertRegex(job, r"(?m)^    strategy:\n      # .*\n      fail-fast: false\n      matrix:\n        part: \[1, 2, 3, 4, 5, 6\]$")
         # Each part asks app/tests/scene-parts.mjs for its files, which fails when the list and the matrix differ.
         self.assertIn('files=$(node tests/scene-parts.mjs "$PART" "$PARTS")', job)
         self.assertIn("npm test -- --no-file-parallelism $files", job)
         self.assertRegex(job, r"(?m)^          PART: \$\{\{ matrix\.part \}\}$")
         self.assertRegex(job, r"(?m)^          PARTS: \$\{\{ strategy\.job-total \}\}$")
-        # No part runs the scene files of another, and web/'s own tests run in one part only.
+        # No part runs the scene files of another.
         self.assertNotRegex(job, r"tests/[a-z-]+\.test\.mjs")
-        self.assertRegex(job, r"(?m)^      - if: matrix\.part == 4\n        run: npm test$")
+
+    def test_webs_own_tests_run_in_one_part_only(self):
+        job = self.job("web")
+        self.assertRegex(job, r"(?m)^    defaults:\n      run:\n        working-directory: web$")
+        self.assertRegex(job, r"(?m)^      - if: matrix\.part == 6\n        run: npm test$")
+        # The job's only other test command is the scenes', in app/: a second step, or a line in another one, would run
+        # web/'s own tests in more parts.
+        commands = re.findall(r"(?m)^ *(?=[^ #])(.*(?:\bnpm\b.*\bt(?:st|est)?\b|\bnode\b.*--test\b).*)$", job)
+        self.assertEqual(commands, ["run: npm test", "npm test -- --no-file-parallelism $files"])
 
     def test_each_part_reports_its_own_pass_after_its_tests(self):
         job = self.job("web")
