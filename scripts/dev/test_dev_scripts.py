@@ -2,6 +2,7 @@
 app's Rust (app/src-tauri) is compiled by a job that runs on pull requests, and the browser check runs in parallel
 parts behind the one check name the ruleset requires. And scripts/dev/scenes.sh, which runs those scenes in WebKit, and
 scripts/dev/pictures.mjs, which makes the pictures of the sidebar in the README and on the website.
+Also checks the one-off frontend build in scripts/dev/check-frontend.sh.
 Run: python3 scripts/dev/test_dev_scripts.py"""
 
 import os
@@ -34,6 +35,94 @@ class ClippyPin(unittest.TestCase):
 
     def test_clippy_script_is_executable(self):
         self.assertTrue(os.access(DEV / "clippy.sh", os.X_OK))
+
+
+class FrontendCheck(unittest.TestCase):
+    """A real clean checkout and isolation wrapper. Only the build tools are stand-ins."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "clean checkout"
+        scripts = self.repo / "scripts"
+        (scripts / "dev").mkdir(parents=True)
+        for name in ("isolated-test.sh", "check-frontend.sh"):
+            shutil.copy(DEV / name, scripts / "dev")
+        (self.repo / "app").mkdir()
+        (self.repo / "app/package.json").write_text("{}")
+        (self.repo / ".gitignore").write_text("target/\nnode_modules/\ndist/\nremote/crypto/pkg/\n")
+        (scripts / "build-remote-crypto.sh").write_text("""set -eu
+test -z "${SHIFU_ID-}"
+test "$PWD" != "$CHECKOUT"
+test "$(target/remote-tools/bin/wasm-bindgen)" = "fixture tool"
+echo "$PWD" >> "$TRACE"
+mkdir -p remote/crypto/{pkg,target}
+touch remote/crypto/pkg/output
+""")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(PATH=str(self.root) + os.pathsep + os.environ["PATH"], CHECKOUT=str(self.repo), SHIFU_ID="live")
+        for args in (["init", "-q"], ["add", ".gitignore", "app", "scripts"], ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                      "commit", "-qm", "source"]):
+            subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", *args],
+                           cwd=self.repo, env=self.env, check=True)
+        self.tool = self.root / "wasm tool"
+        self.tool.write_text("#!/bin/sh\necho 'fixture tool'\n")
+        self.tool.chmod(0o755)
+        npm = self.root / "npm"
+        npm.write_text("""#!/bin/sh
+set -eu
+test -f package.json && test -f ../remote/crypto/pkg/output || exit 2
+echo "$1" >> "$TRACE"
+case "$1" in
+  ci) mkdir node_modules ;;
+  test) test -d node_modules; exit "$TEST_STATUS" ;;
+  run) test "$2" = build; mkdir dist; echo built > dist/index.html ;;
+  *) exit 3 ;;
+esac
+""")
+        npm.chmod(0o755)
+        self.trace = self.root / "trace"
+
+    def check(self, status=0, explicit=True):
+        args = [self.repo / "scripts/dev/check-frontend.sh"]
+        if explicit:
+            args.append(self.tool.name)  # relative to the caller, with a space
+        return subprocess.run(args, cwd=self.root, text=True, capture_output=True,
+                              env=dict(self.env, TRACE=str(self.trace), TEST_STATUS=str(status)))
+
+    def test_missing_explicit_tool_is_refused_before_building_and_path_is_used_only_on_request(self):
+        self.tool.rename(self.root / "wasm-bindgen")
+        self.assertEqual(self.check().returncode, 2)
+        self.assertFalse(self.trace.exists())
+        result = self.check(explicit=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_success_and_failure_leave_only_the_original_outputs(self):
+        keep = self.repo / "app/node_modules/keep"
+        keep.parent.mkdir()
+        keep.write_text("original")
+        for status in (0, 37):
+            result = self.check(status)
+            self.assertEqual(result.returncode, status, result.stderr)
+            snapshot, *calls = self.trace.read_text().splitlines()
+            self.trace.unlink()
+            self.assertEqual(calls, ["ci", "test"] if status else ["ci", "test", "run"])
+            self.assertFalse(Path(snapshot).exists(), snapshot)
+            self.assertEqual(keep.read_text(), "original")
+            for path in ("target", "app/dist", "remote/crypto/target", "remote/crypto/pkg"):
+                self.assertFalse((self.repo / path).exists(), path)
+
+    def test_uncommitted_edits_are_never_reported_as_tested(self):
+        new = self.repo / "app/new.ts"
+        new.write_text("unstaged")
+        self.assertNotEqual(self.check().returncode, 0)
+        new.unlink()
+        (self.repo / "app/package.json").write_text("changed")
+        self.assertNotEqual(self.check().returncode, 0)
+        subprocess.run(["git", "add", "app/package.json"], cwd=self.repo, env=self.env, check=True)
+        self.assertNotEqual(self.check().returncode, 0)
+        self.assertFalse(self.trace.exists())
 
 
 class MainChecksFinish(unittest.TestCase):
