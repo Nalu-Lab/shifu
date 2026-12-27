@@ -9,6 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use super::foreground::Gate;
 
 const TIMEOUT: Duration = Duration::from_secs(45);
 /// How long the relay waits for the CLI to confirm it saved a response's screenshot.
@@ -219,19 +220,13 @@ pub(super) fn open_permissions(setup: impl FnOnce() -> Result<PathBuf, String>, 
     Ok(())
 }
 
-pub fn call(request: Value) -> Result<Value, String> { call_unless(request, &|| None) }
+/// One request to the relay, starting it if needed, unless `gate` keeps it back (`send`). A refusal there and a failure
+/// before the write (too large, relay not reachable or not started) are responses marked `notSent`; only a failure that
+/// may follow the write is an `Err`.
+pub fn call(request: Value, gate: &Gate) -> Result<Value, String> { call_in(&home()?, start_relay, request, gate) }
 
-/// One request to the relay, starting it if needed. `before_write` runs after connecting, which can take seconds
-/// while the relay starts, and immediately before the request is written: a response from it (the caller gave up,
-/// or the person became active meanwhile) is returned instead and nothing is written. Failures before the write
-/// (too large, relay not reachable or not started) are `observation::not_written` responses; only a failure that may
-/// follow the write is an `Err`.
-pub fn call_unless(request: Value, before_write: &dyn Fn() -> Option<Value>) -> Result<Value, String> {
-    call_in(&home()?, start_relay, request, before_write)
-}
-
-/// `call_unless` in the computer home `home`, with `start` to start a relay there (`connect`).
-fn call_in(home: &Path, start: impl FnOnce(&Path) -> Result<Started, String>, request: Value, before_write: &dyn Fn() -> Option<Value>) -> Result<Value, String> {
+/// `call` in the computer home `home`, with `start` to start a relay there (`connect`).
+fn call_in(home: &Path, start: impl FnOnce(&Path) -> Result<Started, String>, request: Value, gate: &Gate) -> Result<Value, String> {
     // A response this CLI moved past without confirming was not handled: the relay reads end-of-file.
     PENDING.with(|pending| pending.borrow_mut().take());
     if request.to_string().len() as u64 + 1 > MAX_REQUEST {
@@ -242,10 +237,16 @@ fn call_in(home: &Path, start: impl FnOnce(&Path) -> Result<Started, String>, re
         Ok(None) => return Ok(json!({"ok":true,"result":{"stopped":true}})),
         Err(e) => return Ok(super::observation::not_written("relay_unavailable", &e)),
     };
-    if let Some(stopped) = before_write() { return Ok(stopped); }
-    let response = exchange(&mut stream, &request)?;
+    let response = match send(&mut stream, &request, gate)? { Ok(response) => response, Err(refusal) => return Ok(refusal) };
     PENDING.with(|pending| *pending.borrow_mut() = Some(stream));
     Ok(response)
+}
+
+/// Writes `request` to the relay and reads the answer; `Err` inside is what `Gate::refusal` puts in its place, and nothing
+/// is written then. The only place the CLI and MCP write a request to a relay: it asks for every one of them, with the
+/// connection made (which takes as long as the helper needs to be ready, `serve_in`) and the write next.
+fn send(stream: &mut UnixStream, request: &Value, gate: &Gate) -> Result<Result<Value, Value>, String> {
+    match gate.refusal(request) { Some(refusal) => Ok(Err(refusal)), None => exchange(stream, request).map(Ok) }
 }
 
 /// Whether the relay a call started still runs.
@@ -310,13 +311,18 @@ fn last_line(log: &Path, from: u64) -> Option<String> {
 /// Replaces a relay started by an older Shifu, which would not check the stop switch, keep the record or check
 /// grants: it does not answer `relayInfo` itself, or answers without `grants` (or `actionControl`), so it is stopped
 /// and the next request starts a current one.
-pub fn ensure_current_relay() -> Result<(), String> {
-    let socket = home()?.join("bridge.sock");
+pub fn ensure_current_relay(gate: &Gate) -> Result<(), String> { ensure_current_in(&home()?, gate) }
+
+fn ensure_current_in(home: &Path, gate: &Gate) -> Result<(), String> {
+    let socket = home.join("bridge.sock");
     let Ok(mut stream) = UnixStream::connect(&socket) else { return Ok(()) };
-    let info = exchange(&mut stream, &json!({"id":1,"method":"relayInfo","params":{}}));
-    drop(stream);
-    if info.as_ref().is_ok_and(relay_is_current) { return Ok(()); }
-    call(json!({"id":1,"method":"stop","params":{}}))?;
+    match send(&mut stream, &json!({"id":1,"method":"relayInfo","params":{}}), gate) {
+        Ok(Ok(info)) if relay_is_current(&info) => return Ok(()),
+        // Not asked: the caller gave up.
+        Ok(Err(_)) => return Ok(()),
+        _ => drop(stream),
+    }
+    call_in(home, start_relay, json!({"id":1,"method":"stop","params":{}}), gate)?;
     // Wait for the old relay to let go of its lock and socket before a new one starts.
     let until = Instant::now() + Duration::from_secs(5);
     while socket.exists() && Instant::now() < until { std::thread::sleep(Duration::from_millis(50)); }
@@ -655,10 +661,13 @@ pub(super) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     ok.then_some(out)
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod walk;
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use super::super::foreground::{Mode, test_gate};
     use serde_json::json;
 
     #[test]
@@ -962,10 +971,13 @@ mod tests {
         /// What the helpers were sent, and how often one was started.
         sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         opened: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// How many relays have ended, and whether one that got to start waits for another to have ended first.
+        ended: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        after_another: bool,
     }
 
     /// The test's own hold on its home, which goes with the test, failed or not; the threads' copies have none.
-    struct Owned(Option<crate::test_common::test_dir::TestDir>);
+    struct Owned(#[allow(dead_code)] Option<crate::test_common::test_dir::TestDir>);
     impl Clone for Owned { fn clone(&self) -> Self { Self(None) } }
 
     impl Relays {
@@ -974,7 +986,7 @@ mod tests {
             // In /tmp, as a socket's path must stay short.
             let home = PathBuf::from(format!("/tmp/shifu-relay-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
             Self { _home: Owned(Some(crate::test_common::test_dir::TestDir::create(home.clone()).unwrap())), home, open, desktop, late, answers: usize::MAX,
-                limit: START_LIMIT, sent: Default::default(), opened: Default::default() }
+                limit: START_LIMIT, sent: Default::default(), opened: Default::default(), ended: Default::default(), after_another: false }
         }
 
         fn home(&self) -> &Path { &self.home }
@@ -985,6 +997,8 @@ mod tests {
             let relays = self.clone();
             let open = move |args: &[&std::ffi::OsStr]| {
                 relays.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let until = Instant::now() + TIMEOUT;
+                while relays.after_another && relays.ended.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
                 let (relays, socket) = (relays.clone(), PathBuf::from(args[1]));
                 let open = fake_open(relays.open);
                 if let Some(late) = relays.late { std::thread::spawn(move || {
@@ -1007,19 +1021,19 @@ mod tests {
         fn start(&self, log: &Path) -> Result<Started, String> {
             let (relays, log) = (self.clone(), log.to_path_buf());
             let relay = std::thread::spawn(move || {
-                let Err(e) = serve_in(relays.home(), || Native::start(relays.home(), &relays.launcher())) else { return };
-                let mut log = OpenOptions::new().create(true).append(true).open(log).unwrap();
-                write!(log, "Unable to block on application\nshifu: {e}\n").unwrap();
+                if let Err(e) = serve_in(relays.home(), || Native::start(relays.home(), &relays.launcher())) {
+                    let mut log = OpenOptions::new().create(true).append(true).open(log).unwrap();
+                    write!(log, "Unable to block on application\nshifu: {e}\n").unwrap();
+                }
+                relays.ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             });
             Ok(Box::new(move || !relay.is_finished()))
         }
 
         /// One request, as the CLI and MCP make it.
-        fn call(&self, request: Value, before_write: &dyn Fn() -> Option<Value>) -> Result<Value, String> {
-            call_in(self.home(), |log| self.start(log), request, before_write)
-        }
+        fn call(&self, request: Value, gate: &Gate) -> Result<Value, String> { call_in(self.home(), |log| self.start(log), request, gate) }
 
-        fn ask(&self, method: &str) -> Value { self.call(json!({"id":7,"method":method,"params":{}}), &|| None).unwrap() }
+        fn ask(&self, method: &str) -> Value { self.call(json!({"id":7,"method":method,"params":{}}), &test_gate(Mode::WhenIdle, vec![])).unwrap() }
 
         /// Waits for the relay to be gone, with everything it made; one that goes on (it would for five idle minutes)
         /// fails the test.
@@ -1059,7 +1073,8 @@ mod tests {
             let limit = if (open, desktop) == ("ends", false) { Duration::from_millis(600) } else { START_LIMIT };
             let relays = Relays { limit, answers: 0, ..Relays::new(open, desktop, late) };
             let since = Instant::now();
-            let told = relays.call(json!({"id":7,"method":"click","params":{}}), &|| panic!("connected")).unwrap();
+            let connected = Gate { stop: Box::new(|| panic!("connected")), ..test_gate(Mode::WhenIdle, vec![]) };
+            let told = relays.call(json!({"id":7,"method":"click","params":{}}), &connected).unwrap();
             assert!(since.elapsed() < Duration::from_secs(5), "{open} {desktop}: {:?}", since.elapsed());
             assert_eq!((&told["error"]["code"], &told["result"]["notSent"]), (&json!("relay_unavailable"), &json!(true)), "{told}");
             let told = told["error"]["message"].as_str().unwrap();
@@ -1072,8 +1087,10 @@ mod tests {
 
     #[test]
     fn two_conversations_starting_a_relay_at_once_get_one() {
-        for late in [Some(Duration::from_millis(300)), None] {
-            let relays = Relays { limit: Duration::from_millis(600), ..Relays::new("ends", false, late) };
+        for late in [Some(Duration::ZERO), None] {
+            // The helper of the first relay does not start, or fail to, before the second has found the lock taken.
+            let limit = if late.is_some() { START_LIMIT } else { Duration::ZERO };
+            let relays = Relays { limit, after_another: true, ..Relays::new("ends", false, late) };
             let since = Instant::now();
             let answers = std::thread::scope(|s| [0, 1].map(|_| s.spawn(|| relays.ask("handshake"))).map(|t| t.join().unwrap()));
             assert_eq!(relays.opened(), 1);
@@ -1081,7 +1098,7 @@ mod tests {
                 if late.is_some() { assert_eq!(answer["ok"], true, "{answer}"); } else { assert_eq!(answer["error"]["code"], "relay_unavailable", "{answer}"); }
             }
             // The one whose own relay found the lock taken does not wait on for a start that has failed.
-            assert!(since.elapsed() < Duration::from_secs(5), "{:?}", since.elapsed());
+            assert!(since.elapsed() < TIMEOUT, "{:?}", since.elapsed());
             if late.is_some() { relays.ask("stop"); }
             relays.gone();
         }
@@ -1100,13 +1117,11 @@ mod tests {
         assert_eq!(relays.sent(), ["handshake"], "it was up, and is stopped");
     }
 
-    /// The two ways in: `computer::dispatch` as the CLI calls it, and as an MCP connection does. The conversation has
-    /// a grant with the foreground.
+    /// The launch token of the conversation `name`, which has a grant with the foreground.
     #[cfg(target_os = "macos")]
-    fn send(relays: &Relays, mcp: bool, gate: &super::super::foreground::Gate, words: &[&str]) -> Value {
-        use super::super::{dispatch, grants, mcp::record_dispatch, record};
+    pub(super) fn granted(name: &str) -> String {
+        use super::super::{grants, record};
         let (fixed, now) = (record::fixed_dir().unwrap(), SystemTime::now());
-        let name = relays.home().file_name().unwrap().to_str().unwrap();
         let token = grants::sha256_hex(name);
         if grants::find(&fixed, std::slice::from_ref(&token), 0, now).is_err() {
             grants::register_launch(&fixed, &token, &fixed.join("shifu-home"), name, None, now).unwrap();
@@ -1114,10 +1129,19 @@ mod tests {
             let asked = grants::request(&fixed, &grants::Caller { name: name.into(), key: name.into() }, &token, None, &ask, now).unwrap();
             grants::approve(&fixed, asked["result"]["requestId"].as_str().unwrap(), now).unwrap();
         }
+        token
+    }
+
+    /// The two ways in: `computer::dispatch` as the CLI calls it, and as an MCP connection does.
+    #[cfg(target_os = "macos")]
+    fn send(relays: &Relays, mcp: bool, gate: &Gate, words: &[&str]) -> Value {
+        use super::super::{dispatch, mcp::record_dispatch, record};
+        let name = relays.home().file_name().unwrap().to_str().unwrap();
+        let (fixed, token) = (record::fixed_dir().unwrap(), granted(name));
         let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
         let mut request = super::super::request(&words, "s").unwrap();
-        let mut call = |r: Value, before_write: &dyn Fn() -> Option<Value>| relays.call(r, before_write);
-        if mcp { return record_dispatch(fixed, Some(name.into()), token, Box::new(|| Ok(())))(request, &Value::Null, gate, &mut call).unwrap(); }
+        let mut call = |r: Value, gate: &Gate| relays.call(r, gate);
+        if mcp { return record_dispatch(fixed, Some(name.into()), token, Box::new(|_| Ok(())))(request, &Value::Null, gate, &mut call).unwrap(); }
         request["stopGeneration"] = json!(0);
         request["grantTokens"] = json!([token]);
         dispatch(request, gate, &fixed, false, call).unwrap()
@@ -1132,7 +1156,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_callers_last_check_is_made_after_the_helper_is_ready() {
-        use super::super::foreground::{Gate, Mode, test_gate};
         let check = |(open, desktop, mcp): (&'static str, bool, bool)| {
             for (words, changes, refused) in [(PASTE, "nothing", None), (PASTE, "active", Some("user_active")), (PASTE, "locked", Some("screen_locked")),
                 (CLICK, "locked", Some("screen_locked")), (READ, "locked", Some("screen_locked"))] {
@@ -1159,7 +1182,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_running_relay_is_no_way_round_an_unknown_lock_state() {
-        use super::super::foreground::{Gate, Mode, test_gate};
         let relays = Relays::new("stays", true, Some(Duration::ZERO));
         relays.ask("handshake");
         for mcp in [false, true] {

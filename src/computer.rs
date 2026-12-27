@@ -435,10 +435,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let gate = foreground::Gate::from_environment(runtime::home()?)?;
         // A stopped guarded request, and any request but `capabilities` and `stop` on a locked screen, is refused in
         // this process: no relay is probed or replaced first.
-        if !stopped_refusal && refused_while_locked(&r, &gate).is_none() {
-            runtime::ensure_current_relay()?;
+        if !stopped_refusal && gate.screen_refusal(&r).is_none() {
+            runtime::ensure_current_relay(&gate)?;
         }
-        let mut response = dispatch(r, &gate, &fixed, stopped_at_start, runtime::call_unless)?;
+        let mut response = dispatch(r, &gate, &fixed, stopped_at_start, runtime::call)?;
         hand_over(&mut response, runtime::persist_screenshot, &mut std::io::stdout().lock(), runtime::acknowledge)
             .map_err(|e| crate::trf!("无法输出结果：{e}", "Cannot write the result: {e}"))?;
         if response["ok"] == false { return Err(crate::lang::tr("操作未完成，原因见上方 error", "The action did not complete; see error above").into()); }
@@ -584,7 +584,7 @@ fn attribute_with(request: &mut Value, shifu_id: Option<&str>, token: Option<&st
 /// same way.
 #[cfg(target_os = "macos")]
 fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, stopped_at_start: bool,
-    mut call: impl FnMut(Value, &dyn Fn() -> Option<Value>) -> Result<Value, String>) -> Result<Value, String> {
+    mut call: impl FnMut(Value, &foreground::Gate) -> Result<Value, String>) -> Result<Value, String> {
     let guarded = record::guarded(request["method"].as_str().unwrap_or(""), &request["params"]);
     if stopped_at_start && guarded {
         return Ok(record::Relay::new(fixed.to_path_buf()).refuse(request, "computer_stopped"));
@@ -594,7 +594,7 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
     let audited = guarded || grants::wants_menubar(request["method"].as_str().unwrap_or(""), &request["params"]);
     // A locked screen: nothing on it can be read or acted on, so nothing is sent (the lock screen could even take the
     // keys). Only `capabilities` and `stop`, which do not touch the screen, go on.
-    if let Some(refusal) = refused_while_locked(&request, gate) {
+    if let Some(refusal) = gate.screen_refusal(&request) {
         return Ok(if audited { record::Relay::new(fixed.to_path_buf()).refuse_with(request, refusal) } else { refusal });
     }
     let record_request = request.clone();
@@ -604,13 +604,9 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
     // before `preparing` refused a read that prepared it (a current relay echoes the mark, leaving that refusal to
     // this process; none records the typing question).
     let mut sent = false;
-    let response = observation::execute_gated(request, gate, |r: Value, before_write: &dyn Fn() -> Option<Value>| {
+    let response = observation::execute_gated(request, gate, |r: Value, gate: &foreground::Gate| {
         let prepares = r["preparing"] == true;
         let question = r["method"] == "typingState";
-        // Checked again just before the request, and what prepares it, is written, once the relay and its helper are
-        // up: the screen may have locked during an idle or typing wait, or while the helper started. Never for what is
-        // read after it.
-        let checked = !sent && locks_matter(&r);
         if !prepares { sent = true; }
         // Between the typing questions, the switch as the relay reads it for the action: a Stop since the action was
         // accepted (even one already lifted) ends the wait, as the action's own refusal.
@@ -621,7 +617,7 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
                 Err(e) => return Ok(record::stopped_refusal(Some(e))),
             }
         }
-        let mut response = call(r, &|| before_write().or_else(|| checked.then(|| gate.screen_refusal()).flatten()));
+        let mut response = call(r, gate);
         if prepares && let Ok(reply) = &mut response {
             let echoed = reply.as_object_mut().and_then(|o| o.remove("preparing")).is_some_and(|v| v == true);
             if !echoed && !question && reply["ok"] == false && reply["result"]["notSent"] != true { sent = true; }
@@ -649,15 +645,6 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
     if let Some(code) = local { record::Relay::new(fixed.to_path_buf()).refuse(record_request, code); }
     Ok(response)
 }
-
-/// Whether the screen being locked refuses this request: every one but `capabilities` and `stop`, which do not touch
-/// the screen.
-#[cfg(target_os = "macos")]
-fn locks_matter(request: &Value) -> bool { !matches!(request["method"].as_str(), Some("handshake" | "stop")) }
-
-/// The refusal of this request when the screen is locked now (`Gate::screen_refusal`).
-#[cfg(target_os = "macos")]
-fn refused_while_locked(request: &Value, gate: &foreground::Gate) -> Option<Value> { locks_matter(request).then(|| gate.screen_refusal()).flatten() }
 
 /// A `permissions` that started while stopped is refused at once, even if the person resumed since: Resume keeps
 /// the generation, so the later checks alone would let it through. Otherwise as `permissions_allowed`.
@@ -849,7 +836,7 @@ mod tests {
         let seen = waited.clone();
         let gate = foreground::Gate {
             mode: foreground::Mode::WhenIdle, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false), typing_wait: false,
-            screen_locked: Box::new(|| None), in_desktop_session: || true,
+            screen_locked: Box::new(|| None), in_desktop_session: || true, admitted: Default::default(),
             person_idle: Box::new(move || {
                 // Were the request to wait, the person resumes meanwhile.
                 seen.set(true);
@@ -1143,7 +1130,7 @@ mod tests {
         let control = crate::test_common::test_dir::root().join(format!("shifu-gate-record-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         let gate = foreground::Gate { mode: foreground::Mode::Never, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false), typing_wait: false,
-            person_idle: Box::new(|| Some(0.0)), screen_locked: Box::new(|| None), in_desktop_session: || true };
+            person_idle: Box::new(|| Some(0.0)), screen_locked: Box::new(|| None), in_desktop_session: || true, admitted: Default::default() };
         let r = request(&args(&["paste-text", "--app", "x", "--text", "hello"]), "a").unwrap();
         let mut relay = record::Relay::new(control.clone());
         let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |_| panic!("dispatched"))).unwrap();
@@ -1649,7 +1636,7 @@ mod tests {
     }
 
     /// The screen locks while an action waits for the person to stop typing: the action is refused just before it is
-    /// written, and recorded once. What is read back after an action that was sent is never refused this way.
+    /// written, and recorded once. One that was sent before the lock keeps its receipt, and is not read back.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_screen_that_locks_during_a_wait_stops_the_action_before_it_is_written() {
@@ -1663,9 +1650,9 @@ mod tests {
         let mut written = Vec::new();
         let mut r = request(&args(&["click", "--app", "x", "--element-index", "1", "--wait-for", "Done", "--timeout-ms", "50"]), "a").unwrap();
         r["stopGeneration"] = json!(0);
-        let response = dispatch(r, &gate, &control, false, |r, before_write| {
-            // A relay connection, as `runtime::call_unless` makes it: the check runs just before the write.
-            if let Some(refusal) = before_write() { return Ok(refusal); }
+        let response = dispatch(r, &gate, &control, false, |r, gate| {
+            // A relay connection, as `runtime::call` makes it: the check runs just before the write.
+            if let Some(refusal) = gate.refusal(&r) { return Ok(refusal); }
             let method = r["method"].as_str().unwrap().to_string();
             written.push(method.clone());
             relay.handle(r, |_| Ok(match method.as_str() {
@@ -1681,20 +1668,25 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!((&rows[0]["kind"], &rows[0]["error"]), (&json!("click"), &json!({"code":"screen_locked"})));
 
-        // The click went out before the lock: its read-back is not turned into a refusal that says nothing was sent.
+        // The click went out before the lock: nothing after it is, and the answer is about that alone.
+        written.clear();
         locked.set(false);
         let mut r = request(&args(&["click", "--app", "x", "--element-index", "1", "--wait-for", "Done", "--timeout-ms", "50"]), "a").unwrap();
         r["stopGeneration"] = json!(0);
-        let response = dispatch(r, &gate, &control, false, |r, before_write| {
-            if let Some(refusal) = before_write() { return Ok(refusal); }
+        let response = dispatch(r, &gate, &control, false, |r, gate| {
+            if let Some(refusal) = gate.refusal(&r) { return Ok(refusal); }
+            written.push(r["method"].as_str().unwrap().into());
             Ok(match r["method"].as_str().unwrap() {
                 "typingState" => json!({"ok":true,"result":{"pid":45,"typing":false}}),
                 "click" => { locked.set(true); json!({"ok":true,"result":{"action":{"targetWindowId":7,"verification":{"state":"unverified","reason":"suspected_noop"}},
                     "snapshot":{"window":{"id":7},"treeText":"1 button Busy"}}}) }
-                _ => json!({"ok":true,"result":{"snapshot":{"window":{"id":7},"treeText":"1 button Busy"}}}),
+                other => panic!("{other} was written on a locked screen"),
             })
         }).unwrap();
-        assert_ne!(response["result"]["notSent"], true, "{response}");
+        assert_eq!(written, ["typingState", "click"]);
+        assert_eq!((&response["error"]["code"], &response["error"]["reason"]), (&json!("observation_failed"), &json!("screen_locked")), "{response}");
+        assert!(response["result"]["notSent"].is_null() && !response.to_string().contains("什么都没有"), "{response}");
+        assert_eq!(typing_record_rows(&control).len(), 1, "no refusal is recorded for the click that ran");
         assert_eq!(response["result"]["action"]["targetWindowId"], 7, "the receipt stays: {response}");
     }
 }

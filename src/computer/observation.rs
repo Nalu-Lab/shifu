@@ -270,17 +270,41 @@ pub fn not_written(code: &str, message: &str) -> Value {
             "message":crate::lang::tr("什么都没有发出，原因见 error；不会自动重试", "Nothing was sent; error says why, and nothing is retried automatically")}}})
 }
 
-/// A poll that found no relay is a failed call, not a response: its `notSent` would be read as being about the action
-/// before it.
-fn asked(response: Value) -> Result<Value, String> {
-    if response["error"]["code"] != "relay_unavailable" { return Ok(response); }
-    Err(response["error"]["message"].as_str().unwrap_or_default().into())
+/// Whether a step after an action was refused before it reached the helper: here (`notSent`), or by the relay for the
+/// grant, a Stop or an old helper.
+fn unsent(response: &Value) -> bool {
+    response["result"]["notSent"] == true || response["error"]["code"].as_str()
+        .is_some_and(|c| c.starts_with("grant_") || matches!(c, "task_unknown" | "computer_stopped" | "feature_unsupported"))
 }
 
-/// `call` sends one request; the check it is given runs just before the write and, when it returns a response,
-/// that response stands in for the request, which is not written (`runtime::call_unless`).
-pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value, &dyn Fn() -> Option<Value>) -> Result<Value, String>) -> Result<Value, String> {
-    let mut call_now = |request: Value| call(request, &|| None);
+/// The answer when a step after the request itself was refused or not sent. The request did go, so this says what was not
+/// observed and never that nothing was sent. `acted`: an action has run, and a refusal made here must not read as the
+/// action's own, or the agent would send that again.
+fn not_observed(mut refusal: Value, acted: bool) -> Value {
+    let code = refusal["error"]["code"].clone();
+    let why = match code.as_str().unwrap_or_default() {
+        "screen_locked" => crate::lang::tr("屏幕锁上了，或问不到 macOS 屏幕是否锁着", "the screen is locked, or macOS does not say whether it is"),
+        NOT_SENT | "cancelled" => crate::lang::tr("请求已取消或客户端已断开", "the request was cancelled or the client went away"),
+        "relay_unavailable" => refusal["error"]["message"].as_str().unwrap_or_default(),
+        code => code,
+    };
+    if acted {
+        let message = crate::trf!("动作已经发出（回执见 result.action），只是之后没能观察结果：{why}。不要重做动作；先重新观察，再决定下一步",
+            "The action was sent (its receipt is in result.action); only its result was not observed: {why}. Do not repeat the action; observe again before deciding the next step");
+        let error = if refusal["result"]["notSent"] == true { json!({"code":"observation_failed","reason":code,"message":message}) } else { json!({"code":code,"message":message}) };
+        return json!({"ok":false,"error":error,"result":{}});
+    }
+    let message = crate::trf!("等待没有做完，窗口没有再读取：{why}", "The wait was cut short and the window was not read again: {why}");
+    refusal["error"]["message"] = json!(message);
+    refusal["result"]["recovery"]["message"] = json!(message);
+    refusal["result"].as_object_mut().unwrap().remove("notSent");
+    refusal
+}
+
+/// `call` sends one request, or answers with what stands in for it (`notSent`) when the gate it is given refuses it just
+/// before the write (`runtime::call`).
+pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value, &Gate) -> Result<Value, String>) -> Result<Value, String> {
+    let mut call = |request: Value| call(request, gate);
     // Capabilities the caller requires beyond what the request itself needs (`requires`: [category, capability,
     // label]; MCP's actions), checked first, so their refusal is this request's one refusal.
     let required_by_caller: Vec<(String, String, String)> = request.as_object_mut().and_then(|o| o.remove("requires"))
@@ -307,7 +331,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     ];
     if !required_by_caller.is_empty() || verification_capabilities.iter().any(|&(required, ..)| required) {
         // Older helpers ignore unknown parameters. Verify support before sending the target request.
-        let capabilities = call_now(preparing(&request, json!({"id":1,"method":"handshake","params":{}})))?;
+        let capabilities = call(preparing(&request, json!({"id":1,"method":"handshake","params":{}})))?;
         if capabilities["ok"] == false { return Ok(capabilities); }
         let unsupported = |category: &str, capability: &str, code: &str, label: &str| json!({"ok":false,"error":{
             "code":code,
@@ -342,7 +366,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     if gate.typing_wait && gate_reason.is_none() && foreground::changes_screen(request["method"].as_str().unwrap_or("")) {
         let mut question = preparing(&request, json!({"id":1,"method":"typingState","params":{"app":request["params"]["app"].clone()}}));
         question.as_object_mut().unwrap().remove("stopGeneration");
-        match foreground::wait_while_typing(gate, foreground_budget, || call_now(question.clone()))? {
+        match foreground::wait_while_typing(gate, foreground_budget, || call(question.clone()))? {
             Ok(waited) => typing_waited = waited,
             Err(refusal) => return Ok(refusal),
         }
@@ -359,7 +383,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     let window_title = options["waitForWindow"].as_str();
     let is_read = request["method"] == "getAppState";
     let window_baseline = if !is_read && window_title.is_some() {
-        let inventory = call_now(preparing(&request, window_query(&request)))?;
+        let inventory = call(preparing(&request, window_query(&request)))?;
         if inventory["ok"] != true { return Ok(inventory); }
         let result = &inventory["result"];
         let pid = result["app"]["pid"].as_u64().ok_or(crate::lang::tr("无法确定窗口所属进程，动作未发送", "Cannot tell which process owns the window; the action was not sent"))?;
@@ -382,23 +406,13 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     let timeout = Duration::from_millis(options["timeoutMs"].as_u64().unwrap_or(5000));
     let start = Instant::now();
     let explicit_window = !request["params"]["windowId"].is_null() || !request["params"]["windowIndex"].is_null();
-    // Starting the relay can take seconds: the person may have come back meanwhile, so admission is checked again
-    // right before the write, without waiting. A refusal then is the answer, and nothing is written.
-    let readmitted = std::cell::RefCell::new(None);
-    let recheck = || {
-        let reason = gate_reason.filter(|_| gate_details.is_some())?;
-        match foreground::admit(gate, reason, Duration::ZERO) {
-            Ok(fresh) => { *readmitted.borrow_mut() = Some(fresh); None }
-            Err(mut refusal) => { refusal["result"]["notSent"] = json!(true); Some(refusal) }
-        }
-    };
-    let response = call(request.clone(), &recheck);
+    let response = call(request.clone());
     // The helper refused because the person started typing after the wait: nothing was sent, and their keys are
     // theirs, not the helper's.
     let typing_refused = matches!(&response, Ok(r) if r["error"]["code"] == "user_active" && r["error"]["reason"] == "typing");
     let sent = !matches!(&response, Ok(r) if r["result"]["notSent"] == true);
-    if let (Some(details), Some(fresh)) = (&mut gate_details, readmitted.into_inner()) {
-        // Only input after the last admission can be the agent's.
+    if let (Some(details), Some(fresh)) = (&mut gate_details, gate.admitted.take()) {
+        // Starting the relay can take seconds: only input after the admission just before the write can be the agent's.
         for key in ["admittedAt", "idleSeconds"] { details[key] = fresh[key].clone(); }
     }
     if let Some(details) = &mut gate_details {
@@ -422,14 +436,17 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     let typing_pause = response["result"]["typingPause"].clone();
     let mut used_foreground = false;
     let mut fallback_skipped: Option<&str> = None;
-    loop {
-        if !waiting { break; }
+    // Observes again until the conditions hold or the time is up. A step that was not sent ends it: no further poll. (One
+    // the relay refuses to a read is the read's own answer.)
+    let ends = |step: &Value| if action.is_null() { step["result"]["notSent"] == true } else { unsent(step) };
+    let refused = loop {
+        if !waiting { break None; }
         let retryable = is_read && matches!(response["error"]["code"].as_str(), Some("window_not_found" | "app_not_found"));
         let observation_error = response["result"]["observationError"].as_object();
         let target_lost = !action.is_null() && !tree_wait
             && matches!(observation_error.and_then(|e| e["code"].as_str()).or_else(|| response["error"]["code"].as_str()),
                 Some("window_not_found" | "window_stale"));
-        if response["ok"] != true && !retryable && !target_lost { break; }
+        if response["ok"] != true && !retryable && !target_lost { break None; }
         if tree_wait && (explicit_window || !options["waitForEnabled"].is_null()) {
             let target_window = action["targetWindowId"].as_u64();
             let observed_window = response["result"]["snapshot"]["window"]["id"].as_u64();
@@ -442,23 +459,26 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
                     "message":crate::lang::tr("观察窗口与动作目标窗口不一致", "The observed window is not the window the action targeted")
                 });
                 response["result"]["postcondition"] = json!({"state":"observation_failed"});
-                break;
+                break None;
             }
         }
         let check_results = (|| {
             let mut checks = conditions(&options, &response)?;
             if let (Some(title), Some(query)) = (window_title, &window_request) {
-                checks.push(window_check(&call(query.clone(), &|| None)?, title, window_baseline.as_ref())?);
+                let inventory = call(query.clone())?;
+                if ends(&inventory) { return Ok(Err(inventory)); }
+                checks.push(window_check(&inventory, title, window_baseline.as_ref())?);
             }
-            Ok(checks)
+            Ok(Ok(checks))
         })();
         let checks = match check_results {
-            Ok(checks) => checks,
+            Ok(Ok(checks)) => checks,
+            Ok(Err(refusal)) => break Some(refusal),
             Err(message) if !action.is_null() => {
                 response["ok"] = json!(false);
                 response["error"] = json!({"code":"observation_failed","message":message});
                 response["result"]["postcondition"] = json!({"state":"observation_failed"});
-                break;
+                break None;
             }
             Err(message) => return Err(message),
         };
@@ -476,7 +496,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
                 response["ok"] = json!(false);
                 response["error"] = json!({"code":"postcondition_timeout","message":crate::lang::tr("未观察到要求的结果；动作不会自动重做，请检查当前状态", "The required result was not observed; the action is not redone automatically, check the current state")});
             }
-            break;
+            break None;
         }
         // Keep polling the same window. A mutating command is dispatched exactly once.
         let window = response["result"]["snapshot"]["window"]["id"].clone();
@@ -502,30 +522,27 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
                 Err(refusal) => fallback_skipped = Some(if refusal["error"]["code"] == "user_active" { "user_active" } else { "foreground_disabled" }),
             }
         }
-        // A poll that may bring the window forward checks the person once more right before the write, as the
-        // first request does: the relay may have restarted, and they may have come back while it did.
-        let brief = request["params"]["briefForeground"] == true;
-        let recheck = || {
-            if !brief { return None; }
-            foreground::admit(gate, "foreground_fallback", Duration::ZERO).err()
-                .map(|mut refusal| { refusal["result"]["notSent"] = json!(true); refusal })
-        };
-        let mut polled = call(request.clone(), &recheck);
-        if brief && matches!(&polled, Ok(r) if r["result"]["notSent"] == true && r["error"]["code"] != "relay_unavailable") {
-            // Not written: poll in the background instead, and try the fallback again on a later poll.
-            let code = polled.as_ref().map_or("", |r| r["error"]["code"].as_str().unwrap_or(""));
-            fallback_skipped = Some(if code == "foreground_disabled" { "foreground_disabled" } else { "user_active" });
+        let mut polled = call(request.clone());
+        if let Ok(refusal) = &polled && refusal["result"]["notSent"] == true && refusal["error"]["code"] == "user_active" {
+            // The person came back since that admission (the relay may have restarted): poll in the background instead, and
+            // try the fallback again on a later poll. No other refusal is got around like this.
+            fallback_skipped = Some("user_active");
             used_foreground = false;
             request["params"].as_object_mut().unwrap().remove("briefForeground");
-            polled = call(request.clone(), &|| None);
+            polled = call(request.clone());
         }
-        response = match polled.and_then(asked) {
+        response = match polled {
+            Ok(refusal) if ends(&refusal) => break Some(refusal),
             Ok(response) => response,
             Err(message) if !action.is_null() => {
                 json!({"ok":false,"error":{"code":"observation_failed","message":message},"result":{"postcondition":{"state":"observation_failed"}}})
             }
             Err(message) => return Err(message),
         };
+    };
+    if let Some(refusal) = refused {
+        response = not_observed(refusal, !action.is_null());
+        if action.is_null() { return Ok(response); }
     }
     if !action.is_null() {
         if !response["result"].is_object() { response["result"] = json!({}); }
@@ -918,7 +935,7 @@ mod tests {
         // A real half-second wait before the click (typing 2.5 s ago), with only 200 ms to see its result after.
         let gate = foreground::Gate { mode: foreground::Mode::WhenIdle, idle_seconds: foreground::DEFAULT_IDLE_SECONDS,
             person_idle: Box::new(|| Some(100.0)), sleep: Box::new(std::thread::sleep), clock: None, stop: Box::new(|| false), typing_wait: true,
-            screen_locked: Box::new(|| None), in_desktop_session: || true };
+            screen_locked: Box::new(|| None), in_desktop_session: || true, admitted: Default::default() };
         let mut methods = Vec::new();
         let r = execute_gated(request("click", json!({"elementIndex":1,"idleWaitMs":5000,"waitFor":"Ready","timeoutMs":200})), &gate, |q, _| {
             let method = q["method"].as_str().unwrap().to_owned();
@@ -1027,46 +1044,65 @@ mod tests {
         assert_eq!(r["result"]["postcondition"]["foregroundFallbackUsed"], true);
         assert_eq!(calls, 2);
     }
+    /// What the command gets, and which requests it made, when the first step `at` gets `refusal` instead of an answer.
+    fn refused_at(request: Value, at: &str, refusal: &Value) -> (Value, Vec<String>) {
+        let mut methods: Vec<String> = Vec::new();
+        let answer = execute_typing(request, |q| {
+            let method = if q["params"]["briefForeground"] == true { "briefForeground" } else { q["method"].as_str().unwrap() };
+            // `listWindows` before the action is a step of its own.
+            let step = if method == "listWindows" && !methods.contains(&"click".into()) { "windowsBefore" } else { method };
+            methods.push(step.into());
+            if step == at { return Ok(refusal.clone()); }
+            Ok(match method {
+                "handshake" => json!({"ok":true,"result":{"supports":{"input":{"foregroundRestore":true},"windows":{"offscreenDiscovery":true}}}}),
+                "typingState" => typing_state(false),
+                "listWindows" => json!({"ok":true,"result":{"app":{"pid":42},"windows":[]}}),
+                "click" => { let mut s = snapshot("0 window"); s["result"]["action"] = json!({"targetWindowId":23}); s }
+                _ => snapshot("0 window"),
+            })
+        }).unwrap();
+        (answer, methods)
+    }
+
+    fn locked() -> Value {
+        foreground::Gate { screen_locked: Box::new(|| Some(true)), ..foreground::test_gate(foreground::Mode::WhenIdle, vec![]) }
+            .refusal(&json!({"method":"getAppState","params":{}})).unwrap()
+    }
+
     #[test]
-    fn a_start_that_fails_ends_the_command_and_never_hides_an_action_that_ran() {
-        // What the command gets, and which requests it made, when no relay can be started for the one named.
-        let failing = |request: Value, fails: &str| {
-            let mut methods = Vec::new();
-            let r = execute_typing(request, |q| {
-                let method = if q["params"]["briefForeground"] == true { "briefForeground" } else { q["method"].as_str().unwrap() };
-                methods.push(method.to_string());
-                if method == fails { return Ok(not_written("relay_unavailable", "The helper did not start: reason")); }
-                Ok(match method {
-                    "handshake" => restoring_helper(),
-                    "typingState" => typing_state(false),
-                    "click" => { let mut s = snapshot("0 window"); s["result"]["action"] = json!({"targetWindowId":23}); s }
-                    _ => snapshot("0 window"),
-                })
-            });
-            (r, methods)
-        };
-        let click = || request("click", json!({"elementIndex":1,"waitFor":"Ready","timeoutMs":1000}));
-        // The typing question could not be asked: the click does not go.
-        let (r, methods) = failing(click(), "typingState");
-        assert_eq!(methods, ["typingState"]);
-        let r = r.unwrap();
-        assert_eq!((&r["error"]["code"], &r["result"]["notSent"]), (&json!("relay_unavailable"), &json!(true)), "{r}");
-        // The click itself: nothing was sent, and the next step says so.
-        let (r, methods) = failing(click(), "click");
-        assert_eq!(methods, ["typingState", "click"]);
-        let r = r.unwrap();
-        assert_eq!((&r["error"]["code"], &r["result"]["notSent"], &r["result"]["recovery"]["nextStep"]), (&json!("relay_unavailable"), &json!(true), &json!("stop")), "{r}");
-        assert!(r["result"]["recovery"]["message"].as_str().unwrap().contains("什么都没有发出"), "{r}");
-        // A poll after the click: the click ran, so nothing says that nothing was sent.
-        let (r, methods) = failing(click(), "getAppState");
-        assert_eq!(methods, ["typingState", "click", "getAppState"]);
-        let r = r.unwrap();
-        assert_eq!((&r["error"]["code"], &r["error"]["message"]), (&json!("observation_failed"), &json!("The helper did not start: reason")), "{r}");
-        assert!(r["result"]["notSent"].is_null() && r["result"]["action"]["targetWindowId"] == 23, "{r}");
-        // The poll that may bring the window forward: not polled again in the background, which would start another.
-        let (r, methods) = failing(request("getAppState", json!({"waitFor":"Ready","timeoutMs":20,"foregroundFallback":true})), "briefForeground");
-        assert_eq!(methods.iter().filter(|m| *m == "briefForeground").count(), 1);
-        assert_eq!((methods.last().unwrap().as_str(), r.unwrap_err().as_str()), ("briefForeground", "The helper did not start: reason"));
+    fn a_step_that_is_not_sent_ends_the_command_and_never_hides_an_action_that_ran() {
+        let revoked = json!({"ok":false,"error":{"code":"grant_revoked","message":"nothing was sent"},
+            "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":"nothing was sent"}}});
+        let click = || request("click", json!({"elementIndex":1,"waitFor":"Ready","waitForWindow":"Done","timeoutMs":1000}));
+        let steps = ["handshake", "typingState", "windowsBefore", "click", "listWindows", "getAppState"];
+        for refusal in [locked(), not_sent(), not_written("relay_unavailable", "The helper did not start: reason"), revoked] {
+            let code = refusal["error"]["code"].clone();
+            for (n, at) in steps.iter().enumerate() {
+                let (r, methods) = refused_at(click(), at, &refusal);
+                assert_eq!(methods, steps[..=n], "{at}, {code}: {r}");
+                let told = r.to_string();
+                if n < 4 {
+                    // Up to the click itself: the refusal is the answer, and it says that nothing was sent.
+                    assert_eq!((&r["error"], &r["result"]["notSent"] == true), (&refusal["error"], *at == "typingState" || refusal["result"]["notSent"] == true), "{at}: {r}");
+                    assert!(r["result"]["action"].is_null(), "{r}");
+                    continue;
+                }
+                // After it: the receipt, why it was not observed, and nothing that reads as if the click had not gone.
+                assert_eq!((&r["result"]["action"]["targetWindowId"], &r["result"]["recovery"]["actionReported"]), (&json!(23), &json!(true)), "{at}: {r}");
+                assert!(r["error"]["message"].as_str().unwrap().contains("动作已经发出"), "{r}");
+                for lie in ["notSent", "nothing was sent", "什么都没有", "未发送"] { assert!(!told.contains(lie), "{at}: {r}"); }
+                if code == "grant_revoked" { assert_eq!((&r["error"]["code"], &r["result"]["recovery"]["nextStep"]), (&code, &json!("stop"))); }
+                else { assert_eq!((&r["error"]["code"], &r["error"]["reason"], &r["result"]["recovery"]["nextStep"]), (&json!("observation_failed"), &code, &json!("observe"))); }
+                if code == "relay_unavailable" { assert!(told.contains("The helper did not start: reason"), "{r}"); }
+            }
+            // A read: what it was refused for, and only that the rest did not happen. The poll that may bring the window
+            // forward is not made again in the background.
+            if code == "grant_revoked" { continue; }
+            let (r, methods) = refused_at(request("getAppState", json!({"waitFor":"Ready","timeoutMs":20,"foregroundFallback":true})), "briefForeground", &refusal);
+            assert_eq!((methods.iter().filter(|m| *m == "briefForeground").count(), methods.last().unwrap().as_str()), (1, "briefForeground"));
+            assert_eq!((&r["error"]["code"], &r["result"]["recovery"]["nextStep"]), (&code, &refusal["result"]["recovery"]["nextStep"]), "{r}");
+            for lie in ["notSent", "什么都没有", "未发送"] { assert!(!r.to_string().contains(lie), "{r}"); }
+        }
     }
     #[test]
     fn window_not_ready_can_appear_but_actions_are_not_retried_on_error() {

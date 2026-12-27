@@ -361,7 +361,7 @@ fn waiting_gate(during_wait: impl Fn() + 'static) -> Gate {
         clock: None,
         typing_wait: false,
         stop: Box::new(|| false),
-        screen_locked: Box::new(|| None), in_desktop_session: || true,
+        screen_locked: Box::new(|| None), in_desktop_session: || true, admitted: Default::default(),
     }
 }
 

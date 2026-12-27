@@ -328,13 +328,12 @@ fn mcp_guide(english: bool) -> String {
     guide
 }
 
-/// One relay request, given a check of whether the caller has given up on it.
-pub type Relay<'a> = dyn FnMut(Value, &dyn Fn() -> Option<Value>) -> Result<Value, String> + 'a;
+/// One relay request, and the gate asked just before it is written.
+pub type Relay<'a> = dyn FnMut(Value, &Gate) -> Result<Value, String> + 'a;
 
 /// What a tool call reaches outside this module, so tests can stand in for the relay and the screenshot folder.
 pub struct Backend<'a> {
-    /// One request to the relay (`runtime::call_unless`); when the check run just before the write returns a response,
-    /// that is the answer and nothing is written.
+    /// One request to the relay (`runtime::call`).
     pub call: Box<Relay<'a>>,
     /// The foreground gate, made fresh for each call as the CLI does, so a settings change applies at once.
     pub gate: Box<dyn Fn() -> Result<Gate, String> + 'a>,
@@ -351,18 +350,21 @@ pub struct Backend<'a> {
 
 /// One request through the stop switch, the record and the gate, given the switch as the call was accepted
 /// (`Accept`; null: read it now), the gate and the relay call.
-pub type Dispatch<'a> = dyn Fn(Value, &Value, &Gate, &mut dyn FnMut(Value, &dyn Fn() -> Option<Value>) -> Result<Value, String>) -> Result<Value, String> + 'a;
+pub type Dispatch<'a> = dyn Fn(Value, &Value, &Gate, &mut Relay) -> Result<Value, String> + 'a;
 
 /// Reads the stop switch for a tool call being accepted: `{"stopped","stoppedAt","generation"}`, `{"error"}` when
 /// it cannot be read (treated as stopped), or null where there is no switch (tests).
 pub type Accept = dyn Fn() -> Value + Send + Sync;
+
+/// Replaces a relay from an older Shifu (`runtime::ensure_current_relay`).
+pub type Ensure<'a> = dyn Fn(&Gate) -> Result<(), String> + 'a;
 
 /// `computer::dispatch` for this connection: the stop switch read when each call starts, the conversation for the
 /// record, the connection's grant `token` (the conversation's launch secret, or one this connection made for itself;
 /// without an approved grant for it every call is refused as the CLI refuses one, before any relay or helper starts),
 /// and a relay from an older Shifu replaced first (`ensure`), unless the call is refused as stopped or without a grant.
 #[cfg(target_os = "macos")]
-pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, token: String, ensure: Box<dyn Fn() -> Result<(), String> + 'a>) -> Box<Dispatch<'a>> {
+pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, token: String, ensure: Box<Ensure<'a>>) -> Box<Dispatch<'a>> {
     use super::record;
     Box::new(move |mut request, accepted, gate, call| {
         // The switch as it was when the call was accepted, for every request it sends (the handshake included).
@@ -378,8 +380,8 @@ pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, 
             return Ok(record::Relay::new(fixed.clone()).refuse_with(request, refusal));
         }
         // Refused in `dispatch` without a relay: stopped, or the screen is locked.
-        if !stopped_refusal && super::refused_while_locked(&request, gate).is_none() { ensure()?; }
-        super::dispatch(request, gate, &fixed, stopped, |r: Value, before_write: &dyn Fn() -> Option<Value>| call(r, before_write))
+        if !stopped_refusal && gate.screen_refusal(&request).is_none() { ensure(gate)?; }
+        super::dispatch(request, gate, &fixed, stopped, call)
     })
 }
 
@@ -395,7 +397,7 @@ pub fn read_accept(fixed: std::path::PathBuf) -> Arc<Accept> {
 /// `execute_gated` alone, without the record (tests).
 #[cfg(test)]
 fn plain_dispatch<'a>() -> Box<Dispatch<'a>> {
-    Box::new(|request, _, gate, call| super::observation::execute_gated(request, gate, |r: Value, before_write: &dyn Fn() -> Option<Value>| call(r, before_write)))
+    Box::new(|request, _, gate, call| super::observation::execute_gated(request, gate, call))
 }
 
 /// Files a computer-use request from `shifu computer request`'s arguments (`request_access`).
@@ -914,15 +916,32 @@ impl<'a> Server<'a> {
         // A cancelled call or a closed connection stops waiting for the person, so what is queued behind goes ahead.
         let (shared, key) = (self.shared.clone(), self.current.clone());
         gate.stop = Box::new(move || lock(&shared).stopped(key.as_deref()));
-        let (shared, key, call, dispatched, dispatch, accepted) = (&self.shared, self.current.clone(), &mut self.backend.call, &mut self.dispatched, &self.backend.dispatch, &self.accepted);
-        let mut guarded = |request: Value, before_write: &dyn Fn() -> Option<Value>| {
-            if lock(shared).stopped(key.as_deref()) { return Ok(super::observation::not_sent()); }
+        let (call, dispatched, dispatch, accepted) = (&mut self.backend.call, &mut self.dispatched, &self.backend.dispatch, &self.accepted);
+        let mut guarded = |request: Value, gate: &Gate| {
+            // Looked at here too, so that no relay is started for a caller that has given up.
+            if (gate.stop)() { return Ok(super::observation::not_sent()); }
             // Neither the handshake nor the typing question reads a window, so neither leaves a snapshot behind.
             if request["method"] != "handshake" && request["method"] != "typingState" { *dispatched = true; }
-            let stopped = || lock(shared).stopped(key.as_deref());
-            call(request, &|| if stopped() { Some(super::observation::not_sent()) } else { before_write() })
+            call(request, gate)
         };
         dispatch(request, accepted, &gate, &mut guarded).map_err(|e| failure("call_failed", &e))
+    }
+}
+
+/// For the walk over every way to the helper (`runtime/walk.rs`).
+#[cfg(test)]
+impl Server<'_> {
+    /// One tool call; no answer when the client gave up on it.
+    pub(super) fn tool(&mut self, id: u64, name: &str, arguments: Value) -> Option<Value> {
+        let line = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}).to_string();
+        let reply = self.handle(line.as_bytes())?;
+        Some(serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap())
+    }
+
+    /// The client giving up on the call with this id.
+    pub(super) fn canceller(&self) -> impl Fn(u64) + Send + 'static {
+        let shared = self.shared.clone();
+        move |id| { lock(&shared).cancelled.insert(id.to_string()); }
     }
 }
 
@@ -1033,7 +1052,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let (token, standalone) = match super::grants::env_token() { Some(token) => (token, false), None => (super::grants::new_token()?, true) };
     let fixed = super::record::fixed_dir()?;
     let backend = Backend {
-        call: Box::new(|request, abandoned| runtime::call_unless(request, abandoned)),
+        call: Box::new(runtime::call),
         gate: Box::new(|| super::foreground::Gate::from_environment(runtime::home()?)),
         persist: Box::new(runtime::persist_screenshot),
         acknowledge: Box::new(runtime::acknowledge),
@@ -1181,10 +1200,10 @@ mod tests {
         let shared: Arc<Mutex<Shared>> = Arc::default();
         let (calls, arriving) = (log.clone(), shared.clone());
         let backend = Backend {
-            // Stands in for runtime::call_unless: the cancellation comes in while the relay starts, before the write.
-            call: Box::new(move |request, abandoned| {
+            // Stands in for runtime::call: the cancellation comes in while the relay starts, before the write.
+            call: Box::new(move |request, gate| {
                 lock(&arriving).cancelled.insert("1".into());
-                if let Some(stopped) = abandoned() { return Ok(stopped); }
+                if let Some(stopped) = gate.refusal(&request) { return Ok(stopped); }
                 calls.borrow_mut().push(request);
                 Ok(json!({"id":1,"ok":true,"result":{}}))
             }),
@@ -1456,10 +1475,10 @@ mod tests {
         let log = written.clone();
         let gate_clock = clock.clone();
         let backend = Backend {
-            // Stands in for runtime::call_unless: connecting succeeds after a slow start, then the check runs.
-            call: Box::new(move |r, before_write| {
+            // Stands in for runtime::call: connecting succeeds after a slow start, then the check runs.
+            call: Box::new(move |r, gate| {
                 if let Some(current) = supports_everything(&r) { return Ok(current); }
-                if let Some(stopped) = before_write() { return Ok(stopped); }
+                if let Some(stopped) = gate.refusal(&r) { return Ok(stopped); }
                 log.borrow_mut().push(r);
                 Ok(json!({"id":1,"ok":true,"result":{}}))
             }),
@@ -1491,9 +1510,9 @@ mod tests {
         let log = written.clone();
         let backend = Backend {
             // The relay restarts before the foreground poll: connecting is slow, then the check runs.
-            call: Box::new(move |r, before_write| {
+            call: Box::new(move |r, gate| {
                 if let Some(current) = supports_everything(&r) { return Ok(current); }
-                if let Some(stopped) = before_write() { return Ok(stopped); }
+                if let Some(stopped) = gate.refusal(&r) { return Ok(stopped); }
                 log.borrow_mut().push(r);
                 Ok(json!({"id":1,"ok":true,"result":{"snapshot":{"id":"s","window":{"id":42},"treeText":"0 text Loading"}}}))
             }),
@@ -1571,7 +1590,7 @@ mod tests {
             (Some("mcp-granted".to_string()), launch("another process"))] {
             let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("mcp-grants-shots"));
             let counted = ensured.clone();
-            s.backend.dispatch = record_dispatch(control.clone(), shifu_id.clone(), token, Box::new(move || { counted.set(counted.get() + 1); Ok(()) }));
+            s.backend.dispatch = record_dispatch(control.clone(), shifu_id.clone(), token, Box::new(move |_| { counted.set(counted.get() + 1); Ok(()) }));
             let refused = body(&call(&mut s, 1, "list_apps", json!({})));
             assert_eq!(refused["error"]["code"], "grant_required", "{shifu_id:?}: {refused}");
             // The display tools too: no screen, not even of the granted apps.
@@ -1586,7 +1605,7 @@ mod tests {
         // The conversation's grant: its token goes with every request (the relay checks it), and a foreground step
         // it does not cover is refused here, a clipboard shortcut included.
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("mcp-grants-shots"));
-        s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-granted".into()), launch("mcp-granted"), Box::new(|| Ok(())));
+        s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-granted".into()), launch("mcp-granted"), Box::new(|_| Ok(())));
         assert_eq!(call(&mut s, 2, "list_apps", json!({}))["isError"], false);
         let sent = log.borrow().iter().rev().find(|r| r["method"] == "listApps").cloned().unwrap();
         assert!(sent["grantTokens"].as_array().is_some_and(|t| !t.is_empty()), "{sent}");
@@ -1614,7 +1633,7 @@ mod tests {
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("mcp-access-shots"));
         // No SHIFU_ID and no launch secret: the connection's own token, made in memory when it started.
         let token = grants::new_token().unwrap();
-        s.backend.dispatch = record_dispatch(control.clone(), None, token.clone(), Box::new(|| Ok(())));
+        s.backend.dispatch = record_dispatch(control.clone(), None, token.clone(), Box::new(|_| Ok(())));
         let (fixed, own, session) = (control.clone(), token.clone(), s.session.clone());
         s.request_access = Some(Box::new(move |args| super::super::file_request(&fixed, args, &own, Some(&session))));
         assert!(tools().iter().any(|t| t.name == "request_access" && !t.read_only));
@@ -1672,7 +1691,7 @@ mod tests {
         let log: Rc<RefCell<Vec<Value>>> = Rc::default();
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("mcp-launched-shots"));
         // SHIFU_ID (and any session name) says something else: it is not who asks.
-        s.backend.dispatch = record_dispatch(control.clone(), Some("codex-other".into()), token.clone(), Box::new(|| Ok(())));
+        s.backend.dispatch = record_dispatch(control.clone(), Some("codex-other".into()), token.clone(), Box::new(|_| Ok(())));
         let (fixed, own) = (control.clone(), token.clone());
         s.request_access = Some(Box::new(move |args| super::super::file_request(&fixed, args, &own, None)));
         assert_eq!(body(&call(&mut s, 1, "request_access", json!({"app":"com.apple.TextEdit","reason":"edit"})))["ok"], true);
@@ -1702,7 +1721,7 @@ mod tests {
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("stop-shots"));
         let counted = ensured.clone();
         // No real relay is probed: `ensure` stands in for runtime::ensure_current_relay.
-        s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-stop".into()), launch("mcp-stop"), Box::new(move || { counted.set(counted.get() + 1); Ok(()) }));
+        s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-stop".into()), launch("mcp-stop"), Box::new(move |_| { counted.set(counted.get() + 1); Ok(()) }));
         let refused = body(&call(&mut s, 1, "click", json!({"app":"x","x":5,"y":5,"no_screenshot":true})));
         assert_eq!(refused["error"]["code"], "computer_stopped", "{refused}");
         assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "the click never reached a relay");
@@ -1740,7 +1759,7 @@ mod tests {
         for (n, missing) in ["dispatchTargetWindowId", "snapshotBinding"].into_iter().enumerate() {
             let mut s = server(log.clone(), move |r| supports_everything(r).map(|mut h| { h["result"]["supports"]["actions"][missing] = json!(false); h })
                 .unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":9}}})), temp("too-old-shots"));
-            s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-old".into()), launch("mcp-old"), Box::new(|| Ok(())));
+            s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-old".into()), launch("mcp-old"), Box::new(|_| Ok(())));
             let refused = body(&call(&mut s, 1, "click", json!({"app":"Notes","window_id":9,"x":5,"y":5,"no_screenshot":true})));
             assert_eq!(refused["error"]["code"], "feature_unsupported", "{missing}: {refused}");
             assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "{missing}: the click was not sent: {:?}", log.borrow());
@@ -1751,7 +1770,7 @@ mod tests {
         }
         // A helper that has both: the same click goes out.
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":9}}})), temp("too-old-shots"));
-        s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-old".into()), launch("mcp-old"), Box::new(|| Ok(())));
+        s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-old".into()), launch("mcp-old"), Box::new(|_| Ok(())));
         call(&mut s, 2, "click", json!({"app":"Notes","window_id":9,"x":5,"y":5,"no_screenshot":true}));
         assert!(log.borrow().iter().any(|r| r["method"] == "click"));
         let _ = std::fs::remove_dir_all(&control);
@@ -1826,8 +1845,8 @@ mod tests {
         let (to_helper, seen, accepted) = (relay.clone(), forwarded.clone(), shared.clone());
         let switch = control.clone();
         let backend = Backend {
-            call: Box::new(move |r, before_write| {
-                if let Some(stopped) = before_write() { return Ok(stopped); }
+            call: Box::new(move |r, gate| {
+                if let Some(stopped) = gate.refusal(&r) { return Ok(stopped); }
                 to_helper.borrow_mut().handle(r, |f| {
                     seen.borrow_mut().push(f["method"].as_str().unwrap_or("").to_string());
                     // The app quit meanwhile: only the Stop may answer a request accepted before it.
@@ -1854,7 +1873,7 @@ mod tests {
             persist: Box::new(|_| true),
             acknowledge: Box::new(|_| {}),
             doctor: Box::new(|| Ok(json!({}))),
-            dispatch: record_dispatch(control.clone(), Some("mcp-queued".into()), launch("mcp-queued"), Box::new(|| Ok(()))),
+            dispatch: record_dispatch(control.clone(), Some("mcp-queued".into()), launch("mcp-queued"), Box::new(|_| Ok(()))),
         };
         let mut s = Server::new("mcp-test".into(), backend);
         s.shared = shared;
@@ -1925,8 +1944,8 @@ mod tests {
         let switch = control.clone();
         let between = Rc::new(between);
         let backend = Backend {
-            call: Box::new(move |r, before_write| {
-                if let Some(stopped) = before_write() { return Ok(stopped); }
+            call: Box::new(move |r, gate| {
+                if let Some(stopped) = gate.refusal(&r) { return Ok(stopped); }
                 to_helper.borrow_mut().handle(r, |f| {
                     let method = f["method"].as_str().unwrap_or("").to_string();
                     let asked = seen.borrow().iter().filter(|m| *m == "typingState").count();
@@ -1949,7 +1968,7 @@ mod tests {
             persist: Box::new(|_| true),
             acknowledge: Box::new(|_| {}),
             doctor: Box::new(|| Ok(json!({}))),
-            dispatch: record_dispatch(control.clone(), None, launch("mcp-typing"), Box::new(|| Ok(()))),
+            dispatch: record_dispatch(control.clone(), None, launch("mcp-typing"), Box::new(|_| Ok(()))),
         };
         let mut s = Server::new("mcp-test".into(), backend);
         s.accept = read_accept(control.clone());
@@ -2188,7 +2207,7 @@ mod tests {
         let clock = dir.join("foreground-input.json");
         let log: Rc<RefCell<Vec<Value>>> = Rc::default();
         let calls = log.clone();
-        // The relay never starts: the request was not written (runtime::call_unless reports relay_unavailable).
+        // The relay never starts: the request was not written (runtime::call reports relay_unavailable).
         let failing = std::cell::Cell::new(true);
         let gate_clock = clock.clone();
         let idle = Rc::new(std::cell::Cell::new(100.0));
@@ -2378,10 +2397,10 @@ mod tests {
         let arriving = shared.clone();
         let gate_clock = clock.clone();
         let backend = Backend {
-            // runtime::call_unless: the cancellation arrives while the relay starts, so the paste is never written.
-            call: Box::new(move |_, abandoned| {
+            // runtime::call: the cancellation arrives while the relay starts, so the paste is never written.
+            call: Box::new(move |r, gate| {
                 lock(&arriving).cancelled.insert("1".into());
-                abandoned().ok_or("not stopped".to_string())
+                gate.refusal(&r).ok_or("not stopped".to_string())
             }),
             gate: Box::new(move || {
                 // A finite idle time, so an admitted request carries one that could be remembered.
