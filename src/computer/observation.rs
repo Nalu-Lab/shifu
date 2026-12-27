@@ -282,23 +282,30 @@ fn unsent(response: &Value) -> bool {
 /// action's own, or the agent would send that again.
 fn not_observed(mut refusal: Value, acted: bool) -> Value {
     let code = refusal["error"]["code"].clone();
+    // The screen is locked, or this conversation cannot tell (`Gate::screen_refusal`): then no later read will do better.
+    let unknown = code == "screen_locked" && refusal["result"]["recovery"]["nextStep"] == "stop";
     let why = match code.as_str().unwrap_or_default() {
-        "screen_locked" => crate::lang::tr("屏幕锁上了，或问不到 macOS 屏幕是否锁着", "the screen is locked, or macOS does not say whether it is"),
-        NOT_SENT | "cancelled" => crate::lang::tr("请求已取消或客户端已断开", "the request was cancelled or the client went away"),
-        "relay_unavailable" => refusal["error"]["message"].as_str().unwrap_or_default(),
-        code => code,
+        "screen_locked" if unknown => foreground::outside_desktop_session(crate::lang::tr("这里问不到 macOS 屏幕是否锁着", "macOS does not say here whether the screen is locked")),
+        "screen_locked" => crate::lang::tr("屏幕锁上了，等本人解锁", "the screen is locked; wait for the person to unlock it").into(),
+        NOT_SENT | "cancelled" => crate::lang::tr("请求已取消或客户端已断开", "the request was cancelled or the client went away").into(),
+        "relay_unavailable" => refusal["error"]["message"].as_str().unwrap_or_default().into(),
+        code => code.to_string(),
     };
-    if acted {
-        let message = crate::trf!("动作已经发出（回执见 result.action），只是之后没能观察结果：{why}。不要重做动作；先重新观察，再决定下一步",
-            "The action was sent (its receipt is in result.action); only its result was not observed: {why}. Do not repeat the action; observe again before deciding the next step");
-        let error = if refusal["result"]["notSent"] == true { json!({"code":"observation_failed","reason":code,"message":message}) } else { json!({"code":code,"message":message}) };
-        return json!({"ok":false,"error":error,"result":{}});
+    if !acted {
+        let message = crate::trf!("等待没有做完，窗口没有再读取：{why}", "The wait was cut short and the window was not read again: {why}");
+        refusal["error"]["message"] = json!(message);
+        refusal["result"]["recovery"]["message"] = json!(message);
+        refusal["result"].as_object_mut().unwrap().remove("notSent");
+        return refusal;
     }
-    let message = crate::trf!("等待没有做完，窗口没有再读取：{why}", "The wait was cut short and the window was not read again: {why}");
-    refusal["error"]["message"] = json!(message);
-    refusal["result"]["recovery"]["message"] = json!(message);
-    refusal["result"].as_object_mut().unwrap().remove("notSent");
-    refusal
+    let message = crate::trf!("动作已经发出（回执见 result.action），不要重做；只是之后没能观察结果：{why}",
+        "The action was sent (its receipt is in result.action), so do not repeat it; only its result was not observed: {why}");
+    let mut answer = json!({"ok":false,"error":{"code":code,"message":message},"result":{"postcondition":{"state":"observation_failed"}}});
+    if refusal["result"]["notSent"] == true {
+        answer["error"] = json!({"code":"observation_failed","reason":code,"message":message});
+        answer["result"]["recovery"] = json!({"automaticRetry":false,"actionReported":true,"nextStep":if unknown { "stop" } else { "observe" },"message":message});
+    }
+    answer
 }
 
 /// `call` sends one request, or answers with what stands in for it (`notSent`) when the gate it is given refuses it just
@@ -554,8 +561,10 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         // The poll that answered last does not know the action waited for the person to stop typing.
         if !typing_pause.is_null() { response["result"]["typingPause"] = typing_pause; }
     }
-    // What this process refused or could not send (`notSent`, or the person kept typing) already says what to do next.
-    let says_next = response["result"]["recovery"].is_object() && (response["error"]["code"] == "user_active" || response["result"]["notSent"] == true);
+    // What this process refused or could not send (`notSent`, `not_observed`, or the person kept typing) already says what
+    // to do next.
+    let says_next = response["result"]["recovery"].is_object()
+        && (matches!(response["error"]["code"].as_str(), Some("user_active" | "observation_failed")) || response["result"]["notSent"] == true);
     if response["ok"] == false && !says_next {
         if !response["result"].is_object() { response["result"] = json!({}); }
         let (next_step, message) = match response["error"]["code"].as_str() {
@@ -1064,8 +1073,8 @@ mod tests {
         (answer, methods)
     }
 
-    fn locked() -> Value {
-        foreground::Gate { screen_locked: Box::new(|| Some(true)), ..foreground::test_gate(foreground::Mode::WhenIdle, vec![]) }
+    fn locked(state: Option<bool>) -> Value {
+        foreground::Gate { screen_locked: Box::new(move || state), in_desktop_session: || false, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![]) }
             .refusal(&json!({"method":"getAppState","params":{}})).unwrap()
     }
 
@@ -1075,7 +1084,7 @@ mod tests {
             "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":"nothing was sent"}}});
         let click = || request("click", json!({"elementIndex":1,"waitFor":"Ready","waitForWindow":"Done","timeoutMs":1000}));
         let steps = ["handshake", "typingState", "windowsBefore", "click", "listWindows", "getAppState"];
-        for refusal in [locked(), not_sent(), not_written("relay_unavailable", "The helper did not start: reason"), revoked] {
+        for refusal in [locked(Some(true)), locked(None), not_sent(), not_written("relay_unavailable", "The helper did not start: reason"), revoked] {
             let code = refusal["error"]["code"].clone();
             for (n, at) in steps.iter().enumerate() {
                 let (r, methods) = refused_at(click(), at, &refusal);
@@ -1089,10 +1098,15 @@ mod tests {
                 }
                 // After it: the receipt, why it was not observed, and nothing that reads as if the click had not gone.
                 assert_eq!((&r["result"]["action"]["targetWindowId"], &r["result"]["recovery"]["actionReported"]), (&json!(23), &json!(true)), "{at}: {r}");
+                assert_eq!(r["result"]["postcondition"], json!({"state":"observation_failed"}), "{r}");
                 assert!(r["error"]["message"].as_str().unwrap().contains("动作已经发出"), "{r}");
                 for lie in ["notSent", "nothing was sent", "什么都没有", "未发送"] { assert!(!told.contains(lie), "{at}: {r}"); }
                 if code == "grant_revoked" { assert_eq!((&r["error"]["code"], &r["result"]["recovery"]["nextStep"]), (&code, &json!("stop"))); }
-                else { assert_eq!((&r["error"]["code"], &r["error"]["reason"], &r["result"]["recovery"]["nextStep"]), (&json!("observation_failed"), &code, &json!("observe"))); }
+                else {
+                    let next = if refusal == locked(None) { "stop" } else { "observe" };
+                    assert_eq!((&r["error"]["code"], &r["error"]["reason"], &r["result"]["recovery"]["nextStep"]), (&json!("observation_failed"), &code, &json!(next)));
+                    assert_eq!(told.contains("重启 Mac"), next == "stop", "{r}");
+                }
                 if code == "relay_unavailable" { assert!(told.contains("The helper did not start: reason"), "{r}"); }
             }
             // A read: what it was refused for, and only that the rest did not happen. The poll that may bring the window

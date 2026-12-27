@@ -931,17 +931,18 @@ impl<'a> Server<'a> {
 /// For the walk over every way to the helper (`runtime/walk.rs`).
 #[cfg(test)]
 impl Server<'_> {
-    /// One tool call; no answer when the client gave up on it.
+    /// One tool call; no answer when the client cancelled it.
     pub(super) fn tool(&mut self, id: u64, name: &str, arguments: Value) -> Option<Value> {
+        lock(&self.shared).closed = false;
         let line = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}).to_string();
         let reply = self.handle(line.as_bytes())?;
         Some(serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap())
     }
 
-    /// The client giving up on the call with this id.
-    pub(super) fn canceller(&self) -> impl Fn(u64) + Send + 'static {
+    /// The client giving up on the call with this id: cancelling it, or closing its end, after which it still reads.
+    pub(super) fn gives_up(&self) -> impl Fn(u64) + Send + 'static {
         let shared = self.shared.clone();
-        move |id| { lock(&shared).cancelled.insert(id.to_string()); }
+        move |id| if id.is_multiple_of(2) { lock(&shared).closed = true } else { lock(&shared).cancelled.insert(id.to_string()); }
     }
 }
 
@@ -967,7 +968,8 @@ fn json_result(response: &Value, extra: Vec<Value>) -> Value {
 /// `zoom`: the response is a zoom's, an image of the window in `result.window` with no snapshot.
 fn withhold_other_window(response: &mut Value, requested: Option<u64>, zoom: bool) -> bool {
     let result = &response["result"];
-    let observation = ["snapshot", "screenshot", "postcondition", "observationError"].iter().any(|key| !result[key].is_null());
+    // Of a postcondition, only the checks say anything about a window: without them (nothing was read) the reason is kept.
+    let observation = ["snapshot", "screenshot", "observationError"].iter().any(|key| !result[key].is_null()) || !result["postcondition"]["checks"].is_null();
     if !observation { return false; }
     let acted = !result["action"].is_null();
     let target = result["action"]["targetWindowId"].as_u64();
@@ -2348,6 +2350,32 @@ mod tests {
         assert_eq!(helper.borrow().sent.len(), 3, "the third read was never run");
         assert_ne!(s.session, before, "the dropped reply's observation is no baseline");
         assert!(lock(&s.shared).pending.is_empty());
+    }
+
+    /// The screen locks once the click has gone: there is no read-back to withhold, so the reply keeps saying why.
+    #[test]
+    fn a_click_that_could_not_be_observed_says_why() {
+        let locked = Rc::new(std::cell::Cell::new(false));
+        let (locks, probe) = (locked.clone(), locked);
+        let mut s = Server::new("mcp-test".into(), Backend {
+            call: Box::new(move |r, gate| {
+                if let Some(refusal) = gate.refusal(&r) { return Ok(refusal); }
+                if let Some(current) = supports_everything(&r) { return Ok(current); }
+                assert_eq!(r["method"], "click");
+                locks.set(true);
+                Ok(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":42},"snapshot":{"id":"s","window":{"id":42},"treeText":"1 button Busy"}}}))
+            }),
+            gate: Box::new(move || { let probe = probe.clone(); Ok(Gate { screen_locked: Box::new(move || Some(probe.get())), ..foreground::test_gate(Mode::WhenIdle, vec![f64::MAX]) }) }),
+            persist: Box::new(|_| true),
+            acknowledge: Box::new(|_| {}),
+            dispatch: plain_dispatch(),
+            doctor: Box::new(|| Ok(json!({}))),
+        });
+        let before = s.session.clone();
+        let response = body(&call(&mut s, 1, "click", json!({"app":"x","window_id":42,"element_index":3,"snapshot_id":"s","wait_for":"Done","timeout_ms":50,"no_screenshot":true})));
+        assert_eq!((&response["error"]["code"], &response["error"]["reason"], &response["result"]["action"]["targetWindowId"]), (&json!("observation_failed"), &json!("screen_locked"), &json!(42)), "{response}");
+        assert!(response["error"]["message"].as_str().unwrap().contains("动作已经发出") && response["result"]["withheld"].is_null(), "{response}");
+        assert_ne!(s.session, before, "the click's own snapshot was not shown");
     }
 
     #[test]

@@ -632,8 +632,9 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
         // The typing question's answer that ended the wait (a Stop, a protected app), or a Stop met by a read marked
         // `preparing`: the action was never sent, and is recorded here as itself.
         Some(code) if guarded && !written && foreground::ENDS_TYPING_WAIT.contains(&code) => Some(code),
-        // The screen locked during a wait: the request was not written.
-        Some(code @ "screen_locked") if audited && !written => Some(code),
+        // The screen locked during a wait: the request was not written, or the rest of a read that may take the
+        // foreground (an action that ran has its own answer and record).
+        Some(code @ "screen_locked") if audited => Some(code),
         // A helper without a capability the request needs: refused before the request is sent, and recorded here.
         Some(code @ ("feature_unsupported" | "background_only_unsupported")) if !sent && method != "handshake" => Some(code),
         // A Stop or a protection met by a read that prepared the request: recorded here as the request, which a
@@ -1688,5 +1689,20 @@ mod tests {
         assert!(response["result"]["notSent"].is_null() && !response.to_string().contains("什么都没有"), "{response}");
         assert_eq!(typing_record_rows(&control).len(), 1, "no refusal is recorded for the click that ran");
         assert_eq!(response["result"]["action"]["targetWindowId"], 7, "the receipt stays: {response}");
+
+        // A read that may take the foreground, locked out after its first look: recorded once, as at its start.
+        locked.set(false);
+        let mut r = request(&args(&["get-app-state", "--app", "x", "--wait-for", "Done", "--foreground-fallback", "--timeout-ms", "50"]), "a").unwrap();
+        r["stopGeneration"] = json!(0);
+        let response = dispatch(r, &gate, &control, false, |r, gate| {
+            if let Some(refusal) = gate.refusal(&r) { return Ok(refusal); }
+            Ok(match r["method"].as_str().unwrap() {
+                "handshake" => json!({"ok":true,"result":{"supports":{"input":{"foregroundRestore":true}}}}),
+                _ => { locked.set(true); json!({"ok":true,"result":{"snapshot":{"window":{"id":7},"treeText":"1 button Busy"}}}) }
+            })
+        }).unwrap();
+        assert_eq!((&response["error"]["code"], &response["result"]["notSent"]), (&json!("screen_locked"), &Value::Null), "{response}");
+        let rows = typing_record_rows(&control);
+        assert_eq!((rows.len(), &rows[1]["error"]), (2, &json!({"code":"screen_locked"})), "{rows:?}");
     }
 }

@@ -35,7 +35,7 @@ const COMMANDS: [&[&str]; 22] = [
 ];
 
 /// What the walk must have been through, or it proves little: `<step>: <what became of it>`; `*` for any step.
-const MATTERS: [&str; 37] = [
+const MATTERS: [&str; 40] = [
     "cli: went", "mcp: went", "cli: screen_locked", "mcp: screen_locked",
     "the handshake: went on a locked screen", "unknown lock: went in the desktop session", "unknown lock: refused outside it",
     "the helper started: the screen locked meanwhile", "the helper started: the person came back meanwhile",
@@ -43,7 +43,8 @@ const MATTERS: [&str; 37] = [
     "the typing question: went", "the typing question: screen_locked", "the windows before: went", "the windows before: screen_locked",
     "the window check: went", "the window check: screen_locked", "the window check: screen_locked, after an action",
     "a poll: went", "a poll: screen_locked", "a poll: screen_locked, after an action",
-    "*: relay_unavailable", "*: relay_unavailable, after an action", "*: cancelled_before_send", "the client: gave up after an action", "the fallback: went", "the fallback: screen_locked", "the fallback: user_active", "the retry: went",
+    "*: relay_unavailable", "*: relay_unavailable, after an action", "*: cancelled_before_send", "the client: gave up after an action", "the answer: screen_locked, with the receipt",
+    "the answer: relay_unavailable, with the receipt", "the answer: cancelled_before_send, with the receipt", "the fallback: went", "the fallback: screen_locked", "the fallback: user_active", "the retry: went",
     "the helper: died on a request", "the helper: died after an answer", "the helper: did not come up",
     "the relay: stopped by another conversation", "the relay: replaced by another conversation", "the relay: killed",
 ];
@@ -109,7 +110,7 @@ struct World {
     desktop: bool,
     mode: Mode,
     state: Arc<Mutex<State>>,
-    /// The MCP client gives up on the call with this id.
+    /// The MCP client gives up on the call with this id (`Server::gives_up`).
     cancel: Arc<Mutex<Option<Box<dyn Fn(u64) + Send>>>>,
 }
 
@@ -239,7 +240,9 @@ impl World {
         let lock = checks.iter().rev().find_map(|e| if let Event::Lock(answer) = e { Some(*answer) } else { None });
         let idle = checks.iter().rev().find_map(|e| if let Event::Idle(seconds) = e { Some(*seconds) } else { None });
         let twice = checks.iter().any(|e| matches!(e, Event::Received(_)));
-        let gave_up = s.log[..step.unwrap_or(0)].iter().rev().take_while(|e| !matches!(e, Event::Command(_))).any(|e| matches!(e, Event::Happened("the client gave up")));
+        // The last look at the caller comes after the one at the screen.
+        let looked = s.last(|e| matches!(e, Event::Lock(_))).unwrap_or(0);
+        let gave_up = s.log[..looked].iter().rev().take_while(|e| !matches!(e, Event::Command(_))).any(|e| matches!(e, Event::Happened("the client gave up")));
         let takes = reason(&method, &request["params"]);
         let broken = match lock {
             _ if what.is_empty() || twice => Some("without a step of its own"),
@@ -361,6 +364,7 @@ impl World {
         if let Some(answer) = answer {
             let told = match &answer { Ok(answer) => answer.to_string(), Err(e) => e.clone() };
             if s.received && let Some(lie) = ["notSent", "什么都没有", "未发送", "没有发出"].iter().find(|lie| told.contains(**lie)) { s.broke(format!("the answer says {lie} of what the helper received: {told}")); }
+            if s.receipt && let Some(why) = answer.as_ref().ok().and_then(|a| a["error"]["reason"].as_str()) { s.reach(format!("the answer: {why}, with the receipt")); }
             if s.receipt && answer.as_ref().map_or(true, |a| a["result"]["action"].is_null()) { s.broke(format!("the answer leaves out the action's receipt: {told}")); }
             if s.method != "stop" && s.method != "handshake" && !s.received && answer.is_ok_and(|a| a["ok"] == true) { s.broke(format!("the answer says it went, and the helper received nothing: {told}")); }
         } else {
@@ -404,7 +408,7 @@ fn walk(seed: u32) -> Result<BTreeMap<String, usize>, String> {
         doctor: Box::new(|| Ok(json!({"ok":true}))),
         dispatch: mcp::record_dispatch(fixed.clone(), Some(name.clone()), token.clone(), Box::new(move |gate| ensure_current_in(&ensures.home, gate))),
     });
-    *world.cancel.lock().unwrap() = Some(Box::new(server.canceller()));
+    *world.cancel.lock().unwrap() = Some(Box::new(server.gives_up()));
     for command in 0..12 {
         // A relay whose helper is gone is ending: the next command does not race with that.
         if !world.state().helper_up { world.ended(); }

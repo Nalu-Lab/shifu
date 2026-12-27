@@ -83,11 +83,12 @@ impl Gate {
 
     /// What stands in for `request` when it must not go to the relay now; `None` lets it go. `runtime::send`, the one
     /// place the CLI and MCP write to a relay, asks this for every request, once it is connected and just before it
-    /// writes. What is asked comes from the request alone, so nobody on the way there can leave it out: has the caller
-    /// given up, is the screen locked, and for the foreground or the clipboard, is the person away.
+    /// writes. What is asked comes from the request alone, so nobody on the way there can leave it out: is the screen
+    /// locked, has the caller given up, and for the foreground or the clipboard, is the person away.
     pub fn refusal(&self, request: &Value) -> Option<Value> {
-        if (self.stop)() { return Some(super::observation::not_sent()); }
         if let Some(refusal) = self.screen_refusal(request) { return Some(refusal); }
+        // After it, as it can take a moment (`in_desktop_session`).
+        if (self.stop)() { return Some(super::observation::not_sent()); }
         match admit(self, reason(request["method"].as_str().unwrap_or(""), &request["params"])?, Duration::ZERO) {
             Ok(admitted) => { self.admitted.replace(Some(admitted)); None }
             Err(mut refusal) => { refusal["result"]["notSent"] = json!(true); Some(refusal) }
