@@ -285,9 +285,30 @@ days, L a week or more.
 | 13 | Start-up: run the independent first calls together (`Promise.all`), draw the sidebar shell first; load on first use what start-up does not need, keeping what it does: **markdown-it** on the first markdown render (`preview.ts` stays: it restores file panels from a saved layout); **remote control's** controller window, channel and wasm glue (the status-bar button stays, and `handleRemoteControlMenu`/`leaveRemoteController` become stubs that answer at once while no controller is loaded); **computer use's** panel contents only — start-up must still read the initial watch state and subscribe to activity and Stop events, so the chip shows before anyone opens the panel and a failed Stop reaches it; the **guide and team intro** UI (the start-up decisions `shouldShowGuide`/`teamIntroAtStart` and all of `setupcheck.ts` stay); the **Progress page** on its first show (its per-snapshot `setAgents` then starts too); the **bot picker** (`catart.ts` stays: the sidebar and header draw face portraits from it); ship only the dockview theme used | Est. tens to low hundreds of ms to first paint; est. −172 KB (14.7%) of the first JS chunk: the bytes of the files that can wait in full, attributed through a source map by `scripts/perf/bundle-attribution.mjs` (computer use counts 0 because its panel shares a file with the chip; an upper bound until a split build is measured: loader glue and shared code stay); est. up to −140 KB CSS: `dockview.css` is 160 KB with every theme and Shifu uses one (how much of the file the other themes are was not measured) | Low | M | `performance.now()` marks in a dev build; perf-baseline `app/dist:largest.js`; the browser tests that hold a start-up call to pin the order (`holdAtStart`, e.g. `app/tests/sleep-idle.test.mjs` "nothing sleeps before the saved task is back on screen") still pass; and with the panel never opened, `app/tests/computer-watch.test.mjs:200` (an acting conversation lights the chip) and `:399` (a hotkey Stop that failed shows on the chip) still pass |
 | 14 | `opt-level = "s"` with LTO for the relay and the CLI (not the app); `panic = "abort"` for the app only after an audit of its threads | relay −0.73 MB, CLI −0.51 MB more than row 2 (measured) | Low for `s` (both are I/O-bound); medium for abort | S | perf-baseline; relay latency unchanged in its tests |
 | 15 | Raise `ACK_MS` from 5 to 16–50 ms (unless 4 removes acks) | Up to 200 → 20–60 IPC calls/s per busy terminal (from code) | Low: 640 KiB in-flight window is ample | S | flow-control tests |
-| 16 | Bound the search cache by total bytes, evicting the least recently searched transcripts; an evicted one is read again on its next search (~1 s per 150 MB), so exited conversations stay searchable | Unknown today; a cap on growth | Low | S | the `search.rs` tests still pass; log the cache's bytes |
+| 16 | Bound the message text and slots retained by conversation search. Keep a prefix in memory and read later messages on demand. Exited conversations stay searchable. | 16 MiB shared, at most 2 MiB per transcript | More disk reads on long searches | S | `long_conversations_share_one_text_budget_and_stay_searchable` measures retained allocations across concurrent readers |
 | 17 | Load AppKit/CoreGraphics/LocalAuthentication only where used (`dlopen` or a helper), so hooks and most CLI commands start without them | est. ~1.8 ms of ~4.7 ms per `shifu` start (the difference measured between two hello-world control binaries, not yet on the CLI itself); est. well under 1% of a core even with busy agents | Low–medium: link-time to run-time lookup for three call sites | S | `scripts/perf/startup.sh <shifu before>` and `<shifu after>`: the CLI's `help` time should drop by about the control binaries' difference |
 | 18 | `scrollback: 0` for agent terminals (tmux keeps history: `mouse on`, and tmux draws in the alternate screen); `_serve` waits for a client, the idle deadline or the helper's exit instead of polling `accept` every 50 ms (a plain blocking `accept` would lose the five-minute idle exit and the dead-helper check while no client connects: `src/computer/runtime.rs:334`, `docs/COMPUTER-USE.md:343`; e.g. `poll` on the listener with a timeout to the deadline, plus a thread or kqueue `EVFILT_PROC` for the helper); wasm `opt-level = "z"` | Small (≤ 2 MiB per terminal worst case; 20 wake-ups/s while `_serve` lives; ≤ 50 KB) | Low | S | a wheel turn and the scroll strip still scroll tmux's history; link hover still finds links (`terminal.ts:282`, `:370`); `_serve` with no client after the first exits at five minutes and removes its socket, and exits with the error when the helper is killed |
+
+**Row 16 update, 2026-12-27.** The two-second check for pending questions needs only the appended bytes.
+Discarding a whole index to recover its text would make the next check scan the same old lines again. Instead,
+search keeps the offset and question state, up to 1,024 ranges per transcript to skip tool output where possible,
+and the positions of the latest 32 uncached replies for link lookup. The last range can span gaps. The parser still
+filters out tool output. Search reads the original files and writes no index to disk. The sidebar runs one such
+request at a time and keeps only the latest waiting query.
+
+The budget covers string and message vector capacities. It excludes those ranges, questions, the read buffer and
+other temporary allocations. A warm index over 24 synthetic conversations (144 MiB including tool output)
+retained 16,764,665 bytes of messages, down from 75,612,072. Large searches can take longer, especially when
+JSON strings need decoding. These figures measure the index alone.
+
+Run the comparison from the repository root on a Mac. The fixture creates 24 files with 96 messages each,
+interleaves 32 KiB tool results, measures a vector holding all decoded messages as in the original index and
+the actual warm cache, then checks every count and newest snippet. The temporary files are removed on exit.
+
+```sh
+scripts/dev/isolated-test.sh cargo test --locked --manifest-path app/src-tauri/Cargo.toml \
+  search::tests::measure_search_retention -- --ignored --exact --nocapture
+```
 
 ## 5. Order of pull requests
 
