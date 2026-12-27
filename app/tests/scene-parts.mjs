@@ -5,10 +5,10 @@
 //
 // Each file is listed with the seconds it took on CI, the mean of eight runs of 2026-12-25 to 2026-12-27 (job "shifu web
 // runtime", runs 51800409629, 51800466930, 51801745233, 51804245433, 51891844802, 51912281475, 52048255938, 52048268436).
-// The three files that team-bar.test.mjs was split into (#579) have estimates from the same runs, the sums of their
-// scenes. The parts are balanced by those seconds, and the last one also runs web/'s own tests (about 25 s). A new scene
-// file goes in the part with the fewest seconds, with its time from the CI log ("✓ tests/<file> (n tests) <ms>ms"); a
-// part over BUDGET is split, and the matrix in checks.yml given one more part.
+// team-bar, waiting-answers and waiting-later were one file until #579, and have the seconds of their pull request's
+// first run (52118494494). The parts are balanced by those seconds, and the last one also runs web/'s own tests (about
+// 25 s). A new scene file goes in the part with the fewest seconds, with its time from the CI log ("✓ tests/<file> (n
+// tests) <ms>ms"); a part over BUDGET is split, and the matrix in checks.yml given one more part.
 //
 //   node tests/scene-parts.mjs <part> <parts>   prints the files of part <part> (from 1), after checking that every
 //                                               scene file is in exactly one part and that there are <parts> parts.
@@ -20,21 +20,22 @@ export const parts = [
     "tests/waiting-rows.test.mjs": 283,
   },
   {
-    "tests/waiting-later.test.mjs": 241,
+    "tests/waiting-later.test.mjs": 204,
     "tests/bell.test.mjs": 39,
+    "tests/task-lead.test.mjs": 18,
   },
   {
-    "tests/waiting-answers.test.mjs": 228,
+    "tests/waiting-answers.test.mjs": 198,
     "tests/project-rows.test.mjs": 52,
+    "tests/since-looked.test.mjs": 8,
   },
   {
     "tests/codex-title-real-bytes.test.mjs": 147,
     "tests/computer-watch.test.mjs": 119,
-    "tests/since-looked.test.mjs": 8,
   },
   {
     "tests/sidebar-resize.test.mjs": 141,
-    "tests/team-bar.test.mjs": 113,
+    "tests/team-bar.test.mjs": 98,
     "tests/idle-animations.test.mjs": 18,
   },
   {
@@ -42,7 +43,6 @@ export const parts = [
     "tests/sidebar-current-row.test.mjs": 57,
     "tests/question-stays.test.mjs": 32,
     "tests/preview-sandbox.test.mjs": 30,
-    "tests/task-lead.test.mjs": 18,
     "tests/sleep-idle.test.mjs": 15,
     "tests/team-daily-switch.test.mjs": 14,
     "tests/phone-reply.test.mjs": 9,
@@ -79,9 +79,9 @@ export function testFiles(app = APP) {
   return found.sort();
 }
 
-/** The scene files among `tests`: those that name SHIFU_TEST_CONNECTOR, or import team-app.mjs, which reads it for them. */
+/** The scene files among `tests`: those that name SHIFU_TEST_CONNECTOR, or team-app.mjs, which reads it for them. */
 export function sceneFiles(app = APP, tests = testFiles(app)) {
-  return tests.filter((path) => /SHIFU_TEST_CONNECTOR|\/team-app\.mjs"/.test(readFileSync(app + path, "utf8")));
+  return tests.filter((path) => /SHIFU_TEST_CONNECTOR|team-app\.mjs/.test(readFileSync(app + path, "utf8")));
 }
 
 /** What is wrong with `list` as the parts of `scenes`, run as `count` parts, when Vitest would run `tests`: one line
