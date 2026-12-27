@@ -1,6 +1,5 @@
-// Run with SHIFU_TEST_CONNECTOR. The rows under the projects: a row is bold exactly while its conversation is on the
-// waiting list, and how tall it is depends only on how long ago it last changed, so a press in the sidebar never moves
-// another row. The real main.ts in the browser, against a small backend.
+// Run with SHIFU_TEST_CONNECTOR. Under the projects, task headings take one line. Conversation rows take a second line
+// for recent activity. Bold follows the waiting list. The real main.ts in the browser, against a small backend.
 // SHIFU_SHOTS=<dir> saves pictures; ROWS_SEED=<n> walks the random walk another way.
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
@@ -266,7 +265,7 @@ scene("a row is as tall as the rule says whatever it holds, in the narrowest and
     done("folded", LONG, 50 * MIN, LONG), agent("other", "Idle one", DAY),
   ];
   const projects = { shop: [...alone(agents.slice(0, 5)), ["t-team", LONG, ["lead", "mate", "busy"], { mode: "team" }]], [`far-${"folder-".repeat(20)}`]: [["t-pair", LONG, ["folded", "other"]]] };
-  const expected = { long: 38, unbroken: 38, chinese: 38, emoji: 38, old: 25, "t-team": 25, lead: 38, mate: 38, busy: 38, "t-pair": 38 };
+  const expected = { long: 38, unbroken: 38, chinese: 38, emoji: 38, old: 25, "t-team": 25, lead: 38, mate: 38, busy: 38, "t-pair": 25 };
   for (const [sidebar, width, colours] of [[100, 180, {}], [100, 520, LIGHT], [120, 180, LIGHT], [120, 520, {}], [150, 180, {}], [150, 248, {}]]) {
     const page = await open_({ agents, file: file("t-team", projects), fresh: { "t-emoji": 12, "t-pair": 3 }, storage: storage({ sidebar, width, ...colours }) }, { scale: 2 });
     await page.locator(".task-new:visible").first().waitFor();
@@ -336,23 +335,26 @@ scene("the drag handle shows under the pointer and with the keyboard on it, a pi
   await expect.poll(() => page.evaluate("window.__calls.task_reorder?.at(-1).ids")).toEqual(["t-b", "t-c", "t-a"]);
 });
 
-scene("a folded task names who needs the person most, a folded project says how many wait; opening one task folds no other", async (open_) => {
+scene("task headings stay one line through approvals and replies, and folded projects count who waits", async (open_) => {
   const page = await open_({ storage: storage(), agents: [
     running("lead", "Limiter", 5 * MIN), done("fin", "Docs", 3 * MIN, "The guide is ready."), approval("ok", "Load test", MIN, "npm run load"),
     running("one", "Writer", 2 * MIN), agent("two", "Reader", 20 * HOUR), agent("three", "Third", 3 * MIN), agent("solo", "Alone", MIN),
   ], file: file("t-solo", { shop: [["t-team", "Rate limiting", ["lead", "fin", "ok"], { mode: "team" }], ["t-pair", "Essay", ["one", "two", "three"]]], desk: [["t-solo", "Alone", ["solo"]]] }) });
   await page.locator(".bell-count:visible").waitFor();
-  const task = async (id) => { const { bold, words } = await rowOf(page, id); return [bold, words.replace(/\s+/g, " ")]; };
-  expect(await task("t-team")).toEqual([true, "Load test: Run: npm run load"]);
-  expect(await task("t-pair")).toEqual([false, expect.stringMatching(/^Running \+2 ?2$/)]);
+  const compact = async (id, bold, hint) => {
+    expect(await rowOf(page, id)).toMatchObject({ bold, height: 25, words: "", title: expect.stringContaining(hint), label: expect.stringContaining(hint) });
+    expect(await taskRow(page, id).innerText()).not.toContain(hint);
+  };
+  await compact("t-team", true, "Load test: Run: npm run load");
+  await compact("t-pair", false, "Running  +2");
   // Unfolded, its heading is one line, and its rows say so themselves.
   await taskRow(page, "t-team").locator(".task-disclosure").click();
   expect(await rows(page)).toEqual(expect.arrayContaining([expect.objectContaining({ key: "t-team", bold: true, words: "", height: 25 }),
     expect.objectContaining({ key: "ok", bold: true, words: "Run: npm run load" }), expect.objectContaining({ key: "lead", bold: false, words: "Running" })]));
-  // The approval was answered: the next one is named.
+  // Answering the approval changes the hint, without adding a line.
   await taskRow(page, "t-team").locator(".task-disclosure").click();
   await becomes(page, "ok", { status: "running", wait_id: null, wait_kind: null, waiting_for: null });
-  expect(await task("t-team")).toEqual([true, "Docs: The guide is ready."]);
+  await compact("t-team", true, "Docs: The guide is ready.");
   // The project: nothing while it is unfolded.
   const project = async () => (await rowOf(page, "/w/shop")).number;
   expect(await project()).toBe("");
@@ -363,7 +365,7 @@ scene("a folded task names who needs the person most, a folded project says how 
   await page.locator(".projects .project-name", { hasText: "shop" }).click();
   expect(await project()).toBe("");
   // A Simple task unfolds as it is opened, and stays so when another is: that press moves none of its rows.
-  await taskRow(page, "t-pair").locator(".task-fold").click();
+  await taskRow(page, "t-pair").click();
   await expect.poll(async () => (await rows(page)).map((r) => r.key)).toContain("three");
   await read(page);
   const before = places(await rows(page));
@@ -377,64 +379,64 @@ scene("a folded task names who needs the person most, a folded project says how 
 const inFront = (page) => page.evaluate(`import("/src/store.ts").then((s) => s.getActiveAgent())`);
 const waiting = (page) => page.evaluate(`import("/src/store.ts").then((s) => s.getWaitingList().map((w) => w.agent.name))`);
 
-scene("a folded Simple task opens the conversation its second line names, once for a double click; a Team task opens its lead and says so", async (open_) => {
+scene("a folded Simple task opens the conversation named on hover, once for a double click, and a Team task opens its lead", async (open_) => {
   const state = () => ({ storage: storage(), agents: [
     running("one", "Writer", 2 * MIN), asks("late", "Reader", 3 * MIN, "Which chapter?"), asks("early", "Editor", 20 * MIN, "British spelling?"),
     running("lead", "Limiter", 5 * MIN), approval("ok", "Load test", MIN, "npm run load"), running("w1", "Night", 4 * MIN), agent("w2", "Day", MIN), agent("solo", "Alone", MIN),
   ], file: file("t-solo", { shop: [["t-essay", "Essay", ["one", "late", "early"]], ["t-team", "Rate limiting", ["lead", "ok"], { mode: "team" }], ["t-quiet", "Shifts", ["w1", "w2"]]], desk: [["t-solo", "Alone", ["solo"]]] }) });
-  // Dragged so that a double click's second press lands on another one's row.
+  // The dragged order and the waiting order differ.
   const dragged = () => { const all = state(); all.file.agent_order = { "t-essay": ["late", "one", "early"] }; return all; };
-  for (const press of ["click", "dblclick"]) for (const part of [".task-fold", ".task-name"]) {
+  for (const press of ["click", "dblclick"]) {
     const page = await open_(dragged());
     await page.locator(".bell-count:visible").waitFor();
     // The one that has waited longest, not the one that works or the newest question.
-    expect(await rowOf(page, "t-essay")).toMatchObject({ words: "Editor: British spelling?", label: expect.stringMatching(/^Essay, Waiting for you, Editor: British spelling\?/) });
+    expect(await rowOf(page, "t-essay")).toMatchObject({ words: "", label: expect.stringMatching(/^Essay, Waiting for you, Editor: British spelling\?/) });
     expect((await rowOf(page, "t-quiet")).label).not.toContain("Waiting for you");
-    const { x, y, width, height } = await taskRow(page, "t-essay").locator(part).boundingBox();
+    const { x, y, width, height } = await taskRow(page, "t-essay").locator(".task-name").boundingBox();
     const click = async (clickCount) => { await page.mouse.down({ clickCount }); await page.mouse.up({ clickCount }); };
     await page.mouse.move(x + width / 2, y + height / 2);
     await click(1);
     await expect.poll(() => inFront(page)).toBe("early");
-    // A hand's second click comes once the rows are there, under the pointer.
+    // A second click on the heading follows the first after the rows have appeared.
     await expect.poll(async () => (await rows(page)).map((r) => r.key)).toContain("late");
     if (press === "dblclick") await click(2);
     await page.waitForTimeout(200);
     await read(page);
-    expect([await inFront(page), await waiting(page)], `${press} ${part}`).toEqual(["early", ["ok", "late"]]);
+    expect([await inFront(page), await waiting(page)], press).toEqual(["early", ["ok", "late"]]);
     if (press === "dblclick") { await page.close(); continue; }
     // Nobody of it waits: the one that works.
-    await taskRow(page, "t-quiet").locator(part).click();
+    await taskRow(page, "t-quiet").locator(".task-name").click();
     await expect.poll(() => inFront(page)).toBe("w1");
     // Team: the approval is named, the lead opens, and the row says so.
-    expect(await rowOf(page, "t-team")).toMatchObject({ words: "Load test: Run: npm run load", bold: true });
-    expect(await taskRow(page, "t-team").locator(".task-fold").getAttribute("title")).toBe("Load test: Run: npm run load. Click to open the lead.");
-    await taskRow(page, "t-team").locator(part).click();
+    expect(await rowOf(page, "t-team")).toMatchObject({ words: "", bold: true,
+      title: expect.stringContaining("Load test: Run: npm run load\nClick to open the lead") });
+    await taskRow(page, "t-team").locator(".task-name").click();
     await expect.poll(() => inFront(page)).toBe("lead");
     // No drawer comes over it a moment later.
     await page.waitForTimeout(300);
     expect([await inFront(page), await page.locator(".agent-drawer:visible").count(), await waiting(page)]).toEqual(["lead", 0, ["ok", "late"]]);
     await page.close();
   }
-  // Folded by hand it stays so as it opens, and by the second click its line names the next one.
+  // After a manual fold the hint changes between presses. The second press must not open the next question.
   const page = await open_(dragged());
   await page.locator(".bell-count:visible").waitFor();
   for (let i = 0; i < 2; i++) await taskRow(page, "t-essay").locator(".task-disclosure").click();
-  const line = taskRow(page, "t-essay").locator(".task-fold");
+  const line = taskRow(page, "t-essay");
   const { x, y, width, height } = await line.boundingBox();
   await page.mouse.move(x + width / 2, y + height / 2);
   await page.mouse.down(); await page.mouse.up();
-  await expect.poll(() => line.textContent()).toContain("Reader: Which chapter?");
+  await expect.poll(() => line.getAttribute("title")).toContain("Reader: Which chapter?");
   await page.mouse.down({ clickCount: 2 }); await page.mouse.up({ clickCount: 2 });
   await page.waitForTimeout(200);
   await read(page);
   expect([await inFront(page), await waiting(page)]).toEqual(["early", ["ok", "late"]]);
 }, 60);
 
-scene("when nobody of a folded Simple task waits, its line names who asked, else who works, and opens that one; else nobody, and it opens as it was left", async (open_) => {
+scene("a folded Simple task with nobody waiting opens a pending question, then a working conversation, then the last open tab", async (open_) => {
   const page = await open_({ storage: storage(), agents: [asks("read", "Reader", 9 * MIN, "British spelling?"), running("busy", "Writer", 2 * MIN), agent("solo", "Alone", MIN)],
     file: file("t-pair", { shop: [["t-pair", "Essay", ["read", "busy"]], ["t-solo", "Alone", ["solo"]]] }) });
   await expect.poll(() => inFront(page)).toBe("busy");
-  const line = taskRow(page, "t-pair").locator(".task-fold"), fold = taskRow(page, "t-pair").locator(".task-disclosure");
+  const line = taskRow(page, "t-pair"), fold = line.locator(".task-disclosure");
   /** With `last` left in front and the task folded: what the line says on hover, and what a click on it opens. */
   const opens = async (last) => {
     await open(page, last);
@@ -443,7 +445,7 @@ scene("when nobody of a folded Simple task waits, its line names who asked, else
     await fold.click();
     await open(page, "solo");
     await expect.poll(() => inFront(page)).toBe("solo");
-    const title = await line.getAttribute("title");
+    const title = (await line.getAttribute("title")).split("\n")[1];
     await line.click();
     await expect.poll(() => inFront(page)).not.toBe("solo");
     await page.waitForTimeout(200);
@@ -461,13 +463,13 @@ scene("when nobody of a folded Simple task waits, its line names who asked, else
   expect(await opens("read")).toEqual(["Idle  +1: 1 idle", "read"]);
 });
 
-scene("the line of a folded Team task and the team bar of its lead start with the same conversation", async (open_) => {
+scene("a folded Team task names the same conversation on hover as the team bar of its lead", async (open_) => {
   const page = await open_({ storage: storage(), agents: [running("lead", "Limiter", 5 * MIN), done("fin", "Docs", 30 * MIN, "The guide is ready."),
     asks("ask", "Reader", 20 * MIN, "British spelling?"), approval("ok", "Load test", MIN, "npm run load"), agent("solo", "Alone", MIN),
   ], file: file("t-solo", { shop: [["t-team", "Rate limiting", ["lead", "fin", "ask", "ok"], { mode: "team" }]], desk: [["t-solo", "Alone", ["solo"]]] }) });
   await page.locator(".bell-count:visible").waitFor();
-  const both = async () => [(await rowOf(page, "t-team")).words, (await page.locator(".team-ask-text").textContent()).split(":")[0]];
-  await taskRow(page, "t-team").locator(".task-fold").click();
+  const both = async () => [(await rowOf(page, "t-team")).title.split("\n")[2], (await page.locator(".team-ask-text").textContent()).split(":")[0]];
+  await taskRow(page, "t-team").click();
   await expect.poll(() => inFront(page)).toBe("lead");
   await expect.poll(both).toEqual(["Load test: Run: npm run load", "Load test"]);
   await becomes(page, "ok", { status: "running", wait_id: null, wait_kind: null, waiting_for: null });
@@ -483,7 +485,7 @@ scene("the line of a folded Team task and the team bar of its lead start with th
   expect(await page.locator(".team-ask-text").textContent()).toBe("Reader: Ten or twenty a second? (+1 more)");
 });
 
-scene("a click on a task's row brings what the row speaks of in front, whatever is over it", async (open_) => {
+scene("a conversation row brings a single conversation or a team's lead in front of a drawer or file", async (open_) => {
   const page = await open_({ storage: storage(), agents: [running("lead", "Limiter", 5 * MIN), asks("ask", "Reader", 20 * MIN, "British spelling?"),
     asks("one", "Login bug", 3 * MIN, "Lax or Strict?"), running("two", "Load test", MIN), agent("three", "Docs", HOUR)],
   file: file("t-one", { shop: [["t-team", "Rate limiting", ["lead", "ask"], { mode: "team" }]], desk: [["t-one", "Login bug", ["one"], { auto_name: true }], ["t-pair", "Pair", ["two", "three"]]] }) });
@@ -504,14 +506,14 @@ scene("a click on a task's row brings what the row speaks of in front, whatever 
   await page.locator(".team-chip").click();
   await page.locator(".agent-drawer:visible").waitFor();
   await read(page);
-  const line = taskRow(page, "t-team").locator(".task-fold");
-  await line.click();
+  await taskRow(page, "t-team").locator(".task-disclosure").click();
+  await open(page, "lead");
   await expect.poll(() => page.locator(".agent-drawer:visible").count()).toBe(0);
   expect(await inFront(page)).toBe("lead");
   await expect.poll(() => page.evaluate('document.activeElement?.closest(".term-panel") !== null')).toBe(true);
   await file_();
   await expect.poll(() => inFront(page)).toBe(null);
-  await line.click();
+  await open(page, "lead");
   await expect.poll(() => inFront(page)).toBe("lead");
   // Several without a lead, none waiting: the task opens as it was left.
   await taskRow(page, "t-pair").click();
@@ -636,10 +638,8 @@ const WALKED = {
 };
 const LATER = ["kit", "liv"];
 
-// The rule: a row is bold exactly while its conversation is in `getWaitingList`, and how tall it is depends only on how
-// long ago it last changed, so a press in the sidebar never moves another row. What the agents and the person can do, in
-// an order nobody chose. A fold is the one press meant to move rows, and it moves only those below it. These two seeds
-// reach all 19 kinds of row between them.
+// Every task heading has one line. Only conversation rows gain a second line for recent activity.
+// The waiting list decides bold. A fold moves only the rows below it.
 for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(Number) : [14, 23]) {
   scene(`a random walk (seed ${seed}): the bold rows are the waiting list's, and no press moves another row`, async (open_) => {
     const next = random(seed);
@@ -668,7 +668,7 @@ for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(
       const heading = (number) => [`/w/${project}`, { bold: false, height: 25, number }];
       if (by.projects.has(project)) return [heading(own.length ? `${own.length}${own.some((w) => w.approval) ? " amber" : ""}` : "")];
       return [heading(""), ...tasksOf(project).flatMap((t) => t.names.length === 1 ? [conversation(t.names[0])] : [
-        [t.id, { bold: own.some((w) => t.names.includes(w.name)), height: t.names.length && !unfolded(t) && t.names.some((name) => changed[name]) ? 38 : 25, number: "" }],
+        [t.id, { bold: own.some((w) => t.names.includes(w.name)), height: 25, number: "" }],
         ...(unfolded(t) ? t.names.map(conversation) : []),
       ])];
     }));
@@ -691,12 +691,15 @@ for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(
       const { all } = at;
       const wanted = asked(at);
       expect(Object.fromEntries(all.map(({ key, bold, height, number }) => [key, { bold, height: Math.round(height), number }])), why()).toEqual(wanted);
+      for (const row of all) if (taskWith(row.key)?.id === row.key) expect(row.words, why()).toBe("");
       expect(at.tagged, `${why()} (tagged "Lead")`).toEqual(!by.projects.has("beta") && unfolded(taskWith("t-crew")) ? [at.lead] : []);
       for (const [key, { bold, height, number }] of Object.entries(wanted)) {
         const task = taskWith(key);
         const kind = !task ? (by.projects.has(key.slice(3)) ? "folded project" : "project") : key !== task.id ? (task.names.length > 1 ? "in a task" : "alone")
           : task.names.length ? (unfolded(task) ? "unfolded task" : "folded task") : "empty task";
-        reached.add([kind, bold && "bold", height === 38 && "two lines", number.replace(/\d+/, "n")].filter(Boolean).join(", "));
+        // Both recently changed and older tasks must stay compact. Count those states independently of height.
+        const recent = kind === "folded task" && task.names.some((name) => at.changed[name]);
+        reached.add([kind, bold && "bold", recent && "recent", height === 38 && "two lines", number.replace(/\d+/, "n")].filter(Boolean).join(", "));
       }
     };
     /** A press: `act` returns the key of the row it was on, or nothing when there was none to press. Its rows are looked at
@@ -770,7 +773,7 @@ for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(
       // The person.
       "a row is opened": [5, press(() => openOne(".row"))],
       "a bold row is opened": [6, press(() => openOne(".row.needs-you"))],
-      "a task's name is pressed": [4, press(async () => {
+      "a task's name is pressed": [7, press(async () => {
         const row = await one(".task-row .task-name");
         if (!row) return null;
         const key = await keyOf(row);
@@ -778,14 +781,6 @@ for (const seed of process.env.ROWS_SEED ? process.env.ROWS_SEED.split(",").map(
         if (by.current === key) by.tasks[key] = !unfolded(task);
         else opened(key);
         await row.click();
-        return key;
-      })],
-      "a folded task's second line is pressed": [3, press(async () => {
-        const row = await one(".task-fold");
-        if (!row) return null;
-        const key = await keyOf(row);
-        await row.click();
-        opened(key);
         return key;
       })],
       "a task's arrow is pressed": [3, press(async () => {

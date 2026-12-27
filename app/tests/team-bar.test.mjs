@@ -1358,13 +1358,13 @@ scene("with read questions hidden, Answer on the team bar opens the question of 
   await leavesOnceAway(page);
 });
 
-scene("with read questions hidden, a click on the task closes the drawer over its lead, whose question then leaves the list, and resumes an ended lead as before", async (open) => {
+scene("opening the lead from the expanded task closes its drawer, clears a read question and resumes an ended lead", async (open) => {
   const page = await teammateOpen(open);
   await asks(page, "claude-r", "Release plan");
-  // The folded task's second line, there while one of its conversations changed within twelve hours, opens its lead.
-  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status_since: Math.floor(Date.now() / 1000) - 600 } : a`);
-  const line = taskEl(page, "t-release").locator(".task-fold");
   await openProjects(page);
+  const task = taskEl(page, "t-release");
+  await task.locator(".task-disclosure").click();
+  const line = task.locator('.task-agents .row[data-agent="claude-r"]');
   await line.click();
   await expect.poll(() => drawerShows(page)).toBe(null);
   await frontIs(page, "Release plan");

@@ -298,7 +298,7 @@ let draggingRow: { task: string; agent: string } | null = null;
 /** A row has its second line while its conversation changed within this long. */
 const TWO_LINES_SECS = 12 * 3600;
 
-/** All that decides how a row under the projects looks: it is bold while its conversation is in Waiting for you (`waits`),
+/** How a conversation row under the projects looks: it is bold while its conversation is in Waiting for you (`waits`),
  *  and has two lines while that changed lately (`since`). So no press moves another row. */
 function shape(row: HTMLElement, second: HTMLElement, waits: boolean, since: number, now: number): void {
   const two = now - since < TWO_LINES_SECS;
@@ -623,15 +623,6 @@ class TaskView {
   private readonly dot = el("span", "dot");
   private readonly nameBox = el("span", "task-name");
   private readonly soloBox = el("div", "task-solo");
-  /** A folded task's second line: the conversation that needs the person most, or its lead's mark and state and what the
-   *  others do (#355). */
-  private readonly foldBox = el("div", "row-words task-fold");
-  private readonly foldMark = el("span", "row-mark-box");
-  private readonly foldText = el("span", "task-fold-text");
-  /** The others: a status dot and how many, per state. */
-  private readonly foldCounts = el("span", "task-fold-counts");
-  /** What `foldCounts` shows now, so a refresh that changes nothing rebuilds nothing. */
-  private foldShown = "";
   private readonly agentBox = el("div", "task-agents");
   private readonly progressBox = el("details", "task-progress");
   private readonly progressLabel = el("summary", "task-progress-label");
@@ -659,9 +650,8 @@ class TaskView {
   /** Its conversations as its rows list them, and the states that order was worked out from. */
   placed: string[] = [];
   private placedFor = "";
-  /** The waiting conversation its second line names while it is folded, which a click on it opens. None in Team: that
-   *  opens on its lead, whose team bar shows what the others wait for (#369). */
-  private named: string | undefined;
+  /** A folded Simple task opens the conversation named in its hint. Team tasks open on the lead. */
+  private openAgent: string | undefined;
 
   constructor(private readonly actions: SidebarActions, task: Task, render: () => void) {
     this.task = task;
@@ -688,22 +678,18 @@ class TaskView {
     const line = el("div", "row-head");
     line.append(this.dot, this.nameBox, this.held.element, this.fresh.element, this.recordButton, this.disclosure);
     this.progressBox.append(this.progressLabel, this.progressDetail, this.receiptActions);
-    this.foldBox.append(this.foldMark, this.foldText, this.foldCounts);
-    this.head.append(line, this.foldBox);
+    this.head.append(line);
     this.element.append(this.head, this.soloBox, this.grip, this.progressBox, this.agentBox);
-    // One door per task (#355): clicking another task opens it and leaves it folded as it was; clicking the open task's
-    // row folds or unfolds its conversations. The folded line always opens it. A Simple task is unfolded once it was
-    // opened (`expanded` below), as before #355.
+    // Pressing the current task folds or unfolds it. Pressing another opens it.
     this.head.addEventListener("click", () => {
       if (this.current) {
         this.expanded = this.disclosure.getAttribute("aria-expanded") !== "true";
         render();
         return;
       }
-      this.open();
+      if (this.openAgent) this.actions.focusAgent(this.task.id, this.openAgent);
+      else this.actions.selectTask(this.task.id);
     });
-    // Once for a double click, as a row: the first click may have changed which conversation the line names.
-    this.foldBox.addEventListener("click", (e) => { e.stopPropagation(); if (e.detail < 2) this.open(); });
     this.head.addEventListener("dblclick", () => this.startEdit(this.nameBox));
     this.head.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -754,11 +740,6 @@ class TaskView {
       e.stopPropagation();
       actions.moveAgent(name, this.task.id);
     });
-  }
-
-  private open(): void {
-    if (this.named) this.actions.focusAgent(this.task.id, this.named);
-    else this.actions.selectTask(this.task.id);
   }
 
   private agentRows(): HTMLElement[] {
@@ -916,33 +897,23 @@ class TaskView {
     const team = isTeam(task);
     const expanded = expandable && (this.expanded ?? (!team && this.opened));
     const order = getAgentOrder()[task.id];
-    const line = expandable && !expanded ? folded(task, agents, order, ctx.now) : null;
     const first = [...ctx.waits.values()].find((w) => w.task.id === task.id);
-    this.foldMark.hidden = this.foldCounts.hidden = !!first;
-    this.named = !line || team ? undefined : first ? first.agent.name : line.opens ? line.lead.name : undefined;
-    let said = "", tip = "";
-    if (line && first) {
-      said = tip = `${agentLabel(first.agent)}${tr("：", ": ")}${rowSaid(first.agent, first, ctx.now) || statusLabel(rowKey(first.agent, ctx.now))}`;
-      setText(this.foldText, said);
-      if (team) tip = tr(`${said}。点开到组长。`, `${said}. Click to open the lead.`);
-    } else if (line) {
-      paintMark(this.foldMark, line.lead);
-      setText(this.foldText, statusLabel(line.leadKey));
-      const shown = JSON.stringify(line.counts);
-      if (shown !== this.foldShown) {
-        this.foldShown = shown;
-        const counts = line.counts.flatMap(([key, n]) => [el("span", `dot s-${key}`), el("span", "task-fold-count", String(n))]);
-        this.foldCounts.replaceChildren(el("span", "task-fold-plus", `+${line.counts.reduce((sum, [, n]) => sum + n, 0)}`), ...counts);
-      }
-      said = tip = line.opens ? `${agentLabel(line.lead)}${tr("：", ": ")}${line.text}` : line.text;
-      if (team) tip = tr(`组长 ${said}。点开到组长。`, `Lead ${said}. Click to open the lead.`);
+    this.head.classList.toggle("needs-you", !!first);
+    // Task headings stay one line. Keep the detail on hover and in the accessible name.
+    const collapsed = expandable && !expanded;
+    const summary = collapsed && !first ? folded(task, agents, order, ctx.now) : null;
+    const target = first?.agent ?? (summary?.opens ? summary.lead : undefined);
+    this.openAgent = collapsed && !team ? target?.name : undefined;
+    let said = "";
+    if (collapsed && first) {
+      said = `${agentLabel(first.agent)}${tr("：", ": ")}${rowSaid(first.agent, first, ctx.now) || statusLabel(rowKey(first.agent, ctx.now))}`;
+    } else if (summary) {
+      said = summary.opens ? `${agentLabel(summary.lead)}${tr("：", ": ")}${summary.text}` : summary.text;
     }
-    this.foldBox.title = tip;
-    this.foldBox.setAttribute("aria-label", tip);
-    shape(this.head, this.foldBox, !!first, line ? Math.max(...mine.map((a) => a.status_since)) : 0, ctx.now);
+    const opensLead = collapsed && team && !current ? tr("点开到组长", "Click to open the lead") : "";
     const held = heldSummary(expanded ? [] : mine, ctx.now);
     this.held.set(held.count, held.text);
-    tell(this.head, label, first ? tr("在等你", "Waiting for you") : "", said, task.project, hint, held.text);
+    tell(this.head, label, first ? tr("在等你", "Waiting for you") : "", said, opensLead, task.project, hint, held.text);
     this.disclosure.hidden = !expandable;
     this.disclosure.setAttribute("aria-expanded", String(expanded));
     const disclosureLabel = expanded

@@ -1,0 +1,2 @@
+- 侧栏里有多个会话的任务收起后只占一行，悬停在任务名上仍能查看会话状态或待处理的消息。（还没装）
+- A collapsed task with several conversations takes one line in the sidebar. Hover over its name to see conversation states or a waiting message.

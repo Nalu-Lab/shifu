@@ -1150,37 +1150,6 @@ body.fullscreen.side-hidden .team-bar {
   border-color: var(--line-focus);
 }
 
-/* A folded task of several conversations (#355), under its name: the one that needs the person most, or the lead's mark
-   and state, then what the others do. Clicking it opens the task. */
-.task-fold {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding-left: 14px;
-}
-
-.task-fold:hover { color: var(--text); }
-
-.task-fold-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* The others: "+3" then a status dot and a count per state, in the dots' own colours. */
-.task-fold-counts {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-left: 2px;
-}
-
-.task-fold-plus { margin-right: 2px; color: var(--text-3); }
-
-.task-fold-count { margin-right: 4px; }
-
 /* "Lead" beside the first conversation of a task of several (#355). */
 .row-lead {
   flex: none;

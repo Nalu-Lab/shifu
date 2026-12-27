@@ -136,8 +136,8 @@ describe("folded", () => {
   it("says a Team task's lead's state and counts the others, most urgent first", () => {
     const members = [agent("codex-trip", "running"), agent("claude-trip", "needs_reply", 1, "new"), agent("kimi-trip", "needs_approval"), agent("qwen-trip", "needs_reply", 1, "new")];
     const got = folded(trip, members, undefined, 10);
-    expect([got?.lead.name, got?.opens, got?.leadKey, got?.counts]).toEqual(["codex-trip", true, "running", [["needs_approval", 1], ["new", 2]]]);
-    expect(folded(trip, members, undefined, 10)?.text).toBe("运行中  +3：1 等你批准，2 做完了");
+    expect([got?.lead.name, got?.opens]).toEqual(["codex-trip", true]);
+    expect(got?.text).toBe("运行中  +3：1 等你批准，2 做完了");
     setChinese(false);
     try {
       expect(folded(trip, members, undefined, 10)?.text).toBe("Running  +3: 1 needs your approval, 2 done");
