@@ -16,7 +16,8 @@ it("puts every scene file in exactly one part", () => {
   expect(problems(parts, sceneFiles(undefined, tests), parts.length, tests)).toEqual([]);
 });
 
-// This file must not name the connector's variable: a test file that does is a scene file.
+// This file must not name the connector's variable, nor import the module that reads it for the scenes of Waiting for you
+// and the team bar: a test file that does is a scene file.
 it("finds the scene files by the variable they read, wherever Vitest would run them", () => {
   const found = sceneFiles();
   expect(found).toContain("tests/team-bar.test.mjs");
@@ -34,6 +35,7 @@ it("looks where Vitest looks: hidden folders too, but not node_modules or .git",
       "tests/.browser/hidden.test.mjs": scene,
       "src/deep/inline.spec.ts": scene,
       "tests/plain.test.mjs": "it('adds', () => {});\n",
+      "tests/shares.test.mjs": `import { scene } from "./${"team-app"}.mjs";\n`,
       "tests/helper.mjs": scene,
       "node_modules/pkg/dep.test.mjs": scene,
       ".git/hooks/hook.test.mjs": scene,
@@ -42,8 +44,8 @@ it("looks where Vitest looks: hidden folders too, but not node_modules or .git",
       mkdirSync(join(app, path, ".."), { recursive: true });
       writeFileSync(join(app, path), text);
     }
-    expect(testFiles(app)).toEqual(["src/deep/inline.spec.ts", "tests/.browser/hidden.test.mjs", "tests/plain.test.mjs"]);
-    expect(sceneFiles(app)).toEqual(["src/deep/inline.spec.ts", "tests/.browser/hidden.test.mjs"]);
+    expect(testFiles(app)).toEqual(["src/deep/inline.spec.ts", "tests/.browser/hidden.test.mjs", "tests/plain.test.mjs", "tests/shares.test.mjs"]);
+    expect(sceneFiles(app)).toEqual(["src/deep/inline.spec.ts", "tests/.browser/hidden.test.mjs", "tests/shares.test.mjs"]);
   } finally {
     rmSync(app, { recursive: true });
   }
