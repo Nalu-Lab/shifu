@@ -6,10 +6,10 @@
 
 ## 安装与诊断
 
-需要 Node.js 20+、npm，以及本机 Chrome。运行时在第一次使用时自动安装（下载包和 App 自带的 CLI 也一样，不需要仓库）；也可以先装好：
+需要 Node.js 20+、npm，以及本机 Chrome。运行时在第一次使用时自动安装（下载包和 App 自带的 CLI 也一样，不需要仓库）；也可以先装好（用第一条命令，或在 Shifu 菜单「准备情况…」里点浏览器的「设置」）：
 
 ```bash
-shifu browser install    # 或在 Shifu 菜单「准备情况…」里点浏览器的「设置」
+shifu browser install
 shifu browser doctor
 shifu browser guide
 ```

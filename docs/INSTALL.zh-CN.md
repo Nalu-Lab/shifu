@@ -10,9 +10,9 @@ Shifu 提供 [Apple Silicon 预发布包](https://github.com/Nalu-Lab/shifu/rele
 **权限模式：**第一次开对话前，Shifu 会问一次 Agent 的权限，默认选「按 Agent 自己的设置」；以后在新建任务的「权限」里随时能改。第一次打开的引导里就是一个「免确认」开关，默认关着（即「按 Agent 自己的设置」），点「开始」时保存；跳过引导的，第一个 Agent 启动前再问一次。选「按 Agent 自己的设置」时 Shifu 不加免确认参数，什么时候请求批准由 Agent 自己的配置决定。从旧版升级的不会被问，保持原来的设置（0.4.3 及更早的版本没改过的是免确认）。
 <!-- /permission-mode -->
 
-选「免确认（全权）」时，Claude、Codex、CodeBuddy、Kimi、Qwen Code 和 opencode 用免确认参数启动（opencode 加 `--auto`，你明确 deny 的规则仍然有效；如 `--dangerously-skip-permissions`、`--dangerously-bypass-approvals-and-sandbox`、`--yolo`）。改了设置后，新开或恢复的对话按新的设置启动；正在运行的仍用旧设置，重新启动以后才变（先把输入框里没发出的字发出去或复制下来，这些字不会保留）。选「免确认（全权）」时，Antigravity 的工具调用也自动批准。Pi 和 StepFun 没有批准提示：不管怎么选，它们都会不经询问就改文件、执行命令。Codex 还会在这次对话里把 Shifu 自己的状态 hooks 当作已信任，不再让你检查它们；你自己的和项目里的 hooks 仍会让你检查。
+选「免确认（全权）」时，Claude、Codex、CodeBuddy、Kimi、Qwen Code 和 opencode 用免确认参数启动（opencode 加 `--auto`，你明确 deny 的规则仍然有效；如 `--dangerously-skip-permissions`、`--dangerously-bypass-approvals-and-sandbox`、`--yolo`）。改了设置后，新开或恢复的对话按新的设置启动；正在运行的仍用旧设置，重新启动以后才变（先把输入框里没发出的字发出去或复制下来，这些字不会保留）。选「免确认（全权）」时，Antigravity 的工具调用也自动批准。Pi 和 StepFun 没有批准提示：不管怎么选，它们都会不经询问就改文件、执行命令。opencode 默认执行命令也不问，要在[它的配置文件](AGENTS.zh-CN.md)里写明才会问。Codex 还会在这次对话里把 Shifu 自己的状态 hooks 当作已信任，不再让你检查它们；你自己的和项目里的 hooks 仍会让你检查。
 
-在自己的终端里开的 Agent（`shifu` 工作台、不带 `--task` 的 `shifu new`、`shifu qwen`）有自己的设置：`~/.shifu/settings.json` 里的 `agent_permissions`，写 `"own"` 或 `"bypass"`。那里没存过时，它们会询问；只有旧版已经在终端里开过 Agent、而 App 里又没有选「按 Agent 自己的设置」时，才保持免确认。0.4.40 以前的版本可能自己在那里写上 `"bypass"`，哪怕你在 App 里选的是「按 Agent 自己的设置」：用过这些命令的，请看一次，想要它询问就改成 `"own"`。
+在自己的终端里开的 Agent（`shifu` 工作台、不带 `--task` 的 `shifu new`、`shifu qwen`）有自己的设置：`~/.shifu/settings.json` 里的 `agent_permissions`，写 `"own"` 或 `"bypass"`。那里没存过时，由各 Agent 自己的设置决定；只有旧版已经在终端里开过 Agent、而 App 里又没有选「按 Agent 自己的设置」时，才保持免确认。0.4.40 以前的版本可能自己在那里写上 `"bypass"`，哪怕你在 App 里选的是「按 Agent 自己的设置」：用过这些命令的，请看一次，不是你自己选的就改成 `"own"`。
 
 应用用 Apple 开发者证书（Developer ID）签名并经 Apple 公证，首次打开时 macOS 只问一次是否打开。从旧版升级要注意的见[升级](#升级)。
 
@@ -89,8 +89,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 ```bash
 brew install tmux
 git clone https://github.com/Nalu-Lab/shifu && cd shifu
-if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
-cargo install --path .
+[ ! -e "$HOME/.cargo/bin/shifu" ] || cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)" &&
+cargo install --path . --root "$HOME/.cargo"
 cd app && npm install
 npm run build:desktop -- --debug
 # 按构建日志中的受管 .noindex App 路径打开
@@ -163,12 +163,15 @@ npm run build:desktop -- --debug
 打开 macOS 应用前可先核对配套命令行。分别运行 `"/path/to/Shifu.app/Contents/MacOS/shifu-app" --source-version` 和 `/path/to/shifu version`。两者的共享 Rust 源码一致时，输出的指纹相同。
 
 ```bash
-cargo test && scripts/dev/clippy.sh                 # 命令行和 hooks
-cargo build --release && bash scripts/smoke.sh       # 冒烟：专用 socket、临时目录、假 agent
-cd app && npm test && npm run build                  # 前端单测和类型检查
-cd app/src-tauri && cargo test                       # 桌面版后端
-cd app && SHIFU_APP_HOME=/tmp/shifu-dev SHIFU_APP_SOCKET=shifu-app-dev npm run tauri dev  # 开发模式
+cargo test && scripts/dev/clippy.sh
+cargo build --release && bash scripts/smoke.sh
+cd app && npm test && npm run build
+cd app/src-tauri && cargo test
+cd app && SHIFU_APP_HOME="$HOME/.shifu-dev" SHIFU_APP_SOCKET=shifu-app-dev npm run tauri dev
 ```
+
+每行依次是：命令行和 hooks；冒烟：专用 socket、临时目录、假 agent；前端单测和类型检查；桌面版后端；开发模式，用单独的目录和 tmux socket。
+
 
 开发时设 `SHIFU_APP_HOME`、`SHIFU_APP_SOCKET`，测试数据就不会和正在用的混在一起。
 

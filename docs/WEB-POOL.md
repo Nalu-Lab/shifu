@@ -9,13 +9,13 @@
 需要 Node.js 18+，以及一个本机已在运行的 Playwright 无界面 Chromium 服务端（例如 `chromium.launchServer({ headless: true, port: 9339 })`；不要自己设 `wsPath`：知道这个地址的网页或程序能控制你的账户，默认的随机地址猜不到）。把 `server.wsEndpoint()` 给出的完整地址填到下面的 `--endpoint`。`shifu web` 不自行下载或启动浏览器。
 
 ```bash
-if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
-cargo install --path . --locked --force
-npm --prefix web ci --ignore-scripts      # 只装一个固定版本的 playwright-core
+[ ! -e "$HOME/.cargo/bin/shifu" ] || cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)" &&
+cargo install --path . --root "$HOME/.cargo" --locked --force
+npm --prefix web ci --ignore-scripts
 shifu web serve --endpoint 'ws://127.0.0.1:9339/随机地址'
 ```
 
-安装包里 `shifu` 旁边的 `web/cli.mjs` 会被优先使用；也可用 `SHIFU_WEB_RUNTIME` 指定。运行目录默认 `~/.shifu/web`，可用 `SHIFU_WEB_HOME` 切换。客户端与服务端的 Playwright 版本须一致。
+`npm` 那一行只装一个固定版本的 playwright-core。安装包里 `shifu` 旁边的 `web/cli.mjs` 会被优先使用；也可用 `SHIFU_WEB_RUNTIME` 指定。运行目录默认 `~/.shifu/web`，可用 `SHIFU_WEB_HOME` 切换。客户端与服务端的 Playwright 版本须一致。
 
 ## 本机与内网地址
 

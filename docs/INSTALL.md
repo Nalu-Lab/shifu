@@ -10,9 +10,9 @@ Use the download for ordinary sessions; source-build instructions are in the dev
 **Permission mode:** Before your first conversation, Shifu asks once how agents may act, with Agent's own settings preselected; change it any time under Permissions in the new-task form. On the first-run screen this is the No confirmation switch, off by default (Agent's own settings) and saved when you press Start; if you skip that screen, Shifu asks before the first agent starts. With Agent's own settings, Shifu adds no approval-bypass flags and your agent's own configuration decides when it asks. Upgrades are not asked and keep their setting (0.4.3 and earlier default to no confirmation if it was never changed).
 <!-- /permission-mode -->
 
-With no confirmation, Claude, Codex, CodeBuddy, Kimi, Qwen Code and opencode start with flags such as `--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox` and `--yolo` (opencode with `--auto`, which still honours rules you explicitly deny). After a change, conversations started or resumed use the new setting; those already running keep the old one until you start them again (send or copy what you typed in their input box first; it is not kept). Antigravity's tool calls are approved automatically with no confirmation too. Pi and StepFun have no approval prompts: whatever you choose, they edit files and run commands without asking. Codex is also told, for that conversation only, that Shifu's own status hooks are trusted, so it does not ask you to review them; your own and a project's hooks still ask.
+With no confirmation, Claude, Codex, CodeBuddy, Kimi, Qwen Code and opencode start with flags such as `--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox` and `--yolo` (opencode with `--auto`, which still honours rules you explicitly deny). After a change, conversations started or resumed use the new setting; those already running keep the old one until you start them again (send or copy what you typed in their input box first; it is not kept). Antigravity's tool calls are approved automatically with no confirmation too. Pi and StepFun have no approval prompts: whatever you choose, they edit files and run commands without asking. opencode by default runs commands without asking too, until [its configuration file](AGENTS.md) says otherwise. Codex is also told, for that conversation only, that Shifu's own status hooks are trusted, so it does not ask you to review them; your own and a project's hooks still ask.
 
-Agents you start in a terminal of your own (the `shifu` workbench, `shifu new` without `--task`, `shifu qwen`) have a setting of their own: `agent_permissions` in `~/.shifu/settings.json`, `"own"` or `"bypass"`. With nothing saved there they ask, except where an earlier version already started agents in a terminal and the app is not set to Agent's own settings: that keeps no confirmation. Versions before 0.4.40 could save `"bypass"` there by themselves although you had chosen Agent's own settings in the app, so if you have used these commands, look once, and change it to `"own"` to be asked.
+Agents you start in a terminal of your own (the `shifu` workbench, `shifu new` without `--task`, `shifu qwen`) have a setting of their own: `agent_permissions` in `~/.shifu/settings.json`, `"own"` or `"bypass"`. With nothing saved there each agent's own settings decide, except where an earlier version already started agents in a terminal and the app is not set to Agent's own settings: that keeps no confirmation. Versions before 0.4.40 could save `"bypass"` there by themselves although you had chosen Agent's own settings in the app, so if you have used these commands, look once, and change it to `"own"` if you did not choose it.
 
 The app is signed with Apple's Developer ID and notarized by Apple, so macOS asks only once whether to open it. For upgrades from older versions, see [Upgrading](#upgrading).
 
@@ -89,8 +89,8 @@ Requires Rust and Node 20.19 or 22.12+.
 ```bash
 brew install tmux
 git clone https://github.com/Nalu-Lab/shifu && cd shifu
-if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
-cargo install --path .
+[ ! -e "$HOME/.cargo/bin/shifu" ] || cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)" &&
+cargo install --path . --root "$HOME/.cargo"
 cd app && npm install
 npm run build:desktop -- --debug
 # Open the app path printed by the build log in the managed .noindex cache
@@ -163,12 +163,15 @@ Issues and pull requests are welcome.
 To check a macOS bundle against its companion CLI before opening it, run `"/path/to/Shifu.app/Contents/MacOS/shifu-app" --source-version` and `/path/to/shifu version`. The two commands print the same fingerprint when their shared Rust source matches.
 
 ```bash
-cargo test && scripts/dev/clippy.sh                 # CLI and hooks
-cargo build --release && bash scripts/smoke.sh       # smoke test: own socket, temp folder, fake agents
-cd app && npm test && npm run build                  # frontend tests and type check
-cd app/src-tauri && cargo test                       # app backend
-cd app && SHIFU_APP_HOME=/tmp/shifu-dev SHIFU_APP_SOCKET=shifu-app-dev npm run tauri dev  # dev mode
+cargo test && scripts/dev/clippy.sh
+cargo build --release && bash scripts/smoke.sh
+cd app && npm test && npm run build
+cd app/src-tauri && cargo test
+cd app && SHIFU_APP_HOME="$HOME/.shifu-dev" SHIFU_APP_SOCKET=shifu-app-dev npm run tauri dev
 ```
+
+One line each, in this order: CLI and hooks; smoke test: own socket, temp folder, fake agents; frontend tests and type check; app backend; dev mode, with a home and a tmux socket of its own.
+
 
 Set `SHIFU_APP_HOME` and `SHIFU_APP_SOCKET` while developing so test data stays apart from the agents you are using.
 

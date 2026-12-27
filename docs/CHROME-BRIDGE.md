@@ -10,7 +10,7 @@
 
 1. 在仓库执行`node browser/chrome-session/cli.mjs chrome-prepare --output /absolute/new-component-directory`，输出目录需尚不存在。
 2. 命令返回`extensionPath`、`nativeManifest`、`chromeManifestDestination`和`runtime`。将生成的宿主JSON复制到返回的Chrome用户登记目录；已有同名登记时先核对，不覆盖未知安装。
-3. 打开`chrome://extensions`，开启开发者模式，加载生成的`extensionPath`目录（加载后立即开启自动接入）。更新已有组件时重新加载扩展。这个版本首次启用即开启自动接入；若之前明确暂停，则保留暂停状态，点一次图标恢复。
+3. 打开`chrome://extensions`，开启开发者模式，加载生成的`extensionPath`目录。更新已有组件时重新加载扩展。这个版本首次启用即开启自动接入；若之前明确暂停，则保留暂停状态，点一次图标恢复。
 4. AUTO表示连接已就绪。Chrome可能显示调试提示；该提示由Chrome管理。
 
 Chrome组件保持一个本地Node连接进程，以便后续任务页免点击接入。它不创建浏览器或启动项；全局暂停或明确停止后退出。连接意外断开只有限重连传输，旧任务保留待核查，不自动重放页面动作。
@@ -48,6 +48,6 @@ node <CLI> request
 
 This optional local component attaches to an exact task tab after one-time enablement. It uses Chrome's debugger/native-messaging APIs, retains the user's existing browser session, and limits active bindings to three. No per-page toolbar click, debugging port, copied profile, or global tab scan is required. AUTO indicates readiness; the toolbar action globally pauses/resumes and persists that setting.
 
-Prepare with `node browser/chrome-session/cli.mjs chrome-prepare --output /absolute/new-directory`, register the returned native-host manifest (if one with that name is registered already, check it first and do not overwrite it), then load/reload the unpacked extension. Loading it turns automatic access on at once. Use the returned Node CLI, set `SHIFU_BROWSER_HOME` to the Chrome runtime directory, and send requests on stdin. `attach` requires `bindingId:"chrome_<actual-tab-id>"` and the exact `expectedUrl`; continue with join/claim/observe/act. Release a task with the user control API to detach while retaining its page. A single local process remains while automatic access is enabled; stop or the toolbar pause ends it.
+Prepare with `node browser/chrome-session/cli.mjs chrome-prepare --output /absolute/new-directory`, register the returned native-host manifest (if one with that name is registered already, check it first and do not overwrite it), then load/reload the unpacked extension. Loading it turns automatic access on at once, unless you had paused it before. Use the returned Node CLI, set `SHIFU_BROWSER_HOME` to the Chrome runtime directory, and send requests on stdin. `attach` requires `bindingId:"chrome_<actual-tab-id>"` and the exact `expectedUrl`; continue with join/claim/observe/act. Release a task with the user control API to detach while retaining its page. A single local process remains while automatic access is enabled; stop or the toolbar pause ends it.
 
 Ordinary text fields, exact native selects, approved native file inputs and declared text postconditions are supported. Custom widgets and cross-origin frames require further support. Page-level business authorization still applies. This source module is separate from the existing official Playwright CLI and does not update packaged desktop downloads.

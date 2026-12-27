@@ -23,7 +23,7 @@
 
    ```sh
    mkdir -p "$HOME/.cargo/bin"
-   if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
+   [ ! -e "$HOME/.cargo/bin/shifu" ] || cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)" &&
    install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
    ```
 

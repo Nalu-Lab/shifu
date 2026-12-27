@@ -30,7 +30,7 @@
 
 Works with **Claude Code · Codex · Kimi · CodeBuddy · Antigravity · opencode · Pi**, plus optional **StepFun** and **Qwen Code**. Your own CLI can be added in [`agents.json`](docs/AGENTS.md).
 
-> **Early version.** Primarily used on Apple Silicon Macs, available as an Apple Silicon preview package (signed with Apple's Developer ID and notarized by Apple) or source build. Before the first conversation Shifu asks once how agents may act, with each agent's own settings preselected. Only if you choose no-confirmation mode do Claude, Codex, CodeBuddy, Kimi, Qwen Code and opencode edit files and run commands without individual approval (upgrades keep their existing setting, see [permission mode](docs/INSTALL.md)); Antigravity's tool calls are then approved automatically too. Pi and StepFun have no approval prompts at all, and agents you start with `shifu` in a terminal have a setting of their own. Read the [launch instructions](#quick-start) and [known issues](#known-issues) before installing.
+> **Early version.** Primarily used on Apple Silicon Macs, available as an Apple Silicon preview package (signed with Apple's Developer ID and notarized by Apple) or source build. Before the first conversation Shifu asks once how agents may act, with each agent's own settings preselected. Only if you choose no-confirmation mode do Claude, Codex, CodeBuddy, Kimi, Qwen Code and opencode edit files and run commands without individual approval (upgrades keep their existing setting, see [permission mode](docs/INSTALL.md)); Antigravity's tool calls are then approved automatically too. Pi and StepFun have no approval prompts at all, opencode by default runs commands without asking, and agents you start with `shifu` in a terminal have a setting of their own. Read the [launch instructions](#quick-start) and [known issues](#known-issues) before installing.
 
 ## Quick start
 
@@ -259,8 +259,8 @@ Requires Rust and Node 20.19 or 22.12+.
 ```bash
 brew install tmux
 git clone https://github.com/Nalu-Lab/shifu && cd shifu
-if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
-cargo install --path .
+[ ! -e "$HOME/.cargo/bin/shifu" ] || cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)" &&
+cargo install --path . --root "$HOME/.cargo"
 cd app && npm install
 npm run build:desktop -- --debug
 # Open the app path printed by the build log in the managed .noindex cache
@@ -272,13 +272,16 @@ npm run build:desktop -- --debug
 <summary><strong>Development</strong></summary>
 
 ```bash
-cargo test && scripts/dev/clippy.sh                 # CLI and hooks
-cargo build --release && bash scripts/smoke.sh       # smoke test: own socket, temp folder, fake agents
-python3 tests/test_autopilot.py                     # isolated controller fixtures; no live dispatch
-cd app && npm test && npm run build                  # frontend tests and type check
-cd app/src-tauri && cargo test                       # app backend
-cd app && SHIFU_APP_HOME=/tmp/shifu-dev SHIFU_APP_SOCKET=shifu-app-dev npm run tauri dev  # dev mode
+cargo test && scripts/dev/clippy.sh
+cargo build --release && bash scripts/smoke.sh
+python3 tests/test_autopilot.py
+cd app && npm test && npm run build
+cd app/src-tauri && cargo test
+cd app && SHIFU_APP_HOME="$HOME/.shifu-dev" SHIFU_APP_SOCKET=shifu-app-dev npm run tauri dev
 ```
+
+One line each, in this order: CLI and hooks; smoke test: own socket, temp folder, fake agents; isolated controller fixtures, no live dispatch; frontend tests and type check; app backend; dev mode, with a home and a tmux socket of its own.
+
 
 Developer build caches default to 8 GiB / 3 idle days; see [build-cache documentation](docs/BUILD-CACHE.md).
 

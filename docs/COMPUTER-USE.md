@@ -57,12 +57,12 @@ Tools: `guide`, `doctor` (read-only diagnosis), `request_access` (ask for a gran
 
 Download: the released Shifu.app carries the helper (`Contents/Resources/helpers/`). Clicking Set Up for Computer use in Setup Checklist…, or running any `shifu computer` command for the first time (`shifu computer install` does only this step), checks its signature and puts it at `~/Applications/Shifu Computer Use.app`; an installed copy is left alone. Then run `shifu computer permissions` (or Allow in Setup Checklist) and grant the permissions yourself in System Settings.
 
-To install from source, run this in the repository root:
+To install from source, run this in the repository root. The first line is needed only once; it creates a fixed signing identity for this Mac:
 
 ```bash
-bash scripts/local-signing.sh create   # once only: create a fixed signing identity for this Mac
-if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
-cargo install --path . --locked --force
+bash scripts/local-signing.sh create
+[ ! -e "$HOME/.cargo/bin/shifu" ] || cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)" &&
+cargo install --path . --root "$HOME/.cargo" --locked --force
 bash scripts/install-computer.sh
 shifu computer doctor
 shifu computer permissions

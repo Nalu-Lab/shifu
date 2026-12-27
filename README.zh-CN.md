@@ -30,7 +30,7 @@
 
 支持 **Claude Code · Codex · Kimi · CodeBuddy · Antigravity · opencode · Pi**，以及可选的 **StepFun** 和 **Qwen Code**；自己的 CLI 可以写进 [`agents.json`](docs/AGENTS.zh-CN.md)。
 
-> **早期版本。** 目前主要在 Apple Silicon Mac 上使用，可下载 Apple Silicon 预发布包或从源码编译；下载包用 Apple 开发者证书签名并经 Apple 公证。第一次开对话前 Shifu 会问一次 Agent 的权限，默认选「按 Agent 自己的设置」；只有你选「免确认（全权）」时，Claude、Codex、CodeBuddy、Kimi、Qwen Code 和 opencode 修改文件、执行命令才不再逐项询问（从旧版升级的保持原来的设置，见[权限模式](docs/INSTALL.zh-CN.md)），Antigravity 的工具调用这时也自动批准。Pi 和 StepFun 根本没有批准提示；在终端里用 `shifu` 开的 Agent 有自己的权限设置。安装前请读[启动说明](#快速开始)和[已知问题](#已知问题)。
+> **早期版本。** 目前主要在 Apple Silicon Mac 上使用，可下载 Apple Silicon 预发布包或从源码编译；下载包用 Apple 开发者证书签名并经 Apple 公证。第一次开对话前 Shifu 会问一次 Agent 的权限，默认选「按 Agent 自己的设置」；只有你选「免确认（全权）」时，Claude、Codex、CodeBuddy、Kimi、Qwen Code 和 opencode 修改文件、执行命令才不再逐项询问（从旧版升级的保持原来的设置，见[权限模式](docs/INSTALL.zh-CN.md)），Antigravity 的工具调用这时也自动批准。Pi 和 StepFun 根本没有批准提示，opencode 默认执行命令也不问；在终端里用 `shifu` 开的 Agent 有自己的权限设置。安装前请读[启动说明](#快速开始)和[已知问题](#已知问题)。
 
 ## 快速开始
 
@@ -259,8 +259,8 @@ Shifu 不提供公共托管账号，不收集遥测。状态、任务、布局�
 ```bash
 brew install tmux
 git clone https://github.com/Nalu-Lab/shifu && cd shifu
-if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
-cargo install --path .
+[ ! -e "$HOME/.cargo/bin/shifu" ] || cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)" &&
+cargo install --path . --root "$HOME/.cargo"
 cd app && npm install
 npm run build:desktop -- --debug
 # 按构建日志中的受管 .noindex App 路径打开
@@ -272,13 +272,16 @@ npm run build:desktop -- --debug
 <summary><strong>开发</strong></summary>
 
 ```bash
-cargo test && scripts/dev/clippy.sh                 # 命令行和 hooks
-cargo build --release && bash scripts/smoke.sh       # 冒烟：专用 socket、临时目录、假 agent
-python3 tests/test_autopilot.py                     # 后台托管：临时数据与隔离 CLI，不派发真实任务
-cd app && npm test && npm run build                  # 前端单测和类型检查
-cd app/src-tauri && cargo test                       # 桌面版后端
-cd app && SHIFU_APP_HOME=/tmp/shifu-dev SHIFU_APP_SOCKET=shifu-app-dev npm run tauri dev  # 开发模式
+cargo test && scripts/dev/clippy.sh
+cargo build --release && bash scripts/smoke.sh
+python3 tests/test_autopilot.py
+cd app && npm test && npm run build
+cd app/src-tauri && cargo test
+cd app && SHIFU_APP_HOME="$HOME/.shifu-dev" SHIFU_APP_SOCKET=shifu-app-dev npm run tauri dev
 ```
+
+每行依次是：命令行和 hooks；冒烟：专用 socket、临时目录、假 agent；后台托管：临时数据与隔离 CLI，不派发真实任务；前端单测和类型检查；桌面版后端；开发模式，用单独的目录和 tmux socket。
+
 
 开发构建缓存默认按 8 GiB / 3 天回收，详见[构建缓存说明](docs/BUILD-CACHE.md)。
 
