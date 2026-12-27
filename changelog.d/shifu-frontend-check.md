@@ -1,2 +1,0 @@
-- 只需在已提交的版本上检查一次桌面前端时，可运行 `scripts/dev/check-frontend.sh`，检查结束后自动移除本次生成的依赖和构建文件。
-- For a one-off check of a committed desktop frontend, run `scripts/dev/check-frontend.sh`. Its temporary dependencies and build output are removed when the check finishes.
