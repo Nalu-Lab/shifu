@@ -930,6 +930,21 @@ mod tests {
         assert_eq!(r["result"]["foregroundGate"]["idleSeconds"], 30.0);
         assert!(r["result"]["foregroundGate"]["admittedAt"].is_null());
     }
+    /// Starting the relay can take seconds: input the person made meanwhile is theirs, not the agent's.
+    #[test]
+    fn the_agents_own_input_counts_from_the_check_just_before_the_write() {
+        let dir = crate::test_common::test_dir::TestDir::new("computer-own-input");
+        let clock = dir.join("foreground-input.json");
+        // Away for 100 s when the command starts; at the write, last seen 30 s ago.
+        let gate = foreground::Gate { clock: Some(clock.clone()), ..foreground::test_gate(foreground::Mode::WhenIdle, vec![100.0, 30.0]) };
+        let r = execute_gated(request("click", json!({"restoreWindow":true,"elementIndex":1})), &gate, |q, gate| {
+            if let Some(refusal) = gate.refusal(&q) { return Ok(refusal); }
+            Ok(if q["method"] == "handshake" { restoring_helper() } else { json!({"ok":true,"result":{"action":{"targetWindowId":1}}}) })
+        }).unwrap();
+        assert_eq!((&r["ok"], &r["result"]["foregroundGate"]["idleSeconds"]), (&json!(true), &json!(30.0)), "{r}");
+        let own: foreground::OwnInput = serde_json::from_slice(&std::fs::read(&clock).unwrap()).unwrap();
+        assert!((own.from - own.person_last_input - 30.0).abs() < 0.01, "{own:?}");
+    }
     /// `execute` with the typing question on, as outside tests.
     fn execute_typing(request: Value, mut call: impl FnMut(Value) -> Result<Value, String>) -> Result<Value, String> {
         let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
