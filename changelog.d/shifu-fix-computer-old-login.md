@@ -1,0 +1,2 @@
+- Mac 没重启、只是桌面登录重来过时，更早打开的对话里 Computer Use 也能连续使用，不再每次操作后断开；辅助程序真启动不了时，会说明原因和该怎么办。（还没装）
+- Computer use keeps working in conversations that are older than the Mac's last desktop login, instead of disconnecting after each request. When the helper cannot start there, the error says why and what to do.
