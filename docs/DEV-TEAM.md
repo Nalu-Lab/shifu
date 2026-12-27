@@ -229,6 +229,10 @@ kept here.
   Eddie before anything needs his screen.
 - **The running Shifu is not a test fixture** (AGENTS.md rule 5). Every test command goes through
   `scripts/dev/isolated-test.sh`, for example `scripts/dev/isolated-test.sh cargo test`.
+- For one frontend check of a clean commit, run `scripts/dev/check-frontend.sh`. It uses the isolation wrapper,
+  builds the remote module, runs `npm ci`, the app tests and the frontend build in a temporary copy of HEAD.
+  It needs the matching `wasm-bindgen` in `target/remote-tools/bin`, on PATH or passed as an executable path.
+  For uncommitted edits or a build you want to keep, use the usual commands in the worktree.
 - **No `git stash`.** The stash is shared by every worktree of a repository; two agents have popped each other's work
   into the wrong one. Set work aside with a commit on your own branch or a patch file.
 - **A script or test deletes only what it created**, and never follows a path it was handed into something that
