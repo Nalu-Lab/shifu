@@ -1,2 +1,0 @@
-- 用隔离脚本运行 Rust 测试和检查时，各工作区的编译结果纳入同一份缓存预算。没有待回收项时，跳过全机文件占用扫描。
-- Isolated Rust tests and checks share a cache budget across worktrees. When nothing needs reclaiming, they skip the system-wide scan for open files.

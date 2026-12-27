@@ -32,6 +32,7 @@ jobs:
       - run: python3 scripts/release/test_update_manifest.py
       # Package links: relink-docs.py (run by package.sh and package-remote-mac.sh).
       - run: python3 scripts/release/test_relink_docs.py
+      - run: python3 scripts/release/test_check_docs.py
       # The portrait encoder never writes over its lossless masters (encode-portraits.py).
       - run: python3 scripts/test_encode_portraits.py
       # clippy.sh pins an exact Rust release, and this job runs it.

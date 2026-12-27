@@ -1,17 +1,24 @@
 # Shifu {{VERSION}} 预发布包 · Apple Silicon
 
+**更新、退出或重启旧版 Shifu，或安装更新的 `shifu` 命令之前：**
+
+- 回复和目标：0.4.36 及更早的版本关闭时不会问，写好的字就没有了。先把写了还没发送的回复都发出去，或复制到别的 App 里，正在编辑的任务目标先保存。
+- 手机网页：重新载入会清掉上面写的字，0.4.37 及更早的版本退出登录也会。先把那些回复发出去或复制下来，停止远程入口之前也一样。字已经看不见的，不要点开对话去找：0.4.40 的说明里写了[怎么取回](docs/UPDATES.md#0440-预发布--2026-12-27)。
+- 电脑操作截图：从 0.4.35 起，App 和 `shifu` 命令会永久删除超过 7 天的。从 0.4.34 或更早的版本来的，先把想留的从 `~/.shifu/computer/screenshots/` 复制到 `~/.shifu` 以外、你自己的文件夹。
+
 这是 App、CLI 和可选电脑操作辅助程序的配套版本。不要覆盖正在运行的 App；安装前退出 Shifu 并保留旧 App/CLI 备份，现有会话和设置目录无需删除。
 
 以后升级：这一版起 Shifu 能在 App 里更新自己（菜单 Shifu →「检查更新…」，打开后每天也会悄悄查一次），App 自带的 CLI 和已装的电脑操作组件随之更新；只有另装在 `~/.cargo/bin` 的 CLI 要从新包里重装。
 
 1. 在下载目录运行 `shasum -a 256 -c SHA256SUMS`，解压后在本目录再次运行同一命令。
 2. 通过 Finder 将 `Shifu.app` 放到 `~/Applications`，首次安装需创建该目录。
-3. 可选：要在终端里直接用 `shifu` 命令时，在本目录安装匹配 CLI。App 自带同版命令行（`Shifu.app/Contents/Resources/bin/shifu`），对话状态、提醒和项目经理不需要这一步。这一段会先重新校验（目录要完整：`Shifu.app` 是拷走的，不是移走的），校验不过就什么都不改；已有的 `web` 先改名备份，不删除：
+3. 可选：要在终端里直接用 `shifu` 命令时，在本目录安装匹配 CLI。App 自带同版命令行（`Shifu.app/Contents/Resources/bin/shifu`），对话状态、提醒和项目经理不需要这一步。这一段会先重新校验（目录要完整：`Shifu.app` 是拷走的，不是移走的），校验不过就什么都不改；已有的 `shifu` 先复制一份，已有的 `web` 先改名，两样都留作备份：
 
    ```sh
    shasum -a 256 -c SHA256SUMS && (
      set -e
      mkdir -p "$HOME/.cargo/bin"
+     if [ -e "$HOME/.cargo/bin/shifu" ]; then cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-$(date +%Y%m%d%H%M%S)"; fi
      install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
      if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
      ditto bin/web "$HOME/.cargo/bin/web"

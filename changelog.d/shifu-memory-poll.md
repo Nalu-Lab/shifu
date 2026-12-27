@@ -1,2 +1,0 @@
-- 内存读数更新较慢时，师傅会等这次读取完成，再按时刷新，避免后台扫描越积越多。
-- When a memory reading is slow, Shifu skips timer ticks until it finishes so background scans do not pile up.

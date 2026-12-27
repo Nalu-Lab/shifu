@@ -1,2 +1,0 @@
-- 终端连续刷屏时，Shifu 会等窗口写完一批内容再取下一批，减少长时间输出后窗口占用的内存。（还没装）
-- During continuous terminal output, Shifu waits for the terminal to write each batch before fetching the next, reducing the memory the window retains after a long stream. (Not installed yet.)

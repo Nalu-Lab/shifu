@@ -119,6 +119,104 @@ def check_package_guides():
             fail(f"{rel}: the block that installs the CLI in ~/.cargo/bin is not docs/INSTALL.md's; copy it from there, whole")
 
 
+# Closing an older Shifu loses replies and goals, loading its phone page again loses what is typed there, and a newer app or
+# command deletes old screenshots. The whole list is the install guide's, under Upgrading; each phrase stands for one of them.
+UPGRADE_LISTS = [
+    ("docs/INSTALL.md", "## Upgrading\n\n", ["have not sent", "save a goal", "phone page", "~/.shifu/computer/screenshots/"],
+     ["README.md", "scripts/release/INSTALL.en.md", "docs/REMOTE-RELAY.md"]),
+    ("docs/INSTALL.zh-CN.md", "## 升级\n\n", ["还没发送的回复", "正在编辑的任务目标", "手机网页", "~/.shifu/computer/screenshots/"],
+     ["README.zh-CN.md", "scripts/release/INSTALL.zh-CN.md", "docs/REMOTE-RELAY.zh-CN.md"]),
+]
+LEADS_TO_LOSS = re.compile(
+    r"Update and Restart|更新并重启|[Qq]uit (Shifu|the (old|older) app)|退出 ?(Shifu|旧 ?App|旧版)|[Rr]estart Shifu|重启 ?Shifu|cargo/bin/shifu\"|"
+    r"cargo install --path|install-remote\.sh|[Uu]pdate (Shifu|the app and)|(配套|成对)更新|remote stop|stop shifu-relay|“退出”撤销|"
+    r"[Cc]los(e|ing) the window|[Qq]uitting and reopening|(close|quit) (any time|or quit)|关掉(窗口| ?Shifu|它)|随时关掉|copy to `~/Applications`|拷进 `~/Applications`|copy the app to <|把 App 拷贝到 ?<|"
+    r"(重新载入|刷新)手机(网页|页面)|[Rr]eload the phone page|load the phone page again")
+NOT_TO = re.compile(r"([Dd]o not|[Dd]on't|[Nn]ever|without|no need to) (quit|restart|close|reload|update)[^.;:]*|(不要|不用|不必|无需)(退出|重启|关掉|更新|重新载入)[^。；：，]*")
+# What is typed in an agent's own input box goes with these, whatever the version: the same line says so.
+STARTS_AGAIN = re.compile(
+    r"[Rr]estart(ing)? the (remote )?Mac|restart(ed)? (this agent|the conversation|them)|start them again|exit and resume|\"Restart chats\"|"
+    r"重启 ?Mac|重启(电脑|远端 Mac)|重新启动以后|退出并继续")
+SECTION = re.compile(r"#{1,6} |.*<(summary|article|section)\b")  # each is read on its own: people jump to one
+KEPT = 'cp -p "$HOME/.cargo/bin/shifu" "$HOME/.cargo/bin/shifu.before-'
+SAYS_IT = re.compile(r"#(upgrading|升级)\)|^\*\*(Before you update, quit or restart|更新、退出或重启旧版)")
+FOR_DEVELOPERS = {"docs/ARCHITECTURE.md", "docs/BUILD-CACHE.md", "docs/DEV-TEAM.md", "docs/ONBOARDING.md", "docs/RELEASING.md"}
+OLD_NOTES = {"docs/UPDATES.md"}  # each version's own words
+
+
+def from_root(rel):
+    """The file with its relative links as paths from the repository's root. A guide in scripts/release/ is written for the
+    root of the package, where docs/ is as here."""
+    base = "" if rel.startswith("scripts/release/") else os.path.dirname(rel)
+
+    def link(m):
+        path, hash_, anchor = m.group(1).partition("#")
+        if not path or ":" in path:
+            return m.group(0)
+        path = os.path.normpath(os.path.join(base, path)).replace(os.sep, "/")
+        if not os.path.exists(os.path.join(ROOT, path)):
+            fail(f"{rel}: links to {path}, which does not exist")
+        return f"]({path}{hash_}{anchor})"
+    return re.sub(r"\]\(([^)\s]+)\)", link, read(rel))
+
+
+def guide_faults(text):
+    """Where a guide has people do something that loses what they have, before it says so: (line number, what is missing)."""
+    faults, said, before = [], False, ""
+    for n, line in enumerate(text.split("\n"), 1):
+        if re.match(r" *(cargo install --path|install -m 755 bin/shifu) ", line):
+            if line.lstrip().startswith("cargo") and '--root "$HOME/.cargo"' not in line:
+                faults.append((n, 'installs shifu wherever cargo is set to; name the place that was copied: --root "$HOME/.cargo"'))
+            if KEPT not in before or before.lstrip().startswith("#") or not before.endswith(("&&", "; fi")):
+                faults.append((n, "puts a new shifu over the one that may be there; copy that one first, as docs/INSTALL.md does"))
+        does = NOT_TO.sub("", line)
+        said = bool(SAYS_IT.search(line)) or (said and not SECTION.match(line))
+        if LEADS_TO_LOSS.search(does) and not said:
+            faults.append((n, "has people close, replace or reload Shifu before it says what to save; link to docs/INSTALL.md#upgrading first"))
+        if STARTS_AGAIN.search(does) and not re.search("input box|输入框", before + line):
+            faults.append((n, "has people start a conversation or the Mac again; say there that what is typed in the agent's input box is lost"))
+        before = line if line.strip() else before
+    return faults
+
+
+def check_before_upgrading():
+    """A guide that has people close, replace or reload an older Shifu says first what they lose by it: with the install
+    guide's list, word for word, or with a link to it."""
+    for guide, heading, words, copies in UPGRADE_LISTS:
+        found = re.search(re.escape(heading) + r"(\*\*.+\*\*\n\n(?:- .+\n)+)", from_root(guide))
+        if not found or any(w not in found.group(1) for w in words):
+            fail(f"{guide}: its upgrade section does not begin with what to save first ({', '.join(words)})")
+            continue
+        for rel in copies:
+            if found.group(1) not in from_root(rel):
+                fail(f"{rel}: what to save before quitting or updating is not {guide}'s list; copy it from there")
+        prompt = re.search(r"```text\n(.*?)\n```", read(guide), re.S)  # README's is the same (check_install_texts)
+        for w in words:
+            if not prompt or w not in prompt.group(1):
+                fail(f"{guide}: the Option A prompt does not say what to save first ({w})")
+        wait = re.search(r"wait until I say it is done|等我说好了再往下做", prompt.group(1)) if prompt else None
+        if not wait or wait.start() > re.search(r"Shifu\.app", prompt.group(1)).start():
+            fail(f"{guide}: the Option A prompt does not have the agent wait for that before it copies the app")
+    listed = subprocess.run(["git", "-C", ROOT, "ls-files", "-z", "README*.md", "docs/*.md", "scripts/release/INSTALL.*.md", "remote/deploy/README.md"],
+                            capture_output=True, text=True, check=True).stdout.split("\0")
+    for rel in filter(None, listed):
+        if rel in FOR_DEVELOPERS | OLD_NOTES or rel.count("/") > 1 and not rel.startswith(("scripts/", "remote/")):
+            continue
+        for n, what in guide_faults(read(rel)):
+            fail(f"{rel}:{n}: {what}")
+    # The website's source has both languages in one section.
+    for part in re.split(r"(?=<(?:article|section|details)\b)", read("site/src/index.html").split("<body", 1)[1]):
+        found = LEADS_TO_LOSS.search(part)
+        if found and not ('#upgrading"' in part and '#升级"' in part):
+            fail(f"site/src/index.html: \"{found.group(0)}\" without a link to what to save first, in both languages")
+    for n, line in enumerate(read("site/src/index.html").split("\n"), 1):
+        found = re.search("copy the app to <|把 App 拷贝到 ?<", line)
+        if found and not re.search('#(upgrading|升级)"', line[:found.start()]):
+            fail(f"site/src/index.html:{n}: has people copy the app before it says what to save")
+        if STARTS_AGAIN.search(line) and not re.search("input box|输入框", line):
+            fail(f"site/src/index.html:{n}: has people restart the Mac without saying that typed text is lost")
+
+
 def app_bundles_cli(tag, use_tree):
     """Whether the release's Shifu.app carries its own CLI (tauri bundles cli-bundle/ as Resources/bin)."""
     conf = None
@@ -250,6 +348,7 @@ def main():
     check_links(tag)
     check_install_texts()
     check_package_guides()
+    check_before_upgrading()
     bundles = app_bundles_cli(tag, use_tree=bool(args.tag))
     check_cli_step(bundles, version)
     check_permission(build, version)

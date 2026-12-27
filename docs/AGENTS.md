@@ -61,7 +61,7 @@ Events from child sessions with a `parentID` are ignored.
 
 - **Resume and model.** Shifu passes `--session <id>` when it has a saved ID and `--continue` otherwise. It sets the model with `-m provider/model`. The app runs `opencode models` to list the choices.
 - **Permissions.** **No confirmation** adds `--auto`, which approves permissions except those the user has explicitly set to `deny`. **Agent's own settings** adds no flags. To make the verified version of opencode ask before running Bash, set `"permission": {"bash": "ask"}` in its configuration.
-- **Configuration details.** If you set `OPENCODE_CONFIG_CONTENT` yourself, Shifu replaces that variable for conversations it starts. opencode itself can install `@opencode-ai/plugin` in `~/.config/opencode`, creating `node_modules` and `package.json` even when launched directly. Its `--pure` option disables external plugins, including the Shifu status plugin.
+- **Configuration details.** If you set `OPENCODE_CONFIG_CONTENT` yourself, Shifu replaces that variable for conversations it starts, so permission rules kept in it (`ask`, `deny`) no longer apply: put them in opencode's configuration file. opencode itself can install `@opencode-ai/plugin` in `~/.config/opencode`, creating `node_modules` and `package.json` even when launched directly. Its `--pure` option disables external plugins, including the Shifu status plugin.
 
 ## Pi
 
