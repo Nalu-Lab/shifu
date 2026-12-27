@@ -544,6 +544,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             Some("pixel_fallback_needs_background") => ("use_background", crate::lang::tr("这个控件只能按像素点击或滚动，前台模式不这样做；请去掉 --restore-window 重试，走带核对的后台路径", "This element can only be clicked or scrolled by pixels, which foreground mode does not do; retry without --restore-window so the checked background path is used")),
             // The screen locked during a wait: the action was not written, and the next step is the person's.
             Some("screen_locked") => ("wait", foreground::screen_locked_message()),
+            Some("relay_unavailable") => ("stop", crate::lang::tr("辅助程序没能启动或连不上，什么都没有读取或发出；按 error 里的说明处理，不要反复重试", "The helper could not be started or reached, so nothing was read or sent; follow what the error says, and do not retry over and over")),
             Some("computer_stopped") => ("stop", crate::lang::tr("本人已停止 Agent 操作这台 Mac；不要重试或绕过，等本人恢复后再重新观察", "The person has stopped agents on this Mac; do not retry or get around it, and observe again once they resume")),
             Some("sign_in_protected" | "secure_field_protected") => ("stop", crate::lang::tr("这个窗口或表单里有密码框：登录和认证由本人完成，Agent 不在里面输入或点击；请本人处理", "This window or form has a password field: signing in is the person's to do, and agents neither type nor click in it; ask the person")),
             Some("window_unchecked") => ("stop", crate::lang::tr("这个窗口太大（或层级太深），查不完是否有密码框，所以不接受 Agent 输入；请本人完成这一步", "This window is too large (or too deep) to check fully for a password field, so it takes no agent input; ask the person to do this step")),
@@ -1269,6 +1270,7 @@ mod tests {
     #[test]
     fn recovery_advice_preserves_error_and_never_replays_input() {
         for (code, next) in [("permission_denied", "check_permissions"), ("window_not_focused", "observe"), ("transport_error", "observe"), ("app_blocked", "stop"), ("invalid_argument", "stop"),
+            ("relay_unavailable", "stop"),
             ("display_capture_not_actionable", "observe")] {
             let error = json!({"code":code,"message":"original cause"});
             let mut calls = 0;
