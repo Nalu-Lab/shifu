@@ -29,6 +29,19 @@ fn launcher_supplies_only_environment_credentials_and_its_isolated_settings() {
     let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu")).arg("qwen").args(args)
         .env("SHIFU_HOME", &root).env("SHIFU_QWEN_BIN", &fake)
         .env("DASHSCOPE_API_KEY", "synthetic-credential-do-not-persist").output().unwrap();
+    // Nothing chosen yet: Qwen's own prompts, the first time and every later time, although Shifu's `qwen` folder is
+    // there by then; the choice made in the app beside it counts the same (#621).
+    fs::create_dir_all(root.join("app")).unwrap();
+    fs::create_dir_all(root.join("computer")).unwrap();
+    fs::write(root.join("app/settings.json"), r#"{"agent_permissions":"own"}"#).unwrap();
+    for _ in 0..2 {
+        let output = run(&["--resume", "exact-session"]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let output: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output["args"], json!(["--resume", "exact-session", "--model", "auto"]));
+        assert!(root.join("qwen/shifu-settings.json").is_file());
+    }
+    fs::write(root.join("settings.json"), r#"{"agent_permissions":"bypass"}"#).unwrap();
     let output = run(&["--model", "qwen3.8-flash", "--resume", "exact-session"]);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let output: Value = serde_json::from_slice(&output.stdout).unwrap();
