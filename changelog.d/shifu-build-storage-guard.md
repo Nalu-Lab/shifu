@@ -1,0 +1,2 @@
+- 开发构建的缓存回收阈值最多为 8 GiB 和 3 天。已移除工作区的闲置缓存会优先回收。
+- Developer builds cap cache retention at 8 GiB and 3 idle days and reclaim unused caches of removed worktrees first.
