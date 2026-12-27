@@ -1168,13 +1168,14 @@ mod tests {
         let cache = SearchCache::default();
         let session = Session { agent: "busy", kind: "codex", session_id: "a" };
         let link = |text: &str| format!("{}\n", serde_json::json!({"type":"assistant","message":{"role":"assistant","content":text}}));
-        let text = link("[Old](old.md)") + &user_line(&"x".repeat(3 * 1024 * 1024)) + &asked("waiting")
+        let text = link("[Old](old.md)") + &user_line(&format!("large {}", "x".repeat(1536 * 1024))).repeat(2) + &asked("waiting")
             + &link("[New](new.md) NEEDLE");
         let path = scratch.write("test.jsonl", &text);
         cache.paths.lock().unwrap().insert(("codex".into(), "a".into()), Lookup::Found(path.clone()));
         let sessions = std::slice::from_ref(&session);
         cache.warm(sessions);
         assert_eq!(cache.pending_questions(sessions)["a"].len(), 1);
+        assert_eq!(cache.search(sessions, "large")[0].count, 2);
         assert_eq!(cache.search(sessions, "needle")[0].snippet, "[New](new.md) NEEDLE");
         assert_eq!(cache.codex_file_link_labels(&session).iter().map(|l| l.label.clone()).collect::<Vec<_>>(), ["New", "Old"]);
         assert!(retained_messages(&cache) <= 2 * 1024 * 1024);

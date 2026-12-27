@@ -1270,6 +1270,7 @@ export class Sidebar {
   private setQuery(query: string): void {
     this.query = query;
     this.hits = [];
+    if (!query.trim()) this.results.replaceChildren();
     this.results.scrollTop = 0;
     this.render();
     this.searchText(query);
