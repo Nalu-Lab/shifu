@@ -54,6 +54,7 @@ class FrontendCheck(unittest.TestCase):
         (self.repo / ".gitignore").write_text("target/\nnode_modules/\ndist/\nremote/crypto/pkg/\n")
         (scripts / "build-remote-crypto.sh").write_text("""set -eu
 test -z "${SHIFU_ID-}"
+test -z "${CARGO_TARGET_DIR-}${CARGO_BUILD_TARGET_DIR-}${CARGO_BUILD_BUILD_DIR-}"
 test "$PWD" != "$CHECKOUT"
 test "$(target/remote-tools/bin/wasm-bindgen)" = "fixture tool"
 echo "$PWD" >> "$TRACE"
@@ -112,6 +113,7 @@ esac
         # A caller can have a different app/ on the shell's directory search path.
         self.env["CDPATH"] = str(self.root)
         self.env["NODE_ENV"] = "production"
+        self.env.update(CARGO_TARGET_DIR="outer", CARGO_BUILD_TARGET_DIR="outer", CARGO_BUILD_BUILD_DIR="outer")
         keep = self.repo / "app/node_modules/keep"
         keep.parent.mkdir()
         keep.write_text("original")
