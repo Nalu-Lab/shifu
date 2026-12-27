@@ -36,8 +36,12 @@ pub struct Gate {
     /// outside tests; `test_gate` leaves it off for fake helpers that do not answer the question.
     pub typing_wait: bool,
     /// Whether this Mac's screen is locked (`screen_locked`); `None` when macOS cannot be asked. Locked, reads and
-    /// actions are refused before anything is sent (`computer::dispatch`).
+    /// actions are refused before anything is sent (`screen_refusal`).
     pub screen_locked: Box<dyn Fn() -> Option<bool>>,
+    /// `in_desktop_session`; asked only when `screen_locked` has no answer.
+    pub in_desktop_session: fn() -> bool,
+    /// What `refusal` measured when it last let a foreground request go: only input after that can be the agent's.
+    pub admitted: std::cell::RefCell<Option<Value>>,
 }
 
 /// Foreground clicks and keys are posted at the HID tap, so the input clock counts them as the person's.
@@ -74,7 +78,37 @@ impl Gate {
         )?;
         Ok(Gate { mode, idle_seconds, person_idle: Box::new(seconds_since_person_input), sleep: Box::new(std::thread::sleep),
             clock: Some(computer_home.join("foreground-input.json")), stop: Box::new(|| false), typing_wait: true,
-            screen_locked: Box::new(screen_locked) })
+            screen_locked: Box::new(screen_locked), in_desktop_session, admitted: Default::default() })
+    }
+
+    /// What stands in for `request` when it must not go to the relay now; `None` lets it go. `runtime::send`, the one
+    /// place the CLI and MCP write to a relay, asks this for every request, once it is connected and just before it
+    /// writes. What is asked comes from the request alone, so nobody on the way there can leave it out: is the screen
+    /// locked, has the caller given up, and for the foreground or the clipboard, is the person away.
+    pub fn refusal(&self, request: &Value) -> Option<Value> {
+        if let Some(refusal) = self.screen_refusal(request) { return Some(refusal); }
+        // After it, as it can take a moment (`in_desktop_session`).
+        if (self.stop)() { return Some(super::observation::not_sent()); }
+        match admit(self, reason(request["method"].as_str().unwrap_or(""), &request["params"])?, Duration::ZERO) {
+            Ok(admitted) => { self.admitted.replace(Some(admitted)); None }
+            Err(mut refusal) => { refusal["result"]["notSent"] = json!(true); Some(refusal) }
+        }
+    }
+
+    /// What a read or an action gets instead of being sent while the screen is locked: the next step is the person's
+    /// (unlocking), so the agent waits instead of reading "window not found" into it. Also where macOS does not say
+    /// whether it is locked, outside the desktop session: nothing else would keep agents off a locked screen there.
+    /// Three requests neither read nor act and always go: `handshake` (`capabilities`), `relayInfo` and `stop`.
+    pub fn screen_refusal(&self, request: &Value) -> Option<Value> {
+        if matches!(request["method"].as_str(), Some("handshake" | "relayInfo" | "stop")) { return None; }
+        let (next_step, message) = match (self.screen_locked)() {
+            Some(true) => ("wait", screen_locked_message().to_string()),
+            None if !(self.in_desktop_session)() => ("stop", outside_desktop_session(crate::lang::tr("这里问不到 macOS 屏幕是否锁着，所以什么都没有读取或发出",
+                "macOS does not say here whether the screen is locked, so nothing was read or sent"))),
+            _ => return None,
+        };
+        Some(json!({"ok":false,"error":{"code":"screen_locked","message":message},
+            "result":{"notSent":true,"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":next_step,"message":message}}}))
     }
 
     fn own_input(&self) -> Option<OwnInput> {
@@ -112,9 +146,10 @@ pub fn policy(mode: Option<&str>, idle: Option<&str>, settings: &Value) -> Resul
     Ok((mode, idle_seconds))
 }
 
-/// Why a request takes the foreground or the clipboard, if it does at the start.
+/// Why a request takes the foreground or the clipboard, if it does.
 pub fn reason(method: &str, params: &Value) -> Option<&'static str> {
     if params["restoreWindow"] == true { Some("restore_window") }
+    else if params["briefForeground"] == true { Some("foreground_fallback") }
     else if uses_clipboard(method, params) { Some("clipboard") }
     else { None }
 }
@@ -172,8 +207,8 @@ const TYPING_WINDOW_SECONDS: f64 = 3.0;
 
 /// Answers to the typing question that end the wait and stand for the action, which is not sent: the person's Stop
 /// (since the action was accepted), and the protections and grant refusals that would refuse the action itself.
-/// Any other failure (an older helper that does not know the question, an app it cannot find) is no reason to wait,
-/// and the action goes.
+/// So does a question that was not sent (`result.notSent`: no relay to ask, or the screen locked). Any other failure
+/// (an older helper that does not know the question, an app it cannot find) is no reason to wait, and the action goes.
 pub const ENDS_TYPING_WAIT: [&str; 10] = ["computer_stopped", "app_blocked", "shifu_protected", "security_prompt_protected", "permission_denied",
     "grant_required", "grant_scope", "grant_expired", "grant_revoked", "task_unknown"];
 
@@ -196,7 +231,7 @@ pub fn wait_while_typing(gate: &Gate, budget: Duration, mut query: impl FnMut() 
                 "recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":message}}})));
         }
         let mut state = query()?;
-        if ENDS_TYPING_WAIT.contains(&state["error"]["code"].as_str().unwrap_or("")) {
+        if state["result"]["notSent"] == true || ENDS_TYPING_WAIT.contains(&state["error"]["code"].as_str().unwrap_or("")) {
             if !state["result"].is_object() { state["result"] = json!({}); }
             state["result"]["notSent"] = json!(true);
             return Ok(Err(state));
@@ -289,18 +324,26 @@ pub fn screen_locked() -> Option<bool> {
 #[cfg(not(target_os = "macos"))]
 pub fn screen_locked() -> Option<bool> { None }
 
+/// Whether this process is in the Mac's desktop session. A tmux server that outlived a desktop login is not
+/// (`launchctl managername` says `Background` there instead of `Aqua`), nor is any conversation in it. No answer within
+/// two seconds counts as not.
+pub fn in_desktop_session() -> bool { says_aqua(std::process::Command::new("/bin/launchctl").arg("managername"), Duration::from_secs(2)) }
+
+fn says_aqua(ask: &mut std::process::Command, timeout: Duration) -> bool {
+    let limits = crate::subprocess::Limits { timeout, max_bytes: 64, own_group: true };
+    crate::subprocess::run(ask.stdin(std::process::Stdio::null()), &limits).is_ok_and(|out| !out.timed_out() && out.stdout.trim_ascii() == b"Aqua")
+}
+
+/// A failure outside the desktop session, with what the person can do about it.
+pub fn outside_desktop_session(failure: &str) -> String {
+    crate::trf!("{failure}。这个对话不在 Mac 当前的桌面会话里，可能比上次登录 Mac 还早。请告诉本人：重启 Mac 并登录，再在 Shifu 里恢复对话；不要自行结束任何对话",
+        "{failure}. This conversation is outside the Mac's desktop session; it may be older than the last Mac login. Tell the person: restart the Mac, log in, then resume the conversations in Shifu. Do not end any conversation yourself")
+}
+
 /// What to do about `screen_locked`: wait for the person.
 pub fn screen_locked_message() -> &'static str {
     crate::lang::tr("这台 Mac 的屏幕已锁定，什么都没有读取或发出。等本人解锁后再试；不要反复重试，也不要尝试解锁",
         "This Mac's screen is locked, so nothing was read or sent. Try again once the person has unlocked it; do not retry over and over or try to unlock it")
-}
-
-/// What a read or an action gets while the screen is locked: nothing was read or sent, and the next step is the
-/// person's (unlocking), so the agent waits instead of reading "window not found" into it.
-pub fn screen_locked_refusal() -> Value {
-    let message = screen_locked_message();
-    json!({"ok":false,"error":{"code":"screen_locked","message":message},
-        "result":{"notSent":true,"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"wait","message":message}}})
 }
 
 #[cfg(test)]
@@ -315,6 +358,8 @@ pub fn test_gate(mode: Mode, idle: Vec<f64>) -> Gate {
         stop: Box::new(|| false),
         typing_wait: false,
         screen_locked: Box::new(|| None),
+        in_desktop_session: || true,
+        admitted: Default::default(),
     }
 }
 
@@ -360,7 +405,7 @@ mod tests {
         let log = sleeps.clone();
         let gate = Gate { mode: Mode::WhenIdle, idle_seconds: DEFAULT_IDLE_SECONDS, person_idle: Box::new(|| Some(100.0)),
             sleep: Box::new(move |d| log.borrow_mut().push(d)), clock: None, stop: Box::new(|| false), typing_wait: true,
-            screen_locked: Box::new(|| None) };
+            screen_locked: Box::new(|| None), in_desktop_session: || true, admitted: Default::default() };
         // They stop after two answers: go ahead, having waited.
         let mut answers = vec![typing(), typing(), stopped()].into_iter();
         let waited = wait_while_typing(&gate, Duration::from_secs(90), || answers.next().unwrap()).unwrap().unwrap();
@@ -378,10 +423,24 @@ mod tests {
         assert!(asked > 1, "it waited and asked again");
         // A helper that cannot answer (older, or the app is not found) is no reason to wait.
         assert!(wait_while_typing(&gate, Duration::from_secs(90), || Ok(json!({"ok":false,"error":{"code":"invalid_request"}}))).unwrap().is_ok());
+        // A question that was not sent (no relay to ask) says nothing about the person: the action does not go.
+        let unasked = wait_while_typing(&gate, Duration::from_secs(90), || Ok(super::super::observation::not_written("relay_unavailable", "no helper"))).unwrap().unwrap_err();
+        assert_eq!((&unasked["error"]["code"], &unasked["result"]["notSent"]), (&json!("relay_unavailable"), &json!(true)));
         // The caller cancels during the wait: refused, unsent.
         let gate = Gate { stop: Box::new(|| true), ..test_gate(Mode::WhenIdle, vec![100.0]) };
         let r = wait_while_typing(&gate, Duration::from_secs(90), typing).unwrap().unwrap_err();
         assert_eq!((r["error"]["code"].as_str(), r["result"]["notSent"].as_bool()), (Some("cancelled"), Some(true)));
+    }
+
+    #[test]
+    fn a_session_question_that_gets_no_answer_does_not_hang_and_means_no() {
+        let ask = |script: &str, timeout: u64| says_aqua(std::process::Command::new("/bin/sh").args(["-c", script]), Duration::from_millis(timeout));
+        assert!(ask("echo Aqua", 30_000));
+        assert!(!ask("echo Background", 30_000));
+        let since = Instant::now();
+        assert!(!ask("echo Aqua; exec sleep 60", 500));
+        assert!(since.elapsed() < Duration::from_secs(30), "{:?}", since.elapsed());
+        assert!(!says_aqua(&mut std::process::Command::new("/nonexistent/launchctl"), Duration::from_secs(30)));
     }
 
     #[test]
