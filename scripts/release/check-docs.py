@@ -120,11 +120,11 @@ def check_package_guides():
 
 
 # Closing an older Shifu loses replies and goals, loading its phone page again loses what is typed there, and a newer app or
-# command deletes old screenshots. The whole list is the install guide's, under Upgrading; each word stands for one of them.
+# command deletes old screenshots. The whole list is the install guide's, under Upgrading; each phrase stands for one of them.
 UPGRADE_LISTS = [
-    ("docs/INSTALL.md", "## Upgrading\n\n", ["repl", "goal", "phone page", "~/.shifu/computer/screenshots/"],
+    ("docs/INSTALL.md", "## Upgrading\n\n", ["have not sent", "save a goal", "phone page", "~/.shifu/computer/screenshots/"],
      ["README.md", "scripts/release/INSTALL.en.md", "docs/REMOTE-RELAY.md"]),
-    ("docs/INSTALL.zh-CN.md", "## 升级\n\n", ["回复", "目标", "手机网页", "~/.shifu/computer/screenshots/"],
+    ("docs/INSTALL.zh-CN.md", "## 升级\n\n", ["还没发送的回复", "正在编辑的任务目标", "手机网页", "~/.shifu/computer/screenshots/"],
      ["README.zh-CN.md", "scripts/release/INSTALL.zh-CN.md", "docs/REMOTE-RELAY.zh-CN.md"]),
 ]
 LEADS_TO_LOSS = re.compile(
