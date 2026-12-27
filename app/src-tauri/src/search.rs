@@ -99,8 +99,8 @@ impl FileIdx {
     /// Newest first, with the same limit across the disk and memory portions. A failed read can hide a
     /// conflicting label, so the caller must discard the result in that case.
     fn recent(&self, file: Option<&File>, mut visit: impl FnMut(&str)) -> bool {
+        let Some(file) = file else { return false };
         for span in self.replies.iter().rev() {
-            let Some(file) = file else { return false };
             let mut seen = false;
             if read_lines(file, span.clone(), None, |range, _, message| {
                 if let Some(msg) = message
@@ -277,13 +277,19 @@ fn read_lines(mut file: &File, span: Range<u64>, query: Option<&Query>, mut visi
     if span.is_empty() {
         return Ok(true);
     }
-    file.seek(SeekFrom::Start(span.start))?;
+    // For a saved search range, include the preceding newline in the first buffered read.
+    let start = if query.is_some() { span.start.saturating_sub(1) } else { span.start };
+    file.seek(SeekFrom::Start(start))?;
     let mut offset = span.start;
-    let len = span.end - offset;
+    let len = span.end - start;
     // Most of a transcript is tool calls and their output; every message carries a role, so only lines with one
     // are parsed (a few hundred of Codex's 6000).
     let role = memchr::memmem::Finder::new(b"\"role\"");
     let mut reader = std::io::BufReader::with_capacity(len.min(256 * 1024) as usize, file.take(len));
+    if start != offset {
+        if reader.fill_buf()?.first() != Some(&b'\n') { return Ok(false) }
+        reader.consume(1);
+    }
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -1184,10 +1190,11 @@ mod tests {
         // Roll even the link window off disk, then replace the file. Neither old text nor its budget survives.
         std::io::Write::write_all(&mut file, link("plain").repeat(32).as_bytes()).unwrap();
         assert!(cache.codex_file_link_labels(&session).is_empty());
-        let replacement = scratch.write("replacement", &user_line("replacement"));
+        let replacement = scratch.write("replacement", &link("[replacement](replacement.md)"));
         std::fs::rename(&replacement, &path).unwrap();
         assert!(cache.search(sessions, "needle").is_empty());
         assert_eq!(cache.search(sessions, "replacement")[0].count, 1);
+        assert!(!cache.slot(&path).lock().unwrap().recent(None, |_| panic!("cannot trust a label without a current transcript")));
         assert_eq!(retained_messages(&cache), cache.retained.load(Ordering::Relaxed));
     }
 
@@ -1236,18 +1243,22 @@ mod tests {
         let cache = SearchCache::default();
         let session = Session { agent: "chat", kind: "codex", session_id: "chat" };
         let prefix = user_line("first needle") + &user_line(&"x".repeat(PER_TRANSCRIPT + 1));
-        let path = scratch.write("test.jsonl", &(prefix.clone() + &user_line("old needle")));
+        let path = scratch.write("test.jsonl", &(prefix.clone() + "{} \n" + &user_line("old needle")));
         cache.paths.lock().unwrap().insert(("codex".into(), "chat".into()), Lookup::Found(path.clone()));
         let sessions = std::slice::from_ref(&session);
         cache.warm(sessions);
         // Same inode, more bytes, but the old end of the last message is now inside the new one.
-        std::fs::write(&path, prefix + &user_line("new longer needle") + &asked("new")).unwrap();
+        std::fs::write(&path, prefix.clone() + "{} \n" + &user_line("new longer needle") + &asked("new")).unwrap();
         for _ in 0..2 {
             let hits = cache.search(sessions, "needle");
             assert_eq!(hits.len(), 1);
             assert_eq!((hits[0].count, hits[0].snippet.as_str()), (2, "new longer needle"));
             assert_eq!(cache.pending_questions(sessions)["chat"].len(), 1);
         }
+        // Move just the start of the second range back one byte. Its final newline stays in place.
+        std::fs::write(&path, prefix + "{}\n" + &user_line("new! longer needle") + &asked("new") + "{}\n").unwrap();
+        let hits = cache.search(sessions, "needle");
+        assert_eq!((hits[0].count, hits[0].snippet.as_str()), (2, "new! longer needle"));
     }
 
     #[test]

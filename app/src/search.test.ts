@@ -19,7 +19,7 @@ describe("transcript search while an earlier read is pending", () => {
     const apply = vi.fn();
     const failed = vi.fn();
     const search = transcriptSearch(load, apply, failed);
-    return { search, load, apply, failed, finish: () => finish([]), reject: () => reject(new Error("failed")) };
+    return { search, load, apply, failed, finish: (hits: Hit[] = []) => finish(hits), reject: () => reject(new Error("failed")) };
   }
 
   it("runs only the first and the newest settled query", async () => {
@@ -29,13 +29,14 @@ describe("transcript search while an earlier read is pending", () => {
       await vi.advanceTimersByTimeAsync(200);
     }
     expect(t.load.mock.calls).toEqual([["0"]]);
-    t.finish();
+    t.finish([{ agent: "old", count: 1, snippet: "0", user: true }]);
     await vi.advanceTimersByTimeAsync(0);
     expect(t.load.mock.calls).toEqual([["0"], ["49"]]);
     expect(t.apply).not.toHaveBeenCalled();
-    t.finish();
+    const newest = [{ agent: "new", count: 9, snippet: "第49次", user: false }];
+    t.finish(newest);
     await vi.advanceTimersByTimeAsync(0);
-    expect(t.apply).toHaveBeenCalledTimes(1);
+    expect(t.apply.mock.calls).toEqual([[newest]]);
   });
 
   it("clearing discards the result, queued read and any late error", async () => {
