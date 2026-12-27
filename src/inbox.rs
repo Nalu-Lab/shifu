@@ -735,7 +735,8 @@ pub fn composer_empty(kind: Kind, screen: &str) -> bool {
 /// above, which can carry a label, and below. They start at the screen's edge and a draft's further lines are
 /// indented, so a draft that ends in the prompt mark, or holds a pasted rule, is not taken for an empty box. Codex: the
 /// box's line holds only its dim placeholder, which it draws only while nothing is typed (on every Codex screen on
-/// Eddie's Mac, 2026-12-06), and a blank line follows; with colour off nothing counts.
+/// Eddie's Mac, 2026-12-06). A blank line follows, or matching rules frame the single line (#607). With colour
+/// off nothing counts.
 pub fn box_surely_empty(kind: Kind, screen: &str) -> bool {
     let styled: Vec<Vec<(char, bool)>> = screen.lines().map(styled).collect();
     let plain: Vec<String> = styled.iter().map(|line| line.iter().map(|(c, _)| c).collect()).collect();
@@ -752,10 +753,21 @@ pub fn box_surely_empty(kind: Kind, screen: &str) -> bool {
             only_dim && upper && lower
         }
         // Codex draws its placeholder, dim, only while nothing is typed; typed words are not dim, and without colour
-        // the two cannot be told apart. Under an empty box comes a blank line before its footer.
+        // the two cannot be told apart. Older versions leave a blank line before the footer.
         Kind::Codex => {
             let text: String = after.iter().filter(|(_, dim)| *dim).map(|(c, _)| c).collect();
-            coloured && only_dim && text.trim() == "Ask Codex to do anything" && rest.first().is_some_and(|l| l.trim().is_empty())
+            if !coloured || !only_dim || text.trim() != "Ask Codex to do anything" {
+                return false;
+            }
+            let Some(below) = rest.first() else { return false };
+            if below.trim().is_empty() {
+                return true;
+            }
+            // Codex 0.180.0 draws both rules from the left edge across the box. A pasted rule inside a
+            // multiline draft is indented. Never accept a lone divider, a partial border or a continuation.
+            let rule = below.trim_end();
+            at > 0 && lines[at].starts_with(marker) && lines[at - 1].trim_end() == rule
+                && rule.chars().all(|c| c == '─') && rule.chars().count() >= lines[at].trim_end().chars().count()
         }
         _ => false,
     }
@@ -2300,6 +2312,36 @@ mod tests {
         assert!(!box_surely_empty(Kind::Codex, "» \n  GPT-5 migration plan\n\n  GPT-6.2-Sol xhigh\n  ← for agents · ? for shortcuts"));
         assert!(!box_surely_empty(Kind::Codex, "» \n\n  GPT-5 migration plan\n  Preserve the customer notes."));
     }
+    #[test]
+    fn codex_bordered_box_needs_two_matching_rules_and_the_dim_placeholder() {
+        // capture-pane -e from an isolated Codex 0.180.0 at 67 columns, with and without typed text (#607).
+        let rule = format!("\x1b[38;5;244m{}", "─".repeat(67));
+        let prompt = "\x1b[1m\x1b[39m›\x1b[0m ";
+        let hint = "\x1b[2mAsk Codex to do anything\x1b[0m";
+        let captured = format!("{rule}\n{prompt}{hint}\n{rule}\n\x1b[39m  \x1b[1m?\x1b[0m for shortcuts");
+        let empty = |screen: &str| box_surely_empty(Kind::Codex, screen);
+        assert!(empty(&captured));
+        assert!(empty(&captured.replace('›', "»")));
+        for draft in [
+            "unsent words", "Ask Codex to do anything", "\x1b[2mAsk Codex to do anything\x1b[0m draft",
+            "Ask Codex to do anything This is a deliberately long unsent\n  draft to test line wrapping.",
+            "\n  second line", "\x1b[2mAsk Codex to do anything\x1b[0m\n  more", "",
+        ] {
+            assert!(!empty(&captured.replace(hint, draft)), "{draft:?}");
+        }
+        let line = format!("{prompt}{hint}");
+        for other in ["text", "─", "─────────────── padded ──", &format!("  {rule}"), &"─".repeat(66)] {
+            assert!(!empty(&format!("{other}\n{line}\n{rule}")));
+            assert!(!empty(&format!("{rule}\n{line}\n{other}")));
+        }
+        assert!(!empty(&format!("{line}\n{rule}")));
+        assert!(!empty(&format!("{rule}\n{line}")));
+        assert!(!empty(&format!("{rule}\n  {line}\n{rule}")));
+        assert!(!empty(&format!("─\n{line}\n─")));
+        assert!(!empty(&format!("  {rule}\n{line}\n  {rule}")));
+        assert!(!empty(&format!("{rule}\n› Ask Codex to do anything\n{rule}")));
+    }
+
     #[test]
     fn codex_with_the_agents_footer_marks_its_box_with_a_double_angle() {
         // Captured with `capture-pane -e` from Codex with the "← for agents" footer (2026-11-29): an earlier

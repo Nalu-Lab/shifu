@@ -1,0 +1,2 @@
+- 新版 Codex 在输入框上下都画横线时，师傅能识别空框，结束对话和自动休眠时不再把灰色提示误认成草稿。未发送的文字仍会阻止关闭。
+- Shifu recognizes the empty input box between two rules in current Codex. The dim hint no longer prevents ending or sleeping a conversation. Unsent text still keeps it open.
