@@ -607,6 +607,10 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
     let response = observation::execute_gated(request, gate, |r: Value, before_write: &dyn Fn() -> Option<Value>| {
         let prepares = r["preparing"] == true;
         let question = r["method"] == "typingState";
+        // Checked again just before the request, and what prepares it, is written, once the relay and its helper are
+        // up: the screen may have locked during an idle or typing wait, or while the helper started. Never for what is
+        // read after it.
+        let checked = !sent && locks_matter(&r);
         if !prepares { sent = true; }
         // Between the typing questions, the switch as the relay reads it for the action: a Stop since the action was
         // accepted (even one already lifted) ends the wait, as the action's own refusal.
@@ -617,9 +621,6 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
                 Err(e) => return Ok(record::stopped_refusal(Some(e))),
             }
         }
-        // Checked again just before it is written, once the relay and its helper are up: the screen may have locked
-        // during an idle or typing wait, or while the helper started. Never for what is read back after an action.
-        let checked = locks_matter(&r) && (prepares || r["method"] == method.as_str());
         let mut response = call(r, &|| before_write().or_else(|| checked.then(|| gate.screen_refusal()).flatten()));
         if prepares && let Ok(reply) = &mut response {
             let echoed = reply.as_object_mut().and_then(|o| o.remove("preparing")).is_some_and(|v| v == true);

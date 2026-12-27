@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::cell::LazyCell;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -257,33 +257,28 @@ type Started = Box<dyn FnMut() -> bool>;
 fn connect(home: &Path, start: impl FnOnce(&Path) -> Result<Started, String>, request: &Value) -> Result<Option<UnixStream>, String> {
     private_dir(home)?;
     let socket = home.join("bridge.sock");
-    let stream = match UnixStream::connect(&socket) {
-        Ok(s) => s,
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
-            let stop = request["method"] == "stop";
-            let log = home.join("runtime.log");
-            let logged = fs::metadata(&log).map_or(0, |m| m.len());
-            let mut started: Started = if stop { Box::new(|| false) } else { start(&log)? };
-            let until = Instant::now() + Duration::from_secs(12);
-            loop {
-                match UnixStream::connect(&socket) {
-                    Ok(s) => break s,
-                    Err(e) => {
-                        // One started by another conversation at the same moment may be on its way instead.
-                        let over = !started() && !relay_running(home);
-                        if over && stop { return Ok(None); }
-                        if over || Instant::now() >= until {
-                            let why = last_line(&log, logged).filter(|_| over).unwrap_or_else(|| e.to_string());
-                            return Err(crate::trf!("辅助程序没能启动：{why}；见 {}", "The helper did not start: {why}; see {}", log.display()));
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                }
-            }
-        }
+    let mut error = match UnixStream::connect(&socket) {
+        Ok(s) => return Ok(Some(s)),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => e,
         Err(e) => return Err(e.to_string()),
     };
-    Ok(Some(stream))
+    let stop = request["method"] == "stop";
+    let log = home.join("runtime.log");
+    let logged = fs::metadata(&log).map_or(0, |m| m.len());
+    let mut started: Started = if stop { Box::new(|| false) } else { start(&log)? };
+    // For a start that hangs: one that fails ends the wait at once.
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        // One started by another conversation at the same moment may be on its way instead.
+        let over = !started() && !relay_running(home);
+        if over && stop { return Ok(None); }
+        if over || Instant::now() >= until {
+            let why = last_line(&log, logged).filter(|_| over).unwrap_or_else(|| error.to_string());
+            return Err(crate::trf!("辅助程序没能启动：{why}；见 {}", "The helper did not start: {why}; see {}", log.display()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        match UnixStream::connect(&socket) { Ok(s) => return Ok(Some(s)), Err(e) => error = e }
+    }
 }
 
 fn start_relay(log: &Path) -> Result<Started, String> {
@@ -308,11 +303,8 @@ fn relay_running(home: &Path) -> bool {
 
 /// The last line written to the relay's log after its first `from` bytes: why it ended (`main` prints that).
 fn last_line(log: &Path, from: u64) -> Option<String> {
-    let mut log = File::open(log).ok()?;
-    log.seek(SeekFrom::Start(from)).ok()?;
-    let mut text = String::new();
-    log.read_to_string(&mut text).ok()?;
-    text.lines().last().map(|line| line.trim_start_matches("shifu: ").to_string())
+    let text = String::from_utf8_lossy(fs::read(log).ok()?.get(from as usize..)?).into_owned();
+    Some(text.lines().last()?.trim_start_matches("shifu: ").to_string())
 }
 
 /// Replaces a relay started by an older Shifu, which would not check the stop switch, keep the record or check
@@ -958,7 +950,8 @@ mod tests {
     /// `open` and a fake helper.
     #[derive(Clone)]
     struct Relays {
-        home: std::sync::Arc<crate::test_common::test_dir::TestDir>,
+        home: PathBuf,
+        _home: Owned,
         open: &'static str,
         desktop: bool,
         /// How long the helper takes to come up (`None`: it never does), and how many requests it answers before it is
@@ -971,16 +964,20 @@ mod tests {
         opened: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    /// The test's own hold on its home, which goes with the test, failed or not; the threads' copies have none.
+    struct Owned(Option<crate::test_common::test_dir::TestDir>);
+    impl Clone for Owned { fn clone(&self) -> Self { Self(None) } }
+
     impl Relays {
         fn new(open: &'static str, desktop: bool, late: Option<Duration>) -> Self {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             // In /tmp, as a socket's path must stay short.
-            let home = format!("/tmp/shifu-relay-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-            Self { home: std::sync::Arc::new(crate::test_common::test_dir::TestDir::create(home).unwrap()), open, desktop, late, answers: usize::MAX,
+            let home = PathBuf::from(format!("/tmp/shifu-relay-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            Self { _home: Owned(Some(crate::test_common::test_dir::TestDir::create(home.clone()).unwrap())), home, open, desktop, late, answers: usize::MAX,
                 limit: START_LIMIT, sent: Default::default(), opened: Default::default() }
         }
 
-        fn home(&self) -> &Path { self.home.path() }
+        fn home(&self) -> &Path { &self.home }
         fn sent(&self) -> Vec<String> { self.sent.lock().unwrap().clone() }
         fn opened(&self) -> usize { self.opened.load(std::sync::atomic::Ordering::SeqCst) }
 
@@ -1096,8 +1093,8 @@ mod tests {
         let relays = Relays::new("ends", false, Some(Duration::from_millis(400)));
         assert_eq!(relays.ask("stop"), json!({"ok":true,"result":{"stopped":true}}));
         assert_eq!(relays.opened(), 0, "none was running, and none was started");
-        let _started = relays.start(&relays.home().join("runtime.log")).unwrap();
-        while !relay_running(relays.home()) { std::thread::sleep(Duration::from_millis(5)); }
+        let mut started = relays.start(&relays.home().join("runtime.log")).unwrap();
+        while !relay_running(relays.home()) { assert!(started()); std::thread::sleep(Duration::from_millis(5)); }
         assert_eq!(relays.ask("stop")["result"]["stopped"], true);
         relays.gone();
         assert_eq!(relays.sent(), ["handshake"], "it was up, and is stopped");
@@ -1144,7 +1141,7 @@ mod tests {
                 let changed = |what: &'static str| { let seen = relays.clone(); move || changes == what && !seen.sent().is_empty() };
                 let (active, locked) = (changed("active"), changed("locked"));
                 let gate = Gate { person_idle: Box::new(move || Some(if active() { 0.5 } else { 100.0 })), screen_locked: Box::new(move || Some(locked())),
-                    ..test_gate(Mode::WhenIdle, vec![]) };
+                    typing_wait: true, ..test_gate(Mode::WhenIdle, vec![]) };
                 let response = send(&relays, mcp, &gate, words);
                 let case = format!("{open}, mcp {mcp}, {words:?}, {changes}: {response}");
                 assert_eq!(response["error"]["code"].as_str(), refused, "{case}");

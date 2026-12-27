@@ -266,7 +266,8 @@ pub fn not_sent() -> Value {
 /// for the agent's own input. A failure that may come after a write stays an `Err`.
 pub fn not_written(code: &str, message: &str) -> Value {
     json!({"ok":false,"error":{"code":code,"message":message},
-        "result":{"notSent":true,"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop"}}})
+        "result":{"notSent":true,"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop",
+            "message":crate::lang::tr("什么都没有发出，原因见 error；不会自动重试", "Nothing was sent; error says why, and nothing is retried automatically")}}})
 }
 
 /// A poll that found no relay is a failed call, not a response: its `notSent` would be read as being about the action
@@ -536,9 +537,9 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         // The poll that answered last does not know the action waited for the person to stop typing.
         if !typing_pause.is_null() { response["result"]["typingPause"] = typing_pause; }
     }
-    // The CLI's own refusal while the person keeps typing already says what to do next.
-    let gate_refusal = response["error"]["code"] == "user_active" && response["result"]["recovery"].is_object();
-    if response["ok"] == false && !gate_refusal {
+    // What this process refused or could not send (`notSent`, or the person kept typing) already says what to do next.
+    let says_next = response["result"]["recovery"].is_object() && (response["error"]["code"] == "user_active" || response["result"]["notSent"] == true);
+    if response["ok"] == false && !says_next {
         if !response["result"].is_object() { response["result"] = json!({}); }
         let (next_step, message) = match response["error"]["code"].as_str() {
             // Only the helper's refusal reaches here (the CLI's own carry their recovery): typing started after the
@@ -549,9 +550,6 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             Some("needs_grants") => ("window_capture", crate::lang::tr("这个辅助程序或转接进程太旧，不能按授权拍整屏；请改用一个窗口的截图或 zoom --app --window-id，或更新 Shifu", "This helper or relay is too old to capture a display within a grant; use a window's screenshot or zoom --app --window-id instead, or update Shifu")),
             Some("display_capture_not_actionable") => ("observe", crate::lang::tr("显示器截图和显示器区域 zoom 的 captureId 只用来看，不能用来瞄准动作，什么也没发送；先观察目标窗口（get-app-state，或带 --window-id 的 zoom），用那张截图的 captureId", "A display screenshot's or display zoom's captureId is for looking, not for aiming; nothing was sent. Observe the target window (get-app-state, or zoom with --window-id) and use that capture's captureId")),
             Some("pixel_fallback_needs_background") => ("use_background", crate::lang::tr("这个控件只能按像素点击或滚动，前台模式不这样做；请去掉 --restore-window 重试，走带核对的后台路径", "This element can only be clicked or scrolled by pixels, which foreground mode does not do; retry without --restore-window so the checked background path is used")),
-            Some("relay_unavailable") => ("stop", crate::lang::tr("辅助程序没有运行，什么都没有发出；原因见 error，需要本人处理的请告诉本人", "The helper is not running, so nothing was sent; error says why. If it needs the person, tell them")),
-            // The screen locked during a wait: the action was not written, and the next step is the person's.
-            Some("screen_locked") => ("wait", foreground::screen_locked_message()),
             Some("computer_stopped") => ("stop", crate::lang::tr("本人已停止 Agent 操作这台 Mac；不要重试或绕过，等本人恢复后再重新观察", "The person has stopped agents on this Mac; do not retry or get around it, and observe again once they resume")),
             Some("sign_in_protected" | "secure_field_protected") => ("stop", crate::lang::tr("这个窗口或表单里有密码框：登录和认证由本人完成，Agent 不在里面输入或点击；请本人处理", "This window or form has a password field: signing in is the person's to do, and agents neither type nor click in it; ask the person")),
             Some("window_unchecked") => ("stop", crate::lang::tr("这个窗口太大（或层级太深），查不完是否有密码框，所以不接受 Agent 输入；请本人完成这一步", "This window is too large (or too deep) to check fully for a password field, so it takes no agent input; ask the person to do this step")),

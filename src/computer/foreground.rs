@@ -79,10 +79,9 @@ impl Gate {
             screen_locked: Box::new(screen_locked), in_desktop_session })
     }
 
-    /// What a read or an action gets instead of being sent while the screen is locked: nothing was read or sent, and
-    /// the next step is the person's (unlocking), so the agent waits instead of reading "window not found" into it.
-    /// The same where macOS does not say whether it is locked, outside the desktop session: nothing else would keep
-    /// agents off a locked screen there.
+    /// What a read or an action gets instead of being sent while the screen is locked: the next step is the person's
+    /// (unlocking), so the agent waits instead of reading "window not found" into it. Also where macOS does not say
+    /// whether it is locked, outside the desktop session: nothing else would keep agents off a locked screen there.
     pub fn screen_refusal(&self) -> Option<Value> {
         let (next_step, message) = match (self.screen_locked)() {
             Some(true) => ("wait", screen_locked_message().to_string()),
