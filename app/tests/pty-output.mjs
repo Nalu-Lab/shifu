@@ -5,12 +5,19 @@ import { emit } from "@tauri-apps/api/event";
 const batches = new Map();
 
 export function send(id, data) {
-  const batch = typeof data === "string" ? new TextEncoder().encode(data).buffer : data;
   if (!batches.has(id)) batches.set(id, []);
-  batches.get(id).push(batch);
+  const queue = batches.get(id);
+  if (typeof data === "string" && typeof queue.at(-1) === "string") {
+    queue[queue.length - 1] += data;
+    return;
+  }
+  queue.push(data);
   return emit("pty-ready", id);
 }
 
 export function read(id) {
-  return batches.get(id)?.shift() ?? null;
+  const queue = batches.get(id);
+  const data = queue?.shift() ?? null;
+  if (!queue?.length) batches.delete(id);
+  return typeof data === "string" ? new TextEncoder().encode(data).buffer : data;
 }

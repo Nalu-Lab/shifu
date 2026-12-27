@@ -46,6 +46,8 @@ export async function startPtyBus(): Promise<void> {
 /** A read returns the next UTF-8 batch, null while quiet, or a final exit after all output was written. */
 type Batch = ArrayBuffer | number[] | null | { code: number | null };
 const readers = new Map<number, { wake(): void; stop(): void }>();
+const EAGER_BYTES = 16 * 1024;
+const MAX_WRITE = 128 * 1024;
 
 /** The native buffer holds early output until registration. Just one read or terminal write per attachment
  *  may be in flight. Asking again with the same byte count replays a lost response without advancing the pump. */
@@ -54,9 +56,23 @@ export function register(id: number, handler: PtyHandler): void {
   let written = 0;
   let busy = false;
   let again = false;
+  let caughtUp = false;
   let stopped = false;
   let delay = 25;
-  let retry: ReturnType<typeof setTimeout> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  // xterm 6 splits larger binary writes at 128 KiB and can lose a character spanning that
+  // boundary. Keep one write outstanding and acknowledge the full batch only after the last part.
+  function write(data: Uint8Array, done: () => void): void {
+    if (stopped) return;
+    if (data.length <= MAX_WRITE) {
+      handler.data(data, done);
+      return;
+    }
+    let end = MAX_WRITE;
+    while ((data[end] & 0xc0) === 0x80) end--;
+    handler.data(data.subarray(0, end), () => write(data.subarray(end), done));
+  }
 
   function wake(): void {
     if (stopped) return;
@@ -67,28 +83,33 @@ export function register(id: number, handler: PtyHandler): void {
     }
     busy = true;
     again = false;
+    clearTimeout(timer);
     invoke<Batch>("pty_read", { id, written }).then((batch) => {
       if (stopped) return;
       delay = 25;
       if (batch instanceof ArrayBuffer || Array.isArray(batch)) {
         // When the custom protocol fails Tauri can fall back to postMessage and a JSON byte array.
         const bytes = Array.isArray(batch) ? Uint8Array.from(batch) : new Uint8Array(batch);
-        const size = bytes.byteLength;
-        handler.data(bytes, () => {
-          written += size;
+        write(bytes, () => {
+          if (stopped) return;
+          written += bytes.byteLength;
           busy = false;
-          wake();
+          // Drain the initial backlog and large batches right away. Once caught up, let the next
+          // redraw carry a small acknowledgement. If it never comes, release the batch after 1 s.
+          if (again || !caughtUp || bytes.byteLength >= EAGER_BYTES) wake();
+          else timer = setTimeout(wake, 1000);
         });
       } else if (batch) {
         unregister(id);
         handler.exit(batch.code);
       } else {
+        caughtUp = true;
         busy = false;
         if (again) wake();
       }
     }, () => {
       if (stopped) return;
-      retry = setTimeout(() => {
+      timer = setTimeout(() => {
         busy = false;
         wake();
       }, delay);
@@ -96,7 +117,7 @@ export function register(id: number, handler: PtyHandler): void {
     });
   }
 
-  readers.set(id, { wake, stop() { stopped = true; clearTimeout(retry); } });
+  readers.set(id, { wake, stop() { stopped = true; clearTimeout(timer); } });
   wake();
 }
 

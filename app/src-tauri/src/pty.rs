@@ -1,6 +1,6 @@
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::BorrowedFd;
@@ -83,6 +83,8 @@ struct Session {
 pub struct Ptys {
     next_id: Arc<AtomicU32>,
     sessions: Arc<Mutex<HashMap<u32, Attachment>>>,
+    /// A retry can outlive the final read. Keep only the last 32 known statuses for this page.
+    exits: Arc<Mutex<VecDeque<(u32, u32)>>>,
     inputs: Arc<Mutex<HashMap<String, Arc<PaneGate>>>>,
     /// The page instance whose attachments are live, with when its document's navigation started. A reloaded page
     /// is a new instance with a later start.
@@ -105,13 +107,27 @@ impl Ptys {
         let (id, Pumped { reader, mut child, flow }) = self.register(owner, self.start(program, args, size, cwd, env, pane, owner)?)?;
         let ptys = self.clone();
         std::thread::spawn(move || {
-            pump_output(reader, &flow, || { let _ = app.emit("pty-ready", id); });
+            let wake = || ptys.notify_ready(id, || app.emit("pty-ready", id).is_ok());
+            pump_output(reader, &flow, wake);
             let code = child.wait().ok().map(|s| s.exit_code());
-            if ptys.finish(id, code) {
-                let _ = app.emit("pty-ready", id);
-            }
+            if ptys.finish(id, code) { wake(); }
         });
         Ok(id)
+    }
+
+    /// Only the first output in a pending burst signals the page. On an emit error retry on
+    /// this pump's thread until the notice gets through, a read takes it, or the page leaves.
+    fn notify_ready(&self, id: u32, mut send: impl FnMut() -> bool) {
+        let mut delay = Duration::from_millis(25);
+        while !send() {
+            std::thread::sleep(delay);
+            delay = (2 * delay).min(Duration::from_secs(2));
+            match self.sessions.lock().unwrap().get(&id) {
+                None => return,
+                Some(Attachment::Live(s)) if s.flow.state.lock().unwrap().pending.is_empty() => return,
+                _ => {}
+            }
+        }
     }
 
     /// Starts `program` on a new PTY; nothing is registered yet (`register`).
@@ -215,6 +231,7 @@ impl Ptys {
             }
             *current = Some((owner.to_string(), navigated_at));
             let mut sessions = self.sessions.lock().unwrap();
+            self.exits.lock().unwrap().clear();
             let old: Vec<u32> = sessions.iter().filter(|(_, s)| s.live().is_none_or(|s| s.owner != owner)).map(|(id, _)| *id).collect();
             old.iter().filter_map(|id| match sessions.remove(id)? {
                 Attachment::Live(s) => Some(s),
@@ -278,7 +295,10 @@ impl Ptys {
         let (flow, exit) = match sessions.get(&id) {
             Some(Attachment::Live(s)) => (&s.flow, None),
             Some(Attachment::Ended(flow, code)) => (flow, Some(*code)),
-            None => return Ok(Batch::Exit(None)),
+            None => {
+                let exits = self.exits.lock().unwrap();
+                return Ok(Batch::Exit(exits.iter().find(|(key, _)| *key == id).map(|&(_, code)| code)));
+            }
         };
         let bytes = flow.read(written)?;
         if !bytes.is_empty() {
@@ -286,6 +306,11 @@ impl Ptys {
         }
         if let Some(code) = exit {
             sessions.remove(&id);
+            if let Some(status) = code {
+                let mut exits = self.exits.lock().unwrap();
+                if exits.len() == 32 { exits.pop_front(); }
+                exits.push_back((id, status));
+            }
             return Ok(Batch::Exit(code));
         }
         Ok(Batch::Idle)
@@ -460,14 +485,14 @@ impl FlowState {
 }
 
 impl Flow {
-    /// Wake the page only on the transition from quiet to ready. While there is output the page
-    /// keeps reading after each write. Split between characters even at the edge of a full window.
+    /// Wake once per pending burst. The page can defer a small acknowledgement, but after
+    /// a full batch it always pulls again on completion. Keep even a full window valid UTF-8.
     fn queue(&self, mut text: &str, mut wake: impl FnMut()) {
         while let Some(first) = text.chars().next() {
             let state = self.state.lock().unwrap();
             let mut s = self.changed.wait_while(state, |s| !s.closed && s.room() < first.len_utf8()).unwrap();
             if s.closed { return }
-            let notify = s.offered.is_empty() && s.pending.is_empty();
+            let notify = s.pending.is_empty() && s.offered.len() < BATCH_TARGET;
             let mut end = text.len().min(s.room());
             while !text.is_char_boundary(end) { end -= 1; }
             s.pending.extend_from_slice(&text.as_bytes()[..end]);
@@ -740,7 +765,7 @@ mod backpressure {
         assert_eq!(flow.read(0).unwrap(), a.as_bytes());
         flow.queue("new", || wakes += 1);
         flow.queue("est", || wakes += 1);
-        assert_eq!(wakes, 1);
+        assert_eq!(wakes, 2, "new output wakes a page holding a small acknowledgement");
         assert_eq!(flow.read(0).unwrap(), a.as_bytes());
         let n = a.len() as u64;
         assert!(flow.read(n - 1).is_err());
@@ -754,7 +779,7 @@ mod backpressure {
         flow.queue("x", || wakes += 1);
         flow.close();
         flow.queue("discarded", || wakes += 1);
-        assert_eq!(wakes, 2);
+        assert_eq!(wakes, 3);
     }
 
     #[test]
@@ -769,6 +794,21 @@ mod backpressure {
         assert_eq!(flow.read(IN_FLIGHT as u64).unwrap(), b"");
         let state = flow.state.lock().unwrap();
         assert_eq!((state.offered.capacity(), state.pending.capacity()), (0, 0));
+    }
+
+    #[test]
+    fn a_reader_draining_full_batches_needs_no_further_notices_until_quiet() {
+        let flow = Flow::default();
+        let full = "x".repeat(BATCH_TARGET);
+        let mut wakes = 0;
+        for n in 0..100 {
+            flow.queue(&full, || wakes += 1);
+            assert_eq!(flow.read((n * BATCH_TARGET) as u64).unwrap(), full.as_bytes());
+        }
+        assert_eq!(wakes, 1);
+        assert_eq!(flow.read((100 * BATCH_TARGET) as u64).unwrap(), b"");
+        flow.queue(".", || wakes += 1);
+        assert_eq!(wakes, 2);
     }
 
     #[test]
@@ -1089,6 +1129,47 @@ mod owners {
     }
 
     #[test]
+    fn failed_notices_retry_until_success_or_a_concurrent_read_takes_the_data_or_exit() {
+        let ptys = Ptys::default();
+        let started = start(&ptys, "page", "/bin/sh", &["-c", "printf hello"]);
+        let (id, Pumped { reader, mut child, flow }) = ptys.register("page", started).unwrap();
+        let mut calls = 0;
+        pump_output(reader, &flow, || ptys.notify_ready(id, || { calls += 1; calls >= 2 }));
+        assert_eq!(calls, 2);
+        ptys.notify_ready(id, || {
+            calls += 1;
+            assert_eq!(calls, 3);
+            assert_eq!(ptys.read(id, 0).unwrap(), Batch::Data(b"hello".to_vec()));
+            false
+        });
+        assert_eq!(calls, 3);
+        assert!(ptys.finish(id, Some(child.wait().unwrap().exit_code())));
+        ptys.notify_ready(id, || {
+            calls += 1;
+            assert_eq!(calls, 4);
+            assert_eq!(ptys.read(id, 5).unwrap(), Batch::Exit(Some(0)));
+            false
+        });
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn replay_only_keeps_recent_codes_and_nothing_after_a_reload() {
+        let ptys = Ptys::default();
+        ptys.claim("page", 1.0).unwrap();
+        for id in 0..100 {
+            ptys.sessions.lock().unwrap().insert(id, Attachment::Ended(Arc::default(), Some(id + 2)));
+            assert_eq!(ptys.read(id, 0).unwrap(), Batch::Exit(Some(id + 2)));
+        }
+        assert!(ptys.sessions.lock().unwrap().is_empty());
+        assert_eq!(ptys.exits.lock().unwrap().len(), 32);
+        assert_eq!(ptys.read(67, 0).unwrap(), Batch::Exit(None));
+        assert_eq!(ptys.read(68, 0).unwrap(), Batch::Exit(Some(70)));
+        ptys.claim("next", 2.0).unwrap();
+        assert_eq!(ptys.read(99, 0).unwrap(), Batch::Exit(None));
+    }
+
+    #[test]
     fn a_short_lived_client_keeps_its_tail_until_the_terminal_has_written_it() {
         let ptys = Ptys::default();
         ptys.claim("first", 1.0).unwrap();
@@ -1105,6 +1186,7 @@ mod owners {
                 "read" => {
                     assert_eq!(ptys.read(id, 0).unwrap(), Batch::Data(expected.to_vec()));
                     assert_eq!(ptys.read(id, expected.len() as u64).unwrap(), Batch::Exit(Some(7)));
+                    assert_eq!(ptys.read(id, expected.len() as u64).unwrap(), Batch::Exit(Some(7)), "lost final reply");
                 }
                 "close" => ptys.kill(id).unwrap(),
                 _ => ptys.claim("second", 2.0).unwrap(),

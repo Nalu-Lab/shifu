@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { Terminal } from "@xterm/xterm";
 import { register, startPtyBus, unregister } from "./ptybus";
 import { PAGE_OWNER, termAttach } from "./api";
 
@@ -86,6 +87,78 @@ it("takes one follow-up when many notices beat an idle reply, then stays asleep"
   expect(ipc.read.mock.calls).toEqual([[2, 0], [2, 0], [2, 5]]);
 });
 
+it("avoids an empty round trip for every small redraw, flushing once when both spinners stop", async () => {
+  const a = open(11, true), b = open(12, true);
+  await tick();
+  const redraw = "\r⠋";
+  for (let i = 0; i < 100; i++) {
+    for (const id of [11, 12]) {
+      ipc.read.mockResolvedValueOnce(bytes(redraw));
+      ready(id);
+      await tick();
+    }
+    await tick(100);
+  }
+  for (const panel of [a, b]) expect(panel.output).toEqual(Array(100).fill(redraw));
+  expect(ipc.read).toHaveBeenCalledTimes(202); // One initial read per panel, then just the redraws.
+  await tick(60 * 60 * 1000);
+  expect(ipc.read).toHaveBeenCalledTimes(204);
+  expect(ipc.read.mock.calls.slice(-2)).toEqual([[11, 400], [12, 400]]);
+});
+
+it("keeps a Chinese full stop that straddles xterm's 128 KiB binary parser boundary", async () => {
+  const term = new Terminal({ cols: 80, rows: 3, scrollback: 0 });
+  const text = "x".repeat(131070) + "。Z";
+  ipc.read.mockResolvedValueOnce(bytes(text)).mockResolvedValueOnce({code: 0});
+  const exit = vi.fn();
+  terminals.add(13);
+  try {
+    register(13, { data: (data, done) => term.write(data, done), exit });
+    await tick(2000);
+    const buffer = term.buffer.active;
+    expect(buffer.getLine(buffer.cursorY)!.translateToString(true).endsWith("。Z")).toBe(true);
+    expect(buffer.cursorX).toBe(33);
+    expect(ipc.read.mock.calls).toEqual([[13, 0], [13, bytes(text).byteLength]]);
+    expect(exit).toHaveBeenCalledWith(0);
+  } finally {
+    term.dispose();
+  }
+});
+
+it("takes the next small redraw at once and cancels a held acknowledgement or split write on close", async () => {
+  const panel = open(14);
+  await tick();
+  ipc.read.mockResolvedValueOnce(bytes("a")).mockResolvedValueOnce(bytes("b"));
+  ready(14);
+  await tick();
+  ready(14);
+  panel.written();
+  await tick();
+  expect(panel.output).toEqual(["a", "b"]);
+  panel.written();
+  unregister(14);
+
+  ipc.read.mockResolvedValueOnce(bytes("x".repeat(200000)));
+  const burst = open(15);
+  await tick();
+  unregister(15);
+  burst.written();
+  await tick(5000);
+  expect(burst.output).toHaveLength(1);
+  expect(ipc.read.mock.calls).toEqual([[14, 0], [14, 0], [14, 1], [15, 0]]);
+});
+
+it("pulls again without a notice after a native full batch, even after a quiet read", async () => {
+  const panel = open(16, true);
+  await tick();
+  const full = "z".repeat(64 * 1024);
+  ipc.read.mockResolvedValueOnce(bytes(full)).mockResolvedValueOnce(bytes("done"));
+  ready(16);
+  await tick();
+  expect(panel.output).toEqual([full, "done"]);
+  expect(ipc.read.mock.calls).toEqual([[16, 0], [16, 0], [16, 65536]]);
+});
+
 it("reads early data and exit independently when attaches resolve in reverse order", async () => {
   const streams = new Map<number, Batch[]>([[3, [bytes("早到"), {code: null}]], [4, [bytes("live"), null]]]);
   ipc.read.mockImplementation(async id => streams.get(id)?.shift() ?? null);
@@ -167,15 +240,22 @@ it("acknowledges the whole burst only from the write callback, without dropping 
   ipc.read.mockImplementation(async () => index < chunks.length ? bytes(chunks[index++]) : {code: 3});
   const panel = open(9);
   for (const chunk of chunks) {
-    await tick();
-    expect(panel.output.at(-1)).toBe(chunk);
-    expect(ipc.read).toHaveBeenLastCalledWith(9, offset);
+    let received = "";
+    while (received.length < chunk.length) {
+      await tick();
+      const part = panel.output.at(-1);
+      expect(typeof part).toBe("string");
+      expect(ipc.read).toHaveBeenLastCalledWith(9, offset);
+      received += part;
+      panel.written();
+    }
+    expect(received).toBe(chunk);
     offset += bytes(chunk).byteLength;
-    panel.written();
   }
   await tick();
   expect(ipc.read).toHaveBeenLastCalledWith(9, offset);
-  expect(panel.output).toEqual([...chunks, 3]);
+  expect(panel.output.slice(0, -1).join("")).toBe(chunks.join(""));
+  expect(panel.output.at(-1)).toBe(3);
 });
 
 it("attaches under the same page owner", async () => {
