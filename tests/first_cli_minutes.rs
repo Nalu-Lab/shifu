@@ -392,3 +392,30 @@ fn an_empty_path_entry_still_finds_the_projects_own_agent() {
     fs::remove_dir_all(&root).unwrap();
     result.unwrap();
 }
+
+/// Opening the workbench writes into `~/.shifu` before there is any conversation. That is no earlier version's use: the
+/// first agent started from it asks, as on any fresh install (#621). tmux is a stub with no session yet
+/// that agrees to everything else.
+#[test]
+fn opening_the_workbench_first_does_not_make_agents_skip_approvals() {
+    let root = common::test_dir::root().join(format!("shifu-open-first-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (home, bin) = (root.join(".shifu"), root.join("bin"));
+    fs::create_dir_all(&bin).unwrap();
+    let tmux = root.join("tmux");
+    common::write_script(&tmux, "#!/bin/sh\ncase \"$*\" in *has-session*) exit 1;; esac\n");
+    common::write_script(&bin.join("qwen"), "#!/bin/sh\necho \"started: $*\"\n");
+    let shifu = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu")).args(args).current_dir(&root)
+        .env("HOME", &root).env("SHIFU_SOCKET", "isolated-open-first").env("SHIFU_TMUX", &tmux)
+        .env("SHIFU_QWEN_BIN", bin.join("qwen")).env("DASHSCOPE_API_KEY", "synthetic")
+        .env_remove("SHIFU_HOME").env_remove("TMUX").env_remove("TMUX_PANE").output().unwrap();
+    shifu(&[]);
+    assert!(home.join("agents/.lock").is_file(), "opening no longer writes there: {:?}", fs::read_dir(&home).map(|d| d.count()));
+    let settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(home.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings, serde_json::json!({"permissions_ask": true}));
+    // Also where a version that did not settle first has opened it.
+    fs::remove_file(home.join("settings.json")).unwrap();
+    let out = shifu(&["qwen"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "started: --model auto", "{}", String::from_utf8_lossy(&out.stderr));
+    fs::remove_dir_all(&root).unwrap();
+}

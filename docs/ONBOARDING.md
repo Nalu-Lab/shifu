@@ -77,10 +77,10 @@
 - **怎么拦：** `api.ts` 里所有会启动 Agent 进程的调用（新建任务、加 Agent、项目经理、日报、常驻 Bot、恢复、重试）先过 `setBeforeAgentStart` 装上的关卡；普通终端不问。还没回答时，不经窗口启动的路径（手机遥控、终端版）一律按 `own` 启动，不会默认全权。
 - **老用户不受影响**（`src/launch.rs` 的 `settle_permissions_in`）：App 启动时第一件事、在往 `~/.shifu/app` 写任何东西之前判断一次：
   - 已经存了 `agent_permissions`：照用。
-  - 没存，但目录里有启动过 Agent 才会留下的东西（`agents`、`claude-hooks.json`、`shell-path`、`tasks.json`；0.4.40 起只看这几样，#621）：说明用过旧版，而旧版没存设置时就是免确认，于是写入 `agent_permissions: "bypass"`，以后也不问。
+  - 没存，但目录里有启动过 Agent 才会留下的东西（`agents` 里的对话记录、`claude-hooks.json`、`shell-path`、`tasks.json`；0.4.40 起只看这几样，#621）：说明用过旧版，而旧版没存设置时就是免确认，于是写入 `agent_permissions: "bypass"`，以后也不问。
   - 没有这些东西：全新安装，写入 `permissions_ask: true`，之后读到它就按 `own` 并等窗口来问；回答后删掉这个标记。标记写好以后，引导、缓存、对话记录再往目录里写东西，也不会被误当成老用户。
   - `settings.json` 读不出来（读不了、不是 JSON、不是对象），或 `agent_permissions` 是不认识的值：按 `own` 启动，不覆盖那个文件（12-01 起；之前按免确认）。坏掉的文件不算同意全权。
-- 终端版（`~/.shifu`）同样处理，`shifu new` 在写任何文件之前先判断；`shifu qwen` 也一样。`~/.shifu` 里 App 和其他命令建的目录（`app`、`computer`、`browser`、`runtime`、`remote`、`qwen` 等）不算用过终端版；App 里选了「按 Agent 自己的设置」或还没回答时，用过旧终端版也不会被当成免确认（#621）。终端版要免确认，在 `~/.shifu/settings.json` 里写 `"agent_permissions": "bypass"`。
+- 终端版（`~/.shifu`）同样处理，`shifu new` 在写任何文件之前先判断；打开工作台和 `shifu qwen` 也一样。`~/.shifu` 里 App 和其他命令建的目录（`app`、`computer`、`browser`、`runtime`、`remote`、`qwen` 等）不算用过终端版；App 里选了「按 Agent 自己的设置」或还没回答时，用过旧终端版也不会被当成免确认（#621）。终端版要免确认，在 `~/.shifu/settings.json` 里写 `"agent_permissions": "bypass"`。
 
 ## 第 6 阶段：准备情况清单（已完成，分支 `improve/firstrun`）
 

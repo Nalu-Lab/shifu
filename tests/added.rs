@@ -48,6 +48,9 @@ fn reporting_never_initializes_an_unused_home_or_migrates_legacy_settings() {
     fs::write(f.home().join("settings.json"), "{\"language\": \"en\"}").unwrap();
     assert_eq!(f.report(&["--json"])["permissions"], "own", "settings written by hand say nothing about earlier use");
     fs::create_dir(f.home().join("agents")).unwrap();
+    fs::write(f.home().join("agents/.lock"), "").unwrap();
+    assert_eq!(f.report(&["--json"])["permissions"], "own", "opening the workbench leaves a lock, not a conversation");
+    fs::write(f.home().join("agents/claude-x.json"), "{}").unwrap();
     assert_eq!(f.report(&["--json"])["permissions"], "bypass");
     assert_eq!(fs::read_to_string(f.home().join("settings.json")).unwrap(), "{\"language\": \"en\"}");
     assert_eq!(fs::read_dir(f.home()).unwrap().count(), 2);
