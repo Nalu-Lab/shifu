@@ -301,6 +301,15 @@ other temporary allocations. A warm index over 24 synthetic conversations (144 M
 retained 16,764,665 bytes of messages, down from 75,612,072. Large searches can take longer, especially when
 JSON strings need decoding. These figures measure the index alone.
 
+Run the comparison from the repository root on a Mac. The fixture creates 24 files with 96 messages each,
+interleaves 32 KiB tool results, measures a vector holding all decoded messages as in the original index and
+the actual warm cache, then checks every count and newest snippet. The temporary files are removed on exit.
+
+```sh
+scripts/dev/isolated-test.sh cargo test --locked --manifest-path app/src-tauri/Cargo.toml \
+  search::tests::measure_search_retention -- --ignored --exact --nocapture
+```
+
 ## 5. Order of pull requests
 
 Small, separate, each showing `scripts/perf-baseline.sh` (size) or the matching measurement before and after.

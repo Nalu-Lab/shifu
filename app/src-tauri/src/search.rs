@@ -96,46 +96,20 @@ impl FileIdx {
         }
     }
 
-    fn search(&self, file: Option<&File>, query: &Query) -> Option<(usize, String, bool)> {
-        let cached = find(&self.msgs, query);
-        if self.ranges.is_empty() {
-            return cached;
-        }
-        let file = file?;
-        let mut count = cached.as_ref().map_or(0, |hit| hit.0);
-        let mut latest = None;
-        for span in &self.ranges {
-            if !read_lines(file, span.clone(), Some(query), |_, _, message| {
-                if let Some(msg) = message
-                    && let Some(at) = query.position(msg.text.as_bytes())
-                {
-                    count += 1;
-                    latest = Some((msg, at));
-                }
-            }) {
-                return None;
-            }
-        }
-        match latest {
-            Some((msg, at)) => Some((count, snippet(&msg.text, at, query.text.len()), msg.user)),
-            None => cached,
-        }
-    }
-
     /// Newest first, with the same limit across the disk and memory portions. A failed read can hide a
     /// conflicting label, so the caller must discard the result in that case.
     fn recent(&self, file: Option<&File>, mut visit: impl FnMut(&str)) -> bool {
         for span in self.replies.iter().rev() {
             let Some(file) = file else { return false };
             let mut seen = false;
-            if !read_lines(file, span.clone(), None, |range, _, message| {
+            if read_lines(file, span.clone(), None, |range, _, message| {
                 if let Some(msg) = message
                     && !msg.user && range == *span
                 {
                     seen = true;
                     visit(&msg.text);
                 }
-            }) || !seen {
+            }).ok() != Some(true) || !seen {
                 return false;
             }
         }
@@ -143,6 +117,47 @@ impl FileIdx {
             visit(&message.text);
         }
         true
+    }
+}
+
+/// Snapshot the prefix's result and the bounded list of ranges under the file lock. Reading the rest can take
+/// longer than a Codex link click can wait. A watcher or link lookup must be able to use the index meanwhile.
+struct SearchSnapshot {
+    cached: Option<(usize, String, bool)>,
+    ranges: Vec<Range<u64>>,
+    file: Option<File>,
+}
+
+#[derive(Debug)]
+struct StaleRange;
+
+impl SearchSnapshot {
+    fn new(idx: &FileIdx, file: Option<File>, query: &Query) -> Self {
+        Self { cached: find(&idx.msgs, query), ranges: idx.ranges.clone(), file }
+    }
+
+    fn finish(self, query: &Query) -> Result<Option<(usize, String, bool)>, StaleRange> {
+        if self.ranges.is_empty() {
+            return Ok(self.cached);
+        }
+        let Some(file) = self.file else { return Ok(None) };
+        let mut count = self.cached.as_ref().map_or(0, |hit| hit.0);
+        let mut latest = None;
+        for span in self.ranges {
+            let Ok(complete) = read_lines(&file, span, Some(query), |_, _, message| {
+                if let Some(msg) = message
+                    && let Some(at) = query.position(msg.text.as_bytes())
+                {
+                    count += 1;
+                    latest = Some((msg, at));
+                }
+            }) else { return Ok(None) };
+            if !complete { return Err(StaleRange) }
+        }
+        Ok(match latest {
+            Some((msg, at)) => Some((count, snippet(&msg.text, at, query.text.len()), msg.user)),
+            None => self.cached,
+        })
     }
 }
 
@@ -231,7 +246,7 @@ pub fn said(line: &str) -> Option<Msg> {
 
 /// Incrementally update questions and message locations. Give the caller the very same open file so that
 /// a rename cannot make a search look up offsets in a different conversation.
-fn catch_up(path: &Path, idx: &mut FileIdx) -> std::io::Result<File> {
+fn catch_up(path: &Path, idx: &mut FileIdx, rebuild: bool) -> std::io::Result<File> {
     use std::os::unix::fs::MetadataExt;
     let f = File::open(path)?;
     let meta = f.metadata()?;
@@ -239,7 +254,7 @@ fn catch_up(path: &Path, idx: &mut FileIdx) -> std::io::Result<File> {
     let (file, changed) = ((meta.dev(), meta.ino()), (meta.mtime(), meta.mtime_nsec()));
     // Shorter, another file, or modified with nothing appended: not the file the offset was into.
     let replaced = idx.file.is_some_and(|(dev, ino, sec, nsec)| (dev, ino) != file || (len == idx.offset && (sec, nsec) != changed));
-    if len < idx.offset || replaced {
+    if rebuild || len < idx.offset || replaced {
         *idx = FileIdx::new(idx.reservation.total.clone());
     }
     idx.file = Some((file.0, file.1, changed.0, changed.1));
@@ -251,19 +266,18 @@ fn catch_up(path: &Path, idx: &mut FileIdx) -> std::io::Result<File> {
         if let Some(message) = message {
             idx.remember(message, span);
         }
-    });
+    })?;
     Ok(f)
 }
 
 /// Read a fixed range one complete line at a time. An overlong line advances the offset without being
-/// held. An incomplete line is retried on the next poll. Searches use the same parser and size limit.
-fn read_lines(mut file: &File, span: Range<u64>, query: Option<&Query>, mut visit: impl FnMut(Range<u64>, Option<&[u8]>, Option<Msg>)) -> bool {
+/// held. An incomplete line (Ok(false)) is retried on the next poll. A range that used to end on a
+/// complete line and now does not is stale. A read error is separate and does not warrant rebuilding.
+fn read_lines(mut file: &File, span: Range<u64>, query: Option<&Query>, mut visit: impl FnMut(Range<u64>, Option<&[u8]>, Option<Msg>)) -> std::io::Result<bool> {
     if span.is_empty() {
-        return true;
+        return Ok(true);
     }
-    if file.seek(SeekFrom::Start(span.start)).is_err() {
-        return false;
-    }
+    file.seek(SeekFrom::Start(span.start))?;
     let mut offset = span.start;
     let len = span.end - offset;
     // Most of a transcript is tool calls and their output; every message carries a role, so only lines with one
@@ -273,25 +287,22 @@ fn read_lines(mut file: &File, span: Range<u64>, query: Option<&Query>, mut visi
     let mut line = Vec::new();
     loop {
         line.clear();
-        let Ok(mut got) = (&mut reader).take(MAX_LINE + 1).read_until(b'\n', &mut line) else { return false };
+        let mut got = (&mut reader).take(MAX_LINE + 1).read_until(b'\n', &mut line)?;
         if got == 0 {
-            return offset == span.end;
+            return Ok(offset == span.end);
         }
         let mut whole = line.last() == Some(&b'\n');
         let long = !whole && got as u64 > MAX_LINE;
         while long && !whole {
             line.clear();
-            match (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line) {
-                Ok(n) if n > 0 => {
-                    got += n;
-                    whole = line.last() == Some(&b'\n');
-                }
-                _ => break,
-            }
+            let n = (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)?;
+            if n == 0 { break }
+            got += n;
+            whole = line.last() == Some(&b'\n');
         }
         // A line still being written is read next time, from the same offset.
         if !whole {
-            return false;
+            return Ok(false);
         }
         let start = offset;
         offset += got as u64;
@@ -645,11 +656,19 @@ impl SearchCache {
             return hits;
         }
         let query = Query::new(query);
-        self.each_in(roots, sessions, |s, idx, file| {
-            if let Some((count, snippet, user)) = idx.search(file, &query) {
-                hits.push(Hit { agent: s.agent.to_string(), count, snippet, user });
+        for s in sessions {
+            // A longer in-place rewrite can look like an append. If a formerly complete range is now
+            // broken, discard this snapshot, rebuild the index and try once with a fresh descriptor.
+            for rebuild in [false, true] {
+                let Some(snapshot) = self.with_index(roots, s, rebuild, |idx, file| SearchSnapshot::new(idx, file, &query))
+                    else { break };
+                let Ok(hit) = snapshot.finish(&query) else { continue };
+                if let Some((count, snippet, user)) = hit {
+                    hits.push(Hit { agent: s.agent.to_string(), count, snippet, user });
+                }
+                break;
             }
-        });
+        }
         hits
     }
 
@@ -716,7 +735,7 @@ impl SearchCache {
     fn questions_at(&self, path: &Path) -> usize {
         let slot = self.slot(path);
         let mut idx = slot.lock().unwrap_or_else(|e| e.into_inner());
-        catch_up(path, &mut idx).unwrap();
+        catch_up(path, &mut idx, false).unwrap();
         idx.questions.items().len()
     }
 
@@ -752,8 +771,11 @@ impl SearchCache {
     }
 
     /// Each session's messages, caught up with its transcript.
-    fn each(&self, sessions: &[Session], f: impl FnMut(&Session, &FileIdx, Option<&File>)) {
-        self.each_in(&Roots::from_env(), sessions, f);
+    fn each(&self, sessions: &[Session], mut f: impl FnMut(&Session, &FileIdx, Option<&File>)) {
+        let roots = Roots::from_env();
+        for s in sessions {
+            self.with_index(&roots, s, false, |idx, file| f(s, idx, file.as_ref()));
+        }
     }
 
     /// Where this session's transcript is: remembered once found, and after a miss not looked for again until the
@@ -786,19 +808,17 @@ impl SearchCache {
         Some(path)
     }
 
-    fn each_in(&self, roots: &Roots, sessions: &[Session], mut f: impl FnMut(&Session, &FileIdx, Option<&File>)) {
-        for s in sessions {
-            let Some(path) = self.path_of(roots, s, std::time::Instant::now()) else { continue };
-            let slot = self.slot(&path);
-            let mut idx = slot.lock().unwrap_or_else(|e| e.into_inner());
-            let file = catch_up(&path, &mut idx);
-            if file.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-                drop(idx);
-                self.forget(s, &path, &slot);
-                continue;
-            }
-            f(s, &idx, file.ok().as_ref());
+    fn with_index<T>(&self, roots: &Roots, s: &Session, rebuild: bool, f: impl FnOnce(&FileIdx, Option<File>) -> T) -> Option<T> {
+        let path = self.path_of(roots, s, std::time::Instant::now())?;
+        let slot = self.slot(&path);
+        let mut idx = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let file = catch_up(&path, &mut idx, rebuild);
+        if file.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            drop(idx);
+            self.forget(s, &path, &slot);
+            return None;
         }
+        Some(f(&idx, file.ok()))
     }
 }
 
@@ -1062,12 +1082,40 @@ mod tests {
         format!("{}\n", serde_json::json!({"type":"user","message":{"role":"user","content":text}}))
     }
 
+    fn message_bytes(msgs: &Vec<Msg>) -> usize {
+        msgs.capacity() * size_of::<Msg>() + msgs.iter().map(|m| m.text.capacity()).sum::<usize>()
+    }
+
     fn retained_messages(cache: &SearchCache) -> usize {
         let slots: Vec<_> = cache.files.lock().unwrap().values().cloned().collect();
-        slots.iter().map(|slot| {
-            let idx = slot.lock().unwrap();
-            idx.msgs.capacity() * std::mem::size_of::<Msg>() + idx.msgs.iter().map(|m| m.text.capacity()).sum::<usize>()
-        }).sum()
+        slots.iter().map(|slot| message_bytes(&slot.lock().unwrap().msgs)).sum()
+    }
+
+    #[test]
+    #[ignore = "measurement for docs/design/performance.md, row 16. Writes 144 MiB of temporary transcripts"]
+    fn measure_search_retention() {
+        let scratch = Scratch::new("measure-search");
+        let cache = SearchCache::default();
+        let names: Vec<_> = (0..24).map(|n| format!("chat{n}")).collect();
+        let sessions: Vec<_> = names.iter().map(|n| Session { agent: n, kind: "codex", session_id: n }).collect();
+        let tool = format!("{}\n", serde_json::json!({"type":"function_call_output","output":"x".repeat(32768)}));
+        let last = format!("{} 最后 Needle", "z".repeat(32768));
+        let text = (tool.clone() + &user_line(&format!("{} Needle", "y".repeat(32768)))).repeat(95)
+            + &tool + &format!("{}\n", serde_json::json!({"type":"assistant","message":{"role":"assistant","content":last}}));
+        // Baseline policy: push every parsed message. The 24 transcripts have identical content.
+        let mut all = Vec::new();
+        for msg in text.lines().filter_map(said) { all.push(msg); }
+        for n in &names {
+            let path = scratch.write(&format!("{n}.jsonl"), &text);
+            cache.paths.lock().unwrap().insert(("codex".into(), n.clone()), Lookup::Found(path));
+        }
+        cache.warm(&sessions);
+        let retained = retained_messages(&cache);
+        eprintln!("{} bytes of logs, {} bytes of messages with no cap, {retained} retained", text.len() * names.len(), message_bytes(&all) * names.len());
+        assert!(retained <= TEXT_BUDGET);
+        let hits = cache.search(&sessions, "needle");
+        assert_eq!(hits.len(), names.len());
+        assert!(hits.iter().all(|h| h.count == 96 && !h.user && h.snippet.ends_with("最后 Needle")));
     }
 
     #[test]
@@ -1163,6 +1211,46 @@ mod tests {
     }
 
     #[test]
+    fn a_cold_search_releases_the_index_and_keeps_its_own_open_file() {
+        let scratch = Scratch::new("search-snapshot");
+        let cache = SearchCache::default();
+        let session = Session { agent: "chat", kind: "codex", session_id: "chat" };
+        let path = scratch.write("test.jsonl", &(user_line(&"x".repeat(PER_TRANSCRIPT + 1)) + &user_line("old needle")));
+        cache.paths.lock().unwrap().insert(("codex".into(), "chat".into()), Lookup::Found(path.clone()));
+        let query = Query::new("needle");
+        let snapshot = cache.with_index(&scratch.roots(), &session, false, |idx, file| SearchSnapshot::new(idx, file, &query)).unwrap();
+        assert!(!snapshot.ranges.is_empty());
+        assert!(cache.slot(&path).try_lock().is_ok());
+        // The watcher can process a new file at this path while the old search is still to read its ranges.
+        let replacement = scratch.write("new", &(asked("next") + &user_line("new needle")));
+        std::fs::rename(replacement, &path).unwrap();
+        let sessions = std::slice::from_ref(&session);
+        assert_eq!(cache.pending_questions(sessions)["chat"].len(), 1);
+        assert_eq!(snapshot.finish(&query).unwrap(), Some((1, "old needle".into(), true)));
+        assert_eq!(cache.search(sessions, "needle")[0].snippet, "new needle");
+    }
+
+    #[test]
+    fn a_longer_in_place_rewrite_rebuilds_a_broken_message_range() {
+        let scratch = Scratch::new("longer-rewrite");
+        let cache = SearchCache::default();
+        let session = Session { agent: "chat", kind: "codex", session_id: "chat" };
+        let prefix = user_line("first needle") + &user_line(&"x".repeat(PER_TRANSCRIPT + 1));
+        let path = scratch.write("test.jsonl", &(prefix.clone() + &user_line("old needle")));
+        cache.paths.lock().unwrap().insert(("codex".into(), "chat".into()), Lookup::Found(path.clone()));
+        let sessions = std::slice::from_ref(&session);
+        cache.warm(sessions);
+        // Same inode, more bytes, but the old end of the last message is now inside the new one.
+        std::fs::write(&path, prefix + &user_line("new longer needle") + &asked("new")).unwrap();
+        for _ in 0..2 {
+            let hits = cache.search(sessions, "needle");
+            assert_eq!(hits.len(), 1);
+            assert_eq!((hits[0].count, hits[0].snippet.as_str()), (2, "new longer needle"));
+            assert_eq!(cache.pending_questions(sessions)["chat"].len(), 1);
+        }
+    }
+
+    #[test]
     fn cold_search_matches_decoded_messages_even_with_escapes_and_joined_text() {
         let scratch = Scratch::new("decoded-search");
         let transcript = [
@@ -1175,7 +1263,7 @@ mod tests {
         ];
         let path = scratch.write("test.jsonl", &(transcript.join("\n") + "\n"));
         let mut idx = FileIdx::new(Arc::new(AtomicUsize::new(TEXT_BUDGET)));
-        let file = catch_up(&path, &mut idx).unwrap();
+        let file = catch_up(&path, &mut idx, false).unwrap();
         assert!(idx.msgs.is_empty());
         let msgs: Vec<_> = transcript.iter().filter_map(|line| said(line)).collect();
         for term in ["one\ntWo", "你好", "CODEX", "\\", "\"", "\t", "NEXT", "中文", "查找 Codex", "not a hit",
@@ -1186,7 +1274,9 @@ mod tests {
                 Some((snippet(&msg.text, at, term.len()), msg.user))
             }).collect();
             let expected = hits.last().map(|(text, user)| (hits.len(), text.clone(), *user));
-            assert_eq!(idx.search(Some(&file), &Query::new(term)), expected, "{term:?}");
+            let query = Query::new(term);
+            let snapshot = SearchSnapshot::new(&idx, Some(file.try_clone().unwrap()), &query);
+            assert_eq!(snapshot.finish(&query).unwrap(), expected, "{term:?}");
         }
     }
 
@@ -1204,7 +1294,7 @@ mod tests {
         std::thread::scope(|scope| {
             // One caller is in the middle of the slow transcript, holding whatever lock that takes.
             scope.spawn(move || {
-                cache.each_in(roots, &[Session { agent: "slow", kind: "claude", session_id: "slow" }], |_, _, _| {
+                cache.with_index(roots, &Session { agent: "slow", kind: "claude", session_id: "slow" }, false, |_, _| {
                     entered.send(()).unwrap();
                     let _ = released.recv_timeout(std::time::Duration::from_secs(20));
                 });
@@ -1251,7 +1341,7 @@ mod tests {
         let long = user_line(&format!("oversized {}", "x".repeat(MAX_LINE as usize)));
         std::fs::write(&path, format!("{}{long}{}{}", user_line("before"), user_line("after"), "{\"type\":\"user\",\"mess")).unwrap();
         let mut idx = FileIdx::default();
-        catch_up(&path, &mut idx).unwrap();
+        catch_up(&path, &mut idx, false).unwrap();
         assert_eq!(idx.msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["before", "after"]);
         let unfinished = "{\"type\":\"user\",\"mess".len() as u64;
         assert_eq!(idx.offset, std::fs::metadata(&path).unwrap().len() - unfinished);
@@ -1260,13 +1350,13 @@ mod tests {
         let rest = user_line(&"y".repeat(MAX_LINE as usize + 10));
         let (first, second) = rest.split_at(rest.len() - 5);
         std::io::Write::write_all(&mut growing, format!("age\":{{\"role\":\"user\",\"content\":\"third\"}}}}\n{first}").as_bytes()).unwrap();
-        catch_up(&path, &mut idx).unwrap();
+        catch_up(&path, &mut idx, false).unwrap();
         let held = idx.offset;
         assert_eq!(idx.msgs.last().unwrap().text, "third");
-        catch_up(&path, &mut idx).unwrap();
+        catch_up(&path, &mut idx, false).unwrap();
         assert_eq!(idx.offset, held);
         std::io::Write::write_all(&mut growing, format!("{second}{}", user_line("last")).as_bytes()).unwrap();
-        catch_up(&path, &mut idx).unwrap();
+        catch_up(&path, &mut idx, false).unwrap();
         assert_eq!(idx.msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["before", "after", "third", "last"]);
         assert_eq!(idx.offset, std::fs::metadata(&path).unwrap().len());
     }
@@ -1796,14 +1886,14 @@ mod tests {
         let f = dir.join("t.jsonl");
         std::fs::write(&f, "{\"type\":\"message\",\"role\":\"user\",\"content\":\"one\"}\n{\"type\":\"message\",\"role\"").unwrap();
         let mut idx = FileIdx::default();
-        catch_up(&f, &mut idx).unwrap();
+        catch_up(&f, &mut idx, false).unwrap();
         assert_eq!(idx.msgs.len(), 1);
         // The half-written line is finished later and read then, once.
         let mut all = std::fs::read_to_string(&f).unwrap();
         all.push_str(":\"assistant\",\"content\":\"two\"}\n");
         std::fs::write(&f, all).unwrap();
-        catch_up(&f, &mut idx).unwrap();
-        catch_up(&f, &mut idx).unwrap();
+        catch_up(&f, &mut idx, false).unwrap();
+        catch_up(&f, &mut idx, false).unwrap();
         assert_eq!(idx.msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["one", "two"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
