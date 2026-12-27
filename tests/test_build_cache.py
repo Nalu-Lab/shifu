@@ -15,6 +15,90 @@ PREPARE = Path(__file__).resolve().parents[1] / 'scripts/prepare-desktop.sh'
 WRITE = 'import os,pathlib; p=pathlib.Path(os.environ["CARGO_TARGET_DIR"]); f=p/"artifact"; f.write_text(f.read_text()+"x" if f.exists() else "x")'
 
 
+class IsolatedCargo(unittest.TestCase):
+    """Run the real isolation and cache scripts with a recording compiler and open-file probe."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="isolated cargo ")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.wrapper = self.root / "scripts/dev/isolated-test.sh"
+        self.manager = self.root / "scripts/build-cache.py"
+        self.wrapper.parent.mkdir(parents=True)
+        shutil.copy(SCRIPT.parent / "dev" / self.wrapper.name, self.wrapper)
+        shutil.copy(SCRIPT, self.manager)
+        for folder in (".", "app/src-tauri", "remote", "other"):
+            manifest = self.root / folder / "Cargo.toml"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.touch()
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        probe = self.root / "lsof"
+        probe.write_text("#!/bin/sh\necho scan >> scans\n")
+        probe.chmod(0o755)
+        for helper in (self.root / "cargo", self.wrapper.with_name("clippy.sh")):
+            helper.write_text("""#!/bin/sh
+set -eu
+test -d "$HOME" && test "$HOME" != "$ORIGINAL" && test "$SHIFU_HOME" = "$(dirname "$HOME")/home" || exit 91
+test -z "${SHIFU_SOCKET-}${TMUX-}${SHIFU_BUILD_STAGE_ROOT-}" || exit 92
+printf '%s\\n' "${CARGO_TARGET_DIR-none}" "${CARGO_PROFILE_DEV_DEBUG-none}" "${CARGO_PROFILE_DEV_INCREMENTAL-none}" "$@"
+exit "${RESULT-0}"
+""")
+            helper.chmod(0o755)
+
+    def check_command(self, *args, cwd=".", result=0, **extra):
+        env = dict(PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root), ORIGINAL=str(self.root),
+                   SHIFU_SOCKET="live", TMUX="live", RESULT=str(result), **extra)
+        run = subprocess.run([str(self.wrapper), *args], env=env, cwd=self.root / cwd, timeout=30,
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, result, run.stderr)
+        target, debug, incremental, *received = run.stdout.splitlines()
+        self.assertEqual(received, list(args[1:]))
+        return target, debug, incremental
+
+    def test_rust_checks_use_the_existing_component_cache(self):
+        for kind, cwd, args in [
+            ("cli", ".", ["cargo", "test", "--locked", "--", "two words"]),
+            ("cli", ".", ["scripts/dev/clippy.sh"]),
+            ("desktop", ".", ["cargo", "check", "--manifest-path", "app/src-tauri/Cargo.toml"]),
+            ("desktop", "app/src-tauri", ["cargo", "test"]),
+            ("remote", ".", ["cargo", "test", "--manifest-path=remote/Cargo.toml"]),
+        ]:
+            with self.subTest(kind=kind, cwd=cwd, args=args):
+                target, debug, incremental = self.check_command(*args, cwd=cwd)
+                expected = subprocess.check_output([sys.executable, str(self.manager), "path", "--kind", kind],
+                                                   cwd=self.root, text=True).strip()
+                self.assertEqual(target, expected)
+                self.assertTrue((Path(target) / ".shifu-cache.json").is_file())
+                self.assertEqual((debug, incremental), ("line-tables-only", "false"))
+        self.assertEqual(list(self.root.rglob("scans")), [], "warm checks under budget should not scan open files")
+
+    def test_expired_caches_still_require_an_open_file_check(self):
+        old, *_ = self.check_command("cargo", "test")
+        marker = Path(old) / ".shifu-cache.json"
+        data = json.loads(marker.read_text())
+        data["last_used"] = 1
+        marker.write_text(json.dumps(data))
+        (self.root / "lsof").write_text('#!/bin/sh\necho scan >> scans\necho "n$BUSY"\n')
+        self.check_command("cargo", "check", "--manifest-path=remote/Cargo.toml", BUSY=old + "/held")
+        self.assertTrue(marker.exists())
+        self.assertEqual((self.root / "scans").read_text().splitlines(), ["scan"])
+        self.check_command("cargo", "check", "--manifest-path=remote/Cargo.toml", BUSY="")
+        self.assertFalse(marker.exists())
+        self.assertEqual(len((self.root / "scans").read_text().splitlines()), 3)
+
+    def test_overrides_unrelated_builds_and_failures(self):
+        target = str(self.root / "chosen")
+        self.assertEqual(self.check_command("cargo", "test", CARGO_TARGET_DIR=target)[0], target)
+        for args in (["test", "--target-dir", target], ["check", "--target-dir=" + target],
+                     ["test", "--config", "local.toml"], ["test", "--manifest-path", "other/Cargo.toml"],
+                     ["build", "--release"]):
+            self.assertEqual(self.check_command("cargo", *args), ("none", "none", "none"))
+        self.assertFalse((self.root / "target").exists())
+        _, debug, incremental = self.check_command("cargo", "clippy", result=42, CARGO_PROFILE_DEV_DEBUG="full",
+                                                  CARGO_PROFILE_DEV_INCREMENTAL="true")
+        self.assertEqual((debug, incremental), ("full", "true"))
+
+
 class BuildCacheTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='shifu-build-cache-')

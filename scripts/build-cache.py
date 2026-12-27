@@ -127,7 +127,7 @@ def size(path):
 
 def plan(base, common, budget, idle_days, protected=()):
     entries, skipped = [], []
-    files, sources = open_files(), source_worktrees()
+    sources = source_worktrees()
     for path in sorted(base.iterdir()) if base.exists() else []:
         if not path.is_dir() or path.name.startswith('.'):
             continue
@@ -137,7 +137,7 @@ def plan(base, common, budget, idle_days, protected=()):
             skipped.append(str(path))
             continue
         with lock(base, path.name) as acquired:
-            reason = 'building' if not acquired else occupied(path, files, sources)
+            reason = 'building' if not acquired else None
             if path.name in protected:
                 reason = 'current-build'
             try:
@@ -149,17 +149,29 @@ def plan(base, common, budget, idle_days, protected=()):
                             'last_used': data['last_used'], 'action': 'remove' if retired else 'keep',
                             'reason': 'retired-worktree' if retired else reason})
     total = sum(row['bytes'] for row in entries)
+    cutoff = time.time() - idle_days * 86400
+    # An automatic check with nothing to reclaim need not list every open file on the Mac.
+    # Manual previews always report occupancy. The final check under the lock in prune is unchanged.
+    needs_scan = not protected or total > budget or any(
+        row['action'] == 'remove' or row['last_used'] <= cutoff for row in entries)
+    if needs_scan:
+        files = open_files()
+        for row in entries:
+            if row['reason'] in (None, 'retired-worktree'):
+                busy = occupied(Path(row['path']), files, sources)
+                if busy:
+                    row.update(action='keep', reason=busy)
     # Account for retired caches first, before evicting a reusable cache.
     remaining = sum(row['bytes'] for row in entries if row['action'] == 'keep')
     for row in sorted(entries, key=lambda row: row['last_used']):
         if row['reason'] is not None:
             continue
-        expired = time.time() - row['last_used'] >= idle_days * 86400
+        expired = row['last_used'] <= cutoff
         if expired or remaining > budget:
             row.update(action='remove', reason='expired' if expired else 'budget')
             remaining -= row['bytes']
         else:
-            row['reason'] = 'reusable'
+            row['reason'] = 'reusable' if needs_scan else 'within-budget'
     return {'entries': entries, 'skipped_unmanaged': skipped, 'managed_bytes': total,
             'budget_bytes': budget, 'projected_over_budget_bytes': max(0, remaining - budget)}
 
