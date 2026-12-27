@@ -44,6 +44,8 @@ async function start(browser, server) {
   await page.evaluate(`(async () => {
     const state = ${JSON.stringify({ agents, file: { current: "t0", tasks } })};
     const copy = (v) => JSON.parse(JSON.stringify(v));
+    const output = await import("/tests/pty-output.mjs");
+    window.__out = output.send;
     let seq = 0;
     const work = (cmd, args) => {
       switch (cmd) {
@@ -64,6 +66,7 @@ async function start(browser, server) {
         case "search_conversations": case "bot_list": case "models_list": return [];
         // claude-0 is PTY 1, and so on.
         case "term_attach": return Number(args.name.split("-")[1]) + 1;
+        case "pty_read": return output.read(args.id);
         case "pty_resize": window.__resized.push(args); return null;
         case "pty_write": window.__written.push(args); return null;
         default: return null;
@@ -232,9 +235,6 @@ it.skipIf(!connector)("a terminal behind another tab is not drawn, and shows its
     // The task on screen has three conversations, one tab each in one group: PTYs 1 to 3.
     await expect.poll(async () => (await terminals(page)).length).toBe(3);
     await page.evaluate(`(async () => {
-      const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
-      const sent = {};
-      window.__out = (id, data) => { sent[id] = (sent[id] ?? 0) + data.length; return emit("pty-data", { id, data, seq: sent[id] }); };
       // How many rows are rebuilt in terminals behind another tab, and in the one in front.
       window.__drawn = { hidden: 0, shown: 0 };
       new MutationObserver((changes) => { for (const { target } of changes) {

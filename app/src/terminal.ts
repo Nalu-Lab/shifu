@@ -20,7 +20,7 @@ import { openFile } from "./preview";
 import { getTheme, isDark, onThemeChange, terminalTheme, type Theme } from "./theme";
 import { getFontSizes, onFontSizesChange } from "./fontsize";
 import { refitAfterDrag } from "./refits";
-import { beginPtyAttach, ensurePtyClaim, register, unregister } from "./ptybus";
+import { ensurePtyClaim, register, unregister } from "./ptybus";
 import { findAgent, reportError, reportNotice, subscribe } from "./store";
 import { paintBanner } from "./launchfailure";
 import { tr } from "./i18n";
@@ -991,7 +991,6 @@ export class TerminalPanel implements IContentRenderer {
 
   private async attach(): Promise<void> {
     this.attaching = true;
-    const finish = beginPtyAttach();
     try {
       const [cols, rows] = [this.term.cols, this.term.rows];
       await ensurePtyClaim();
@@ -1033,7 +1032,6 @@ export class TerminalPanel implements IContentRenderer {
       this.needsReattach = true;
       if (!this.destroyed && !findAgent(this.name)?.exited) reportError(attachErrorText(this.name, e instanceof Error ? e.message : String(e)));
     } finally {
-      finish();
       this.attaching = false;
     }
   }

@@ -75,6 +75,7 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
       // Everything written to the pane, as it was written, too.
       window.reports = []; window.focusReports = []; window.drags = []; window.opened = []; window.sentTo = []; window.attached = 0; window.written = [];
       window.lookup = { delay: window.T.delay, labels: window.T.labels, asked: 0 };
+      const output = await import("/tests/pty-output.mjs");
       mockIPC(async (cmd, args) => {
         if (cmd === "file_link_hostname") return "Work-Mac.local";
         if (cmd === "codex_file_link_labels") {
@@ -86,6 +87,7 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
         if (cmd === "file_read") return new TextEncoder().encode(md).buffer;
         if (cmd === "preview_allow") return { id: "0".repeat(32), name: "主稿-v4.md" };
         if (cmd === "term_attach") return ++window.attached;
+        if (cmd === "pty_read") return output.read(args.id);
         if (cmd === "path_open") window.opened.push(args.target);
         if (cmd === "pty_write") {
           window.written.push(args.data);
@@ -619,8 +621,8 @@ scene("a click on underlined text that is no file link, held when the terminal's
   await page.evaluate(String.raw`(async () => {
     const { startPtyBus } = await import("/src/ptybus.ts");
     await startPtyBus();
-    const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
-    window.disconnect = (id) => emit("pty-exit", { id, code: 1 });
+    const output = await import("/tests/pty-output.mjs");
+    window.disconnect = (id) => output.send(id, { code: 1 });
   })()`);
   const at = await locate(TITLE);
   await arrive(at.column + 4, at.row);

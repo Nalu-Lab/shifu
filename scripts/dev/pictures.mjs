@@ -154,13 +154,13 @@ const LAYOUT = (() => {
 async function start(state) {
   localStorage.setItem("shifu.fontSizes", JSON.stringify({ terminal: 14, sidebar: 100, sidebarWidth: state.sidebar }));
   const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
-  const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
   const names = state.agents.map((a) => a.name);
   let seq = 0;
+  const frames = new Map();
   /** A terminal's text comes once it is attached, for it has its size then; no cursor. */
   const attach = ({ name }) => {
     const id = names.indexOf(name) + 1, data = `\x1b[?25l${(state.terminals[name] ?? []).join("\r\n")}`;
-    setTimeout(() => void emit("pty-data", { id, data, seq: new TextEncoder().encode(data).length }));
+    frames.set(id, new TextEncoder().encode(data).buffer);
     return id;
   };
   const answers = {
@@ -180,6 +180,11 @@ async function start(state) {
       shifu: { app: 0, web: 0, tmux: 0, cpu: 0 }, strays: [], host_total: 24 * 2 ** 30, host_used_percent: 48, pressure: 1, swap_used: 0, swap_total: 0, warn: false },
   };
   mockIPC((cmd, args) => {
+    if (cmd === "pty_read") {
+      const frame = frames.get(args.id);
+      frames.delete(args.id);
+      return frame ?? null;
+    }
     const answer = answers[cmd] ?? null;
     return JSON.parse(JSON.stringify(typeof answer === "function" ? answer(args) : answer));
   }, { shouldMockEvents: true });
