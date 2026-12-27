@@ -8,20 +8,25 @@
 
 打开[发布页](https://github.com/Nalu-Lab/shifu/releases)上最新的预览版，下载其中的 `Shifu-remote-v<版本号>-apple-silicon.zip`。这是 M 系列 Mac 的预发布包，包含 `Shifu.app`、匹配的 `bin/shifu`、可选电脑操作辅助程序、后台托管脚本、中英安装说明和文件校验；App 内含远程服务、网页和加密组件。使用普通会话无需 Rust；[StepFun](STEPFUN.md) 另需 Node/Pi 和订阅密钥设置，后台托管需按 [AUTOPILOT.md](AUTOPILOT.md) 配置，不会随安装启动。
 
-还需要自行安装 Homebrew 的 tmux，以及要使用的 Claude Code 或 Codex，并在远端完成 Agent 登录。包内不含 Agent、账号、项目、会话、主机身份或中继接入凭证。
+还需要自行安装要使用的 Claude Code 或 Codex，并在远端完成 Agent 登录。Shifu 自带 tmux，没装 tmux 时就用自带的。包内不含 Agent、账号、项目、会话、主机身份或中继接入凭证。
+
+**更新或退出旧版 Shifu 之前：**
+
+- 用的是 0.4.36 或更早的版本：把写了还没发送的回复都发出去，或复制到别的 App 里，正在编辑的任务目标先保存。那些版本关闭时不会问，这些字就没有了。
+- 用的是 0.4.37 或更早的版本，又用手机网页：网页上写的回复也一样处理。怎么做，包括字已经看不见的时候，见[更新说明](UPDATES.md)。
+- 用的是 0.4.34 或更早的版本：把想留的电脑操作截图从 `~/.shifu/computer/screenshots/` 复制到 `~/.shifu` 以外、你自己的文件夹。从 0.4.35 起，超过 7 天的会永久删除。
 
 1. 用已有的远程桌面或本机操作完成首次设置。下载 ZIP 和同一 Release 中的 `SHA256SUMS`，在下载目录执行 `shasum -a 256 -c SHA256SUMS`，再解压。
 2. 先检查 Mac 使用 Apple Silicon。解压后，在包的目录执行 `shasum -a 256 -c SHA256SUMS`，核对包内文件。
-3. 通过 Finder 将 `Shifu.app` 放到个人「应用程序」目录（`~/Applications`）。如果已经安装 Shifu，先退出旧 App，备份旧 App 和 `~/.cargo/bin/shifu` 后再替换；不要覆盖正在运行的 App。
-4. 要在终端里用 `shifu` 命令时，首次安装 CLI 在解压目录执行（App 自带同版命令行，只用 App 可跳过 CLI 这两行）：
+3. 通过 Finder 将 `Shifu.app` 拷贝（不是移动）到个人「应用程序」目录（`~/Applications`）。如果已经安装 Shifu，先做好上面列的事，再退出旧 App，备份旧 App 和 `~/.cargo/bin/shifu` 后再替换；不要覆盖正在运行的 App。
+4. 要在终端里用 `shifu` 命令时，首次安装 CLI 在解压目录执行（App 自带同版命令行，只用 App 可跳过这一步）：
 
    ```sh
    mkdir -p "$HOME/.cargo/bin"
    install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
-   brew install tmux
    ```
 
-   App 先用自带的命令行，没有时再找 `~/.cargo/bin/shifu`，使用这个目录不要求安装 Rust。已有 tmux 时跳过安装命令；Homebrew 的安装参考其[官方网站](https://brew.sh/)。
+   App 先用自带的命令行，没有时再找 `~/.cargo/bin/shifu`，使用这个目录不要求安装 Rust。
 5. 打开 App。此包用 Apple 开发者证书签名并经 Apple 公证，首次打开时 macOS 只问一次是否打开。首次打开、嵌入组件权限和原生输入仍需在目标 Mac 上确认。
 6. 安装并登录所需 Agent，在远端 Shifu 中打开一个项目。首次通过 Shifu 启动 Codex 时，检查它展示的 hooks 后决定是否信任。
 
@@ -57,7 +62,7 @@ docker compose -f remote/compose.yaml up -d --build
 
 ## 预发布范围
 
-- 仅提供 Apple Silicon 包；未提供 Intel 包或 Apple 公证。
+- 仅提供 Apple Silicon 包；未提供 Intel 包。
 - 远程逻辑已在隔离环境配合测试 Agent 演练；发布包的原生首次安装、真实 Claude/Codex TUI、跨国网络与中文输入仍待目标机器确认。
 - iPhone/Safari 和蜂窝切网尚未实测。旧的[本机手机入口](REMOTE.md)继续独立提供，不代表本次手机接入已完成。
 - 下载和安装不会自动配置中继、登录 Agent 或替你批准配对。

@@ -8,20 +8,25 @@ Your local Mac is the controller; the other Mac runs projects and agents. Both c
 
 Open the newest preview on the [releases page](https://github.com/Nalu-Lab/shifu/releases) and download its `Shifu-remote-v<version>-apple-silicon.zip`. This preview is for Apple Silicon Macs. It contains `Shifu.app`, the matching `bin/shifu`, an optional Computer Use helper, the follow-up script, bilingual setup instructions and file checksums. The app includes the remote gateway, web client and encryption component. Rust is not needed for ordinary sessions. [StepFun](STEPFUN.md) additionally needs Node/Pi and subscription-key setup; follow-up requires a reviewed [AUTOPILOT.md](AUTOPILOT.md) configuration and does not start on installation.
 
-Install Homebrew tmux and your chosen Claude Code or Codex separately, and sign into the agent on the remote Mac. No agents, accounts, projects, sessions, machine identities or relay credentials are included.
+Install your chosen Claude Code or Codex separately, and sign into the agent on the remote Mac. Shifu carries its own tmux and uses it when none is installed. No agents, accounts, projects, sessions, machine identities or relay credentials are included.
+
+**Before you update or quit an older Shifu:**
+
+- From 0.4.36 or earlier: send every reply you typed and have not sent, or copy it to another app, and save a goal you are editing. Those versions close without asking and lose them.
+- From 0.4.37 or earlier, if you use the phone page: do the same for replies typed there. The [release notes](UPDATES.md) say how, also for one that is out of sight.
+- From 0.4.34 or earlier: copy the computer-use screenshots you want to keep from `~/.shifu/computer/screenshots/` to a folder of your own, outside `~/.shifu`. Since 0.4.35 Shifu deletes those older than 7 days for good.
 
 1. Use an existing remote desktop connection or local access for initial setup. Download the ZIP and `SHA256SUMS` from the same release. Run `shasum -a 256 -c SHA256SUMS` in the download folder, then unzip.
 2. Check that the Mac uses Apple Silicon. Run `shasum -a 256 -c SHA256SUMS` inside the extracted package to verify its files.
-3. In Finder, move `Shifu.app` into your personal Applications folder (`~/Applications`). If Shifu is already installed, quit the old app and back up both it and `~/.cargo/bin/shifu` before replacing them. Do not replace a running app.
-4. To use the `shifu` command in your terminal, install the CLI the first time by running these commands inside the extracted package (the app carries its matching CLI, so skip the two CLI lines if you only use the app):
+3. In Finder, copy (do not move) `Shifu.app` into your personal Applications folder (`~/Applications`). If Shifu is already installed, do what is listed above first, then quit the old app and back up both it and `~/.cargo/bin/shifu` before replacing them. Do not replace a running app.
+4. To use the `shifu` command in your terminal, install the CLI the first time by running these commands inside the extracted package (the app carries its matching CLI, so skip this step if you only use the app):
 
    ```sh
    mkdir -p "$HOME/.cargo/bin"
    install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
-   brew install tmux
    ```
 
-   The app uses its own bundled CLI first and then `~/.cargo/bin/shifu`; this does not require Rust. Skip the tmux command if it is already installed. See the [Homebrew website](https://brew.sh/) for Homebrew installation.
+   The app uses its own bundled CLI first and then `~/.cargo/bin/shifu`; this does not require Rust.
 5. Open the app. This package is signed with Apple's Developer ID and notarized by Apple; macOS asks once whether to open it. Initial launch, embedded component permissions and native input still need confirmation on the target Mac.
 6. Install and sign into the chosen agent, then open a project in remote Shifu. When first starting Codex through Shifu, review its displayed hooks before deciding whether to trust them.
 
@@ -57,7 +62,7 @@ Keep the remote Mac running and online. The cup menu can keep it awake; closed-l
 
 ## Preview limits
 
-- Apple Silicon only; no Intel package or Apple notarization.
+- Apple Silicon only; no Intel package.
 - Remote logic has been exercised in isolation with test agents. Native first installation of the release package, real Claude/Codex TUIs, cross-country networking and native Chinese input still need confirmation on the target machines.
 - iPhone/Safari and cellular network switching have not been tested. The older [local phone gateway](REMOTE.md) is still separate and does not establish completion of this phone workflow.
 - Downloading and installing does not configure your relay, sign into agents or approve pairing automatically.

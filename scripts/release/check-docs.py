@@ -119,6 +119,23 @@ def check_package_guides():
             fail(f"{rel}: the block that installs the CLI in ~/.cargo/bin is not docs/INSTALL.md's; copy it from there, whole")
 
 
+def check_before_update():
+    """A guide that tells people to quit or update Shifu lists first what an older version loses by it: the install
+    guide's own list, word for word (links differ only by the docs/ prefix), right at the start of the steps."""
+    plain = lambda rel: re.sub(r"\]\(docs/", "](", read(rel))
+    for guide, head, places in [
+        ("docs/INSTALL.md", "**Before you update or quit an older Shifu:**", [
+            ("docs/INSTALL.md", "## Upgrading\n\n{}"), ("README.md", "<summary><strong>Upgrading</strong></summary>\n\n{}"),
+            ("scripts/release/INSTALL.en.md", "Apple Silicon\n\n{}"), ("docs/REMOTE-RELAY.md", "{}\n1. ")]),
+        ("docs/INSTALL.zh-CN.md", "**更新或退出旧版 Shifu 之前：**", [
+            ("docs/INSTALL.zh-CN.md", "## 升级\n\n{}"), ("README.zh-CN.md", "<summary><strong>升级</strong></summary>\n\n{}"),
+            ("scripts/release/INSTALL.zh-CN.md", "Apple Silicon\n\n{}"), ("docs/REMOTE-RELAY.zh-CN.md", "{}\n1. ")])]:
+        found = re.search(re.escape(head) + r"\n\n(?:- .+\n)+", plain(guide))
+        for rel, where in places:
+            if not found or where.format(found.group(0)) not in plain(rel):
+                fail(f"{rel}: the list of what to save before quitting or updating is not {guide}'s, or not before the steps; copy it from there")
+
+
 def app_bundles_cli(tag, use_tree):
     """Whether the release's Shifu.app carries its own CLI (tauri bundles cli-bundle/ as Resources/bin)."""
     conf = None
@@ -250,6 +267,7 @@ def main():
     check_links(tag)
     check_install_texts()
     check_package_guides()
+    check_before_update()
     bundles = app_bundles_cli(tag, use_tree=bool(args.tag))
     check_cli_step(bundles, version)
     check_permission(build, version)

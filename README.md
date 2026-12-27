@@ -52,7 +52,7 @@ Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and doc
 ### Option B: install it yourself
 
 1. Download the ZIP and `SHA256SUMS` from [release remote-v0.4.40-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.40-preview.1). In the download folder, run `shasum -a 256 -c SHA256SUMS` and extract the ZIP once it says `OK`.
-2. **Copy** (do not move) `Shifu.app` to `~/Applications`: select it in Finder and press ⌘C, then ⌘V in `~/Applications`; or run `ditto Shifu.app ~/Applications/Shifu.app` in the extracted folder. If that folder does not exist yet, create it: `mkdir -p ~/Applications`, or press ⇧⌘H in Finder to open your home folder and make a new folder named `Applications`. Keep the extracted folder: installing the optional terminal `shifu` verifies all of it.
+2. If Shifu is already installed, do what [Upgrading](docs/INSTALL.md#upgrading) lists first, then quit it. **Copy** (do not move) `Shifu.app` to `~/Applications`: select it in Finder and press ⌘C, then ⌘V in `~/Applications`; or run `ditto Shifu.app ~/Applications/Shifu.app` in the extracted folder. If that folder does not exist yet, create it: `mkdir -p ~/Applications`, or press ⇧⌘H in Finder to open your home folder and make a new folder named `Applications`. Keep the extracted folder: installing the optional terminal `shifu` verifies all of it.
 3. Open Shifu. The package is notarized by Apple, so macOS asks only once whether to open it.
 4. The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (on a Mac without Node.js, Shifu first downloads its own copy from nodejs.org into `~/.shifu/runtime` for agents installed with npm, with no admin password; a few only have an install link); Claude and Codex can sign in from the first screen with Sign In; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](docs/STEPFUN.md#english) and [Qwen](docs/QWEN.md#english) guides). Or press Skip and use Add Project on the empty page later.
 
@@ -93,6 +93,12 @@ export PATH="$HOME/.cargo/bin:$PATH"
 <details>
 <summary><strong>Upgrading</strong></summary>
 
+**Before you update or quit an older Shifu:**
+
+- From 0.4.36 or earlier: send every reply you typed and have not sent, or copy it to another app, and save a goal you are editing. Those versions close without asking and lose them.
+- From 0.4.37 or earlier, if you use the phone page: do the same for replies typed there. The [release notes](docs/UPDATES.md) say how, also for one that is out of sight.
+- From 0.4.34 or earlier: copy the computer-use screenshots you want to keep from `~/.shifu/computer/screenshots/` to a folder of your own, outside `~/.shifu`. Since 0.4.35 Shifu deletes those older than 7 days for good.
+
 From 0.4.4 on, Shifu updates itself: Shifu → Check for Updates…, plus a quiet check once a day after opening; Update and Restart does the rest while agent conversations keep running in tmux. The CLI inside the app and an installed Computer Use helper come along. 0.4.3 and earlier need one last manual download (Option B above), then update in the app from then on; 0.4.4 and earlier also need tmux installed separately, which the app carries from 0.4.5 on. Coming from 0.4.6 or earlier, the Computer Use helper needs Accessibility and Screen Recording granted once more. See [Upgrading in the install guide](docs/INSTALL.md#upgrading).
 
 </details>
@@ -115,7 +121,7 @@ shifu task create Games --project ~/Workspace
 shifu new codex ~/Workspace/game --task Games --project ~/Workspace
 ```
 
-Creating the same named task again returns its ID. Use that ID with `--task` if names repeat. `shifu move <conversation> --task <ID>` changes membership without restarting the conversation or changing its directory. Verify with `shifu where <conversation>`. `shifu task rename <ID> <name>` renames a task and prints the old and new names; the sidebar shows it within a moment, with no window opening. Without `--task`, desktop launches keep their usual folder-based grouping. These commands need the Shifu app to have been opened at least once, and refuse after an older version of the app has rewritten the task list (restart Shifu to fix that).
+Creating the same named task again returns its ID. Use that ID with `--task` if names repeat. `shifu move <conversation> --task <ID>` changes membership without restarting the conversation or changing its directory. Verify with `shifu where <conversation>`. `shifu task rename <ID> <name>` renames a task and prints the old and new names; the sidebar shows it within a moment, with no window opening. Without `--task`, desktop launches keep their usual folder-based grouping. These commands need the Shifu app to have been opened at least once, and refuse after an older version of the app has rewritten the task list (restart Shifu to fix that; send or copy replies you have not sent before you do).
 
 In a Shifu conversation, including Codex in **My Bots**, run `shifu tree` to find a regular task, then `shifu move --task <ID>` to move just this tab. Verify with `shifu where`. The bot stays pinned and its other conversations stay put. If you move its last tab, opening the bot starts a new conversation. The moved process keeps its original working directory. Outside Shifu, specify the conversation name.
 

@@ -39,7 +39,7 @@ The session count includes retained sessions. No chat is closed by the check. Ol
 
 ## How to recover from the signing change (for users)
 
-1. Quit Shifu, then **restart the Mac** once. This stops every program the old version started.
+1. Do what [Upgrading](INSTALL.md#upgrading) lists for older versions, then quit Shifu and **restart the Mac** once. This stops every program the old version started.
 2. Open Shifu. Allow each prompt once; each protected area asks only once.
 3. Optional, to stop folder prompts altogether: System Settings → Privacy & Security → **Full Disk Access**. Remove the old Shifu entry with −, add Shifu again with +, then choose Quit & Reopen.
 4. Accessibility and Screen Recording for Shifu Computer Use: same steps on those two pages.
