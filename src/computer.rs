@@ -435,7 +435,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let gate = foreground::Gate::from_environment(runtime::home()?)?;
         // A stopped guarded request, and any request but `capabilities` and `stop` on a locked screen, is refused in
         // this process: no relay is probed or replaced first.
-        if !stopped_refusal && !refused_while_locked(&r, &gate) {
+        if !stopped_refusal && refused_while_locked(&r, &gate).is_none() {
             runtime::ensure_current_relay()?;
         }
         let mut response = dispatch(r, &gate, &fixed, stopped_at_start, runtime::call_unless)?;
@@ -594,11 +594,9 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
     let audited = guarded || grants::wants_menubar(request["method"].as_str().unwrap_or(""), &request["params"]);
     // A locked screen: nothing on it can be read or acted on, so nothing is sent (the lock screen could even take the
     // keys). Only `capabilities` and `stop`, which do not touch the screen, go on.
-    if refused_while_locked(&request, gate) {
-        let refusal = foreground::screen_locked_refusal();
+    if let Some(refusal) = refused_while_locked(&request, gate) {
         return Ok(if audited { record::Relay::new(fixed.to_path_buf()).refuse_with(request, refusal) } else { refusal });
     }
-    let lock_checked = locks_matter(&request);
     let record_request = request.clone();
     let method = request["method"].as_str().unwrap_or("").to_string();
     let generation = request["stopGeneration"].as_u64();
@@ -619,13 +617,10 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
                 Err(e) => return Ok(record::stopped_refusal(Some(e))),
             }
         }
-        // An action itself is checked again just before it is written (never what is read back after it): the screen
-        // may have locked during an idle or typing wait.
-        let mut response = if lock_checked && !prepares && r["method"] == method.as_str() && record::kind(&method).is_some() {
-            call(r, &|| before_write().or_else(|| ((gate.screen_locked)() == Some(true)).then(foreground::screen_locked_refusal)))
-        } else {
-            call(r, before_write)
-        };
+        // Checked again just before it is written, once the relay and its helper are up: the screen may have locked
+        // during an idle or typing wait, or while the helper started. Never for what is read back after an action.
+        let checked = locks_matter(&r) && (prepares || r["method"] == method.as_str());
+        let mut response = call(r, &|| before_write().or_else(|| checked.then(|| gate.screen_refusal()).flatten()));
         if prepares && let Ok(reply) = &mut response {
             let echoed = reply.as_object_mut().and_then(|o| o.remove("preparing")).is_some_and(|v| v == true);
             if !echoed && !question && reply["ok"] == false && reply["result"]["notSent"] != true { sent = true; }
@@ -659,9 +654,9 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
 #[cfg(target_os = "macos")]
 fn locks_matter(request: &Value) -> bool { !matches!(request["method"].as_str(), Some("handshake" | "stop")) }
 
-/// Whether this request is refused now because the screen is locked (`foreground::screen_locked_refusal`).
+/// The refusal of this request when the screen is locked now (`Gate::screen_refusal`).
 #[cfg(target_os = "macos")]
-fn refused_while_locked(request: &Value, gate: &foreground::Gate) -> bool { locks_matter(request) && (gate.screen_locked)() == Some(true) }
+fn refused_while_locked(request: &Value, gate: &foreground::Gate) -> Option<Value> { locks_matter(request).then(|| gate.screen_refusal()).flatten() }
 
 /// A `permissions` that started while stopped is refused at once, even if the person resumed since: Resume keeps
 /// the generation, so the later checks alone would let it through. Otherwise as `permissions_allowed`.
@@ -853,7 +848,7 @@ mod tests {
         let seen = waited.clone();
         let gate = foreground::Gate {
             mode: foreground::Mode::WhenIdle, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false), typing_wait: false,
-            screen_locked: Box::new(|| None),
+            screen_locked: Box::new(|| None), in_desktop_session: || true,
             person_idle: Box::new(move || {
                 // Were the request to wait, the person resumes meanwhile.
                 seen.set(true);
@@ -1147,7 +1142,7 @@ mod tests {
         let control = crate::test_common::test_dir::root().join(format!("shifu-gate-record-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         let gate = foreground::Gate { mode: foreground::Mode::Never, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false), typing_wait: false,
-            person_idle: Box::new(|| Some(0.0)), screen_locked: Box::new(|| None) };
+            person_idle: Box::new(|| Some(0.0)), screen_locked: Box::new(|| None), in_desktop_session: || true };
         let r = request(&args(&["paste-text", "--app", "x", "--text", "hello"]), "a").unwrap();
         let mut relay = record::Relay::new(control.clone());
         let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |_| panic!("dispatched"))).unwrap();

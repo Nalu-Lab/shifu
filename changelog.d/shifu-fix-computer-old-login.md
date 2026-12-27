@@ -1,2 +1,2 @@
-- Mac 没重启、只是桌面登录重来过时，更早打开的对话里 Computer Use 也能连续使用，不再每次操作后断开；辅助程序真启动不了时，会说明原因和该怎么办。（还没装）
-- Computer use keeps working in conversations that are older than the Mac's last desktop login, instead of disconnecting after each request. When the helper cannot start there, the error says why and what to do.
+- Mac 没重启、只是桌面登录重来过时，更早打开的对话里 Computer Use 也能连续使用，不再每次操作后断开；辅助程序真启动不了时，会说明原因和该怎么办。启动辅助程序要等几秒时，动作发出前会在它就绪后再确认一次：屏幕没锁，要用前台时你也没在用电脑。（还没装）
+- Computer use keeps working in conversations that are older than the Mac's last desktop login, instead of disconnecting after each request. When the helper cannot start, the error says why and what to do. When the helper takes a few seconds to start, an action is checked once more after it is ready and before it is sent: the screen is not locked, and for a foreground action you are not using the Mac.

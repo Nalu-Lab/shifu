@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
+use std::cell::LazyCell;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -143,39 +144,28 @@ fn open_helper(app: &Path, args: &[&std::ffi::OsStr]) -> Command {
     command
 }
 
-/// Whether this process is in the Mac's desktop session. A tmux server that outlived a desktop login is not
-/// (`launchctl managername` says `Background` there instead of `Aqua`), nor is any conversation in it: there `open -W`
-/// starts the helper but cannot wait for it, and ends at once with status 0.
-fn in_desktop_session() -> bool {
-    Command::new("/bin/launchctl").arg("managername").stdin(Stdio::null()).stderr(Stdio::null()).output()
-        .is_ok_and(|out| out.stdout.trim_ascii() == b"Aqua")
-}
-
 /// `open -W` with the helper's arguments.
 type Open = dyn Fn(&[&std::ffi::OsStr]) -> Command;
 
 /// How the helper is started. Tests replace each part.
 struct Launcher {
-    /// In the desktop session it runs as long as the helper.
+    /// In the desktop session it runs as long as the helper. Outside it, `open -W` starts the helper but cannot wait
+    /// for it, and ends at once with status 0.
     open: Box<Open>,
-    /// Asked only when `open` ended early, a start failed or `screen_locked` has no answer.
-    in_desktop_session: Box<dyn Fn() -> bool>,
-    screen_locked: Box<dyn Fn() -> Option<bool>>,
+    /// `foreground::in_desktop_session`, asked only when `open` ended early or a start failed.
+    desktop: LazyCell<bool>,
     limit: Duration,
 }
 
 impl Launcher {
     fn new(app: &Path) -> Self {
         let app = app.to_path_buf();
-        Self { open: Box::new(move |args| open_helper(&app, args)), in_desktop_session: Box::new(in_desktop_session),
-            screen_locked: Box::new(super::foreground::screen_locked), limit: START_LIMIT }
+        Self { open: Box::new(move |args| open_helper(&app, args)), desktop: LazyCell::new(super::foreground::in_desktop_session), limit: START_LIMIT }
     }
 
     /// Why a start failed; outside the desktop session, also what the person can do about it.
     fn failed(&self, error: String) -> String {
-        if (self.in_desktop_session)() { return error; }
-        crate::trf!("{error}。这个对话不在 Mac 当前的桌面会话里，可能比上次登录 Mac 还早。请告诉本人：重启 Mac 并登录，再在 Shifu 里恢复对话；不要自行结束任何对话",
-            "{error}. This conversation is outside the Mac's desktop session; it may be older than the last Mac login. Tell the person: restart the Mac, log in, then resume the conversations in Shifu. Do not end any conversation yourself")
+        if *self.desktop { error } else { super::foreground::outside_desktop_session(&error) }
     }
 }
 
@@ -190,14 +180,12 @@ fn permission_status(home: &Path, launcher: &Launcher) -> Result<Value, String> 
         fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
             .map_err(|e| crate::trf!("无法读取辅助程序权限状态：{e}", "Cannot read the helper's permission status: {e}"))
     };
+    let until = Instant::now() + launcher.limit;
     let mut reported = read();
-    if reported.is_err() && !(launcher.in_desktop_session)() {
-        // `open` did not wait for the helper, which is still finding out.
-        let until = Instant::now() + launcher.limit;
-        while reported.is_err() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(50));
-            reported = read();
-        }
+    // Outside the desktop session `open` did not wait for the helper, which is still finding out.
+    while reported.is_err() && !*launcher.desktop && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+        reported = read();
     }
     reported.map_err(|e| launcher.failed(e))
 }
@@ -237,56 +225,94 @@ pub fn call(request: Value) -> Result<Value, String> { call_unless(request, &|| 
 /// while the relay starts, and immediately before the request is written: a response from it (the caller gave up,
 /// or the person became active meanwhile) is returned instead and nothing is written. Failures before the write
 /// (too large, relay not reachable or not started) are `observation::not_written` responses; only a failure that may
-/// follow the write is an `Err`, and so is a relay whose helper did not start (`helper_started`).
+/// follow the write is an `Err`.
 pub fn call_unless(request: Value, before_write: &dyn Fn() -> Option<Value>) -> Result<Value, String> {
+    call_in(&home()?, start_relay, request, before_write)
+}
+
+/// `call_unless` in the computer home `home`, with `start` to start a relay there (`connect`).
+fn call_in(home: &Path, start: impl FnOnce(&Path) -> Result<Started, String>, request: Value, before_write: &dyn Fn() -> Option<Value>) -> Result<Value, String> {
     // A response this CLI moved past without confirming was not handled: the relay reads end-of-file.
     PENDING.with(|pending| pending.borrow_mut().take());
     if request.to_string().len() as u64 + 1 > MAX_REQUEST {
         return Ok(super::observation::not_written("request_too_large", crate::lang::tr("请求超过传输上限，未执行任何操作", "The request is over the transfer limit; nothing was done")));
     }
-    let mut stream = match connect(&request) {
+    let mut stream = match connect(home, start, &request) {
         Ok(Some(stream)) => stream,
         Ok(None) => return Ok(json!({"ok":true,"result":{"stopped":true}})),
         Err(e) => return Ok(super::observation::not_written("relay_unavailable", &e)),
     };
     if let Some(stopped) = before_write() { return Ok(stopped); }
-    let response = helper_started(exchange(&mut stream, &request)?)?;
+    let response = exchange(&mut stream, &request)?;
     PENDING.with(|pending| *pending.borrow_mut() = Some(stream));
     Ok(response)
 }
 
-/// A connection to the relay, starting it if needed; `None` for a `stop` with no relay running. Writes nothing.
-fn connect(request: &Value) -> Result<Option<UnixStream>, String> {
-    let home = home()?;
-    private_dir(&home)?;
+/// Whether the relay a call started still runs.
+type Started = Box<dyn FnMut() -> bool>;
+
+/// A connection to the relay, starting it if needed (`start`, with the file it logs to); `None` for a `stop` with no
+/// relay running. Writes nothing. The relay listens only once its helper is ready (`serve_in`), so what the caller
+/// checks after this is checked with nothing left to wait for.
+fn connect(home: &Path, start: impl FnOnce(&Path) -> Result<Started, String>, request: &Value) -> Result<Option<UnixStream>, String> {
+    private_dir(home)?;
     let socket = home.join("bridge.sock");
     let stream = match UnixStream::connect(&socket) {
         Ok(s) => s,
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
-            if request["method"] == "stop" { return Ok(None); }
-            helper()?;
-            let log = OpenOptions::new().create(true).append(true).mode(0o600).open(home.join("runtime.log")).map_err(|e| e.to_string())?;
-            Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-                .args(["computer", "_serve"]).stdin(Stdio::null())
-                // Shared by every conversation, so it keeps no one's launch secret (it reads tokens from requests).
-                .env_remove(super::grants::ENV_TOKEN)
-                .stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log)
-                // Agent command runners terminate the completed command's process group.
-                // The broker must survive that command so the next action keeps its snapshot.
-                .process_group(0)
-                .spawn().map_err(|e| e.to_string())?;
+            let stop = request["method"] == "stop";
+            let log = home.join("runtime.log");
+            let logged = fs::metadata(&log).map_or(0, |m| m.len());
+            let mut started: Started = if stop { Box::new(|| false) } else { start(&log)? };
             let until = Instant::now() + Duration::from_secs(12);
             loop {
                 match UnixStream::connect(&socket) {
                     Ok(s) => break s,
-                    Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
-                    Err(e) => return Err(crate::trf!("辅助程序没能启动：{e}；见 {}", "The helper did not start: {e}; see {}", home.join("runtime.log").display())),
+                    Err(e) => {
+                        // One started by another conversation at the same moment may be on its way instead.
+                        let over = !started() && !relay_running(home);
+                        if over && stop { return Ok(None); }
+                        if over || Instant::now() >= until {
+                            let why = last_line(&log, logged).filter(|_| over).unwrap_or_else(|| e.to_string());
+                            return Err(crate::trf!("辅助程序没能启动：{why}；见 {}", "The helper did not start: {why}; see {}", log.display()));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
             }
         }
         Err(e) => return Err(e.to_string()),
     };
     Ok(Some(stream))
+}
+
+fn start_relay(log: &Path) -> Result<Started, String> {
+    helper()?;
+    let log = OpenOptions::new().create(true).append(true).mode(0o600).open(log).map_err(|e| e.to_string())?;
+    let mut relay = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+        .args(["computer", "_serve"]).stdin(Stdio::null())
+        // Shared by every conversation, so it keeps no one's launch secret (it reads tokens from requests).
+        .env_remove(super::grants::ENV_TOKEN)
+        .stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log)
+        // Agent command runners terminate the completed command's process group.
+        // The broker must survive that command so the next action keeps its snapshot.
+        .process_group(0)
+        .spawn().map_err(|e| e.to_string())?;
+    Ok(Box::new(move || matches!(relay.try_wait(), Ok(None))))
+}
+
+/// Whether a relay holds its lock (`serve_in`): it listens, is waiting for its helper, or is ending.
+fn relay_running(home: &Path) -> bool {
+    File::open(home.join("runtime.lock")).is_ok_and(|lock| matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+}
+
+/// The last line written to the relay's log after its first `from` bytes: why it ended (`main` prints that).
+fn last_line(log: &Path, from: u64) -> Option<String> {
+    let mut log = File::open(log).ok()?;
+    log.seek(SeekFrom::Start(from)).ok()?;
+    let mut text = String::new();
+    log.read_to_string(&mut text).ok()?;
+    text.lines().last().map(|line| line.trim_start_matches("shifu: ").to_string())
 }
 
 /// Replaces a relay started by an older Shifu, which would not check the stop switch, keep the record or check
@@ -381,6 +407,19 @@ fn serve_in(home: &Path, start: impl FnOnce() -> Result<Native, String>) -> Resu
         Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
         Err(e) => return Err(e.to_string()),
     }
+    let mut native = start()?;
+    let fixed = super::record::fixed_dir()?;
+    let mut cleanup = super::shots::Cleanup::new(super::record::system_home(), home, &fixed, |name| std::env::var_os(name).is_some());
+    let mut relay = super::record::Relay::new(fixed);
+    relay.prune();
+    // An older helper would not refuse protected windows, stop between steps or keep to the caller's grant: then
+    // only its handshake is sent.
+    let handshake = exchange(&mut native.stream, &json!({"id":1,"method":"handshake","params":{},"token":native.token}))
+        .map_err(|_| crate::lang::tr("原生辅助程序启动后没有应答", "The native helper started but did not answer"))?;
+    relay.helper_current = handshake["result"]["supports"]["safety"]["stopBetweenSteps"] == true
+        && handshake["result"]["supports"]["safety"]["grantScope"] == true;
+    // Only now, with nothing left to wait for: a caller makes its last check (the screen, the person) once it is
+    // connected, and what it then writes goes to the helper at once.
     let socket = home.join("bridge.sock");
     if let Ok(meta) = fs::symlink_metadata(&socket) {
         if !meta.file_type().is_socket() { return Err(crate::lang::tr("bridge.sock 不是 socket，未覆盖该文件", "bridge.sock is not a socket; the file was left alone").into()); }
@@ -389,23 +428,6 @@ fn serve_in(home: &Path, start: impl FnOnce() -> Result<Native, String>) -> Resu
     let listener = UnixListener::bind(&socket).map_err(|e| e.to_string())?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let mut native = match start() {
-        Ok(native) => native,
-        Err(e) => {
-            refuse_waiting(&listener, &e);
-            let _ = fs::remove_file(&socket);
-            return Err(e);
-        }
-    };
-    let fixed = super::record::fixed_dir()?;
-    let mut cleanup = super::shots::Cleanup::new(super::record::system_home(), home, &fixed, |name| std::env::var_os(name).is_some());
-    let mut relay = super::record::Relay::new(fixed);
-    relay.prune();
-    // An older helper would not refuse protected windows, stop between steps or keep to the caller's grant: then
-    // only its handshake is sent.
-    let handshake = exchange(&mut native.stream, &json!({"id":1,"method":"handshake","params":{},"token":native.token}));
-    relay.helper_current = handshake.is_ok_and(|h| h["result"]["supports"]["safety"]["stopBetweenSteps"] == true
-        && h["result"]["supports"]["safety"]["grantScope"] == true);
     let mut last = Instant::now();
     let result = loop {
         cleanup.tick(SystemTime::now());
@@ -422,9 +444,10 @@ fn serve_in(home: &Path, start: impl FnOnce() -> Result<Native, String>) -> Resu
         last = Instant::now();
         // macOS inherits the listener's nonblocking flag on accepted sockets. A screenshot
         // exceeds the socket buffer, so blocking writes are needed to send the complete JSON.
-        client.set_nonblocking(false).map_err(|e| e.to_string())?;
-        client.set_read_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
-        client.set_write_timeout(Some(TIMEOUT)).map_err(|e| e.to_string())?;
+        // They fail once the caller has gone, as one does whose own last check refused the request: that is no reason
+        // to end the relay.
+        if client.set_nonblocking(false).and_then(|()| client.set_read_timeout(Some(Duration::from_secs(3))))
+            .and_then(|()| client.set_write_timeout(Some(TIMEOUT))).is_err() { continue; }
         let mut request = match read_request(&client) {
             Ok(r) => r,
             Err(e) => {
@@ -454,37 +477,6 @@ fn serve_in(home: &Path, start: impl FnOnce() -> Result<Native, String>) -> Resu
     result
 }
 
-/// The helper did not start: whoever is waiting for the relay is told why. Without an answer they read end-of-file,
-/// which says "the result is unknown".
-fn refuse_waiting(listener: &UnixListener, error: &str) {
-    // The CLI that started this relay looks for its socket every 50 ms, and may not have found it yet.
-    let until = Instant::now() + Duration::from_secs(1);
-    let mut told = false;
-    loop {
-        let mut client = match listener.accept() {
-            Ok((client, _)) => client,
-            Err(_) if told || Instant::now() >= until => return,
-            Err(_) => { std::thread::sleep(Duration::from_millis(10)); continue; }
-        };
-        let limit = Some(Duration::from_secs(1));
-        if client.set_nonblocking(false).and_then(|()| client.set_read_timeout(limit)).and_then(|()| client.set_write_timeout(limit)).is_err() { continue; }
-        let Ok(request) = read_request(&client) else { continue };
-        let answer = if request["method"] == "stop" { json!({"ok":true,"result":{"stopped":true}}) }
-            else { super::observation::not_written(NOT_STARTED, &crate::trf!("辅助程序没能启动，这一步没有发出。{error}", "The helper did not start, so this step was not sent. {error}")) };
-        told |= writeln!(client, "{answer}").is_ok();
-    }
-}
-
-/// The relay's answer when it has no helper (`refuse_waiting`).
-const NOT_STARTED: &str = "relay_unavailable";
-
-/// That answer is a failure of the call, as end-of-file is, and not a response: a wait, the typing question or the
-/// foreground fallback would go on from a response with another request, and start the helper again.
-fn helper_started(response: Value) -> Result<Value, String> {
-    if response["error"]["code"] != NOT_STARTED { return Ok(response); }
-    Err(response["error"]["message"].as_str().unwrap_or(NOT_STARTED).into())
-}
-
 /// Whether the helper has closed its end of the connection, as it does when it ends, however it was started. Nothing
 /// is read: a reply still in the socket stays there.
 fn hung_up(stream: &UnixStream) -> bool {
@@ -495,8 +487,8 @@ fn hung_up(stream: &UnixStream) -> bool {
 
 struct Native {
     stream: UnixStream,
-    /// `open -W`. Outside the desktop session it has ended while the helper runs (`in_desktop_session`), so the
-    /// helper's own end is read from `stream` (`hung_up`).
+    /// `open -W`. Outside the desktop session it has ended while the helper runs (`Launcher`), so the helper's own end
+    /// is read from `stream` (`hung_up`).
     child: Child,
     token: String,
     _folder: RunFolder,
@@ -535,11 +527,6 @@ fn read_request(reader: impl Read) -> Result<Value, String> {
 
 impl Native {
     fn start(home: &Path, launcher: &Launcher) -> Result<Self, String> {
-        // Nothing keeps agents off a locked screen where macOS does not say whether it is. A tmux server older than the
-        // login gets the answer; another process outside the desktop session may not, and is given no helper.
-        if (launcher.screen_locked)().is_none() && !(launcher.in_desktop_session)() {
-            return Err(launcher.failed(crate::lang::tr("这里问不到 macOS 屏幕是否锁着，所以没有启动辅助程序", "macOS does not say here whether the screen is locked, so the helper was not started").into()));
-        }
         let folder = RunFolder::new(home)?;
         let mut random = [0u8; 32];
         File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)).map_err(|e| e.to_string())?;
@@ -552,19 +539,16 @@ impl Native {
             token_path.as_os_str(), std::ffi::OsStr::new("--owner-pid"), std::ffi::OsStr::new(&owner)])
             .stdin(Stdio::null()).stdout(Stdio::null()).spawn().map_err(|e| e.to_string())?;
         let until = Instant::now() + launcher.limit;
-        // `open` ended well but could not wait for the helper, which is still starting.
-        let mut unwatched = false;
         let connected = loop {
             match UnixStream::connect(&socket) {
                 Ok(s) => break Ok(s),
                 Err(e) => {
-                    let ended = if unwatched { None } else { child.try_wait().map_err(|e| e.to_string())? };
-                    // In the desktop session `open` ends with the helper: nothing is coming any more.
-                    let over = ended.is_some_and(|status| !status.success() || (launcher.in_desktop_session)());
+                    // In the desktop session `open` ends with the helper: nothing is coming any more. Outside it, one
+                    // that ended well only could not wait for the helper, which is still starting.
+                    let over = child.try_wait().map_err(|e| e.to_string())?.is_some_and(|status| !status.success() || *launcher.desktop);
                     if over || Instant::now() >= until {
                         break Err(launcher.failed(crate::trf!("连接原生辅助程序失败：{e}", "Could not connect to the native helper: {e}")));
                     }
-                    unwatched |= ended.is_some();
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
@@ -963,13 +947,6 @@ mod tests {
         assert_eq!(fs::read(there.join("provider.sock")).unwrap(), b"mine");
     }
 
-    /// A folder for a relay under test: in /tmp, as a socket's path must stay short.
-    fn relay_home() -> crate::test_common::test_dir::TestDir {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::test_common::test_dir::TestDir::create(format!("/tmp/shifu-relay-{}-{n}", std::process::id())).unwrap()
-    }
-
     /// `open` as a process that ends at once with this status, or that goes on running.
     fn fake_open(kind: &str) -> Command {
         let mut command = Command::new("/bin/sh");
@@ -977,130 +954,235 @@ mod tests {
         command
     }
 
-    /// Starts a relay in `home` the way `serve` does. The launcher runs `open`, and the helper (a thread here) binds
-    /// its socket after `late` (`None`: never), answers `answers` requests on one connection and is gone.
-    fn relay(home: &Path, open: &'static str, desktop: bool, late: Option<Duration>, answers: usize, limit: Duration) -> Served {
-        let home = home.to_path_buf();
-        let (done, served) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let launcher = Launcher {
-                open: Box::new(move |args| {
-                    let socket = PathBuf::from(args[1]);
-                    if let Some(late) = late { std::thread::spawn(move || {
-                        std::thread::sleep(late);
-                        let Ok(listener) = UnixListener::bind(&socket) else { return };
-                        let (stream, _) = listener.accept().unwrap();
-                        for _ in 0..answers {
-                            let mut line = String::new();
-                            if BufReader::new(&stream).read_line(&mut line).unwrap() == 0 { return; }
-                            let request: Value = serde_json::from_str(&line).unwrap();
-                            writeln!(&stream, "{}", json!({"id":request["id"],"ok":true,"result":{"helper":"the same"}})).unwrap();
-                        }
-                    }); }
-                    fake_open(open)
-                }),
-                in_desktop_session: Box::new(move || desktop), screen_locked: Box::new(|| Some(false)), limit };
-            let _ = done.send(serve_in(&home, || Native::start(&home, &launcher)));
-        });
-        Served(served)
+    /// Relays in a home of their own, each started on a thread the way `start_relay` starts a process, with a fake
+    /// `open` and a fake helper.
+    #[derive(Clone)]
+    struct Relays {
+        home: std::sync::Arc<crate::test_common::test_dir::TestDir>,
+        open: &'static str,
+        desktop: bool,
+        /// How long the helper takes to come up (`None`: it never does), and how many requests it answers before it is
+        /// gone; the first is the relay's own handshake.
+        late: Option<Duration>,
+        answers: usize,
+        limit: Duration,
+        /// What the helpers were sent, and how often one was started.
+        sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        opened: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    struct Served(std::sync::mpsc::Receiver<Result<(), String>>);
+    impl Relays {
+        fn new(open: &'static str, desktop: bool, late: Option<Duration>) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            // In /tmp, as a socket's path must stay short.
+            let home = format!("/tmp/shifu-relay-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            Self { home: std::sync::Arc::new(crate::test_common::test_dir::TestDir::create(home).unwrap()), open, desktop, late, answers: usize::MAX,
+                limit: START_LIMIT, sent: Default::default(), opened: Default::default() }
+        }
 
-    impl Served {
-        /// What `serve` returned; a relay that goes on (it would for five idle minutes) fails the test.
-        fn end(self) -> Result<(), String> { self.0.recv_timeout(Duration::from_secs(20)).expect("the relay did not end") }
-    }
+        fn home(&self) -> &Path { self.home.path() }
+        fn sent(&self) -> Vec<String> { self.sent.lock().unwrap().clone() }
+        fn opened(&self) -> usize { self.opened.load(std::sync::atomic::Ordering::SeqCst) }
 
-    /// One request, as a CLI makes it once the relay's socket is there.
-    fn ask(home: &Path, method: &str) -> Result<Value, String> {
-        let until = Instant::now() + Duration::from_secs(5);
-        let mut stream = loop {
-            match UnixStream::connect(home.join("bridge.sock")) {
-                Ok(stream) => break stream,
-                Err(e) if Instant::now() > until => return Err(e.to_string()),
-                Err(_) => std::thread::sleep(Duration::from_millis(5)),
-            }
-        };
-        exchange(&mut stream, &json!({"id":7,"method":method,"params":{}})).and_then(helper_started)
-    }
+        fn launcher(&self) -> Launcher {
+            let relays = self.clone();
+            let open = move |args: &[&std::ffi::OsStr]| {
+                relays.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (relays, socket) = (relays.clone(), PathBuf::from(args[1]));
+                let open = fake_open(relays.open);
+                if let Some(late) = relays.late { std::thread::spawn(move || {
+                    std::thread::sleep(late);
+                    let Ok(listener) = UnixListener::bind(&socket) else { return };
+                    let (stream, _) = listener.accept().unwrap();
+                    for _ in 0..relays.answers {
+                        let mut line = String::new();
+                        if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 { return; }
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        relays.sent.lock().unwrap().push(request["method"].as_str().unwrap().into());
+                        let _ = writeln!(&stream, "{}", json!({"id":request["id"],"ok":true,"result":{"supports":{"safety":{"stopBetweenSteps":true,"grantScope":true}}}}));
+                    }
+                }); }
+                open
+            };
+            Launcher { open: Box::new(open), desktop: LazyCell::new(if self.desktop { || true } else { || false }), limit: self.limit }
+        }
 
-    fn run_folders(home: &Path) -> Vec<std::ffi::OsString> {
-        fs::read_dir(home).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with("r.")).collect()
+        fn start(&self, log: &Path) -> Result<Started, String> {
+            let (relays, log) = (self.clone(), log.to_path_buf());
+            let relay = std::thread::spawn(move || {
+                let Err(e) = serve_in(relays.home(), || Native::start(relays.home(), &relays.launcher())) else { return };
+                let mut log = OpenOptions::new().create(true).append(true).open(log).unwrap();
+                write!(log, "Unable to block on application\nshifu: {e}\n").unwrap();
+            });
+            Ok(Box::new(move || !relay.is_finished()))
+        }
+
+        /// One request, as the CLI and MCP make it.
+        fn call(&self, request: Value, before_write: &dyn Fn() -> Option<Value>) -> Result<Value, String> {
+            call_in(self.home(), |log| self.start(log), request, before_write)
+        }
+
+        fn ask(&self, method: &str) -> Value { self.call(json!({"id":7,"method":method,"params":{}}), &|| None).unwrap() }
+
+        /// Waits for the relay to be gone, with everything it made; one that goes on (it would for five idle minutes)
+        /// fails the test.
+        fn gone(&self) {
+            let until = Instant::now() + Duration::from_secs(5);
+            while relay_running(self.home()) { assert!(Instant::now() < until, "the relay did not end"); std::thread::sleep(Duration::from_millis(5)); }
+            let left: Vec<_> = fs::read_dir(self.home()).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != "runtime.lock" && n != "runtime.log").collect();
+            assert!(left.is_empty(), "{left:?}");
+        }
     }
 
     /// Outside the desktop session `open` starts the helper and ends at once (#591): the relay took that for the
     /// helper's end, and gave up before the helper was there, or after one request.
     #[test]
-    fn a_relay_whose_open_could_not_wait_keeps_one_helper_over_many_requests_and_sees_it_end() {
-        let home = relay_home();
-        // Up only after 400 ms, long after `open` has ended. The first answer is the relay's own handshake.
-        let served = relay(home.path(), "ends", false, Some(Duration::from_millis(400)), 5, START_LIMIT);
-        for n in 0..4 {
-            let answer = ask(home.path(), "handshake").unwrap_or_else(|e| panic!("request {n}: {e}"));
-            assert_eq!(answer["result"]["helper"], "the same", "request {n}: {answer}");
-            // Several turns of the relay's idle loop, where it looks whether the helper is still there.
-            if n < 3 { std::thread::sleep(Duration::from_millis(200)); }
+    fn a_relay_keeps_one_helper_over_many_requests_and_ends_with_it() {
+        for (open, desktop) in [("ends", false), ("stays", true)] {
+            // Up only after 400 ms, long after `open` has ended.
+            let relays = Relays { answers: 5, ..Relays::new(open, desktop, Some(Duration::from_millis(400))) };
+            for n in 0..4 {
+                assert_eq!(relays.ask("handshake")["ok"], true, "{open}, request {n}");
+                // Several turns of the relay's idle loop, where it looks whether the helper is still there.
+                if n < 3 { std::thread::sleep(Duration::from_millis(200)); }
+            }
+            assert_eq!(relays.opened(), 1);
+            // The helper is gone after its fifth answer, and the relay with it, though this `open` may never end.
+            relays.gone();
         }
-        // The helper is gone after its fifth answer: the relay ends too, well before its five idle minutes.
-        let since = Instant::now();
-        assert!(served.end().is_err_and(|e| e.contains("辅助程序已退出")));
-        assert!(since.elapsed() < Duration::from_secs(5), "{:?}", since.elapsed());
-        assert!(!home.path().join("bridge.sock").exists() && run_folders(home.path()).is_empty());
     }
 
     #[test]
-    fn in_the_desktop_session_the_relay_still_ends_with_its_helper() {
-        let home = relay_home();
-        let served = relay(home.path(), "stays", true, Some(Duration::ZERO), 2, START_LIMIT);
-        assert_eq!(ask(home.path(), "handshake").unwrap()["ok"], true);
-        let since = Instant::now();
-        assert!(served.end().is_err_and(|e| e.contains("辅助程序已退出")));
-        // `open` is ended with it (this one never ends by itself).
-        assert!(since.elapsed() < Duration::from_secs(5), "{:?}", since.elapsed());
-    }
-
-    #[test]
-    fn a_start_that_cannot_succeed_is_given_up_at_once_and_the_waiting_request_is_told_why() {
-        // `open` failed, in either session; or it ended in the desktop session, where it ends with the helper.
-        for (open, desktop) in [("fails", false), ("fails", true), ("ends", true)] {
-            let home = relay_home();
+    fn a_start_that_fails_is_told_once_with_the_reason_and_nothing_is_sent() {
+        // `open` failed, in either session, or ended in the desktop session, where it ends with the helper: given up
+        // at once. Outside it the helper is waited for, up to the limit.
+        // The last helper comes up and is gone without an answer.
+        for (open, desktop, late, reason) in [("fails", false, None, "连接原生辅助程序失败"), ("fails", true, None, "连接原生辅助程序失败"),
+            ("ends", true, None, "连接原生辅助程序失败"), ("ends", false, None, "连接原生辅助程序失败"), ("ends", false, Some(Duration::ZERO), "原生辅助程序启动后没有应答")] {
+            let limit = if (open, desktop) == ("ends", false) { Duration::from_millis(600) } else { START_LIMIT };
+            let relays = Relays { limit, answers: 0, ..Relays::new(open, desktop, late) };
             let since = Instant::now();
-            let served = relay(home.path(), open, desktop, None, 0, START_LIMIT);
-            // The CLI that started the relay may find its socket only now, after the start has failed.
-            std::thread::sleep(Duration::from_millis(200));
-            let told = ask(home.path(), "listApps").unwrap_err();
-            let reason = served.end().unwrap_err();
+            let told = relays.call(json!({"id":7,"method":"click","params":{}}), &|| panic!("connected")).unwrap();
             assert!(since.elapsed() < Duration::from_secs(5), "{open} {desktop}: {:?}", since.elapsed());
-            assert!(told.contains("这一步没有发出") && told.contains(&reason), "{told}");
-            assert_eq!(reason.contains("重启 Mac"), !desktop, "{reason}");
-            assert!(!home.path().join("bridge.sock").exists() && run_folders(home.path()).is_empty());
+            assert_eq!((&told["error"]["code"], &told["result"]["notSent"]), (&json!("relay_unavailable"), &json!(true)), "{told}");
+            let told = told["error"]["message"].as_str().unwrap();
+            assert!(told.contains(&format!("辅助程序没能启动：{reason}")) && !told.contains("Unable"), "{told}");
+            assert_eq!(told.contains("可能比上次登录 Mac 还早"), !desktop && late.is_none(), "{told}");
+            assert_eq!(relays.opened(), 1);
+            relays.gone();
         }
     }
 
     #[test]
-    fn a_helper_that_never_comes_up_is_waited_for_only_so_long_and_the_error_says_what_to_do() {
-        let home = relay_home();
-        let served = relay(home.path(), "ends", false, None, 0, Duration::from_millis(600));
-        let told = ask(home.path(), "listApps").unwrap_err();
-        assert!(told.contains("这一步没有发出") && told.contains("可能比上次登录 Mac 还早"), "{told}");
-        assert!(served.end().is_err());
-        assert!(!home.path().join("bridge.sock").exists() && run_folders(home.path()).is_empty());
+    fn two_conversations_starting_a_relay_at_once_get_one() {
+        for late in [Some(Duration::from_millis(300)), None] {
+            let relays = Relays { limit: Duration::from_millis(600), ..Relays::new("ends", false, late) };
+            let since = Instant::now();
+            let answers = std::thread::scope(|s| [0, 1].map(|_| s.spawn(|| relays.ask("handshake"))).map(|t| t.join().unwrap()));
+            assert_eq!(relays.opened(), 1);
+            for answer in answers {
+                if late.is_some() { assert_eq!(answer["ok"], true, "{answer}"); } else { assert_eq!(answer["error"]["code"], "relay_unavailable", "{answer}"); }
+            }
+            // The one whose own relay found the lock taken does not wait on for a start that has failed.
+            assert!(since.elapsed() < Duration::from_secs(5), "{:?}", since.elapsed());
+            if late.is_some() { relays.ask("stop"); }
+            relays.gone();
+        }
     }
 
-    /// Outside the desktop session a helper can now be kept, so the check for a locked screen has to work there.
+    /// An update stops the relay before it replaces the helper: "stopped" must not leave one that is just starting.
     #[test]
-    fn no_helper_is_started_where_macos_does_not_say_whether_the_screen_is_locked() {
-        for (locked, desktop, started) in [(None, false, false), (Some(false), false, true), (Some(true), false, true), (None, true, true)] {
-            let home = relay_home();
-            let opened = std::rc::Rc::new(std::cell::Cell::new(false));
-            let seen = opened.clone();
-            let launcher = Launcher { open: Box::new(move |_| { seen.set(true); fake_open("fails") }), in_desktop_session: Box::new(move || desktop),
-                screen_locked: Box::new(move || locked), limit: START_LIMIT };
-            let error = Native::start(home.path(), &launcher).err().unwrap();
-            assert_eq!(opened.get(), started, "{locked:?} {desktop}");
-            assert_eq!(error.contains("屏幕是否锁着"), !started, "{error}");
+    fn a_stop_waits_for_a_relay_that_is_starting_and_ends_it() {
+        let relays = Relays::new("ends", false, Some(Duration::from_millis(400)));
+        assert_eq!(relays.ask("stop"), json!({"ok":true,"result":{"stopped":true}}));
+        assert_eq!(relays.opened(), 0, "none was running, and none was started");
+        let _started = relays.start(&relays.home().join("runtime.log")).unwrap();
+        while !relay_running(relays.home()) { std::thread::sleep(Duration::from_millis(5)); }
+        assert_eq!(relays.ask("stop")["result"]["stopped"], true);
+        relays.gone();
+        assert_eq!(relays.sent(), ["handshake"], "it was up, and is stopped");
+    }
+
+    /// The two ways in: `computer::dispatch` as the CLI calls it, and as an MCP connection does. The conversation has
+    /// a grant with the foreground.
+    #[cfg(target_os = "macos")]
+    fn send(relays: &Relays, mcp: bool, gate: &super::super::foreground::Gate, words: &[&str]) -> Value {
+        use super::super::{dispatch, grants, mcp::record_dispatch, record};
+        let (fixed, now) = (record::fixed_dir().unwrap(), SystemTime::now());
+        let name = relays.home().file_name().unwrap().to_str().unwrap();
+        let token = grants::sha256_hex(name);
+        if grants::find(&fixed, std::slice::from_ref(&token), 0, now).is_err() {
+            grants::register_launch(&fixed, &token, &fixed.join("shifu-home"), name, None, now).unwrap();
+            let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: true, menubar: false, duration: grants::DEFAULT_DURATION, reason: "test".into() };
+            let asked = grants::request(&fixed, &grants::Caller { name: name.into(), key: name.into() }, &token, None, &ask, now).unwrap();
+            grants::approve(&fixed, asked["result"]["requestId"].as_str().unwrap(), now).unwrap();
         }
+        let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        let mut request = super::super::request(&words, "s").unwrap();
+        let mut call = |r: Value, before_write: &dyn Fn() -> Option<Value>| relays.call(r, before_write);
+        if mcp { return record_dispatch(fixed, Some(name.into()), token, Box::new(|| Ok(())))(request, &Value::Null, gate, &mut call).unwrap(); }
+        request["stopGeneration"] = json!(0);
+        request["grantTokens"] = json!([token]);
+        dispatch(request, gate, &fixed, false, call).unwrap()
+    }
+
+    const PASTE: &[&str] = &["paste-text", "--app", "com.apple.TextEdit", "--text", "x"];
+    const CLICK: &[&str] = &["click", "--app", "com.apple.TextEdit", "--element-index", "1"];
+    const READ: &[&str] = &["get-app-state", "--app", "com.apple.TextEdit"];
+
+    /// Nothing is sent unless the screen and the person were checked once the helper was ready: starting it takes
+    /// seconds, in which the person can come back or the screen can lock.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_callers_last_check_is_made_after_the_helper_is_ready() {
+        use super::super::foreground::{Gate, Mode, test_gate};
+        let check = |(open, desktop, mcp): (&'static str, bool, bool)| {
+            for (words, changes, refused) in [(PASTE, "nothing", None), (PASTE, "active", Some("user_active")), (PASTE, "locked", Some("screen_locked")),
+                (CLICK, "locked", Some("screen_locked")), (READ, "locked", Some("screen_locked"))] {
+                let relays = Relays::new(open, desktop, Some(Duration::from_millis(300)));
+                // It happens at the last moment before the helper is ready: as it answers the relay's handshake.
+                let changed = |what: &'static str| { let seen = relays.clone(); move || changes == what && !seen.sent().is_empty() };
+                let (active, locked) = (changed("active"), changed("locked"));
+                let gate = Gate { person_idle: Box::new(move || Some(if active() { 0.5 } else { 100.0 })), screen_locked: Box::new(move || Some(locked())),
+                    ..test_gate(Mode::WhenIdle, vec![]) };
+                let response = send(&relays, mcp, &gate, words);
+                let case = format!("{open}, mcp {mcp}, {words:?}, {changes}: {response}");
+                assert_eq!(response["error"]["code"].as_str(), refused, "{case}");
+                assert_eq!(response["result"]["notSent"] == true, refused.is_some(), "{case}");
+                assert_eq!(relays.sent()[1..], if refused.is_some() { vec![] } else { vec!["pasteText"] }, "{case}");
+                relays.ask("stop");
+                relays.gone();
+            }
+        };
+        std::thread::scope(|s| for way in [("ends", false, false), ("ends", false, true), ("stays", true, false), ("stays", true, true)] { s.spawn(move || check(way)); });
+    }
+
+    /// Another conversation's relay may be running already, so a caller that cannot tell whether the screen is locked
+    /// is refused itself, whoever started the relay. In the desktop session it goes on, as before.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_running_relay_is_no_way_round_an_unknown_lock_state() {
+        use super::super::foreground::{Gate, Mode, test_gate};
+        let relays = Relays::new("stays", true, Some(Duration::ZERO));
+        relays.ask("handshake");
+        for mcp in [false, true] {
+            let outside = Gate { in_desktop_session: || false, ..test_gate(Mode::WhenIdle, vec![100.0]) };
+            let before = relays.sent();
+            for words in [PASTE, CLICK, READ, &["list-apps"]] {
+                let response = send(&relays, mcp, &outside, words);
+                assert_eq!((&response["error"]["code"], &response["result"]["notSent"], &response["result"]["recovery"]["nextStep"]),
+                    (&json!("screen_locked"), &json!(true), &json!("stop")), "{words:?}: {response}");
+                let message = response["error"]["message"].as_str().unwrap();
+                assert!(message.contains("问不到 macOS 屏幕是否锁着") && message.contains("请告诉本人"), "{message}");
+            }
+            assert_eq!(relays.sent(), before, "mcp {mcp}");
+            assert_eq!(send(&relays, mcp, &outside, &["capabilities"])["ok"], true);
+            for words in [CLICK, READ] { assert_eq!(send(&relays, mcp, &test_gate(Mode::WhenIdle, vec![100.0]), words)["ok"], true, "{words:?}"); }
+            assert_eq!(relays.sent()[before.len()..], ["handshake", "click", "getAppState"]);
+        }
+        let outside = Gate { in_desktop_session: || false, ..test_gate(Mode::WhenIdle, vec![100.0]) };
+        assert_eq!(send(&relays, false, &outside, &["stop"])["ok"], true);
+        relays.gone();
     }
 
     #[test]
@@ -1120,7 +1202,7 @@ mod tests {
     fn the_permission_status_is_waited_for_when_open_could_not_wait() {
         const STATUS: &str = r#"{"accessibility":"granted","screenshots":"not-granted"}"#;
         let status = |open: &'static str, desktop: bool, late: Option<Duration>, limit: Duration| {
-            let home = relay_home();
+            let relays = Relays::new(open, desktop, None);
             let launcher = Launcher {
                 open: Box::new(move |args| {
                     assert_eq!(args[0], "--permission-status-file");
@@ -1134,10 +1216,10 @@ mod tests {
                     }); }
                     fake_open(open)
                 }),
-                in_desktop_session: Box::new(move || desktop), screen_locked: Box::new(|| None), limit };
+                desktop: LazyCell::new(if desktop { || true } else { || false }), limit };
             let since = Instant::now();
-            let result = permission_status(home.path(), &launcher);
-            assert!(run_folders(home.path()).is_empty());
+            let result = permission_status(relays.home(), &launcher);
+            relays.gone();
             (result, since.elapsed())
         };
         let (late, _) = status("ends", false, Some(Duration::from_millis(400)), START_LIMIT);

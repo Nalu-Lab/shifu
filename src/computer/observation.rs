@@ -269,6 +269,13 @@ pub fn not_written(code: &str, message: &str) -> Value {
         "result":{"notSent":true,"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop"}}})
 }
 
+/// A poll that found no relay is a failed call, not a response: its `notSent` would be read as being about the action
+/// before it.
+fn asked(response: Value) -> Result<Value, String> {
+    if response["error"]["code"] != "relay_unavailable" { return Ok(response); }
+    Err(response["error"]["message"].as_str().unwrap_or_default().into())
+}
+
 /// `call` sends one request; the check it is given runs just before the write and, when it returns a response,
 /// that response stands in for the request, which is not written (`runtime::call_unless`).
 pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value, &dyn Fn() -> Option<Value>) -> Result<Value, String>) -> Result<Value, String> {
@@ -503,7 +510,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
                 .map(|mut refusal| { refusal["result"]["notSent"] = json!(true); refusal })
         };
         let mut polled = call(request.clone(), &recheck);
-        if brief && matches!(&polled, Ok(r) if r["result"]["notSent"] == true) {
+        if brief && matches!(&polled, Ok(r) if r["result"]["notSent"] == true && r["error"]["code"] != "relay_unavailable") {
             // Not written: poll in the background instead, and try the fallback again on a later poll.
             let code = polled.as_ref().map_or("", |r| r["error"]["code"].as_str().unwrap_or(""));
             fallback_skipped = Some(if code == "foreground_disabled" { "foreground_disabled" } else { "user_active" });
@@ -511,7 +518,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             request["params"].as_object_mut().unwrap().remove("briefForeground");
             polled = call(request.clone(), &|| None);
         }
-        response = match polled {
+        response = match polled.and_then(asked) {
             Ok(response) => response,
             Err(message) if !action.is_null() => {
                 json!({"ok":false,"error":{"code":"observation_failed","message":message},"result":{"postcondition":{"state":"observation_failed"}}})
@@ -542,6 +549,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             Some("needs_grants") => ("window_capture", crate::lang::tr("这个辅助程序或转接进程太旧，不能按授权拍整屏；请改用一个窗口的截图或 zoom --app --window-id，或更新 Shifu", "This helper or relay is too old to capture a display within a grant; use a window's screenshot or zoom --app --window-id instead, or update Shifu")),
             Some("display_capture_not_actionable") => ("observe", crate::lang::tr("显示器截图和显示器区域 zoom 的 captureId 只用来看，不能用来瞄准动作，什么也没发送；先观察目标窗口（get-app-state，或带 --window-id 的 zoom），用那张截图的 captureId", "A display screenshot's or display zoom's captureId is for looking, not for aiming; nothing was sent. Observe the target window (get-app-state, or zoom with --window-id) and use that capture's captureId")),
             Some("pixel_fallback_needs_background") => ("use_background", crate::lang::tr("这个控件只能按像素点击或滚动，前台模式不这样做；请去掉 --restore-window 重试，走带核对的后台路径", "This element can only be clicked or scrolled by pixels, which foreground mode does not do; retry without --restore-window so the checked background path is used")),
+            Some("relay_unavailable") => ("stop", crate::lang::tr("辅助程序没有运行，什么都没有发出；原因见 error，需要本人处理的请告诉本人", "The helper is not running, so nothing was sent; error says why. If it needs the person, tell them")),
             // The screen locked during a wait: the action was not written, and the next step is the person's.
             Some("screen_locked") => ("wait", foreground::screen_locked_message()),
             Some("computer_stopped") => ("stop", crate::lang::tr("本人已停止 Agent 操作这台 Mac；不要重试或绕过，等本人恢复后再重新观察", "The person has stopped agents on this Mac; do not retry or get around it, and observe again once they resume")),
@@ -912,7 +920,7 @@ mod tests {
         // A real half-second wait before the click (typing 2.5 s ago), with only 200 ms to see its result after.
         let gate = foreground::Gate { mode: foreground::Mode::WhenIdle, idle_seconds: foreground::DEFAULT_IDLE_SECONDS,
             person_idle: Box::new(|| Some(100.0)), sleep: Box::new(std::thread::sleep), clock: None, stop: Box::new(|| false), typing_wait: true,
-            screen_locked: Box::new(|| None) };
+            screen_locked: Box::new(|| None), in_desktop_session: || true };
         let mut methods = Vec::new();
         let r = execute_gated(request("click", json!({"elementIndex":1,"idleWaitMs":5000,"waitFor":"Ready","timeoutMs":200})), &gate, |q, _| {
             let method = q["method"].as_str().unwrap().to_owned();
@@ -1020,6 +1028,47 @@ mod tests {
         assert_eq!(r["result"]["postcondition"]["state"], "met");
         assert_eq!(r["result"]["postcondition"]["foregroundFallbackUsed"], true);
         assert_eq!(calls, 2);
+    }
+    #[test]
+    fn a_start_that_fails_ends_the_command_and_never_hides_an_action_that_ran() {
+        // What the command gets, and which requests it made, when no relay can be started for the one named.
+        let failing = |request: Value, fails: &str| {
+            let mut methods = Vec::new();
+            let r = execute_typing(request, |q| {
+                let method = if q["params"]["briefForeground"] == true { "briefForeground" } else { q["method"].as_str().unwrap() };
+                methods.push(method.to_string());
+                if method == fails { return Ok(not_written("relay_unavailable", "The helper did not start: reason")); }
+                Ok(match method {
+                    "handshake" => restoring_helper(),
+                    "typingState" => typing_state(false),
+                    "click" => { let mut s = snapshot("0 window"); s["result"]["action"] = json!({"targetWindowId":23}); s }
+                    _ => snapshot("0 window"),
+                })
+            });
+            (r, methods)
+        };
+        let click = || request("click", json!({"elementIndex":1,"waitFor":"Ready","timeoutMs":1000}));
+        // The typing question could not be asked: the click does not go.
+        let (r, methods) = failing(click(), "typingState");
+        assert_eq!(methods, ["typingState"]);
+        let r = r.unwrap();
+        assert_eq!((&r["error"]["code"], &r["result"]["notSent"]), (&json!("relay_unavailable"), &json!(true)), "{r}");
+        // The click itself: nothing was sent, and the next step says so.
+        let (r, methods) = failing(click(), "click");
+        assert_eq!(methods, ["typingState", "click"]);
+        let r = r.unwrap();
+        assert_eq!((&r["error"]["code"], &r["result"]["notSent"], &r["result"]["recovery"]["nextStep"]), (&json!("relay_unavailable"), &json!(true), &json!("stop")), "{r}");
+        assert!(r["result"]["recovery"]["message"].as_str().unwrap().contains("什么都没有发出"), "{r}");
+        // A poll after the click: the click ran, so nothing says that nothing was sent.
+        let (r, methods) = failing(click(), "getAppState");
+        assert_eq!(methods, ["typingState", "click", "getAppState"]);
+        let r = r.unwrap();
+        assert_eq!((&r["error"]["code"], &r["error"]["message"]), (&json!("observation_failed"), &json!("The helper did not start: reason")), "{r}");
+        assert!(r["result"]["notSent"].is_null() && r["result"]["action"]["targetWindowId"] == 23, "{r}");
+        // The poll that may bring the window forward: not polled again in the background, which would start another.
+        let (r, methods) = failing(request("getAppState", json!({"waitFor":"Ready","timeoutMs":20,"foregroundFallback":true})), "briefForeground");
+        assert_eq!(methods.iter().filter(|m| *m == "briefForeground").count(), 1);
+        assert_eq!((methods.last().unwrap().as_str(), r.unwrap_err().as_str()), ("briefForeground", "The helper did not start: reason"));
     }
     #[test]
     fn window_not_ready_can_appear_but_actions_are_not_retried_on_error() {

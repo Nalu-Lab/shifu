@@ -378,7 +378,7 @@ pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, 
             return Ok(record::Relay::new(fixed.clone()).refuse_with(request, refusal));
         }
         // Refused in `dispatch` without a relay: stopped, or the screen is locked.
-        if !stopped_refusal && !super::refused_while_locked(&request, gate) { ensure()?; }
+        if !stopped_refusal && super::refused_while_locked(&request, gate).is_none() { ensure()?; }
         super::dispatch(request, gate, &fixed, stopped, |r: Value, before_write: &dyn Fn() -> Option<Value>| call(r, before_write))
     })
 }
