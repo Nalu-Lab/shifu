@@ -129,7 +129,9 @@ UPGRADE_LISTS = [
 ]
 LEADS_TO_LOSS = re.compile(
     r"Update and Restart|更新并重启|[Qq]uit (Shifu|the (old|older) app)|退出 ?(Shifu|旧 ?App|旧版)|[Rr]estart Shifu|重启 ?Shifu|cargo/bin/shifu\"|"
-    r"cargo install --path|install-remote\.sh|[Uu]pdate (Shifu|the app and)|(配套|成对)更新|remote stop|stop shifu-relay|“退出”撤销")
+    r"cargo install --path|install-remote\.sh|[Uu]pdate (Shifu|the app and)|(配套|成对)更新|remote stop|stop shifu-relay|“退出”撤销|"
+    r"[Cc]los(e|ing) the window|[Qq]uitting and reopening|(close|quit) (any time|or quit)|关掉(窗口| ?Shifu|它)|随时关掉|copy to `~/Applications`|拷进 `~/Applications`")
+SECTION = re.compile(r"#{1,6} |.*<(summary|article|section)\b")  # each is read on its own: people jump to one
 SAYS_IT = re.compile(r"#(upgrading|升级)\)|^\*\*(Before you update, quit or restart|更新、退出或重启旧版)")
 FOR_DEVELOPERS = {"docs/ARCHITECTURE.md", "docs/BUILD-CACHE.md", "docs/DEV-TEAM.md", "docs/ONBOARDING.md", "docs/RELEASING.md"}
 OLD_NOTES = {"docs/UPDATES.md"}  # each version's own words
@@ -171,12 +173,16 @@ def check_before_upgrading():
     for rel in listed:
         if rel in FOR_DEVELOPERS | OLD_NOTES or rel.count("/") > 1 and not rel.startswith(("scripts/", "remote/")):
             continue
+        said = False
         for n, line in enumerate(read(rel).split("\n"), 1):
-            if SAYS_IT.search(line):
-                break
-            if LEADS_TO_LOSS.search(line):
+            said = bool(SAYS_IT.search(line)) or (said and not SECTION.match(line))
+            if LEADS_TO_LOSS.search(line) and not said:
                 fail(f"{rel}:{n}: has people close, replace or reload Shifu before it says what to save; link to docs/INSTALL.md#upgrading first")
-                break
+    # The website's source has both languages in one section.
+    for part in re.split(r"(?=<(?:article|section|details)\b)", read("site/src/index.html").split("<body", 1)[1]):
+        found = LEADS_TO_LOSS.search(part)
+        if found and not ('#upgrading"' in part and '#升级"' in part):
+            fail(f"site/src/index.html: \"{found.group(0)}\" without a link to what to save first, in both languages")
 
 
 def app_bundles_cli(tag, use_tree):

@@ -30,7 +30,7 @@ Install your chosen Claude Code or Codex separately, and sign into the agent on 
 5. Open the app. This package is signed with Apple's Developer ID and notarized by Apple; macOS asks once whether to open it. Initial launch, embedded component permissions and native input still need confirmation on the target Mac.
 6. Install and sign into the chosen agent, then open a project in remote Shifu. When first starting Codex through Shifu, review its displayed hooks before deciding whether to trust them.
 
-Shifu starts Claude/Codex with the permission setting you chose (in no-confirmation mode if you chose it, or if you upgraded from an earlier version without changing it). Approved devices can enter input into remote agents and create sessions; what an agent can do depends on its login and runtime permissions. Use a dedicated test project for the first connection.
+Shifu starts Claude/Codex with the permission setting you chose (in no-confirmation mode if you chose it, or if you upgraded from 0.4.3 or earlier and never changed it). Approved devices can enter input into remote agents and create sessions; what an agent can do depends on its login and runtime permissions. Use a dedicated test project for the first connection.
 
 ## Relay and pairing
 
@@ -82,11 +82,11 @@ Once a remote Mac is paired in the desktop app, the same computer can control it
 | `shifu remote read <session>` | Read the current screen |
 | `shifu remote close <session>` | Make the Claude or Codex agent in that session exit |
 
-`shifu remote mcp` serves the same seven tools over stdio MCP:
+`shifu remote mcp` serves the same seven tools over stdio MCP. With the CLI from step 4 installed:
 
 ```
-claude mcp add --scope user shifu-remote -- ~/.shifu/remote/bin/shifu-remote mcp
-codex mcp add shifu-remote -- ~/.shifu/remote/bin/shifu-remote mcp
+claude mcp add --scope user shifu-remote -- ~/.cargo/bin/shifu remote mcp
+codex mcp add shifu-remote -- ~/.cargo/bin/shifu remote mcp
 ```
 
 Codex times out tool calls fairly early by default; for long waits add `tool_timeout_sec = 3600` under `[mcp_servers.shifu-remote]` in `~/.codex/config.toml`.

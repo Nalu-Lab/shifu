@@ -16,7 +16,7 @@ The app is signed with Apple's Developer ID and notarized by Apple, so macOS ask
 
 ## Quick start
 
-Download, copy to `~/Applications`, open, tick your projects and press Start: four steps to your first conversation. No Rust or tmux needed (the app carries its own tmux), and no need to install or sign in to an agent first: most agents install from the first-run screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](STEPFUN.md#english) and [Qwen](QWEN.md#english) guides). The window follows your system language by default; pick English or 中文 under Shifu → Language, and the CLI follows too.
+If Shifu is already installed, start with [Upgrading](#upgrading). Download, copy to `~/Applications`, open, tick your projects and press Start: four steps to your first conversation. No Rust or tmux needed (the app carries its own tmux), and no need to install or sign in to an agent first: most agents install from the first-run screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](STEPFUN.md#english) and [Qwen](QWEN.md#english) guides). The window follows your system language by default; pick English or 中文 under Shifu → Language, and the CLI follows too.
 
 <!-- cli-step: optional (the app in the linked release carries its CLI; scripts/release/check-docs.py checks this against the release tag) -->
 
@@ -169,6 +169,6 @@ cd app && npm run tauri dev                          # dev mode
 Set `SHIFU_APP_HOME` and `SHIFU_APP_SOCKET` while developing so test data stays apart from the agents you are using.
 
 
-StepFun additionally requires Node/Pi and a subscription key: [setup](STEPFUN.md#english). Update the app and matching CLI together. The [autopilot script](AUTOPILOT.md#english) is not started by installation.
+StepFun additionally requires Node/Pi and a subscription key: [setup](STEPFUN.md#english). Update the app and matching CLI together ([what to save first](#upgrading)). The [autopilot script](AUTOPILOT.md#english) is not started by installation.
 
 The download also provides the opencode and Pi agents (they appear in the new-conversation list once `opencode` / `pi` is installed; your own config and accounts are used and Shifu does not edit their config files, see [the agent table](AGENTS.md)), Aider, Goose, Amp, Cursor CLI, Factory Droid, GitHub Copilot CLI and Crush when installed, your own CLIs from `~/.shifu/app/agents.json`, [Qwen Code / Token Plan](QWEN.md#english), [scheduled daily-analysis catch-up](DAILY-ANALYSIS.md#english), and [worktree handoffs / session recovery](WORKSPACES.md). These are all included in the release package linked above.

@@ -27,7 +27,7 @@ shifu qwen --model qwen3.8-flash
 
 也可在「＋」选择 Qwen Code。默认选 `auto`；内置目录另外列出 Qwen4 Max、Qwen4 Max Preview、Qwen3.8 Max、Qwen3.8 Flash，实际可用性由账号和套餐决定，不表示每项都已做在线调用验证。恢复时沿用准确会话 ID 和已选模型。
 
-此入口使用 `--approval-mode yolo`，文件与命令不逐项请求批准。Qwen 配置、会话和状态 hooks 使用当前 `SHIFU_HOME/qwen` 的独立目录；默认关闭自动更新、遥测和使用统计。项目 AGENTS.md、CLAUDE.md、QWEN.md 照常读取。订阅额度、历史全文搜索、每日用量统计和专用自动驾驶尚未适配。
+此入口按你在 Shifu 里选的权限启动：选「免确认（全权）」时用 `--approval-mode yolo`，文件与命令不逐项请求批准；选「按 Agent 自己的设置」时，由 Qwen 自己请求批准。Qwen 配置、会话和状态 hooks 使用当前 `SHIFU_HOME/qwen` 的独立目录；默认关闭自动更新、遥测和使用统计。项目 AGENTS.md、CLAUDE.md、QWEN.md 照常读取。订阅额度、历史全文搜索、每日用量统计和专用自动驾驶尚未适配。
 
 ## English
 
@@ -43,4 +43,4 @@ The file option covers desktop/tmux launches that do not inherit interactive she
 
 The default model is `auto`. The embedded catalog also lists Qwen4 Max, Qwen4 Max Preview, Qwen3.8 Max and Qwen3.8 Flash; access depends on the account and plan, and the list is not a claim that every model has been exercised online. Resume keeps the exact conversation and chosen model.
 
-The launcher uses `--approval-mode yolo`, allowing file and command tools without individual approval. Configuration, sessions and hooks use an isolated `SHIFU_HOME/qwen` directory. Automatic updates, telemetry and usage statistics default to off; project AGENTS.md, CLAUDE.md and QWEN.md remain available. Subscription quota, transcript search, daily usage statistics and dedicated autopilot are not integrated.
+Qwen Code starts with the permission setting you chose in Shifu: in no-confirmation mode with `--approval-mode yolo`, which allows file and command tools without individual approval; with Agent's own settings, Qwen asks for approval itself. Configuration, sessions and hooks use an isolated `SHIFU_HOME/qwen` directory. Automatic updates, telemetry and usage statistics default to off; project AGENTS.md, CLAUDE.md and QWEN.md remain available. Subscription quota, transcript search, daily usage statistics and dedicated autopilot are not integrated.

@@ -245,18 +245,18 @@
         <h3><span>Close the window. Your agents keep working.</span></h3>
         <p>
           
-          <span>Agents run in Shifu's own tmux server, not in the window. Quitting and reopening Shifu, or even a Shifu crash, does not stop them, and tasks and split layouts come back.</span>
+          <span>Agents run in Shifu's own tmux server, not in the window. Quitting and reopening Shifu, or even a Shifu crash, does not stop them, and tasks and split layouts come back. With 0.4.36 or earlier, <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">save what you typed</a> before you close it.</span>
         </p>
         <p>
           
           <span>Restarting the Mac does end the agent processes; when you open a conversation afterwards, <a href="#agents">agents that support it</a> resume their saved session.</span>
         </p>
-        <p class="flow" role="img" aria-label="Agents run in Shifu&#x27;s own tmux server; the window only attaches to display them and can close any time.">
+        <p class="flow" role="img" aria-label="Agents run in Shifu&#x27;s own tmux server; the window only attaches to display them, and closing it does not stop them.">
           <span aria-hidden="true"><code>claude · codex · kimi …</code></span>
           <span class="flow-arrow" aria-hidden="true">→</span>
           <span aria-hidden="true"><code>tmux -L shifu-app</code></span>
           <span class="flow-arrow" aria-hidden="true">→</span>
-          <span aria-hidden="true"><span>Shifu window (close any time)</span></span>
+          <span aria-hidden="true"><span>Shifu window (agents outlive it)</span></span>
         </p>
         <details class="sleep-note">
           <summary><span>What happens when the Mac sleeps or the lid closes</span></summary>
@@ -556,7 +556,7 @@
         <summary><span>What happens when I close or quit Shifu?</span></summary>
         <div class="a">
           
-          <span>Agents keep running in Shifu's own tmux server, even if Shifu crashes. Reopen it and tasks and split layouts come back. Restarting the Mac ends the agent processes; when you open a conversation afterwards, agents that support it resume their saved session (Gemini CLI starts fresh). The × on a tab lets you hide it and keep it running, or end it.</span>
+          <span>Agents keep running in Shifu's own tmux server, even if Shifu crashes. Reopen it and tasks and split layouts come back. With 0.4.36 or earlier, <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md#upgrading">save what you typed</a> before you close it. Restarting the Mac ends the agent processes; when you open a conversation afterwards, agents that support it resume their saved session (Gemini CLI starts fresh). The × on a tab lets you hide it and keep it running, or end it.</span>
         </div>
       </details>
       <details>

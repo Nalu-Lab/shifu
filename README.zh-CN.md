@@ -25,7 +25,7 @@
 
 - **等你的排在最前。** Agent 停下来等批准或回复时，会进「在等你」：左边图标栏的铃铛显示有几个，其中有等批准的就是琥珀色；点铃铛，侧栏从项目换成这份列表。等批准的，在你回答以前一直留在列表里；在问你的，看过就离开：打开它的对话时，或者（它来的时候你正在那个对话里）去打开别的对话时。想让提问一直留到你回答，在「外观」取消勾选“看过的对话不再留在「在等你」里”。按 ⌘J 跳到当前对话之后的下一个：先是没打开过的（批准、提问、做完的依次排），再是打开过的，到底再从头。
 - **各家终端原样保留。** 每个 Agent 跑的是它自己的 CLI 和交互方式；Shifu 只加状态 hooks，不在上面再套一层。
-- **关掉窗口不会停。** 会话由独立的 tmux 服务管理；重新打开 Shifu，任务和分屏布局都会恢复。
+- **关掉窗口不会停。** 会话由独立的 tmux 服务管理；重新打开 Shifu，任务和分屏布局都会恢复。0.4.36 及更早的版本，[先保存写好的字](docs/INSTALL.zh-CN.md#升级)。
 - **数据留在本机。** 没有账号，不收集遥测，见[隐私](#隐私)。
 
 支持 **Claude Code · Codex · Kimi · CodeBuddy · Antigravity · opencode · Pi**，以及可选的 **StepFun** 和 **Qwen Code**；自己的 CLI 可以写进 [`agents.json`](docs/AGENTS.zh-CN.md)。
@@ -34,7 +34,7 @@
 
 ## 快速开始
 
-下载、拷进 `~/Applications`、打开、勾选项目点「开始」，四步就能开出第一条对话。不需要 Rust 或 tmux（App 自带 tmux），也不用事先装好、登录 Agent：多数 Agent 能在第一次打开的那一屏安装；Claude 和 Codex 能在第一屏登录；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见 [StepFun](docs/STEPFUN.md) 和 [Qwen](docs/QWEN.md) 的说明）。窗口默认跟随系统语言，也可以在菜单「Shifu → 语言」里选 English 或中文，命令行跟着一起变。
+已经装着 Shifu 的，先看[「升级」](docs/INSTALL.zh-CN.md#升级)。下载、拷进 `~/Applications`、打开、勾选项目点「开始」，四步就能开出第一条对话。不需要 Rust 或 tmux（App 自带 tmux），也不用事先装好、登录 Agent：多数 Agent 能在第一次打开的那一屏安装；Claude 和 Codex 能在第一屏登录；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见 [StepFun](docs/STEPFUN.md) 和 [Qwen](docs/QWEN.md) 的说明）。窗口默认跟随系统语言，也可以在菜单「Shifu → 语言」里选 English 或中文，命令行跟着一起变。
 
 ### 方式 A：让你的 AI 帮你装
 

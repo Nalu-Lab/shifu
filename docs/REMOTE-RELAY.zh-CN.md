@@ -30,7 +30,7 @@
 5. 打开 App。此包用 Apple 开发者证书签名并经 Apple 公证，首次打开时 macOS 只问一次是否打开。首次打开、嵌入组件权限和原生输入仍需在目标 Mac 上确认。
 6. 安装并登录所需 Agent，在远端 Shifu 中打开一个项目。首次通过 Shifu 启动 Codex 时，检查它展示的 hooks 后决定是否信任。
 
-Shifu 按你选的权限启动 Claude/Codex（选了「免确认（全权）」或从旧版升级未改过时，它们不逐项询问）。获批设备可以向远端 Agent 输入并创建会话；Agent 能执行的操作取决于它的登录和运行权限。首次连接先使用专门的测试项目。
+Shifu 按你选的权限启动 Claude/Codex（选了「免确认（全权）」，或从 0.4.3 及更早的版本升级、一直没改过时，它们不逐项询问）。获批设备可以向远端 Agent 输入并创建会话；Agent 能执行的操作取决于它的登录和运行权限。首次连接先使用专门的测试项目。
 
 ## 中继与配对
 
@@ -82,11 +82,11 @@ docker compose -f remote/compose.yaml up -d --build
 | `shifu remote read 会话` | 读取当前一屏 |
 | `shifu remote close 会话` | 让会话里的 Claude 或 Codex 退出 |
 
-`shifu remote mcp` 以 stdio MCP 服务提供同样七个工具。接入示例：
+`shifu remote mcp` 以 stdio MCP 服务提供同样七个工具。按上面第 4 步装好命令行以后，接入示例：
 
 ```
-claude mcp add --scope user shifu-remote -- ~/.shifu/remote/bin/shifu-remote mcp
-codex mcp add shifu-remote -- ~/.shifu/remote/bin/shifu-remote mcp
+claude mcp add --scope user shifu-remote -- ~/.cargo/bin/shifu remote mcp
+codex mcp add shifu-remote -- ~/.cargo/bin/shifu remote mcp
 ```
 
 Codex 的单次工具调用默认会较早超时，长时间等待时在 `~/.codex/config.toml` 的 `[mcp_servers.shifu-remote]` 下加 `tool_timeout_sec = 3600`。

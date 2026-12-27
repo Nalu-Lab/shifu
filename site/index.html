@@ -244,19 +244,19 @@
         <p class="feature-n">03</p>
         <h3><span>关掉窗口，Agent 照样干活。</span></h3>
         <p>
-          <span>Agent 跑在 Shifu 专用的 tmux 服务里，不在窗口里。退出、重开 Shifu，甚至 Shifu 崩溃，都不会让它们停下；回来时任务和分屏布局都在。</span>
+          <span>Agent 跑在 Shifu 专用的 tmux 服务里，不在窗口里。退出、重开 Shifu，甚至 Shifu 崩溃，都不会让它们停下；回来时任务和分屏布局都在。用 0.4.36 或更早的版本时，关掉之前<a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.zh-CN.md#升级">先保存写好的字</a>。</span>
           
         </p>
         <p>
           <span>重启 Mac 会结束 Agent 进程；之后点开对话，<a href="#agents">支持恢复的 Agent</a> 会接回保存的会话。</span>
           
         </p>
-        <p class="flow" role="img" aria-label="Agent 运行在 Shifu 专用的 tmux 服务里，窗口只是连上去显示，可以随时关掉。">
+        <p class="flow" role="img" aria-label="Agent 运行在 Shifu 专用的 tmux 服务里，窗口只是连上去显示，关掉它 Agent 也不停。">
           <span aria-hidden="true"><code>claude · codex · kimi …</code></span>
           <span class="flow-arrow" aria-hidden="true">→</span>
           <span aria-hidden="true"><code>tmux -L shifu-app</code></span>
           <span class="flow-arrow" aria-hidden="true">→</span>
-          <span aria-hidden="true"><span>Shifu 窗口（可随时关掉）</span></span>
+          <span aria-hidden="true"><span>Shifu 窗口（关掉它，Agent 不停）</span></span>
         </p>
         <details class="sleep-note">
           <summary><span>Mac 睡眠和合盖时会怎样</span></summary>
@@ -555,7 +555,7 @@
       <details>
         <summary><span>关掉窗口或退出 Shifu 后会怎样？</span></summary>
         <div class="a">
-          <span>Agent 继续在 Shifu 专用的 tmux 服务里运行，Shifu 崩溃也一样。重新打开时任务和分屏布局恢复。重启 Mac 会结束 Agent 进程；之后点开对话，支持恢复的 Agent 会接回保存的会话（Gemini CLI 会重新开始）。标签上的 × 可以选择「收起，继续运行」或「结束」。</span>
+          <span>Agent 继续在 Shifu 专用的 tmux 服务里运行，Shifu 崩溃也一样。重新打开时任务和分屏布局恢复。用 0.4.36 或更早的版本时，关掉之前<a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.zh-CN.md#升级">先保存写好的字</a>。重启 Mac 会结束 Agent 进程；之后点开对话，支持恢复的 Agent 会接回保存的会话（Gemini CLI 会重新开始）。标签上的 × 可以选择「收起，继续运行」或「结束」。</span>
           
         </div>
       </details>

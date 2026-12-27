@@ -25,7 +25,7 @@
 
 - **What needs you comes first.** When an agent stops for an approval or a reply, it moves to “Waiting for you”: the bell at the left edge counts it, amber when an approval is among them, and a click on the bell shows the list in place of the projects. An approval stays there until you answer it. A question leaves once you have read it: as you open its conversation, or, if it came while you were there, as you go on to another one; to keep questions until you answer them, turn off “Hide conversations I've read from Waiting for you” in Appearance. ⌘J jumps to the next one after the conversation in front: first the ones you have not opened (approvals, then questions, then finished replies), then the ones you have, starting over at the end.
 - **Real terminals, untouched.** Each agent runs its own CLI with its own controls. Shifu adds status hooks, not a layer on top.
-- **Closing the window stops nothing.** A dedicated tmux server owns the sessions. Reopen Shifu and your tasks and split layouts come back.
+- **Closing the window stops nothing.** A dedicated tmux server owns the sessions. Reopen Shifu and your tasks and split layouts come back. With 0.4.36 or earlier, [save what you typed first](docs/INSTALL.md#upgrading).
 - **Stays on your Mac.** No account, no telemetry. See [Privacy](#privacy).
 
 Works with **Claude Code · Codex · Kimi · CodeBuddy · Antigravity · opencode · Pi**, plus optional **StepFun** and **Qwen Code**. Your own CLI can be added in [`agents.json`](docs/AGENTS.md).
@@ -34,7 +34,7 @@ Works with **Claude Code · Codex · Kimi · CodeBuddy · Antigravity · opencod
 
 ## Quick start
 
-Download, copy to `~/Applications`, open, tick your projects and press Start: four steps to your first conversation. No Rust or tmux needed (the app carries its own tmux), and no need to install or sign in to an agent first: most agents install from the first-run screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](docs/STEPFUN.md#english) and [Qwen](docs/QWEN.md#english) guides). The window follows your system language by default; pick English or 中文 under Shifu → Language, and the CLI follows too.
+If Shifu is already installed, start with [Upgrading](docs/INSTALL.md#upgrading). Download, copy to `~/Applications`, open, tick your projects and press Start: four steps to your first conversation. No Rust or tmux needed (the app carries its own tmux), and no need to install or sign in to an agent first: most agents install from the first-run screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](docs/STEPFUN.md#english) and [Qwen](docs/QWEN.md#english) guides). The window follows your system language by default; pick English or 中文 under Shifu → Language, and the CLI follows too.
 
 ### Option A: let your AI install it
 
