@@ -35,6 +35,16 @@ check_component() {
   [ -z "${CARGO_TARGET_DIR+x}${CARGO_BUILD_TARGET_DIR+x}${CARGO_BUILD_BUILD_DIR+x}" ] || return 1
   root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd) || return 1
   [ -e "$root/.git" ] && [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$root" ] || return 1
+  # Cargo merges files from the working directory's ancestors and CARGO_HOME. Leave that
+  # precedence (including included files and nonstandard output paths) to Cargo itself.
+  config_dir=${CARGO_HOME:-$HOME/.cargo}
+  [ ! -f "$config_dir/config" ] && [ ! -f "$config_dir/config.toml" ] || return 1
+  dir=$(pwd -P) || return 1
+  while :; do
+    [ ! -f "$dir/.cargo/config" ] && [ ! -f "$dir/.cargo/config.toml" ] || return 1
+    [ -n "$dir" ] || break
+    dir=${dir%/*}
+  done
   manifest=Cargo.toml
   while [ "$#" -gt 0 ]; do
     case "$1" in

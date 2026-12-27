@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -97,6 +98,36 @@ exit "${RESULT-0}"
         _, debug, incremental = self.check_command("cargo", "clippy", result=42, CARGO_PROFILE_DEV_DEBUG="full",
                                                   CARGO_PROFILE_DEV_INCREMENTAL="true")
         self.assertEqual((debug, incremental), ("full", "true"))
+
+    def test_cargo_config_locations_are_left_to_cargo(self):
+        for file in (".cargo/config.toml", "app/.cargo/config", "cargo-home/config.toml"):
+            with self.subTest(file=file):
+                config = self.root / file
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text('[build]\ntarget-dir = "chosen"\n')
+                self.assertEqual(self.check_command("cargo", "test", cwd="app/src-tauri",
+                                                    CARGO_HOME=str(self.root / "cargo-home")),
+                                 ("none", "none", "none"))
+                config.unlink()
+        self.assertFalse((self.root / "target").exists())
+
+    def test_terminal_hangup_stops_the_isolated_check(self):
+        (self.root / "cargo").write_text("""#!/bin/sh
+trap 'echo stopped > stopped; exit 0' TERM
+echo ready > ready
+sleep 5
+""")
+        env = dict(PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root))
+        with subprocess.Popen([str(self.wrapper), "cargo", "test"], cwd=self.root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            until = time.monotonic() + 10
+            while not (self.root / "ready").exists() and proc.poll() is None and time.monotonic() < until:
+                time.sleep(.02)
+            self.assertTrue((self.root / "ready").exists())
+            proc.send_signal(signal.SIGHUP)
+            _, err = proc.communicate(timeout=15)
+            self.assertNotEqual(proc.returncode, 0, err)
+            self.assertTrue((self.root / "stopped").exists(), err)
 
 
 class BuildCacheTests(unittest.TestCase):

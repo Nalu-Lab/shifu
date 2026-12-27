@@ -317,11 +317,13 @@ def main():
     if args.action == 'run':
         if args.timeout_seconds == 0:
             raise ValueError('构建超时须大于0秒')
-        previous = signal.signal(signal.SIGTERM, interrupted)
+        # The build runs in its own session. A terminal hangup must still reach stop(child).
+        previous = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGTERM, signal.SIGHUP)}
         try:
             return run(args, ctx)
         finally:
-            signal.signal(signal.SIGTERM, previous)
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
     report = prune(base, common, args.budget_bytes, args.idle_days, apply=getattr(args, 'apply', False))
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 1 if any(row['reason'] == 'cleanup-failed' for row in report['entries']) else 0

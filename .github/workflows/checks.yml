@@ -36,6 +36,7 @@ jobs:
       - run: python3 scripts/test_encode_portraits.py
       # clippy.sh pins an exact Rust release, and this job runs it.
       - run: python3 scripts/dev/test_dev_scripts.py
+      - run: python3 tests/test_build_cache.py IsolatedCargo
       # The real-agent smoke test removes from the person's ~/.claude and ~/.codex only what its own run created.
       - run: python3 scripts/dev/test_smoke_agent_files.py
 
