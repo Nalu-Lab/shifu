@@ -151,10 +151,13 @@ fn in_desktop_session() -> bool {
         .is_ok_and(|out| out.stdout.trim_ascii() == b"Aqua")
 }
 
+/// `open -W` with the helper's arguments.
+type Open = dyn Fn(&[&std::ffi::OsStr]) -> Command;
+
 /// How the helper is started. Tests replace each part.
 struct Launcher {
-    /// `open -W` with the helper's arguments: in the desktop session it runs as long as the helper.
-    open: Box<dyn Fn(&[&std::ffi::OsStr]) -> Command>,
+    /// In the desktop session it runs as long as the helper.
+    open: Box<Open>,
     /// Asked only when `open` ended early, a start failed or `screen_locked` has no answer.
     in_desktop_session: Box<dyn Fn() -> bool>,
     screen_locked: Box<dyn Fn() -> Option<bool>>,
@@ -233,8 +236,8 @@ pub fn call(request: Value) -> Result<Value, String> { call_unless(request, &|| 
 /// One request to the relay, starting it if needed. `before_write` runs after connecting, which can take seconds
 /// while the relay starts, and immediately before the request is written: a response from it (the caller gave up,
 /// or the person became active meanwhile) is returned instead and nothing is written. Failures before the write
-/// (too large, relay not reachable or not started) are `observation::not_written` responses, as is the relay's own
-/// answer when its helper did not start (`refuse_waiting`); only a failure that may follow the write is an `Err`.
+/// (too large, relay not reachable or not started) are `observation::not_written` responses; only a failure that may
+/// follow the write is an `Err`, and so is a relay whose helper did not start (`helper_started`).
 pub fn call_unless(request: Value, before_write: &dyn Fn() -> Option<Value>) -> Result<Value, String> {
     // A response this CLI moved past without confirming was not handled: the relay reads end-of-file.
     PENDING.with(|pending| pending.borrow_mut().take());
@@ -247,7 +250,7 @@ pub fn call_unless(request: Value, before_write: &dyn Fn() -> Option<Value>) -> 
         Err(e) => return Ok(super::observation::not_written("relay_unavailable", &e)),
     };
     if let Some(stopped) = before_write() { return Ok(stopped); }
-    let response = exchange(&mut stream, &request)?;
+    let response = helper_started(exchange(&mut stream, &request)?)?;
     PENDING.with(|pending| *pending.borrow_mut() = Some(stream));
     Ok(response)
 }
@@ -389,8 +392,8 @@ fn serve_in(home: &Path, start: impl FnOnce() -> Result<Native, String>) -> Resu
     let mut native = match start() {
         Ok(native) => native,
         Err(e) => {
-            let _ = fs::remove_file(&socket);
             refuse_waiting(&listener, &e);
+            let _ = fs::remove_file(&socket);
             return Err(e);
         }
     };
@@ -451,17 +454,35 @@ fn serve_in(home: &Path, start: impl FnOnce() -> Result<Native, String>) -> Resu
     result
 }
 
-/// The helper did not start: whoever is waiting for the relay is told why and that nothing was sent. Without an answer
-/// they read end-of-file, which says "the result is unknown".
+/// The helper did not start: whoever is waiting for the relay is told why. Without an answer they read end-of-file,
+/// which says "the result is unknown".
 fn refuse_waiting(listener: &UnixListener, error: &str) {
-    while let Ok((mut client, _)) = listener.accept() {
+    // The CLI that started this relay looks for its socket every 50 ms, and may not have found it yet.
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut told = false;
+    loop {
+        let mut client = match listener.accept() {
+            Ok((client, _)) => client,
+            Err(_) if told || Instant::now() >= until => return,
+            Err(_) => { std::thread::sleep(Duration::from_millis(10)); continue; }
+        };
         let limit = Some(Duration::from_secs(1));
         if client.set_nonblocking(false).and_then(|()| client.set_read_timeout(limit)).and_then(|()| client.set_write_timeout(limit)).is_err() { continue; }
         let Ok(request) = read_request(&client) else { continue };
         let answer = if request["method"] == "stop" { json!({"ok":true,"result":{"stopped":true}}) }
-            else { super::observation::not_written("relay_unavailable", &crate::trf!("辅助程序没能启动：{error}", "The helper did not start: {error}")) };
-        let _ = writeln!(client, "{answer}");
+            else { super::observation::not_written(NOT_STARTED, &crate::trf!("辅助程序没能启动，这一步没有发出。{error}", "The helper did not start, so this step was not sent. {error}")) };
+        told |= writeln!(client, "{answer}").is_ok();
     }
+}
+
+/// The relay's answer when it has no helper (`refuse_waiting`).
+const NOT_STARTED: &str = "relay_unavailable";
+
+/// That answer is a failure of the call, as end-of-file is, and not a response: a wait, the typing question or the
+/// foreground fallback would go on from a response with another request, and start the helper again.
+fn helper_started(response: Value) -> Result<Value, String> {
+    if response["error"]["code"] != NOT_STARTED { return Ok(response); }
+    Err(response["error"]["message"].as_str().unwrap_or(NOT_STARTED).into())
 }
 
 /// Whether the helper has closed its end of the connection, as it does when it ends, however it was started. Nothing
@@ -1001,7 +1022,7 @@ mod tests {
                 Err(_) => std::thread::sleep(Duration::from_millis(5)),
             }
         };
-        exchange(&mut stream, &json!({"id":7,"method":method,"params":{}}))
+        exchange(&mut stream, &json!({"id":7,"method":method,"params":{}})).and_then(helper_started)
     }
 
     fn run_folders(home: &Path) -> Vec<std::ffi::OsString> {
@@ -1046,14 +1067,12 @@ mod tests {
             let home = relay_home();
             let since = Instant::now();
             let served = relay(home.path(), open, desktop, None, 0, START_LIMIT);
-            let answer = ask(home.path(), "listApps");
+            // The CLI that started the relay may find its socket only now, after the start has failed.
+            std::thread::sleep(Duration::from_millis(200));
+            let told = ask(home.path(), "listApps").unwrap_err();
             let reason = served.end().unwrap_err();
             assert!(since.elapsed() < Duration::from_secs(5), "{open} {desktop}: {:?}", since.elapsed());
-            // A relay that gave up before the request was even written leaves it unanswered.
-            if let Ok(answer) = answer {
-                assert_eq!((answer["error"]["code"].as_str(), &answer["result"]["notSent"]), (Some("relay_unavailable"), &json!(true)), "{answer}");
-                assert!(answer["error"]["message"].as_str().unwrap().contains(&reason), "{answer}");
-            }
+            assert!(told.contains("这一步没有发出") && told.contains(&reason), "{told}");
             assert_eq!(reason.contains("重启 Mac"), !desktop, "{reason}");
             assert!(!home.path().join("bridge.sock").exists() && run_folders(home.path()).is_empty());
         }
@@ -1063,9 +1082,8 @@ mod tests {
     fn a_helper_that_never_comes_up_is_waited_for_only_so_long_and_the_error_says_what_to_do() {
         let home = relay_home();
         let served = relay(home.path(), "ends", false, None, 0, Duration::from_millis(600));
-        let answer = ask(home.path(), "listApps").unwrap();
-        assert_eq!((answer["error"]["code"].as_str(), &answer["result"]["notSent"]), (Some("relay_unavailable"), &json!(true)), "{answer}");
-        assert!(answer["error"]["message"].as_str().unwrap().contains("可能比上次登录 Mac 还早"), "{answer}");
+        let told = ask(home.path(), "listApps").unwrap_err();
+        assert!(told.contains("这一步没有发出") && told.contains("可能比上次登录 Mac 还早"), "{told}");
         assert!(served.end().is_err());
         assert!(!home.path().join("bridge.sock").exists() && run_folders(home.path()).is_empty());
     }
