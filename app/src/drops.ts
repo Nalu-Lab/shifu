@@ -32,7 +32,12 @@ export async function saveDroppedFiles(
     const lost = big.find((f) => !found.has(f));
     if (lost) throw new Error(tooBigText(lost));
   }
-  const paths = await Promise.all(files.map(async (f) => found.get(f) ?? save(f.name, await f.arrayBuffer())));
+  // Wait for the native write before reading the next file. Each copy can be up to 100 MiB.
+  const paths: string[] = [];
+  for (const file of files) {
+    const path = found.get(file);
+    paths.push(path ?? await save(file.name, await file.arrayBuffer()));
+  }
   return { paths, inPlace: big };
 }
 

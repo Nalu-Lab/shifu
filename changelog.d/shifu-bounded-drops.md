@@ -1,0 +1,2 @@
+- 一次拖入多个文件时，师傅逐个读取并保存副本，减少同时占用的内存。如果保存失败，后面的文件不会继续复制。
+- When you drop several files at once, Shifu reads and saves one copy at a time to use less memory. If a save fails, it stops copying the remaining files.
