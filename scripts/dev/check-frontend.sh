@@ -2,6 +2,8 @@
 # Check a committed desktop frontend once, without installing dependencies in the checkout.
 # Usage: scripts/dev/check-frontend.sh [path/to/wasm-bindgen]
 set -euo pipefail
+# A directory search path could redirect npm ci into a different project's app directory.
+unset CDPATH
 if (( $# > 1 )); then
   echo 'usage: scripts/dev/check-frontend.sh [path/to/wasm-bindgen]' >&2
   exit 2
@@ -34,7 +36,7 @@ exec scripts/dev/isolated-test.sh /bin/bash -euo pipefail -c '
   cp "$2" target/remote-tools/bin/wasm-bindgen
   unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
   bash scripts/build-remote-crypto.sh
-  cd app
+  cd "$HOME/snapshot/app"
   npm ci --prefer-offline --no-audit --no-fund
   npm test -- --maxWorkers=2
   npm run build

@@ -91,7 +91,7 @@ esac
         return subprocess.run(args, cwd=self.root, text=True, capture_output=True,
                               env=dict(self.env, TRACE=str(self.trace), TEST_STATUS=str(status)))
 
-    def test_missing_explicit_tool_is_refused_before_building_and_path_is_used_only_on_request(self):
+    def test_only_the_default_tool_can_fall_back_to_path(self):
         self.tool.rename(self.root / "wasm-bindgen")
         self.assertEqual(self.check().returncode, 2)
         self.assertFalse(self.trace.exists())
@@ -99,6 +99,10 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_success_and_failure_leave_only_the_original_outputs(self):
+        other = self.root / "app"
+        other.mkdir()
+        # A caller can have a different app/ on the shell's directory search path.
+        self.env["CDPATH"] = str(self.root)
         keep = self.repo / "app/node_modules/keep"
         keep.parent.mkdir()
         keep.write_text("original")
@@ -109,6 +113,7 @@ esac
             self.trace.unlink()
             self.assertEqual(calls, ["ci", "test"] if status else ["ci", "test", "run"])
             self.assertFalse(Path(snapshot).exists(), snapshot)
+            self.assertEqual(list(other.iterdir()), [])
             self.assertEqual(keep.read_text(), "original")
             for path in ("target", "app/dist", "remote/crypto/target", "remote/crypto/pkg"):
                 self.assertFalse((self.repo / path).exists(), path)
