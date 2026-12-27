@@ -2322,6 +2322,7 @@ mod tests {
         let empty = |screen: &str| box_surely_empty(Kind::Codex, screen);
         assert!(empty(&captured));
         assert!(empty(&captured.replace('›', "»")));
+        assert!(!empty(&captured.replace("Ask Codex to do anything", "Ask Codex to do")));
         for draft in [
             "unsent words", "Ask Codex to do anything", "\x1b[2mAsk Codex to do anything\x1b[0m draft",
             "Ask Codex to do anything This is a deliberately long unsent\n  draft to test line wrapping.",
