@@ -946,6 +946,20 @@ scene("the row over the tabs takes the button along: what came in since you look
   await expect.poll(async () => (await place(page)).tabsTop).toBeGreaterThan(20);
   expect(await level()).toBe(0);
   expect(await place(page)).toMatchObject({ onTop: true, over: [] });
+  // With no team bar above it, the activity title must clear the window controls when the sidebar folds.
+  const title = page.locator(".since-looked-title");
+  const inset = () => page.locator(".since-looked").evaluate((el) => getComputedStyle(el).paddingLeft);
+  const fullscreen = (on) => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js")
+    .then(({ emit }) => emit("fullscreen-inset", { fullscreen: ${on}, top: 0 }))`);
+  const normal = await inset();
+  await page.locator(".side-toggle").click();
+  const lights = await page.locator(".lights-drag").boundingBox();
+  expect((await title.boundingBox()).x).toBeGreaterThanOrEqual(lights.x + lights.width);
+  await fullscreen(true);
+  await expect.poll(inset).toBe(normal);
+  await fullscreen(false);
+  await page.locator(".side-toggle").click();
+  await expect.poll(inset).toBe(normal);
   await page.locator(".since-looked-close").click();
   await expect.poll(async () => (await place(page)).tabsTop).toBe(0);
   expect(await level()).toBe(0);
