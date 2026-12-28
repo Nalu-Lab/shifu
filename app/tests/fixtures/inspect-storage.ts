@@ -1,0 +1,85 @@
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { setChinese } from "../../src/i18n";
+import { setTheme, PRESETS } from "../../src/theme";
+import { storageButton, type StorageReading } from "../../src/storage";
+import "../../src/style.css";
+
+declare global {
+  interface Window { webkit?: { messageHandlers: { result: { postMessage(value: string): void } } } }
+}
+
+const wait = () => new Promise<void>(resolve => setTimeout(resolve, 30));
+const assert = (value: unknown, message: string) => { if (!value) throw new Error(message); };
+
+export async function runStorageScene(): Promise<string> {
+  localStorage.clear();
+  const calls: string[] = [];
+  const totals = { allocated: 100_000_000, file_bytes: 100_000_000, files: 3 };
+  const keys = ["sessions", "archived_sessions", "databases", "attachments", "drops", "screenshots"];
+  const sample: StorageReading = { machine: "fixture-mac", measured_at: 1700000000, roots: Object.fromEntries(keys.map(key => [key, `/isolated/local/${key}`])),
+    unit: "bytes-decimal", complete: true, totals: Object.fromEntries(keys.map(key => [key, { ...totals }])),
+    linked: { allocated: 30_000_000, file_bytes: 30_000_000, files: 2 }, linked_key: "same-set", linked_sessions: 2, issues: {} };
+  let pending: ((reading: StorageReading) => void) | null = null;
+  let slow = false;
+  mockIPC(async command => {
+    calls.push(command);
+    if (command === "storage_inspect") {
+      if (slow) return new Promise<StorageReading>(resolve => { pending = resolve; });
+      return sample;
+    }
+    if (command === "storage_cancel") return null;
+    throw new Error(`unexpected IPC ${command}`);
+  });
+  let checks = 0;
+  for (const chinese of [true, false]) {
+    for (const light of [false, true]) {
+      setChinese(chinese);
+      setTheme(PRESETS[light ? 4 : 0].theme);
+      const anchor = storageButton();
+      document.body.append(anchor);
+      anchor.click(); anchor.click();
+      await wait();
+      const dialog = document.querySelector<HTMLDialogElement>(".storage-dialog")!;
+      assert(dialog?.open, "dialog is open");
+      assert(document.querySelectorAll(".storage-dialog").length === 1, "repeated open must share one dialog");
+      assert(dialog.textContent?.includes(chinese ? "磁盘占用" : "Allocated disk space"), "glossary allocation label");
+      assert(dialog.textContent?.includes("30.00 MB"), "linked subset is visible");
+      assert(dialog.textContent?.includes(chinese ? "不相加" : "do not add"), "subset accounting is explicit");
+      assert(dialog.getBoundingClientRect().right <= innerWidth, "dialog stays within viewport");
+      assert(dialog.querySelector("h2")!.getBoundingClientRect().top >= dialog.getBoundingClientRect().top, "heading is visible when opened");
+      const buttons = dialog.querySelectorAll<HTMLButtonElement>("button");
+      assert(!buttons[0].disabled && !buttons[1].disabled, "both dialog controls are usable");
+      assert(buttons[1].getBoundingClientRect().bottom <= innerHeight, "Close stays visible without scrolling");
+      buttons[0].click();
+      await wait();
+      assert(dialog.textContent?.includes("+0 B"), "complete same-scope repeat compares allocations");
+      checks += 9;
+      buttons[1].click();
+      await wait();
+      assert(!document.querySelector(".storage-dialog"), "Close dismisses the panel");
+      assert(document.activeElement === anchor, "focus returns to invoking control");
+      anchor.remove();
+    }
+  }
+  const before = localStorage.getItem("shifu.storageSummary.v1");
+  slow = true;
+  const anchor = storageButton(); document.body.append(anchor); anchor.click();
+  await wait();
+  const dialog = document.querySelector<HTMLDialogElement>(".storage-dialog")!;
+  dialog.querySelectorAll<HTMLButtonElement>("button")[1].click();
+  await wait();
+  assert(calls.includes("storage_cancel"), "Close cancels an in-flight native inspection");
+  (pending as ((reading: StorageReading) => void) | null)?.({ ...sample, measured_at: 1800000000 });
+  await wait();
+  assert(localStorage.getItem("shifu.storageSummary.v1") === before, "late response never persists");
+  assert(!document.querySelector(".storage-dialog"), "late response never reopens UI");
+  // Leave a rendered page available to an offscreen visual capture.
+  slow = false; anchor.click(); await wait();
+  assert(calls.every(command => command === "storage_inspect" || command === "storage_cancel"), "no agent or content IPC");
+  return `${checks + 4} storage UI assertions; Chinese/English, dark/light, refresh, subset totals, close cancellation and late-result persistence`;
+}
+
+if (location.search.includes("offscreen")) {
+  runStorageScene().then(evidence => window.webkit?.messageHandlers.result.postMessage(`PASS ${evidence}`))
+    .catch(error => window.webkit?.messageHandlers.result.postMessage(`FAIL ${String(error)}`));
+}
