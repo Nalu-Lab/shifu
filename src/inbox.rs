@@ -516,24 +516,11 @@ fn same_conversation(input: &Input, agent: &Agent) -> bool {
     same_agent(input, agent) && input.session_id == agent.session_id
 }
 
-/// Only untouched messages for the exact saved conversation can follow a verified wake
-/// to a new pane. A guarded reply belongs to its original wait, not just its conversation.
-pub(crate) fn resume_queued(home: &Path, agent: &Agent) -> Res<()> {
-    let Some(pane) = &agent.pane_id else { return Ok(()) };
-    let dir = directory(home, &agent.name)?;
-    if !dir.try_exists().map_err(|e| e.to_string())? || agent.session_id.is_none() { return Ok(()) }
-    let _lock = lock(&dir)?;
-    let mut writes = Vec::new();
-    scan_inputs(home, &agent.name, |dest, mut item| {
-        if item.phase == Phase::Queued && item.wait_id.is_none() && item.startup_pane_pid.is_none()
-            && same_conversation(&item, agent) && *pane != item.pane {
-            item.pane.clone_from(pane);
-            item.queue_wait = None;
-            writes.push((dest, item));
-        }
-    })?;
-    for (dest, item) in writes { save(&dest, &item)?; }
-    Ok(())
+/// An untouched message belongs to its saved session, even when waking it needs a new
+/// pane. A reply bound to a wait or a welcome prompt remains tied to the original pane.
+fn follows_wake(input: &Input, agent: &Agent) -> bool {
+    input.phase == Phase::Queued && input.session_id.is_some() && input.wait_id.is_none()
+        && input.startup_pane_pid.is_none() && same_conversation(input, agent)
 }
 
 fn visible_receipt(input: &Input, agent: &Agent) -> bool {
@@ -1103,7 +1090,8 @@ impl Parked {
 /// queued at a welcome prompt counts only for the process now in the pane (`startup_pid`), as in the scan.
 fn held_from(history: &[(PathBuf, Input)], first: usize, agent: &Agent, startup_pid: Option<u32>, reason: QueueWait) -> Queued {
     let waiting = history[first..].iter().map(|(_, row)| row).filter(|row| {
-        row.phase == Phase::Queued && matches(row, agent)
+        row.phase == Phase::Queued && (matches(row, agent)
+            || matches!(reason, QueueWait::Starting | QueueWait::Exited) && follows_wake(row, agent))
             && (row.session_id.is_some() || (row.startup_pane_pid.is_some() && row.startup_pane_pid == startup_pid))
     });
     let (count, oldest) = waiting.fold((0, history[first].1.created_at), |(count, oldest), row| (count + 1, oldest.min(row.created_at)));
@@ -1278,22 +1266,28 @@ impl InboxPump {
             }
             let startup = input.session_id.is_none();
             let same_startup = input.startup_pane_pid.is_some() && input.startup_pane_pid == startup_pid;
-            let same_target = matches(&input, agent);
-            // A failed wake may have left a different dead pane. A later verified wake
-            // can still attach an ordinary queued input to that exact saved session.
-            if !same_target && agent.asleep && !startup && input.wait_id.is_none()
-                && input.startup_pane_pid.is_none() && same_conversation(&input, agent) {
-                *held = Some(held_from(&history, index, agent, startup_pid, QueueWait::Exited));
-                note_wait(&dest, &mut input, QueueWait::Exited)?;
-                break;
+            let mut same_target = matches(&input, agent);
+            let follows = !same_target && follows_wake(&input, agent);
+            if !same_target && (agent.session_id.is_none() || follows) {
+                let current = current_conversation(home, &input.agent)?;
+                // A hook or a failed wake can change the record after the watcher's
+                // snapshot. Wait for the next tick instead of cancelling its input.
+                if current.pane_id != agent.pane_id || current.asleep != agent.asleep
+                    || current.session_id != agent.session_id || current.created_at != agent.created_at
+                {
+                    break;
+                }
+                if follows && !current.asleep && current.status != Status::Exited
+                    && crate::app_session::wake::verified(home, tmux, &current)? {
+                    input.pane = current.pane_id.ok_or("original pane is unavailable")?;
+                    input.queue_wait = None;
+                    save(&dest, &input)?;
+                    history[index].1 = input.clone();
+                    same_target = true;
+                }
             }
-            if !same_target && (agent.session_id.is_none() || same_conversation(&input, agent))
-                && current_conversation(home, &input.agent).is_ok_and(|current| matches(&input, &current))
-            {
-                // A hook can bind a session or a verified wake can rebind a pane after this snapshot.
-                break;
-            }
-            if !same_target || (startup && !same_startup) {
+            let parked_for_wake = follows && agent.asleep && agent.status == Status::Exited;
+            if (!same_target && !parked_for_wake) || (startup && !same_startup) {
                 input.phase = Phase::Cancelled;
                 input.queue_wait = None;
                 input.reason = Some("conversation identity changed".into());

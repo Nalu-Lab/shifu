@@ -523,11 +523,19 @@ exec /bin/sleep 30
         assert_eq!((failed.status, failed.asleep, &failed.session_id), (Status::Exited, true, &record.session_id));
         assert_eq!(failed.last_message, record.last_message);
         let receipt = |id| shifu::inbox::receipt(&home, name, id).unwrap();
-        shifu::inbox::pump_one(&home, std::slice::from_ref(&failed), &Tmux::from_env()).unwrap();
+        let stale = Agent { status: Status::Starting, asleep: false, ..failed.clone() };
+        shifu::inbox::pump_one(&home, &[stale], &Tmux::from_env()).unwrap();
+        let mut pump = shifu::inbox::InboxPump::default();
+        pump.tick(&home, std::slice::from_ref(&failed), &Tmux::from_env(), |_, send| send()).unwrap();
+        assert_eq!(pump.held().get(name).unwrap().count, 2);
         assert_eq!(receipt("first").phase, shifu::inbox::Phase::Queued);
         assert_eq!(receipt("second").phase, shifu::inbox::Phase::Queued);
         app_session::resume_agent(&cfg, name).unwrap();
         let resumed = agent::load(name).unwrap().unwrap();
+        // Only the head is rebound, during the normal queue scan, and a pending
+        // approval continues to protect the input box.
+        let waiting = Agent { status: Status::NeedsApproval, ..resumed.clone() };
+        shifu::inbox::pump_one(&home, &[waiting], &Tmux::from_env()).unwrap();
         assert!(!resumed.asleep);
         assert_eq!(resumed.session_id, record.session_id);
         assert_eq!(fs::read_to_string(home.join(format!("ready-{name}"))).unwrap(), format!("saved-{name}"));
@@ -536,7 +544,7 @@ exec /bin/sleep 30
         for id in ["first", "second"] {
             let item = receipt(id);
             assert_eq!(item.phase, shifu::inbox::Phase::Queued);
-            assert_eq!(Some(item.pane), resumed.pane_id);
+            if id == "first" { assert_eq!(Some(item.pane), resumed.pane_id); }
         }
         assert_eq!(receipt("cancelled").phase, shifu::inbox::Phase::Cancelled);
         assert!(!home.join("agents").join(format!(".wake-{name}")).exists());
@@ -628,6 +636,44 @@ exec {runner} --exact sleeper --nocapture
     assert_eq!(shifu::inbox::queued(&home, &current, None).unwrap().unwrap().count, 1);
     assert_eq!(shifu::inbox::receipt(&home, name, "fixed").unwrap().session_id, record.session_id);
     assert_eq!(shifu::sleep_log::entries(&home).len(), 1);
+
+    // Recreate the instant after a hook confirmed the session but before verification
+    // committed. The program switches sessions and the member moves to another task.
+    let verified = home.join("agents").join(format!(".resumed-{name}"));
+    let pending = home.join("agents").join(format!(".wake-{name}"));
+    let mut attempt: serde_json::Value = serde_json::from_slice(&fs::read(&verified).unwrap()).unwrap();
+    attempt["was_asleep"] = false.into();
+    fs::remove_file(&verified).unwrap();
+    fs::write(&pending, attempt.to_string()).unwrap();
+    let hook = |id| {
+        use std::io::Write;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_shifu"))
+            .args(["hook", "codex", "SessionStart"]).env("SHIFU_ID", name)
+            .env("SHIFU_WAKE_ID", attempt["nonce"].as_str().unwrap()).env("TMUX_PANE", current.pane_id.as_ref().unwrap())
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", serde_json::json!({"session_id":id,"source":"resume"})).unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+    hook("wrong-id");
+    let changed: serde_json::Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+    assert_eq!(changed["conflicting_session"], true);
+    assert!(changed["confirmed_pane"].is_null());
+    assert_eq!(agent::load(name).unwrap().unwrap().session_id, record.session_id);
+    let mut moved = one;
+    moved["tasks"][0]["id"] = "new".into();
+    fs::write(&tasks, moved.to_string()).unwrap();
+    hook("saved-id");
+    assert!(pending.exists() && !verified.exists());
+    assert!(launch(&original).is_err());
+    let here = app_session::Original { task_id: "new", ..original };
+    let malformed = home.join("inbox").join(name).join("bad.json");
+    fs::write(&malformed, "interrupted").unwrap();
+    app_session::resume_original(&cfg, name, &here).unwrap();
+    assert!(!pending.exists() && verified.exists());
+    assert_eq!(fs::read_to_string(home.join("launch-count")).unwrap(), "run\n");
+    // Without proof this live process is just the fixture sleeper. Idle alone cannot confirm it.
+    fs::remove_file(verified).unwrap();
+    assert!(app_session::resume_original(&cfg, name, &here).is_err());
 }
 
 #[test]

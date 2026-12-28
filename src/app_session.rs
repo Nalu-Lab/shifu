@@ -720,6 +720,7 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
     let abandoned = record.pane_id.is_none() && record.status == Status::Starting;
     if let Some(want) = original { want.check(cfg, &record)?; }
     let pending = wake::pending(&cfg.home, name);
+    let task = match original { Some(Exact::Member(want)) => Some(want.task_id), _ => None };
     if (record.asleep || original.is_some() || pending) && record.pane_id.as_ref().is_some_and(|p| panes.contains_key(p))
         && agent::list().0.iter().any(|other| other.name != name && other.pane_id == record.pane_id)
     {
@@ -727,13 +728,15 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
     }
     if !abandoned && record.effective_status(&panes) != Status::Exited {
         if pending {
-            return Ok(Some(wake::Wake { before: record, attempt: wake::Attempt::load(&cfg.home, name)? }));
+            let attempt = wake::Attempt::for_member(&cfg.home, &record, task)?;
+            return Ok(Some(wake::Wake { before: record, attempt }));
         }
         if original.is_some() {
             if let Some(pane) = record.pane_id.as_deref()
                 && panes.get(pane).is_some_and(|p| !p.dead && Some(&p.window_id) == record.window_id.as_ref())
                 && matches!(owns(tmux, pane, &record), Owner::Yes)
-                && !matches!(record.status, Status::Starting | Status::Exited) {
+                && !matches!(record.status, Status::Starting | Status::Exited)
+                && wake::live_member(&cfg.home, tmux, pane, &record) {
                 return Ok(None);
             }
             return Err(original_changed());
@@ -765,7 +768,6 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
         }
         let fresh = intent == agent::LaunchIntent::Fresh;
         let mut launch = launch_for(&intent, &current, &cfg.shifu_bin, &settings, &pick);
-        let task = match original { Some(Exact::Member(want)) => Some(want.task_id), _ => None };
         let attempt = guarded.then(|| wake::Attempt::begin(&cfg.home, &current, task)).transpose()?;
         if let Some(ticket) = &attempt { launch = ticket.command(&launch); }
         // Reattaching a saved Codex conversation need not emit SessionStart, and does not submit a turn.
@@ -808,6 +810,12 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
     };
     if let Err(e) = &launched {
         let was_asleep = attempt.as_ref().is_some_and(|t| t.was_asleep);
+        // A refused respawn may mean another process has taken the pane. Keep it
+        // guarded until its identity or exit can be verified. Never write to it.
+        if attempt.is_some() && let Some(pane) = &live_pane
+            && tmux.probe_panes()?.get(pane).is_some_and(|p| !p.dead) {
+            return Err(wake::unconfirmed());
+        }
         if was_asleep { crate::sleep_log::record(crate::sleep_log::Event::WakeFailed, name, e); }
         // Nothing was started: say so, and keep only a pane that is really there to restart in. Written on the
         // record as it is now, reconciled field by field (`Agent::after_failed_relaunch`): a hook's newer id and any

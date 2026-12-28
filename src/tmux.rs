@@ -194,7 +194,32 @@ impl Tmux {
     /// reported that no server runs on this socket: a timeout, a busy server or any other failure is unknown
     /// liveness, not a lost server.
     pub fn known_panes(&self) -> Res<HashMap<String, PaneInfo>> {
-        match self.run(["list-panes", "-a", "-F", "#{pane_id} #{pane_dead} #{window_id} #{pane_index}"]) {
+        Self::pane_result(self.run(["list-panes", "-a", "-F", "#{pane_id} #{pane_dead} #{window_id} #{pane_index}"]))
+    }
+
+    /// Wake polling can run in a native hook. A stuck server must not hold the record lock.
+    pub(crate) fn probe(&self, args: &[&str]) -> Res<String> {
+        let mut command = self.command();
+        command.args(args);
+        let limits = crate::subprocess::Limits {
+            timeout: std::time::Duration::from_millis(750), max_bytes: 1024 * 1024, own_group: true,
+        };
+        let output = crate::subprocess::run(&mut command, &limits).map_err(|e| e.to_string())?;
+        if output.timed_out() || output.stdout_truncated || output.stderr_truncated {
+            return Err("tmux did not return a complete response".into());
+        }
+        if !output.status.is_some_and(|s| s.success()) {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n').to_owned())
+    }
+
+    pub(crate) fn probe_panes(&self) -> Res<HashMap<String, PaneInfo>> {
+        Self::pane_result(self.probe(&["list-panes", "-a", "-F", "#{pane_id} #{pane_dead} #{window_id} #{pane_index}"]))
+    }
+
+    fn pane_result(result: Res<String>) -> Res<HashMap<String, PaneInfo>> {
+        match result {
             Ok(out) => Ok(parse_panes(&out)),
             Err(e) if reports_no_server(&e) => Ok(HashMap::new()),
             Err(e) => Err(format!("tmux could not list panes: {e}")),

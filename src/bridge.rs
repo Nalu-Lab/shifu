@@ -762,10 +762,10 @@ pub(crate) fn delivery_report(row: &Row, input: &crate::inbox::Input) -> String 
         // A recorded reason means the app looked and held it: say so, so the sender does not report it as received.
         Phase::Queued if input.queue_wait.is_some() => {
             let why = input.queue_wait.map_or("", crate::inbox::QueueWait::description);
-            crate::trf!("还没送进{who}，在排队：{why}。原因解除、Shifu 桌面版开着时会送进去（编号 {}，shifu inbox {} {} 查）", "Not delivered to {who} yet; it is queued: {why}. It goes in once that clears and the Shifu app is open (id {}, check with shifu inbox {} {})", input.id, input.agent, input.id)
+            crate::trf!("已排队，{who} 还未收到消息。{why}。可查收件记录（编号 {}，shifu inbox {} {}）。", "Queued for {who}. Delivery is waiting because {why}. Check the receipt (id {}, shifu inbox {} {}).", input.id, input.agent, input.id)
         }
         Phase::Queued => crate::trf!("已排队，{who}输入框空出来、Shifu 桌面版开着时送进去（编号 {}，shifu inbox {} {} 查）", "Queued. Delivery to {who} requires an empty input box and the Shifu app to be open (id {}, check with shifu inbox {} {})", input.id, input.agent, input.id),
-        Phase::Cancelled => crate::trf!("没送进{who}：{}", "Not delivered to {who}: {}", input.reason.as_deref().unwrap_or(crate::lang::tr("已取消", "cancelled"))),
+        Phase::Cancelled => crate::trf!("发给{who}的消息已取消。{}", "Message to {who} cancelled. {}", input.reason.as_deref().unwrap_or("")),
     }
 }
 
@@ -1420,7 +1420,7 @@ mod tests {
         assert!(plain.starts_with("已排队，「修登录」[claude-a]") && plain.contains("shifu inbox claude-a tell-1"), "{plain}");
         input.queue_wait = Some(crate::inbox::QueueWait::Composer);
         let held = delivery_report(&target, &input);
-        assert!(held.starts_with("还没送进「修登录」[claude-a]"), "{held}");
+        assert!(held.starts_with("已排队，「修登录」[claude-a] 还未收到消息"), "{held}");
         assert!(held.contains(crate::inbox::QueueWait::Composer.description()), "{held}");
         assert!(held.contains("编号 tell-1") && held.contains("shifu inbox claude-a tell-1"), "{held}");
         // Once it went in, a reason left on the record is not repeated.
@@ -1486,7 +1486,7 @@ mod tests {
         let second = with_head_reason(&home, &agent, None, receipt("tell-2", 2, None));
         assert_eq!(second.queue_wait, Some(QueueWait::Approval));
         let report = delivery_report(&target, &second);
-        assert!(report.starts_with("还没送进「修登录」[claude-a]") && report.contains(QueueWait::Approval.description()), "{report}");
+        assert!(report.starts_with("已排队，「修登录」[claude-a]") && report.contains(QueueWait::Approval.description()), "{report}");
         assert!(report.contains("shifu inbox claude-a tell-2"), "{report}");
         // A message that went in is left as it is.
         let mut written = receipt("tell-3", 3, None);

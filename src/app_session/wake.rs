@@ -1,5 +1,6 @@
 //! A pane can exist before the agent has even looked up its saved conversation. One small
-//! per-member guard covers just that interval, including a caller that dies while starting it.
+//! per-member guard covers that interval. On success the same file becomes proof for
+//! messages that were queued for this session before its pane changed.
 use super::{Agent, Config, Kind, Path, PathBuf, Res, Status, Target, Tmux, agent, now_secs};
 use crate::sleep_log::{self, Event};
 use std::fs;
@@ -22,6 +23,15 @@ fn path(home: &Path, name: &str) -> PathBuf {
     home.join("agents").join(format!(".wake-{name}"))
 }
 
+fn verified_path(home: &Path, name: &str) -> PathBuf {
+    home.join("agents").join(format!(".resumed-{name}"))
+}
+
+fn process(tmux: &Tmux, pane: &str) -> Option<Target> {
+    let out = tmux.probe(&["display-message", "-p", "-t", pane, "#{pane_dead} #{pane_pid}"]).ok()?;
+    Target::of(out.strip_prefix("0 ")?.parse().ok()?)
+}
+
 pub(crate) fn pending(home: &Path, name: &str) -> bool {
     path(home, name).try_exists().unwrap_or(true)
 }
@@ -37,6 +47,7 @@ pub(super) struct Attempt {
     task: Option<String>,
     confirmed_pane: Option<String>,
     owner: Option<Target>,
+    conflicting_session: bool,
 }
 
 impl Attempt {
@@ -50,8 +61,9 @@ impl Attempt {
             created: a.created_at, cwd: a.cwd.clone(), kind: a.kind,
             was_asleep: a.asleep || previous.as_ref().is_some_and(|old| old.was_asleep),
             task: task.map(str::to_owned),
-            confirmed_pane: None, owner: None,
+            confirmed_pane: None, owner: None, conflicting_session: false,
         };
+        remove_if_present(&verified_path(home, &a.name))?;
         attempt.save(home, &a.name)?;
         Ok(attempt)
     }
@@ -62,8 +74,24 @@ impl Attempt {
     }
 
     pub(super) fn load(home: &Path, name: &str) -> Res<Self> {
-        let bytes = super::read_bounded_record(&path(home, name), 8192, "wake record too large").map_err(|e| e.to_string())?;
+        Self::read(&path(home, name))
+    }
+
+    fn read(path: &Path) -> Res<Self> {
+        let bytes = super::read_bounded_record(path, 8192, "wake record too large").map_err(|e| e.to_string())?;
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    }
+
+    /// A new explicit selection can adopt the same live attempt in a different task.
+    pub(super) fn for_member(home: &Path, a: &Agent, task: Option<&str>) -> Res<Self> {
+        let _lock = agent::lock()?;
+        let mut attempt = Self::load(home, &a.name)?;
+        if !attempt.matches(a) { return Err(super::original_changed()) }
+        if let Some(task) = task && attempt.task.as_deref() != Some(task) {
+            attempt.task = Some(task.to_owned());
+            attempt.save(home, &a.name)?;
+        }
+        Ok(attempt)
     }
 
     fn matches(&self, a: &Agent) -> bool {
@@ -92,8 +120,16 @@ pub(crate) fn check_hook(a: &Agent, kind: &str, event: &str, input: &crate::hook
     if !pending(&home, &a.name) { return Ok(Hook::Apply) }
     let mut attempt = Attempt::load(&home, &a.name)?;
     if !attempt.matches(a) || std::env::var("SHIFU_WAKE_ID").as_deref() != Ok(attempt.nonce.as_str())
-        || kind != a.kind.as_str() || input.session_id.as_ref().is_some_and(|s| s != &attempt.session)
+        || kind != a.kind.as_str()
     {
+        return Ok(Hook::Ignore);
+    }
+    if !input.from_sub_agent && input.session_id.as_ref().is_some_and(|s| s != &attempt.session) {
+        if matches!(event, "SessionStart" | "UserPromptSubmit") {
+            attempt.confirmed_pane = None;
+            attempt.conflicting_session = true;
+            attempt.save(&home, &a.name)?;
+        }
         return Ok(Hook::Ignore);
     }
     if input.from_sub_agent || input.session_id != a.session_id
@@ -102,10 +138,11 @@ pub(crate) fn check_hook(a: &Agent, kind: &str, event: &str, input: &crate::hook
         return Ok(Hook::Apply);
     }
     let Ok(pane) = std::env::var("TMUX_PANE") else { return Ok(Hook::Ignore) };
-    let Some(owner) = super::pane_process(&Tmux::from_env(), &pane).and_then(Target::of) else { return Ok(Hook::Apply) };
+    let Some(owner) = process(&Tmux::from_env(), &pane) else { return Ok(Hook::Apply) };
     if attempt.owner.is_some_and(|first| first != owner) { return Ok(Hook::Ignore) }
     attempt.confirmed_pane = Some(pane);
     attempt.owner = Some(owner);
+    attempt.conflicting_session = false;
     attempt.save(&home, &a.name)?;
     Ok(Hook::Confirmed)
 }
@@ -123,13 +160,18 @@ pub(crate) fn finish_late(a: &Agent) -> Res<()> {
 }
 
 pub(crate) fn clear(home: &Path, name: &str) -> Res<()> {
-    match fs::remove_file(path(home, name)) {
+    remove_if_present(&verified_path(home, name))?;
+    remove_if_present(&path(home, name))
+}
+
+fn remove_if_present(path: &Path) -> Res<()> {
+    match fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(()),
     }
 }
 
-fn unconfirmed() -> String {
+pub(super) fn unconfirmed() -> String {
     crate::lang::tr("尚未确认接回原对话。请先查看原对话，系统不会自动重发消息。",
         "Resume is unconfirmed. Check the original conversation before sending again.").to_owned()
 }
@@ -138,17 +180,42 @@ fn unconfirmed() -> String {
 /// the live pane and a rendered prompt. A prompt also appears *while* loading the session.
 fn codex_ready(tmux: &Tmux, pane: &str, pid: i32, id: &str) -> bool {
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') { return false }
-    let Some(home) = std::env::var_os("CODEX_HOME").map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))) else { return false };
+    // A background caller may use a different home from the existing server. Inspect
+    // the session's environment without inheriting the caller's provider directory.
+    let Ok(paths) = tmux.probe(&["display-message", "-p", "-t", pane, "#{CODEX_HOME}\t#{HOME}"]) else { return false };
+    let Some((custom, user)) = paths.split_once('\t') else { return false };
+    let home = if custom.is_empty() { Path::new(user).join(".codex") } else { PathBuf::from(custom) };
+    if !home.is_absolute() { return false }
     let writer = home.join("thread-writer-locks").join(format!("{id}.lock"));
     if !writer.is_file() { return false }
-    let Ok(screen) = tmux.run(["capture-pane", "-e", "-p", "-t", pane]) else { return false };
+    let Ok(screen) = tmux.probe(&["capture-pane", "-e", "-p", "-t", pane]) else { return false };
     if screen.contains("Resuming session") || !crate::inbox::box_surely_empty(Kind::Codex, &screen) { return false }
     let mut cmd = std::process::Command::new("/usr/sbin/lsof");
     cmd.args(["-nP", "-a", "-p", &pid.to_string(), "-t", "--"]).arg(&writer);
     let limits = crate::subprocess::Limits { timeout: Duration::from_secs(1), max_bytes: 256, own_group: true };
     crate::subprocess::run(&mut cmd, &limits).is_ok_and(|o| !o.timed_out() && o.status.is_some_and(|s| s.success())
         && String::from_utf8_lossy(&o.stdout).trim() == pid.to_string())
+}
+
+/// The current member's last successful wake is the only proof retained. Replace it
+/// on the next wake. Reading an old receipt is never a prerequisite for opening a tab.
+pub(crate) fn verified(home: &Path, tmux: &Tmux, a: &Agent) -> Res<bool> {
+    let Some(pane) = a.pane_id.as_deref() else { return Ok(false) };
+    let ready = verified_path(home, &a.name);
+    if !ready.try_exists().map_err(|e| e.to_string())? { return Ok(false) }
+    let attempt = Attempt::read(&ready)?;
+    if !attempt.matches(a) || attempt.confirmed_pane != a.pane_id || attempt.conflicting_session {
+        return Ok(false);
+    }
+    let owner = process(tmux, pane).ok_or_else(unconfirmed)?;
+    Ok(Some(owner) == attempt.owner && !pending(home, &a.name))
+}
+
+pub(super) fn live_member(home: &Path, tmux: &Tmux, pane: &str, a: &Agent) -> bool {
+    if a.kind != Kind::Codex || verified(home, tmux, a) == Ok(true) { return true }
+    let Some(owner) = process(tmux, pane) else { return false };
+    a.session_id.as_ref().is_some_and(|id| codex_ready(tmux, pane, owner.pid, id))
+        && process(tmux, pane) == Some(owner)
 }
 
 pub(super) struct Wake {
@@ -168,14 +235,14 @@ impl Wake {
         if !self.attempt.matches(&current) { return Err(super::original_changed()) }
         let mut delay = Duration::from_millis(20);
         loop {
-            let panes = tmux.known_panes()?;
+            let panes = tmux.probe_panes()?;
             let Some(info) = panes.get(pane).filter(|i| !i.dead) else {
                 return self.failed(cfg, pane);
             };
             if current.window_id.as_ref().is_some_and(|w| w != &info.window_id) { return Err(unconfirmed()) }
             let mut pending = Attempt::load(&cfg.home, name)?;
             if pending.nonce != self.attempt.nonce { return Err(unconfirmed()) }
-            if let Some(target) = super::pane_process(tmux, pane).and_then(Target::of) {
+            if let Some(target) = process(tmux, pane) {
                 if pending.owner.is_none() {
                     let _lock = agent::lock()?;
                     pending = Attempt::load(&cfg.home, name)?;
@@ -187,21 +254,25 @@ impl Wake {
                 }
                 if pending.owner != Some(target) { return Err(unconfirmed()) }
                 let ack = pending.confirmed_pane.as_deref() == Some(pane);
-                if (ack || a.kind == Kind::Codex && codex_ready(tmux, pane, target.pid, &pending.session))
-                    && target.current(tmux, pane) {
-                    let now = agent::load(name)?.ok_or_else(unconfirmed)?;
-                    if !self.owns(&now, pane) || now.status == Status::Exited { return Err(unconfirmed()) }
-                    pending.check_task(cfg, &now)?;
-                    crate::inbox::resume_queued(&cfg.home, &now)?;
+                if !pending.conflicting_session && (ack || a.kind == Kind::Codex && codex_ready(tmux, pane, target.pid, &pending.session))
+                    && process(tmux, pane) == Some(target) {
                     let _lock = agent::lock()?;
+                    let mut proof = Attempt::load(&cfg.home, name)?;
+                    if proof.nonce != pending.nonce || proof.owner != Some(target) || proof.conflicting_session
+                        || (ack && proof.confirmed_pane.as_deref() != Some(pane)) { return Err(unconfirmed()) }
                     let now = agent::load(name)?.ok_or_else(unconfirmed)?;
-                    if !self.owns(&now, pane) || now.status == Status::Exited || !target.current(tmux, pane) { return Err(unconfirmed()) }
-                    pending.check_task(cfg, &now)?;
+                    if !self.owns(&now, pane) || now.status == Status::Exited || Target::of(target.pid) != Some(target) { return Err(unconfirmed()) }
+                    proof.check_task(cfg, &now)?;
+                    if !ack {
+                        proof.confirmed_pane = Some(pane.to_owned());
+                        proof.save(&cfg.home, name)?;
+                    }
                     if now.status == Status::Starting && now.kind == Kind::Codex {
                         agent::save(&Agent { status: Status::Idle, status_since: now_secs(), ..now })?;
                     }
-                    clear(&cfg.home, name)?;
-                    if pending.was_asleep { sleep_log::record(Event::Woke, name, ""); }
+                    fs::rename(path(&cfg.home, name), verified_path(&cfg.home, name)).map_err(|e| e.to_string())?;
+                    drop(_lock);
+                    if proof.was_asleep { sleep_log::record(Event::Woke, name, ""); }
                     return Ok(());
                 }
             }
@@ -220,7 +291,7 @@ impl Wake {
         let a = &self.before;
         let _lock = agent::lock()?;
         let current = agent::load(&a.name)?.ok_or_else(unconfirmed)?;
-        if !self.owns(&current, pane) { return Err(unconfirmed()) }
+        if !self.owns(&current, pane) || Attempt::load(&cfg.home, &a.name)?.nonce != self.attempt.nonce { return Err(unconfirmed()) }
         let reason = crate::lang::tr("程序在接回原对话前已退出，可重试。", "The program exited before resuming the original conversation. You can retry.");
         agent::save(&Agent { status: Status::Exited, status_since: now_secs(), asleep: self.attempt.was_asleep, ..current })?;
         clear(&cfg.home, &a.name)?;
