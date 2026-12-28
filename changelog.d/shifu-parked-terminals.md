@@ -1,0 +1,2 @@
+- 切走任务后，已退出会话的终端会及时释放。Mac 内存紧张时，师傅还会少留一些后台终端，切回时重新连接原会话。（还没装）
+- After a task switch Shifu releases terminal views whose conversations have ended. When the Mac is short of memory it keeps fewer background views and reconnects to the same conversations on return.

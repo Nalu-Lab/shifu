@@ -89,6 +89,61 @@ function scene(name, width, height, body) {
 const sizes = (page) => page.evaluate(async () => { await window.settle(); return window.sizes(); });
 const near = (a, b) => Math.abs(a - b) <= 2;
 
+scene("task switches keep the latest terminals warm and shed only cold views on memory pressure", 1000, 600, async (page) => {
+  const result = await page.evaluate(`(async () => {
+    const { TerminalPanel } = await import("/src/terminal.ts");
+    const { setAgents } = await import("/src/store.ts");
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const attached = [], closed = [], read = new Set(), writes = [];
+    let release;
+    window.__TAURI_INTERNALS__.invoke = async (cmd, args, options) => {
+      if (cmd === "term_attach") return attached.push(args.name);
+      if (cmd === "pty_read") read.add(attached[args.id - 1]);
+      if (cmd === "pty_kill") closed.push(attached[args.id - 1]);
+      if (cmd === "pty_write" && args.data === "typing") {
+        await new Promise(done => { release = done; });
+        writes.push(args.data);
+      }
+      if (cmd === "agent_close_idle") throw Error("unexpected sleep");
+      return invoke(cmd, args, options);
+    };
+    const names = ["ended", "busy", "a", "b", "c", "d", "front"];
+    const list = names.map(name => [name, [name]]);
+    window.agents(names);
+    for (const name of names) {
+      window.tasks(list, name);
+      await window.showTask(name, [name]);
+      for (let i = 0; i < 50 && !read.has(name); i++) await window.settle();
+      if (!read.has(name)) throw Error("no attachment for " + name);
+      if (name === "busy") ws.api.activePanel.view.content.term.input("typing");
+    }
+    if (!release) throw Error("missing delayed write");
+    TerminalPanel.trimParked(true);
+    const fresh = closed.slice();
+    setAgents(names.map(name => ({ name, kind: "claude", session_id: "s-" + name, cwd: "/tmp",
+      exited: name === "ended", status: name === "ended" ? "exited" : "idle" })));
+    const ended = closed.slice();
+    const later = performance.now() + 31_000;
+    TerminalPanel.trimParked(false, later);
+    const warning = closed.slice();
+    TerminalPanel.trimParked(true, later);
+    const critical = closed.slice();
+    release();
+    await window.settle();
+    TerminalPanel.trimParked(true, later);
+    const current = ws.visibleAgents();
+    window.tasks(list, "a");
+    await window.showTask("a", ["a"]);
+    for (let i = 0; i < 50 && attached.length < 8; i++) await window.settle();
+    return { fresh, ended, warning, critical, closed, writes, current, attached };
+  })()`);
+  expect(result).toEqual({
+    fresh: [], ended: ["ended"], warning: ["ended", "a", "b"], critical: ["ended", "a", "b", "c", "d"],
+    closed: ["ended", "a", "b", "c", "d", "busy"], writes: ["typing"], current: ["front"],
+    attached: ["ended", "busy", "a", "b", "c", "d", "front", "a"],
+  });
+});
+
 scene("an image takes room from its own conversation only, and gives it back when closed", 1400, 600, async (page) => {
   await page.evaluate(() => window.setup(["a", "b"]));
   await page.evaluate(() => window.setWidth("a", 1000));

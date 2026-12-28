@@ -176,6 +176,8 @@ export class TerminalPanel implements IContentRenderer {
   private ptyId: number | null = null;
   private opened = false;
   private parkTimer: number | undefined;
+  private parkedAt = 0;
+  private dropsInFlight = 0;
   private attaching = false;
   private needsReattach = false;
   /** Told about everything typed, so input-method text xterm.js dropped is sent once (see imeinput.ts). */
@@ -345,7 +347,9 @@ export class TerminalPanel implements IContentRenderer {
       e.preventDefault();
       e.stopPropagation();
       // The DataTransfer is emptied once this handler returns; take what is needed now.
-      void this.dropFiles(fileUris(data.getData("text/uri-list")), Array.from(data.files)).catch(reportError);
+      this.dropsInFlight++;
+      void this.dropFiles(fileUris(data.getData("text/uri-list")), Array.from(data.files))
+        .catch(reportError).finally(() => { this.dropsInFlight--; });
     });
     this.term.onResize(({ cols, rows }) => this.size?.want(cols, rows));
     // A hidden panel has no size; fit and attach only once it is laid out. While an edge is dragged, once the drag
@@ -954,6 +958,8 @@ export class TerminalPanel implements IContentRenderer {
 
   private onAgents(): void {
     const agent = findAgent(this.name);
+    // An agent can exit after the task switch. There is no visible banner or live view to keep warm.
+    if (agent?.exited && TerminalPanel.parked.get(this.name) === this) return this.destroy();
     // A press held on the conversation before this one is dropped at once: no menu for its file, no click joining it.
     if (this.held && agent?.session_id !== this.held.session) this.held.end();
     this.element.classList.toggle("codex-terminal", agent?.kind === "codex");
@@ -1013,6 +1019,7 @@ export class TerminalPanel implements IContentRenderer {
           this.held?.end();
           this.outbox.invalidate();
           this.ptyId = null;
+          if (TerminalPanel.parked.get(this.name) === this) return this.destroy();
           this.size = null;
           this.strip.setConnection(false, null);
           this.strip.reset();
@@ -1073,6 +1080,18 @@ export class TerminalPanel implements IContentRenderer {
   private static readonly PARK_LIMIT = 6;
   private static readonly PARK_MS = 10 * 60_000;
 
+  /** Keep quick task switches warm even under pressure. At warning spare the two newest views,
+   *  at critical consider all. Only the tmux client goes away. Its conversation stays running. */
+  static trimParked(critical: boolean, now = performance.now()): void {
+    const pool = TerminalPanel.parked;
+    let older = pool.size - (critical ? 0 : 2);
+    for (const panel of pool.values()) {
+      if (older-- <= 0) break;
+      if (now - panel.parkedAt < 30_000 || panel.draftSince !== null || panel.scrolled) continue;
+      if (!panel.outbox.busy && !panel.dropsInFlight) panel.destroy();
+    }
+  }
+
   /** The parked panel for `agent` if there is one, else a new panel. */
   static create(agent: string): TerminalPanel {
     const panel = TerminalPanel.parked.get(agent);
@@ -1091,22 +1110,17 @@ export class TerminalPanel implements IContentRenderer {
       return;
     }
     pool.set(this.name, this);
+    this.parkedAt = performance.now();
     this.parkTimer = window.setTimeout(() => {
-      if (pool.get(this.name) === this) {
-        pool.delete(this.name);
-        this.destroy();
-      }
+      if (pool.get(this.name) === this) this.destroy();
     }, TerminalPanel.PARK_MS);
     // Over the limit: the longest parked goes (a Map iterates in insertion order).
-    while (pool.size > TerminalPanel.PARK_LIMIT) {
-      const [name, oldest] = pool.entries().next().value!;
-      pool.delete(name);
-      window.clearTimeout(oldest.parkTimer);
-      oldest.destroy();
-    }
+    while (pool.size > TerminalPanel.PARK_LIMIT) pool.values().next().value!.destroy();
   }
 
   private destroy(): void {
+    if (TerminalPanel.parked.get(this.name) === this) TerminalPanel.parked.delete(this.name);
+    window.clearTimeout(this.parkTimer);
     this.destroyed = true;
     this.held?.end();
     window.clearTimeout(this.retryTimer);

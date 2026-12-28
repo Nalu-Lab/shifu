@@ -283,6 +283,8 @@ export class ResourceFeed {
 }
 
 export interface MemoryActions {
+  /** Give back cold terminal views when macOS reports memory pressure. */
+  trimTerminals(critical: boolean): void;
   focusAgent(taskId: string, name: string): void;
   openAgent(name: string): void;
   /** Sends the low-memory notification. */
@@ -347,6 +349,7 @@ export class MemoryBar {
     this.feed = new ResourceFeed(resourcesGet, (r) => {
       this.last = r;
       latest = r;
+      if (r.pressure >= 2) this.actions.trimTerminals(r.pressure >= 4);
       this.render(true);
       void this.sleepIdle(r);
     }, (title, body) => this.actions.notify(title, body), findAgent);
