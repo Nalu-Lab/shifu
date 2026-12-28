@@ -25,7 +25,8 @@ message, title, preview or message body is read.
 **Indexed path / 索引路径** is the filename recorded by Codex. **Stored file / 实存文件** is the file found
 by the current scan. Codex can still index `a.jsonl` after storing it as `a.jsonl.zst`. If the indexed file
 is absent, inspection accepts only that same path with `.zst` appended, within the scanned session roots.
-An explicit index entry for the compressed file takes precedence over this fallback. If both files exist,
+An explicit index entry for the same file, including a hard link, takes precedence over this fallback.
+When multiple missing rows claim one compressed file, none gets its bytes by fallback. If both files exist,
 the original path wins and a separate unindexed copy keeps the reading incomplete. Multiple hard links to one
 unindexed file contribute one issue. No file is decompressed or renamed.
 

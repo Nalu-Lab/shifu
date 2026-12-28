@@ -409,29 +409,40 @@ pub fn collect(codex: &Path, shifu: &Path, screenshots: &Path, session_ids: Vec<
             let mut linked_files = BTreeSet::new();
             let mut indexed_files = BTreeSet::new();
             let mut resolved = BTreeSet::new();
-            // Codex can keep the nominal .jsonl path in SQLite after packing the file. Never
-            // borrow a compressed file explicitly indexed for another thread, in either row order.
-            let mut packed_paths = BTreeSet::new();
-            for row in &threads {
-                check(stop)?;
-                if row[1].ends_with(".jsonl.zst") { packed_paths.insert(Path::new(&row[1])); }
-            }
-            for row in &threads {
-                check(stop)?;
-                let path = Path::new(&row[1]);
-                let file = all_sessions.get(path).or_else(|| {
-                    if !row[1].ends_with(".jsonl") { return None; }
-                    let packed = PathBuf::from(format!("{}.zst", row[1]));
-                    if packed_paths.contains(packed.as_path()) { return None; }
-                    all_sessions.get(&packed)
-                });
-                if let Some(file) = file {
-                    indexed_files.insert(file.identity);
-                    if linked.contains(&row[0]) {
-                        resolved.insert(row[0].clone());
-                        if linked_files.insert(file.identity) { reading.linked.allocated += file.allocated; reading.linked.file_bytes += file.size; reading.linked.files += 1; }
+            let mut count_linked = |id: &String, file: &Observed| {
+                if linked.contains(id) {
+                    resolved.insert(id.clone());
+                    if linked_files.insert(file.identity) {
+                        reading.linked.allocated += file.allocated;
+                        reading.linked.file_bytes += file.size;
+                        reading.linked.files += 1;
                     }
-                } else if linked.contains(&row[0]) { issue(&mut reading.issues, "linked_path_missing_or_outside_roots"); }
+                }
+            };
+            // Codex can keep the nominal .jsonl path in SQLite after packing the file.
+            // Defer those matches until all exact owners are known, including hard-link aliases.
+            let mut packed = BTreeMap::new();
+            for row in &threads {
+                check(stop)?;
+                let (id, path) = (&row[0], Path::new(&row[1]));
+                if let Some(file) = all_sessions.get(path) {
+                    indexed_files.insert(file.identity);
+                    count_linked(id, file);
+                    continue;
+                }
+                if row[1].ends_with(".jsonl") {
+                    let sibling = PathBuf::from(format!("{}.zst", row[1]));
+                    if let Some(file) = all_sessions.get(&sibling) {
+                        // Two missing rows claim one file. Neither may win by scan order.
+                        packed.entry(file.identity).and_modify(|owner| *owner = None).or_insert(Some((id, file)));
+                        continue;
+                    }
+                }
+                if linked.contains(id) { issue(&mut reading.issues, "linked_path_missing_or_outside_roots"); }
+            }
+            for (identity, owner) in packed {
+                check(stop)?;
+                if let Some((id, file)) = owner && indexed_files.insert(identity) { count_linked(id, file); }
             }
             // Report each unindexed file once, even when several names refer to its inode.
             for file in all_sessions.values() {
@@ -555,6 +566,29 @@ mod tests {
         assert!(!result.complete);
         assert_eq!((result.totals["sessions"].files, result.linked.files), (1, 0));
         assert_eq!(result.issues["linked_session_missing"], 1);
+    }
+
+    #[test]
+    fn a_packed_hard_link_cannot_claim_a_different_threads_file_in_either_order() {
+        for owner_path in ["owner.jsonl.zst", "owner.jsonl"] {
+            for reverse in [false, true] {
+                let (_dir, codex, shifu, db) = fixture();
+                let other = codex.join("sessions/owner.jsonl.zst");
+                fs::write(&other, b"other").unwrap();
+                fs::hard_link(other, codex.join("sessions/missing.jsonl.zst")).unwrap();
+                let mut rows = [("missing", "missing.jsonl"), ("owner", owner_path)];
+                if reverse { rows.reverse(); }
+                for (id, name) in rows {
+                    let indexed = codex.join("sessions").join(name);
+                    db.query(&format!("INSERT INTO threads VALUES ('{id}', '{}')", indexed.display()), &AtomicBool::new(false)).unwrap();
+                }
+                drop(db);
+                let result = collect(&codex, &shifu, &shifu.join("computer/screenshots"), vec!["missing".into()], &AtomicBool::new(false)).unwrap();
+                assert!(!result.complete);
+                assert_eq!((result.linked_sessions, result.linked.files, result.totals["sessions"].files), (0, 0, 1));
+                assert_eq!(result.issues["linked_session_missing"], 1);
+            }
+        }
     }
 
     #[test]
