@@ -45,6 +45,7 @@ mod setup;
 mod stale;
 mod statusline;
 mod tasks;
+mod pasttasks;
 mod taskgoals;
 mod teamdaily;
 mod update;
@@ -769,6 +770,16 @@ async fn agent_peek(name: String, lines: u32) -> Result<Option<String>, String> 
 
 /// The task record (#359): what the task's conversations told, asked, answered and signed, the last 200.
 #[tauri::command]
+async fn pasttasks_open_deliverable(path: String) -> Result<(), String> {
+    off_main(move || pasttasks::open_deliverable(&path)).await?
+}
+
+#[tauri::command]
+async fn pasttasks_check(app: AppHandle, task_id: String) -> Result<pasttasks::Check, String> {
+    off_main(move || pasttasks::check(&app.state::<Config>(), &task_id)).await?
+}
+
+#[tauri::command]
 async fn task_record(cfg: State<'_, Config>, id: String) -> Result<Vec<shifu::record::Event>, String> {
     let home = cfg.home.clone();
     off_main(move || shifu::record::task_events(&home, &id, 200)).await?
@@ -1369,6 +1380,8 @@ fn main() {
             project_reorder,
             task_reorder,
             agent_reorder,
+            pasttasks_check,
+            pasttasks_open_deliverable,
             task_record,
             task_record_new,
             task_record_unread,

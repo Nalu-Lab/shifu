@@ -1,3 +1,6 @@
+import { onTerminalPersonInput } from "./terminal";
+import { PastTasks, originalResumeOffered, resumeOriginal, pastTaskOrder, pastTaskError, taskView } from "./pasttasks";
+import { agentResumeOriginal, pastTasksCheck } from "./api";
 import { listen } from "@tauri-apps/api/event";
 import { open as openPanel } from "@tauri-apps/plugin-dialog";
 import { pickedPaths } from "./filekind";
@@ -117,6 +120,7 @@ import {
   getAgentOrder,
   getPendingCliTabs,
   addDraftSource,
+  drafts,
   getWaitingList,
   dismissWaitingFor,
   dropPickedFolder,
@@ -131,6 +135,8 @@ import {
   getCurrentId,
   getCurrentTask,
   getProjectOrder,
+  getTaskOrder,
+  getPinnedTasks,
   getTasks,
   findAgent,
   initSeen,
@@ -147,7 +153,7 @@ import {
   subscribe,
   windowRestored,
 } from "./store";
-import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
+import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, projectsOf, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -388,7 +394,7 @@ async function main() {
     if (opened) openedByUser(opened);
   };
   /** A click on a conversation (a request of its own), or the end of a flow that holds `nav`. */
-  const focusAgent = async (taskId: string, name: string, nav = beginNav()) => {
+  const focusAgent = async (taskId: string, name: string, nav = beginNav(), originalReady = false) => {
     hideProgress();
     await selectTask(taskId);
     // Its tab opens only in its own task: when another task was picked meanwhile, that one is left alone (#317).
@@ -404,14 +410,18 @@ async function main() {
     // over the lead's window instead of a tab of its own.
     const task = getCurrentTask();
     if (latest && task && inDrawer(task, name)) {
-      drawer.show(name);
+      drawer.show(name, false, !originalReady);
+      if (originalReady) dismissWaitingFor(name);
       return;
     }
     // A tab chosen in front: the drawer over it goes, and the keyboard goes to the tab.
     if (latest) drawer.close(false);
     workspace.open(name, undefined, !latest);
     if (latest) focusSoon(name);
-    if (latest && workspace.activeAgent() === name) openedByUser(name);
+    if (latest && workspace.activeAgent() === name) {
+      if (originalReady) dismissWaitingFor(name);
+      else openedByUser(name);
+    }
   };
   /** The end of a launch that request `nav` asked for: `agent` (if one started) now runs in task `taskId`.
    *
@@ -694,7 +704,35 @@ async function main() {
     });
   };
 
+  const pastTasks = new PastTasks(localStorage, pastTasksCheck, () => sidebar.refreshPastTasks());
+  const pastState = () => ({ tasks: getTasks(), agents: getAgents(), drafts: drafts() });
   const sidebar = new Sidebar({
+    isPastTask: id => pastTasks.has(id),
+    movePastTask: id => {
+      const task = getTasks().find(task => task.id === id);
+      if (task) void pastTasks.move(task, getAgents(), drafts(), pastState).catch(error => reportError(pastTaskError(error)));
+    },
+    returnPastTask: id => { try { pastTasks.returnToList(id); } catch (error) { reportError(error); } },
+    showAllTasks: () => pastTasks.setEnabled(false),
+    resumePastMember: async (task, agent) => {
+      if (!originalResumeOffered(agent.kind, localStorage)) throw new Error(tr("此环境尚未启用接回原对话。", "Resume Original Conversation is not enabled for this environment."));
+      if (relaunching.has(agent.name)) return;
+      const nav = beginNav();
+      relaunching.add(agent.name);
+      showRelaunchBusy();
+      try {
+        await resumeOriginal(task, agent, {
+          returnToList: id => pastTasks.returnToList(id),
+          resume: agentResumeOriginal,
+          refresh: syncAgents,
+          current: pastState,
+          open: async (id, name) => {
+            // Only a confirmed exact resume may open this member; no name-only relaunch after success.
+            if (isLatestNav(nav)) await focusAgent(id, name, nav, true);
+          },
+        });
+      } finally { relaunching.delete(agent.name); showRelaunchBusy(); }
+    },
     selectTask: (id) => {
       hideProgress();
       void openSidebarTask(id).catch(reportError);
@@ -727,7 +765,10 @@ async function main() {
       workspace.open(shown);
     }).catch(reportError),
     reorderProject: (paths) => void projectReorder(paths).then(syncTasks).catch(reportError),
-    reorderTask: (project, ids) => void taskReorder(project, ids).then(syncTasks).catch(reportError),
+    reorderTask: (project, ids) => {
+      const full = projectsOf(getTasks(), getProjectOrder(), getTaskOrder(), getPinnedTasks()).find(item => item.path === project)?.tasks.map(task => task.id) ?? ids;
+      void taskReorder(project, pastTaskOrder(full, ids)).then(syncTasks).catch(reportError);
+    },
     reorderAgents: (task, names) => void agentReorder(task, names).then(syncTasks).catch(reportError),
     renameTask: (id, name) => void taskRename(id, name).then(syncTasks).catch(reportError),
     revealPath: (path) => void pathReveal(path).catch(reportError),
@@ -873,6 +914,23 @@ async function main() {
   const refreshTaskGoals = progressReader(taskGoalsGet, (goals) => progress.setTaskGoals(goals), reportError);
   const refreshProjectGoals = progressReader(goalsGet, (goals) => progress.setGoals(goals), reportError);
   dock.append(progress.element);
+  let pastObserved = "";
+  const reconcilePast = (force = false) => {
+    const state = JSON.stringify([getTasks().map(task => taskView(task, getAgents())), drafts().map(draft => [draft.of, draft.field, !!draft.text.trim()])]);
+    if (!force && state === pastObserved) return;
+    pastObserved = state;
+    void pastTasks.reconcile(getTasks(), getAgents(), drafts()).catch(reportError);
+  };
+  subscribe(() => reconcilePast());
+  document.addEventListener("input", () => reconcilePast());
+  onTerminalPersonInput(name => {
+    const task = taskOfAgent(getTasks(), name);
+    if (task && pastTasks.has(task.id)) {
+      try { pastTasks.returnToList(task.id); } catch (error) { reportError(error); }
+    }
+    reconcilePast(true);
+  });
+  reconcilePast();
   subscribe(() => progress.setAgents(getAgents()));
   let progressTimer: number | undefined;
   const refreshGoals = () => {
@@ -1326,7 +1384,9 @@ async function main() {
   // A change written between the first read and the listener being in place would wait for the next one.
   void syncTasks();
   const signoffs = sidebarSignoffs(signoffsAwaiting, setAwaitingSignoffs, reportError);
-  await listen("signoffs-changed", () => void signoffs.refresh());
+  await listen("computer", () => reconcilePast(true));
+  await listen("pasttasks-state-changed", () => reconcilePast(true));
+  await listen("signoffs-changed", () => { reconcilePast(true); void signoffs.refresh(); });
   void signoffs.refresh();
   await prepareLaunchDir(taskDir(file.current));
   // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the
