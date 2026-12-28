@@ -360,11 +360,13 @@ mod tests {
         let current = dir.join("open.md");
         let saving = save_lock(&current);
         let held = saving.lock().unwrap();
-        for n in 0..10_000 {
-            drop(save_lock(&dir.join(format!("{n}.md"))));
-        }
         let retained = || SAVE_LOCKS.lock().unwrap().keys().filter(|path| path.starts_with(&*dir)).count();
-        assert_eq!(retained(), 2, "a held path must not pin other unused locks");
+        for n in 0..10_000 {
+            // An unrelated concurrent save may sweep the new path as soon as we release it.
+            let recent = save_lock(&dir.join(format!("{n}.md")));
+            assert_eq!(retained(), 2, "only the two paths still in use should remain");
+            drop(recent);
+        }
         let same = save_lock(&current);
         assert!(Arc::ptr_eq(&saving, &same));
         assert!(same.try_lock().is_err());
