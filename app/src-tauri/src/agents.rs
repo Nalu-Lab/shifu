@@ -311,11 +311,25 @@ pub struct PendingQuestions {
 }
 
 impl PendingQuestions {
+    pub fn watches(a: &Agent) -> bool {
+        a.kind == agent::Kind::Codex && a.status != Status::Exited
+    }
+
+    /// Read the live Codex questions even when an agent's record is unchanged. A tool or its
+    /// answer can appear in the transcript without a hook writing that record.
+    pub fn poll(&self, records: &mut agent::Records, cache: &crate::search::SearchCache) -> Vec<Agent> {
+        let agents = records.list().0;
+        cache.keep_only(&crate::search_sessions(&agents));
+        let live: Vec<_> = agents.iter().filter(|a| Self::watches(a)).filter_map(|a| {
+            Some(crate::search::Session { agent: &a.name, kind: "codex", session_id: a.session_id.as_deref()? })
+        }).collect();
+        self.replace(&agents, cache.pending_questions(&live));
+        agents
+    }
+
     pub fn replace(&self, agents: &[Agent], pending: HashMap<String, Vec<crate::search::PendingQuestion>>) {
         let next = agents.iter().filter_map(|agent| {
-            if agent.kind != agent::Kind::Codex || agent.status == Status::Exited {
-                return None;
-            }
+            if !Self::watches(agent) { return None; }
             let session = agent.session_id.as_ref()?;
             let questions = pending.get(session)?;
             if questions.is_empty() { return None; }
@@ -1253,6 +1267,77 @@ mod tests {
         watch.panes.age();
         poll(&mut watch, &mut inbox);
         assert_eq!(commands().len(), 6);
+    }
+
+    /// Use the same issued-home guard as the pane watcher. Only the question thread reads these records.
+    #[test]
+    fn the_question_poll_reuses_stable_records_but_still_sees_new_answers() {
+        const CHILD: &str = "SHIFU_QUESTION_POLL_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let name = format!("shifu-question-poll-{}", std::process::id());
+            let server = crate::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), name.clone());
+            let home = crate::test_dir::issue(&name, &server).unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            let result = server.env(&mut command)
+                .args(["--exact", "agents::tests::the_question_poll_reuses_stable_records_but_still_sees_new_answers", "--nocapture"])
+                .env(CHILD, "1")
+                .env("SHIFU_HOME", &*home)
+                .env("SHIFU_SOCKET", server.name())
+                .env("HOME", &*home)
+                .env_remove("CODEX_HOME")
+                .status().unwrap();
+            assert!(result.success());
+            return;
+        }
+        // SAFETY: getppid has no preconditions.
+        let (_, home) = crate::test_dir::issued(unsafe { libc::getppid() }).unwrap();
+        let logs = home.join(".codex/sessions");
+        assert_eq!(crate::limits::codex_sessions_dir(), logs);
+        std::fs::create_dir_all(&logs).unwrap();
+        let past = std::time::SystemTime::now() - Duration::from_secs(60);
+        let save = |name: &str, status| {
+            let record = Agent { kind: Kind::Codex, session_id: Some(name.to_string()), ..agent(name, status, Some("%1")) };
+            agent::save(&record).unwrap();
+            std::fs::File::open(home.join("agents").join(format!("{name}.json"))).unwrap().set_modified(past).unwrap();
+        };
+        let live = logs.join("rollout-live.jsonl");
+        let question = r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":"{\"questions\":[{\"title\":\"Ready?\"}]}"}}"#;
+        std::fs::write(&live, format!("{question}\n")).unwrap();
+        let history = r#"{"type":"message","role":"assistant","content":"an old reply"}"#;
+        std::fs::write(logs.join("rollout-ended.jsonl"), format!("{history}\n{question}\n")).unwrap();
+        save("live", Status::Running);
+        save("ended", Status::Exited);
+        let mut records = agent::Records::default();
+        let cache = crate::search::SearchCache::default();
+        let pending = PendingQuestions::default();
+        let waiting = |name: &str| pending.sessions.lock().unwrap().contains_key(name);
+        let mut first = pending.poll(&mut records, &cache);
+        assert!(waiting("live") && !waiting("ended"));
+        assert_eq!(cache.indexed_files(), 1, "the first question check need not read ended history");
+        first.retain(|a| !PendingQuestions::watches(a));
+        cache.warm(&crate::search_sessions(&first));
+        assert_eq!(cache.indexed_files(), 2, "history stays ready for the first search");
+        for _ in 0..30 { pending.poll(&mut records, &cache); }
+        assert_eq!(records.parsed(), 2);
+        use std::io::Write;
+        let answer = r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":"done"}}"#;
+        writeln!(std::fs::OpenOptions::new().append(true).open(&live).unwrap(), "{answer}").unwrap();
+        pending.poll(&mut records, &cache);
+        assert!(!waiting("live"));
+        assert_eq!(records.parsed(), 2, "the answer arrived without a record change");
+        let hits = cache.search(&crate::search_sessions(&records.list().0), "old reply");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].agent, "ended");
+        pending.poll(&mut records, &cache);
+        assert_eq!(cache.indexed_files(), 2, "the search index of a saved conversation stays useful");
+        save("ended", Status::Running);
+        pending.poll(&mut records, &cache);
+        assert!(waiting("ended"));
+        assert_eq!(records.parsed(), 3);
+        std::fs::remove_file(home.join("agents/ended.json")).unwrap();
+        pending.poll(&mut records, &cache);
+        assert!(!waiting("ended"));
+        assert_eq!(cache.indexed_files(), 1);
     }
 
     fn agent(name: &str, status: Status, pane: Option<&str>) -> Agent {

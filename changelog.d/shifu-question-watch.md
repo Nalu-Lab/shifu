@@ -1,0 +1,2 @@
+- 启动师傅时，先检查进行中的 Codex 会话有没有等你回答的问题，再为搜索读取其他会话。后台检查会复用没有变化的会话记录。
+- At startup Shifu checks open Codex conversations for questions before it reads the rest of the history for search. Later checks reuse unchanged conversation records.
