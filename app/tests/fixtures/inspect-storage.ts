@@ -1,14 +1,19 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { setChinese } from "../../src/i18n";
 import { setTheme, PRESETS } from "../../src/theme";
-import { storageButton, type StorageReading } from "../../src/storage";
+import { storageButton, storageMenu, type StorageReading } from "../../src/storage";
 import "../../src/style.css";
 
 declare global {
   interface Window { webkit?: { messageHandlers: { result: { postMessage(value: string): void } } } }
 }
 
-const wait = () => new Promise<void>(resolve => setTimeout(resolve, 30));
+const turn = () => new Promise<void>(resolve => {
+  const channel = new MessageChannel();
+  channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); };
+  channel.port2.postMessage(null);
+});
+const wait = async () => { await turn(); await turn(); };
 const assert = (value: unknown, message: string) => { if (!value) throw new Error(message); };
 
 export async function runStorageScene(): Promise<string> {
@@ -72,21 +77,32 @@ export async function runStorageScene(): Promise<string> {
   assert(!partialDialog.textContent?.includes("(+"), "partial reading shows no change estimate");
   assert(localStorage.getItem("shifu.storageSummary.v1") === before, "partial reading never replaces complete summary");
   partialDialog.close(); await wait(); partialAnchor.remove(); partial = false;
+  const monitor = Object.assign(document.createElement("button"), { className: "membar-line", textContent: "Process Monitor" });
+  const refreshedList = Object.assign(document.createElement("div"), { id: "process-monitor" });
+  const detachedAnchor = storageButton(); refreshedList.append(detachedAnchor); document.body.append(monitor, refreshedList);
+  detachedAnchor.click(); await wait(); refreshedList.remove();
+  document.querySelector<HTMLDialogElement>(".storage-dialog")!.close(); await wait();
+  assert(document.activeElement === monitor, "focus returns to Process Monitor after its row was refreshed");
+  monitor.remove();
   slow = true;
   const anchor = storageButton(); document.body.append(anchor); anchor.click();
   await wait();
   const dialog = document.querySelector<HTMLDialogElement>(".storage-dialog")!;
   dialog.querySelectorAll<HTMLButtonElement>("button")[1].click();
-  await wait();
-  assert(calls.includes("storage_cancel"), "Close cancels an in-flight native inspection");
   (pending as ((reading: StorageReading) => void) | null)?.({ ...sample, measured_at: 1800000000 });
   await wait();
+  assert(calls.includes("storage_cancel"), "Close cancels an in-flight native inspection");
   assert(localStorage.getItem("shifu.storageSummary.v1") === before, "late response never persists");
   assert(!document.querySelector(".storage-dialog"), "late response never reopens UI");
   // Leave a rendered page available to an offscreen visual capture.
   slow = false; anchor.click(); await wait();
+  assert(storageMenu("new-task"), "workspace-changing native commands are consumed while inspection is open");
+  assert(storageMenu("close"), "native Close is routed to the modal");
+  await wait();
+  assert(!document.querySelector(".storage-dialog"), "native Close dismisses the modal");
+  anchor.click(); await wait();
   assert(calls.every(command => command === "storage_inspect" || command === "storage_cancel"), "no agent or content IPC");
-  return `${checks + 8} storage UI assertions; Chinese/English, dark/light, refresh, subset totals, partial-reading retention, close cancellation and late-result persistence`;
+  return `${checks + 12} storage UI assertions; Chinese/English, dark/light, refresh, subset totals, partial-reading retention, close cancellation and late-result persistence`;
 }
 
 if (location.search.includes("offscreen")) {

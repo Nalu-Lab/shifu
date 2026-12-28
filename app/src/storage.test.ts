@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { StorageScan, comparable, diskBytes, loadSummary, saveSummary, issueLabel, type StorageReading } from "./storage";
+import { StorageScan, comparable, sameScope, diskBytes, loadSummary, saveSummary, issueLabel, type StorageReading } from "./storage";
 import { setChinese } from "./i18n";
 
 const keys = ["sessions", "archived_sessions", "databases", "attachments", "drops", "screenshots"];
@@ -98,6 +98,8 @@ describe("on-demand storage inspection", () => {
   it("compares only complete readings with the same Mac, roots and units", () => {
     const original = reading();
     expect(comparable(original, reading())).toBe(true);
+    expect(sameScope(original, reading({ complete: false }))).toBe(true);
+    expect(sameScope(original, reading({ roots: { ...original.roots, sessions: "/other" } }))).toBe(false);
     for (const changed of [reading({ machine: "mac-two" }), reading({ machine: "" }), reading({ unit: "KiB" }), reading({ roots: { ...original.roots, sessions: "/elsewhere" } }), reading({ complete: false })]) expect(comparable(original, changed)).toBe(false);
     // Total-root comparisons are still possible; linked-subset differences require the separate set key.
     expect(comparable(original, reading({ linked_key: "different-set" }))).toBe(true);

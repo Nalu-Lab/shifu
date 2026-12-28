@@ -6,33 +6,134 @@ use std::fs::{File, Metadata};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+#[cfg(test)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(target_os = "macos")]
 use std::os::macos::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+#[cfg(target_os = "macos")]
+use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::os::unix::process::CommandExt;
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+struct MetadataRow { record_type: String, first: String, second: String }
+
+/// The OS sandbox enforces no writes at the actual SQLite sidecar opens, including after a writer exits.
+fn metadata_rows(path: &Path, stop: &AtomicBool) -> Result<(Vec<Vec<String>>, Vec<Vec<String>>), String> {
+    check(stop)?;
+    if !open_root(path).and_then(|f| f.metadata()).is_ok_and(|m| m.is_file() && !offline(&m)) { return Err("metadata_database_unavailable".into()); }
+    #[cfg(not(target_os = "macos"))]
+    return Err("metadata_reader_unavailable".into());
+    #[cfg(target_os = "macos")]
+    {
+        let sql = "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; SELECT 'thread' AS record_type, id AS first, rollout_path AS second FROM threads UNION ALL SELECT 'edge', parent_thread_id, child_thread_id FROM thread_spawn_edges";
+        let output = sandboxed_query(path, sql, stop)?;
+        let rows: Vec<MetadataRow> = if output.is_empty() { Vec::new() } else { serde_json::from_slice(&output).map_err(|_| "metadata_schema_unavailable")? };
+        let mut threads = Vec::new();
+        let mut edges = Vec::new();
+        for row in rows {
+            match row.record_type.as_str() {
+                "thread" => threads.push(vec![row.first, row.second]),
+                "edge" => edges.push(vec![row.first, row.second]),
+                _ => return Err("metadata_schema_unavailable".into()),
+            }
+        }
+        Ok((threads, edges))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sandboxed_query(path: &Path, sql: &str, stop: &AtomicBool) -> Result<Vec<u8>, String> {
+    check(stop)?;
+    for suffix in ["-wal", "-shm"] {
+        let file = PathBuf::from(format!("{}{suffix}", path.display()));
+        match open_root(&file).and_then(|f| f.metadata()) {
+            Ok(m) if m.is_file() && !offline(&m) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            _ => return Err("metadata_reader_sidecars_unavailable".into()),
+        }
+    }
+    let profile = "(version 1)(allow default)(deny file-write*)(deny network*)";
+    let mut child = Command::new("/usr/bin/sandbox-exec").args(["-p", profile, "/usr/bin/sqlite3", "-init", "/dev/null", "-readonly", "-nofollow", "-json"])
+        .arg(path).arg(sql).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0)
+        .spawn().map_err(|_| "metadata_reader_unavailable")?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let overflow = Arc::new(AtomicBool::new(false));
+    let drain = |stream: Box<dyn Read + Send>, limit: usize, overflow: Arc<AtomicBool>| std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stream.take(limit as u64 + 1).read_to_end(&mut bytes);
+        if bytes.len() > limit { overflow.store(true, Ordering::Relaxed); }
+        result.map(|_| bytes)
+    });
+    let out = drain(Box::new(stdout), 16 * 1024 * 1024, overflow.clone());
+    let err = drain(Box::new(stderr), 64 * 1024, overflow.clone());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if stop.load(Ordering::Relaxed) || overflow.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            shifu::subprocess::kill_and_reap(&mut child, true);
+            break None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => { shifu::subprocess::kill_and_reap(&mut child, true); break None; },
+        }
+    };
+    let output = out.join().map_err(|_| "metadata_reader_unavailable")?.map_err(|_| "metadata_reader_unavailable")?;
+    let _ = err.join();
+    check(stop)?;
+    if overflow.load(Ordering::Relaxed) { return Err("metadata_output_limit".into()); }
+    if !status.is_some_and(|s| s.success()) { return Err("metadata_reader_unavailable".into()); }
+    Ok(output)
+}
 
 #[derive(Default)]
-pub struct Scans(Mutex<Option<(String, Arc<AtomicBool>)>>);
+struct ScanState {
+    active: Option<(String, Arc<AtomicBool>)>,
+    early: std::collections::VecDeque<String>,
+    finished: std::collections::VecDeque<String>,
+}
+
+#[derive(Default)]
+pub struct Scans(Mutex<ScanState>);
 
 impl Scans {
     pub fn start(&self, id: &str) -> Result<Arc<AtomicBool>, String> {
-        let mut active = self.0.lock().map_err(|_| "scan lock unavailable")?;
-        if active.is_some() { return Err("storage_scan_busy".into()); }
+        let mut state = self.0.lock().map_err(|_| "scan lock unavailable")?;
+        if let Some(index) = state.early.iter().position(|current| current == id) {
+            state.early.remove(index);
+            state.finished.push_back(id.to_owned());
+            if state.finished.len() > 64 { state.finished.pop_front(); }
+            return Err("storage_scan_cancelled".into());
+        }
+        if state.active.is_some() { return Err("storage_scan_busy".into()); }
         let stop = Arc::new(AtomicBool::new(false));
-        *active = Some((id.to_owned(), stop.clone()));
+        state.active = Some((id.to_owned(), stop.clone()));
         Ok(stop)
     }
     pub fn cancel(&self, id: &str) {
-        if let Ok(active) = self.0.lock() {
-            if let Some((_, stop)) = active.as_ref().filter(|(current, _)| current == id) {
+        if let Ok(mut state) = self.0.lock() {
+            if let Some((_, stop)) = state.active.as_ref().filter(|(current, _)| current == id) {
                 stop.store(true, Ordering::Relaxed);
+            } else if !state.finished.iter().any(|current| current == id) && !state.early.iter().any(|current| current == id) {
+                state.early.push_back(id.to_owned());
+                if state.early.len() > 64 { state.early.pop_front(); }
             }
         }
     }
     pub fn finish(&self, id: &str) {
-        if let Ok(mut active) = self.0.lock() {
-            if active.as_ref().is_some_and(|(current, _)| current == id) { *active = None; }
+        if let Ok(mut state) = self.0.lock() {
+            if state.active.as_ref().is_some_and(|(current, _)| current == id) {
+                state.active = None;
+                state.finished.push_back(id.to_owned());
+                if state.finished.len() > 64 { state.finished.pop_front(); }
+            }
         }
     }
 }
@@ -171,6 +272,7 @@ fn walk(file: File, relative: PathBuf, stop: &AtomicBool, found: &mut BTreeMap<P
     Ok(())
 }
 
+#[cfg(test)]
 #[link(name = "sqlite3")]
 unsafe extern "C" {
     fn sqlite3_open_v2(path: *const libc::c_char, db: *mut *mut libc::c_void, flags: i32, vfs: *const libc::c_char) -> i32;
@@ -179,9 +281,12 @@ unsafe extern "C" {
     fn sqlite3_progress_handler(db: *mut libc::c_void, count: i32, callback: Option<unsafe extern "C" fn(*mut libc::c_void) -> i32>, data: *mut libc::c_void);
 }
 
+#[cfg(test)]
 struct Database(*mut libc::c_void);
+#[cfg(test)]
 impl Drop for Database { fn drop(&mut self) { unsafe { sqlite3_close(self.0); } } }
 
+#[cfg(test)]
 impl Database {
     fn open(path: &Path) -> Result<Self, String> {
         // WAL readers may coordinate in existing shared memory. Never create missing sidecars in a user root.
@@ -243,13 +348,14 @@ pub fn collect(codex: &Path, shifu: &Path, screenshots: &Path, session_ids: Vec<
     let mut all_sessions = BTreeMap::new();
     let mut observed = BTreeMap::new();
     let mut identities = BTreeSet::new();
+    let mut absent = Vec::new();
     for (label, path) in roots {
         reading.roots.insert(label.into(), path.to_string_lossy().into_owned());
         let mut found = BTreeMap::new();
         let mut directories = BTreeMap::new();
         match open_root(&path) {
             Ok(file) => walk(file, PathBuf::new(), stop, &mut found, &mut directories, &mut reading.issues)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => absent.push(path.clone()),
             Err(error) => issue(&mut reading.issues, if error.to_string() == "cloud_placeholder" { "cloud_placeholder" } else { "unreadable_or_link" }),
         }
         for (relative, directory) in directories { observed.insert(path.join(relative), directory); }
@@ -282,16 +388,10 @@ pub fn collect(codex: &Path, shifu: &Path, screenshots: &Path, session_ids: Vec<
                 }
             }
         } else { issue(&mut reading.issues, "unreadable"); }
-    } else { issue(&mut reading.issues, "metadata_database_unavailable"); }
+    }
     reading.totals.insert("databases".into(), databases);
     let mut linked: BTreeSet<String> = session_ids.into_iter().filter(|s| !s.is_empty()).collect();
-    let metadata = metadata_db.ok_or_else(|| "metadata_database_unavailable".to_string()).and_then(|path| {
-        let db = Database::open(&path)?;
-        db.query("PRAGMA query_only=ON; BEGIN", stop)?;
-        let threads = db.query("SELECT id, rollout_path FROM threads", stop)?;
-        let edges = db.query("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges", stop)?;
-        Ok((threads, edges))
-    });
+    let metadata = metadata_db.ok_or_else(|| "metadata_database_unavailable".to_string()).and_then(|path| metadata_rows(&path, stop));
     match metadata {
         Ok((threads, edges)) => {
             loop {
@@ -325,6 +425,10 @@ pub fn collect(codex: &Path, shifu: &Path, screenshots: &Path, session_ids: Vec<
     for (path, was) in &observed {
         check(stop)?;
         if !open_root(path).and_then(|f| f.metadata()).is_ok_and(|m| was.unchanged(&m)) { issue(&mut reading.issues, "changed"); }
+    }
+    for path in absent {
+        check(stop)?;
+        if !matches!(open_root(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound) { issue(&mut reading.issues, "changed"); }
     }
     // This opaque aggregate identity is for comparison only, not a saved per-conversation timeline.
     use std::hash::{Hash, Hasher};
@@ -422,6 +526,8 @@ mod tests {
     #[test]
     fn cancelled_scan_does_not_produce_a_reading_and_old_cancel_does_not_stop_new_scan() {
         let scans = Scans::default();
+        scans.cancel("before-start");
+        assert!(matches!(scans.start("before-start"), Err(error) if error == "storage_scan_cancelled"));
         let stop = scans.start("one").unwrap();
         assert!(scans.start("two").is_err());
         scans.cancel("one");
@@ -464,20 +570,20 @@ mod tests {
         }
         assert!(!codex.join("state_5.sqlite-wal").exists());
         assert!(!codex.join("state_5.sqlite-shm").exists());
-        assert!(matches!(Database::open(&codex.join("state_5.sqlite")), Err(error) if error == "metadata_reader_sidecars_unavailable"));
+        assert!(metadata_rows(&codex.join("state_5.sqlite"), &AtomicBool::new(false)).is_err());
         assert!(!codex.join("state_5.sqlite-wal").exists());
         assert!(!codex.join("state_5.sqlite-shm").exists());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn sqlite_query_cancellation_interrupts_an_in_progress_metadata_read() {
         let (_dir, codex, _shifu, writer) = fixture();
         drop(writer);
-        let db = Database::open(&codex.join("state_5.sqlite")).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(5)); worker_stop.store(true, Ordering::Relaxed); });
-        let result = db.query("WITH RECURSIVE ids(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM ids WHERE x<100000000) SELECT count(*) FROM ids", &stop);
+        let result = sandboxed_query(&codex.join("state_5.sqlite"), "WITH RECURSIVE ids(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM ids WHERE x<100000000) SELECT count(*) FROM ids", &stop);
         worker.join().unwrap();
         assert_eq!(result.unwrap_err(), "storage_scan_cancelled");
     }

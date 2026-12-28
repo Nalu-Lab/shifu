@@ -15,6 +15,7 @@ import { applyStoredTheme } from "./theme";
 import { ProgressPage } from "./progress";
 import { progressReader } from "./progressrefresh";
 import { EndNotices } from "./endnotices";
+import { storageMenu } from "./storage";
 import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, setClis, specOf, usableKind } from "./models";
 import {
   agentKill,
@@ -901,7 +902,7 @@ async function main() {
   }
 
   // Progress, a remote Mac and a guide lie over the conversation in front.
-  const covers = new MutationObserver(() => setCovered(!progress.element.hidden || body.inert || !!document.querySelector("body > .guide:not([hidden])")));
+  const covers = new MutationObserver(() => setCovered(!progress.element.hidden || body.inert || !!document.querySelector("body > .guide:not([hidden]), .storage-dialog[open]")));
   covers.observe(progress.element, { attributeFilter: ["hidden"] });
   covers.observe(body, { attributeFilter: ["inert"] });
   covers.observe(document.body, { childList: true });
@@ -1427,6 +1428,7 @@ async function main() {
   }, reportError);
   await listen<string>("menu", ({ payload }) => routeMenu(payload, { app: languageMenu, remote: handleRemoteControlMenu, leaveRemote: leaveRemoteController, workspace: workspaceMenu }));
   function workspaceMenu(payload: string): void {
+    if (storageMenu(payload)) return;
     closeMenu();
     if (payload === "new-task") requestNewTask(sidebar.newButton);
     else if (payload === "new")

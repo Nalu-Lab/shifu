@@ -11,7 +11,7 @@ it.skipIf(!connector)("inspects local metadata on demand and cancels on dialog d
     const page = await browser.newPage();
     await page.goto(server.resolvedUrls.local[0] + "tests/fixtures/inspect-storage.html");
     const evidence = await page.evaluate(async () => (await import("/tests/fixtures/inspect-storage.ts")).runStorageScene());
-    expect(evidence).toContain("44 storage UI assertions");
+    expect(evidence).toContain("48 storage UI assertions");
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => !document.querySelector(".storage-dialog"));
   } finally { await browser.close(); await server.close(); }

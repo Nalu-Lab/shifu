@@ -22,9 +22,12 @@ The linked allocation is a **subset of the session directories**, never an extra
 are listed separately. Unindexed files have unknown ownership. No transcript file, compressed transcript, first
 message, title, preview or message body is read.
 
-The SQLite reader uses READONLY, NOFOLLOW, `query_only`, and a single read transaction, retaining normal WAL snapshot
-consistency. Normal reader coordination in existing shared memory is possible. A WAL database with missing or unsafe
-local WAL/SHM sidecars is left unread rather than creating them. No database table or session file is changed.
+The reader runs the system `sqlite3` through macOS `sandbox-exec`, with READONLY, NOFOLLOW, `query_only`, disabled
+trusted schema and a single compound metadata SELECT. This preserves WAL snapshot consistency while the OS denies
+all file writes and network access, including attempts to recreate a sidecar after a writer exits. Missing tools,
+unsafe sidecars, denied coordination, query errors, a five-second timeout or output beyond 16 MB make attribution
+incomplete; there is no unsandboxed fallback. Cancellation kills and reaps only that query's process group. No database
+table, sidecar or session file is changed. System-tool startup reads are allowed; query fields and startup SQL are fixed.
 Directory traversal uses held descriptors, rejects symlinks and nonregular files, and excludes cloud placeholders
 before opening them for content. No cloud download is requested. Files and directories are rechecked for changes.
 
