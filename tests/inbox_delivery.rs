@@ -103,6 +103,44 @@ elif a[0]=='send-keys':
 }
 
 #[test]
+fn a_wake_without_a_confirmed_session_does_not_release_the_queue() {
+    let Fixture { root, home, agent, _turn, .. } = fixture("pending-wake");
+    let tmux = Tmux::from_env();
+    let wake = home.join("agents/.wake-codex-demo");
+    fs::write(root.join("screen"), "Working\n› Ask Codex to do anything\nGPT-6").unwrap();
+    // Even an unreadable attempt must fail closed. A stopped or expired input stays cancelled.
+    fs::write(&wake, "interrupted").unwrap();
+    inbox::enqueue(&home, &agent, "expired", "old", Some(1), None).unwrap();
+    inbox::enqueue(&home, &agent, "pending", "save this", None, None).unwrap();
+    let receipt = |id| inbox::receipt(&home, &agent.name, id).unwrap();
+    let pump = || inbox::pump_one(&home, std::slice::from_ref(&agent), &tmux).unwrap();
+    pump();
+    assert_eq!(receipt("expired").phase, Phase::Cancelled);
+    assert_eq!(receipt("pending").phase, Phase::Queued);
+    assert_eq!(receipt("pending").queue_wait, Some(inbox::QueueWait::Starting));
+    assert!(!root.join("pastes").exists() && !root.join("enters").exists());
+    let send = |id| Command::new(env!("CARGO_BIN_EXE_shifu"))
+        .args(["tell", "codex-demo", "--queue", "--id", id, "save this"]).output().unwrap();
+    for (id, expected) in [("pending", "已排队"), ("missing", "未入队"), ("expired", "已取消")] {
+        let result = send(id);
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && message.contains(expected), "{message}");
+    }
+    assert!(!inbox::has_receipt(&home, &agent.name, "missing"));
+    fs::remove_file(wake).unwrap();
+    fs::write(root.join("screen"), "Working\n› local draft\nGPT-6").unwrap();
+    pump();
+    assert!(!root.join("pastes").exists(), "a draft still prevents delivery");
+    fs::write(root.join("screen"), "Working\n› Ask Codex to do anything\nGPT-6").unwrap();
+    pump();
+    assert_eq!(receipt("pending").phase, Phase::Written);
+    pump();
+    assert_eq!(fs::read_to_string(root.join("pastes")).unwrap(), "save this\n");
+    assert_eq!(fs::read_to_string(root.join("enters")).unwrap(), "Enter\n");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn queued_native_input_preserves_drafts_and_never_retries_an_ambiguous_send() {
     let Fixture { root, home, native_log, agent, _turn } = fixture("delivery");
     let cli = |args: &[&str]| {

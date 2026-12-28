@@ -555,6 +555,9 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     };
     if foreign_caller(kind, &agent, &input) { return Ok(()); }
     if foreign_thread(kind, &agent.cwd, &input) { return Ok(()); }
+    use crate::app_session::wake;
+    let signal = wake::check_hook(&agent, kind, event, &input)?;
+    if matches!(signal, wake::Hook::Ignore) { return Ok(()) }
     input.asked_you = turn_question(&agent, &input, asked);
     let mut updated = apply_event(&agent, event, &input, now_secs());
     updated.wait.person += u64::from(person);
@@ -564,6 +567,9 @@ fn handle(kind: &str, event: &str) -> Res<()> {
         agent::save(&updated)?;
     }
     drop(lock);
+    if matches!(signal, wake::Hook::Confirmed) && let Err(e) = wake::finish_late(&updated) {
+        log_error(event, &e);
+    }
     if event == "UserPromptSubmit" && !input.from_sub_agent {
         // A new turn, counted before anything else here can fail: a question an earlier turn asked is not its own.
         if let Err(e) = crate::inbox::turn_started(&agent::shifu_home(), &updated) {

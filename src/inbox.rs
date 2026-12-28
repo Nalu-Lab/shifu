@@ -516,6 +516,26 @@ fn same_conversation(input: &Input, agent: &Agent) -> bool {
     same_agent(input, agent) && input.session_id == agent.session_id
 }
 
+/// Only untouched messages for the exact saved conversation can follow a verified wake
+/// to a new pane. A guarded reply belongs to its original wait, not just its conversation.
+pub(crate) fn resume_queued(home: &Path, agent: &Agent) -> Res<()> {
+    let Some(pane) = &agent.pane_id else { return Ok(()) };
+    let dir = directory(home, &agent.name)?;
+    if !dir.try_exists().map_err(|e| e.to_string())? || agent.session_id.is_none() { return Ok(()) }
+    let _lock = lock(&dir)?;
+    let mut writes = Vec::new();
+    scan_inputs(home, &agent.name, |dest, mut item| {
+        if item.phase == Phase::Queued && item.wait_id.is_none() && item.startup_pane_pid.is_none()
+            && same_conversation(&item, agent) && *pane != item.pane {
+            item.pane.clone_from(pane);
+            item.queue_wait = None;
+            writes.push((dest, item));
+        }
+    })?;
+    for (dest, item) in writes { save(&dest, &item)?; }
+    Ok(())
+}
+
 fn visible_receipt(input: &Input, agent: &Agent) -> bool {
     visible_with_pid(input, agent, || pane_pid(&Tmux::from_env(), &input.pane).ok())
 }
@@ -608,6 +628,28 @@ pub fn has_receipt(home: &Path, agent: &str, id: &str) -> bool {
 
 pub fn receipt(home: &Path, agent: &str, id: &str) -> Res<Input> {
     read(&path(home, agent, id)?)
+}
+
+/// Called only when a wake failed before this request enqueued anything. A previous
+/// attempt with a fixed id may still be waiting or may already have been written.
+pub(crate) fn submission_status(home: &Path, agent: &str, id: &str) -> String {
+    let existing = path(home, agent, id).and_then(|p| match p.try_exists() {
+        Ok(false) => Ok(None),
+        Ok(true) => read(&p).map(Some),
+        Err(e) => Err(e.to_string()),
+    });
+    let input = match existing {
+        Ok(None) => return crate::lang::tr("本次消息未入队。", "Not queued.").to_owned(),
+        Ok(Some(input)) if input.agent == agent && input.id == id => input,
+        _ => return crate::lang::tr("无法核对原消息编号，请先查看收件记录。", "Could not verify the previous message. Check its receipt first.").to_owned(),
+    };
+    let status = match input.phase {
+        Phase::Queued => crate::lang::tr("已排队", "Queued"),
+        Phase::Delivering | Phase::Written | Phase::Unknown => crate::lang::tr("送达未确认", "Delivery unconfirmed"),
+        Phase::Received => crate::lang::tr("已收到", "Received"),
+        Phase::Cancelled => crate::lang::tr("已取消", "Cancelled"),
+    };
+    crate::trf!("原消息编号 {id} 的状态为「{status}」。请先查看 shifu inbox {agent} {id}。", "Previous message {id} is marked “{status}”. Check shifu inbox {agent} {id} first.")
 }
 
 /// A deleted conversation leaves receipts behind, but the pump will never visit it again.
@@ -930,6 +972,7 @@ fn cancel_stale(dest: &Path, input: &mut Input) -> Res<()> {
 }
 
 fn current_target(input: &Input, tmux: &Tmux) -> Res<bool> {
+    if crate::app_session::wake::pending(&crate::agent::shifu_home(), &input.agent) { return Ok(false) }
     let Some(agent) = crate::agent::load(&input.agent)? else {
         return Ok(false);
     };
@@ -1225,16 +1268,29 @@ impl InboxPump {
                 save(&dest, &input)?;
                 continue;
             }
+            if crate::app_session::wake::pending(home, &input.agent) {
+                *held = Some(held_from(&history, index, agent, startup_pid, QueueWait::Starting));
+                note_wait(&dest, &mut input, QueueWait::Starting)?;
+                break;
+            }
             if reply_changed(home, &input) && !outlives_wait(home, &dest, &mut input)? {
                 continue;
             }
             let startup = input.session_id.is_none();
             let same_startup = input.startup_pane_pid.is_some() && input.startup_pane_pid == startup_pid;
             let same_target = matches(&input, agent);
-            if !same_target && agent.session_id.is_none()
+            // A failed wake may have left a different dead pane. A later verified wake
+            // can still attach an ordinary queued input to that exact saved session.
+            if !same_target && agent.asleep && !startup && input.wait_id.is_none()
+                && input.startup_pane_pid.is_none() && same_conversation(&input, agent) {
+                *held = Some(held_from(&history, index, agent, startup_pid, QueueWait::Exited));
+                note_wait(&dest, &mut input, QueueWait::Exited)?;
+                break;
+            }
+            if !same_target && (agent.session_id.is_none() || same_conversation(&input, agent))
                 && current_conversation(home, &input.agent).is_ok_and(|current| matches(&input, &current))
             {
-                // A native hook can bind the input after the watcher took its agent snapshot.
+                // A hook can bind a session or a verified wake can rebind a pane after this snapshot.
                 break;
             }
             if !same_target || (startup && !same_startup) {

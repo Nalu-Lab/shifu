@@ -109,7 +109,7 @@ fn asleep_fixture(scenario: &str) {
     agent::save(&record).unwrap();
     let tell = |to: &str| Command::new(env!("CARGO_BIN_EXE_shifu"))
         .args(["tell", to, "--queue", "--id", &format!("wake-{to}"), "are you there?"])
-        .env_remove("SHIFU_ID").output().unwrap();
+        .env("SHIFU_TEST_PARENT", std::process::id().to_string()).env_remove("SHIFU_ID").output().unwrap();
     let ended = tell("codex-ended");
     assert!(!home.join("launch.txt").exists(), "woke one that had only ended: {}", String::from_utf8_lossy(&ended.stderr));
     if scenario == "asleep-tell-fail" {
@@ -427,6 +427,7 @@ fn restored_sessions_and_activity_without_startup_callbacks() {
     common::write_script(&tmux, r#"#!/bin/sh
 for last do :; done
 case " $* " in
+  *" display-message "*) printf '0 %s\n' "$SHIFU_TEST_PARENT";;
   *" list-panes "*)
     case "$SHIFU_TEST_RESTORE" in race-*)
       printf '{"session_id":"race-conversation"}' | SHIFU_ID=codex-restore "$SHIFU_TEST_CLI" hook codex UserPromptSubmit ;;
@@ -442,6 +443,9 @@ case " $* " in
     (eval "set -- $last"; if [ "$2" = _with-token ]; then rm -f "$SHIFU_HOME/launch-tokens/$3"; printf '%s' "$4"; else printf '%s' "$last"; fi) > "$SHIFU_HOME/launch.txt"
     case "$SHIFU_TEST_RESTORE" in
       # The agent's hook knows its name from the pane's own environment (-e SHIFU_ID=...), not from the server's.
+      asleep-tell)
+        nonce=$(sed -n 's/^SHIFU_WAKE_ID=\([^ ]*\) .*/\1/p' "$SHIFU_HOME/launch.txt")
+        printf '{"session_id":"saved-conversation","source":"resume"}' | SHIFU_WAKE_ID="$nonce" TMUX_PANE=%new SHIFU_ID=codex-restore "$SHIFU_TEST_CLI" hook codex SessionStart ;;
       prompt-*) printf '{"session_id":"saved-conversation"}' | SHIFU_ID=codex-restore "$SHIFU_TEST_CLI" hook codex UserPromptSubmit ;;
       late-*)
         if [ ! -e "$SHIFU_HOME/failed-once" ]; then

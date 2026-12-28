@@ -92,6 +92,8 @@ Claude 的一轮因为接口报错（额度用完、登录失效、服务器过�
 
 ## 闲置睡眠（sleep）
 
+See the [resume and delivery glossary](SESSION-RESUME.md) for the evidence behind `woke`, the cases where the queue waits and the difference between a terminal write and a receipt.
+
 答完一轮、在等你回复、存下了会话编号、没开在屏幕上的 Claude 或 Codex 对话，闲置超过进程监控里设的时间（默认 4 小时），Shifu 就把它关掉、标成「睡着」（#361；`app/src/memory.ts` 的 `sleepIdle`，后端 `app_session::close_idle`）。点开它、它有排队消息，或者 `shifu tell` / `shifu ask` 给它发消息，都会按会话编号接回原来那一个，这就是叫醒（`app_session::resume_agent`）。
 
 - 后端会拒绝让一些对话睡：它启动的程序在监听端口、它跑的程序还在运行、它有还没到期的电脑操作授权、输入框里有没发出的字等。被拒绝的对话，记录有变化时马上再试；记录没变，就过一小时（`SLEEP_RETRY_SECS`）再试，因为让它醒着的原因可能已经没了，而答完一轮的对话的记录自己不会变（#513）。

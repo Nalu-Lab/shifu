@@ -290,7 +290,8 @@ impl Agent {
                 Some(_) if self.status == Status::Exited => return Status::Running,
                 // Old resumes already in memory/on disk can still say Starting. Apply the saved-session
                 // idle state when reading them too, without restarting the pane or rewriting its record.
-                Some(_) if self.kind == Kind::Codex && self.status == Status::Starting && self.session_id.is_some() => return Status::Idle,
+                Some(_) if self.kind == Kind::Codex && self.status == Status::Starting && self.session_id.is_some()
+                    && !crate::app_session::wake::pending(&shifu_home(), &self.name) => return Status::Idle,
                 Some(_) => {}
             }
         }
@@ -535,7 +536,7 @@ impl Launch {
     }
 
     /// `None` when another launch of this agent is in progress.
-    fn try_begin(name: &str) -> Res<Option<Launch>> {
+    pub(crate) fn try_begin(name: &str) -> Res<Option<Launch>> {
         let (path, file) = Self::open(name)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Launch { _file: file })),
@@ -618,7 +619,7 @@ pub fn remove(name: &str) -> Res<()> {
     let (path, lock) = Launch::open(name)?;
     lock.set_modified(SystemTime::now()).map_err(|e| crate::trf!("更新 {} 失败: {e}", "Updating {} failed: {e}", path.display()))?;
     match fs::remove_file(agent_path(name)?) {
-        Ok(()) => { crate::computer::forget_launch(name); Ok(()) }
+        Ok(()) => { crate::computer::forget_launch(name); crate::app_session::wake::clear(&shifu_home(), name) }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(crate::trf!("删 {name} 失败: {e}", "Deleting {name} failed: {e}")),
     }

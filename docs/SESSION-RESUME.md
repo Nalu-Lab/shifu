@@ -1,0 +1,32 @@
+# Resuming a saved conversation
+
+Opening a sleeping conversation and delivering a message are separate operations. Opening the conversation must not add a turn. A user can read the old answer while an unsent draft or an approval still prevents the queue from writing.
+
+## Glossary · 中英术语表
+
+| 中文 | English | What Shifu can verify |
+| --- | --- | --- |
+| 睡着 | Asleep | Shifu stopped the process after the idle checks. The conversation still has a saved session ID. |
+| 接回原对话 | Resume Original Conversation | Check the selected task, member, agent kind, folder and native session ID. Reuse a matching live member or start the saved session. This command cannot start a blank session or select the latest one. |
+| 尚未确认接回 | Resume unconfirmed | A process may still be starting or waiting for the person. Inspect that conversation. A timeout does not authorize another launch. |
+| 原会话就绪 | Original session ready | The current launch supplied evidence that the specified session loaded. The member, pane and process still match. |
+| 允许写入 | Safe to deliver | Delivery also requires the right recipient, a valid message, a clear input box and no conflicting approval or edit. |
+| 未入队 | Not queued | The attempt ended before queuing. For a fixed message ID, no existing receipt was found. If the lookup failed, the result stays unknown. |
+| 已排队 | Queued | The receipt is `Queued`. The message is waiting, possibly behind a draft or another input. |
+| 送达未确认 | Delivery unconfirmed | `Delivering`, `Written` and `Unknown` retain their individual meanings. Check the original conversation and receipt before taking action. Never automatically resend. |
+| 已收到 | Received | A matching receipt confirms the input reached the original conversation. The recipient may still be working. |
+| 已取消 | Cancelled | The queue will not submit this item. Check the receipt for the reason. |
+
+For example, a CLI caller can check `shifu inbox <member> <message-id>`. Reusing an ID checks the existing item. Two distinct IDs can legitimately carry identical text. If a previous attempt might have written to the terminal, a second submission can duplicate it.
+
+## What changes on wake
+
+- Use the effective agent search path on the tmux **client**, including the saved shell directories and ordinary install locations. This matters when the caller is a background process. An existing dead pane is respawned without forcing out a replacement process.
+- A small private attempt record under `agents/` starts before launch. A matching native resume hook must identify this attempt, pane, session and running process. On macOS, a Codex build that omits that hook can instead show a loaded composer while the pane process holds the writer file for this ID in this Codex home. A prompt during loading, an old transcript or a pane alone is insufficient. The check does not submit a probe.
+- Only the member launch lock remains held during the bounded wait. If the program exits immediately, the sleep log records `wake-failed`. The saved ID and prior sleep state remain available for a retry. A timed-out live process stays guarded. After resolving any prompt, a later matching hook or another explicit request can verify the same process.
+- Only untouched queued inputs for the same saved session and member can follow a verified change of pane. A guarded reply still belongs to its original wait. Drafts, cancellation, expiry and interrupted deliveries keep their existing protections. The transient record is removed on verification, confirmed failure or removal of the member. There is no periodic scan of past attempts.
+- The exact-member operation is a backend entry point. A caller must supply the task ID, member name, kind, working directory and session ID. The regular Retry action for an untouched conversation keeps its usual behavior. The idle interval, exclusions, transcript retention and application permissions are unchanged.
+
+## Local verification
+
+Run the private tmux and queue fixtures from the repository root with `scripts/dev/isolated-test.sh cargo test --locked --test memory --test resume_status --test inbox_delivery`. They cover a missing program, an immediate exit, a successful retry, a duplicate click concurrent with a message, stale callbacks, interrupted writes and unsent drafts. The fake program exercises the native hook contract. Validate every native provider and version separately before offering a new entry point for it.

@@ -1,0 +1,2 @@
+- 叫醒休眠对话时，Shifu 会确认原会话已经接回。程序刚启动就退出时可按原编号重试。命令行会区分「已排队」「送达未确认」和「已收到」。
+- Shifu verifies a sleeping conversation has resumed. If the program exits on startup, retry with the same saved session. CLI reports distinguish queued messages, unconfirmed delivery and confirmed receipt.
