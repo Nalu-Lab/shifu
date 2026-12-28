@@ -358,7 +358,8 @@ async function main() {
   const woken = new Set<string>();
   subscribe(() => {
     for (const agent of getAgents()) {
-      if (!agent.exited) woken.delete(agent.name);
+      // A failed wake may be visible as Starting before its process exits.
+      if (!agent.exited && agent.status !== "starting" && !relaunching.has(agent.name)) woken.delete(agent.name);
       if (!agent.exited || !agent.asleep || !agent.held || woken.has(agent.name)) continue;
       woken.add(agent.name);
       resumeExited(agent.name);

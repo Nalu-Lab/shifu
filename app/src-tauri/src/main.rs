@@ -912,6 +912,14 @@ async fn agent_resume(app: AppHandle, name: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn agent_resume_original(app: AppHandle, task_id: String, name: String, session_id: String, cwd: String, kind: String) -> Result<(), String> {
+    off_main(move || {
+        let original = session::Original { task_id: &task_id, session_id: &session_id, cwd: &cwd, kind: &kind };
+        session::resume_original(&app.state::<Config>(), &name, &original)
+    }).await?
+}
+
+#[tauri::command]
 async fn agent_retry(app: AppHandle, name: String) -> Result<(), String> {
     shifu::agent::check_name(&name)?;
     off_main(move || session::retry_agent(&app.state::<Config>(), &name)).await?
@@ -1385,6 +1393,7 @@ fn main() {
             drop_paths,
             app_name,
             agent_resume,
+            agent_resume_original,
             agent_retry,
             agent_restart,
             agent_launch_failure,
