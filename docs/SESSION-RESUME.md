@@ -10,6 +10,7 @@ Opening a sleeping conversation and delivering a message are separate operations
 | 接回原对话 | Resume Original Conversation | Check the selected task, member, agent kind, folder and native session ID. Reuse a matching live member or start the saved session. This command cannot start a blank session or select the latest one. |
 | 尚未确认接回 | Resume unconfirmed | A process may still be starting or waiting for the person. Inspect that conversation. A timeout does not authorize another launch. |
 | 原会话就绪 | Original session ready | The current launch supplied evidence that the specified session loaded. The member, pane and process still match. |
+| Codex 数据目录 | Codex home | The data directory used by the launched Codex process. An identically named transcript in the sender's directory cannot confirm a delivery here. |
 | 允许写入 | Safe to deliver | Delivery also requires the right recipient, a valid message, a clear input box and no conflicting approval or edit. |
 | 未入队 | Not queued | The attempt ended before queuing. For a fixed message ID, no existing receipt was found. If the lookup failed, the result stays unknown. |
 | 已排队 | Queued | The receipt is `Queued`. The message is waiting, possibly behind a draft or another input. |
@@ -17,7 +18,7 @@ Opening a sleeping conversation and delivering a message are separate operations
 | 已收到 | Received | A matching receipt confirms the input reached the original conversation. The recipient may still be working. |
 | 已取消 | Cancelled | The queue will not submit this item. Check the receipt for the reason. |
 
-For example, a CLI caller can check `shifu inbox <member> <message-id>`. Reusing an ID checks the existing item. Two distinct IDs can legitimately carry identical text. If a previous attempt might have written to the terminal, a second submission can duplicate it.
+For example, a CLI caller can check `shifu inbox <member> <message-id>`. A `Written` receipt means the queue sent the input to the terminal and still needs evidence from the original conversation. Check that receipt again before taking action. Reusing an ID checks the existing item. Two distinct IDs can legitimately carry identical text. If a previous attempt might have written to the terminal, a second submission can duplicate it.
 
 ## What changes on wake
 
