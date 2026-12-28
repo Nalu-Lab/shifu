@@ -21,10 +21,12 @@ export async function runStorageScene(): Promise<string> {
     linked: { allocated: 30_000_000, file_bytes: 30_000_000, files: 2 }, linked_key: "same-set", linked_sessions: 2, issues: {} };
   let pending: ((reading: StorageReading) => void) | null = null;
   let slow = false;
+  let partial = false;
   mockIPC(async command => {
     calls.push(command);
     if (command === "storage_inspect") {
       if (slow) return new Promise<StorageReading>(resolve => { pending = resolve; });
+      if (partial) return { ...sample, complete: false, measured_at: 1800000000, issues: { changed: 1 }, totals: Object.fromEntries(keys.map(key => [key, { allocated: 0, file_bytes: 0, files: 0 }])) };
       return sample;
     }
     if (command === "storage_cancel") return null;
@@ -62,6 +64,14 @@ export async function runStorageScene(): Promise<string> {
     }
   }
   const before = localStorage.getItem("shifu.storageSummary.v1");
+  partial = true;
+  const partialAnchor = storageButton(); document.body.append(partialAnchor); partialAnchor.click(); await wait();
+  const partialDialog = document.querySelector<HTMLDialogElement>(".storage-dialog")!;
+  assert(partialDialog.textContent?.includes("Incomplete reading"), "partial status is visible");
+  assert(partialDialog.textContent?.includes("30.00 MB"), "partial reading retains previous complete subset");
+  assert(!partialDialog.textContent?.includes("(+"), "partial reading shows no change estimate");
+  assert(localStorage.getItem("shifu.storageSummary.v1") === before, "partial reading never replaces complete summary");
+  partialDialog.close(); await wait(); partialAnchor.remove(); partial = false;
   slow = true;
   const anchor = storageButton(); document.body.append(anchor); anchor.click();
   await wait();
@@ -76,7 +86,7 @@ export async function runStorageScene(): Promise<string> {
   // Leave a rendered page available to an offscreen visual capture.
   slow = false; anchor.click(); await wait();
   assert(calls.every(command => command === "storage_inspect" || command === "storage_cancel"), "no agent or content IPC");
-  return `${checks + 4} storage UI assertions; Chinese/English, dark/light, refresh, subset totals, close cancellation and late-result persistence`;
+  return `${checks + 8} storage UI assertions; Chinese/English, dark/light, refresh, subset totals, partial-reading retention, close cancellation and late-result persistence`;
 }
 
 if (location.search.includes("offscreen")) {

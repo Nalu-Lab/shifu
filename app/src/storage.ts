@@ -146,8 +146,9 @@ export function showStorage(anchor: HTMLElement): void {
   let previous = loadSummary(store);
   const paint = (reading: StorageReading, saved = false) => {
     content.replaceChildren();
+    const shown = !reading.complete && previous ? previous : reading;
     const stamp = document.createElement("p");
-    stamp.textContent = `${saved ? tr("上次完整统计", "Last complete reading") : tr("统计时间", "Measured")}: ${new Date(reading.measured_at * 1000).toLocaleString()}`;
+    stamp.textContent = `${saved || shown !== reading ? tr("上次完整统计", "Last complete reading") : tr("统计时间", "Measured")}: ${new Date(shown.measured_at * 1000).toLocaleString()}`;
     content.append(stamp);
     const table = document.createElement("table");
     const head = document.createElement("tr");
@@ -166,8 +167,8 @@ export function showStorage(anchor: HTMLElement): void {
     };
     const compare = !saved && previous && comparable(reading, previous) ? previous : null;
     for (const key of CATEGORIES) {
-      row(category(key), reading.totals[key], reading.roots[key], compare ? reading.totals[key].allocated - compare.totals[key].allocated : undefined);
-      if (key === "archived_sessions" && reading.complete) row(tr(`其中 Shifu 关联（${reading.linked_sessions} 个会话）`, `Shifu-linked subset (${reading.linked_sessions} sessions)`), reading.linked, tr("已计入上方会话目录，不相加", "Included in the session directories above; do not add"), compare?.linked_key === reading.linked_key ? reading.linked.allocated - compare.linked.allocated : undefined);
+      row(category(key), shown.totals[key], shown.roots[key], compare ? shown.totals[key].allocated - compare.totals[key].allocated : undefined);
+      if (key === "archived_sessions" && shown.complete) row(tr(`其中 Shifu 关联（${shown.linked_sessions} 个会话）`, `Shifu-linked subset (${shown.linked_sessions} sessions)`), shown.linked, tr("已计入上方会话目录，不相加", "Included in the session directories above; do not add"), compare?.linked_key === shown.linked_key ? shown.linked.allocated - compare.linked.allocated : undefined);
     }
     content.append(table);
     const note = document.createElement("p");
@@ -175,7 +176,9 @@ export function showStorage(anchor: HTMLElement): void {
     content.append(note);
     if (!reading.complete) {
       const incomplete = document.createElement("p");
-      incomplete.textContent = tr("本次统计不完整。上表仅列已观察到的文件；Shifu 关联占用未完整核对，不计算变化。保留上次完整统计。", "This reading is incomplete. The table includes observed files only; the Shifu-linked subset is not fully verified. No change is calculated. The last complete reading is retained.");
+      incomplete.textContent = previous
+        ? tr("本次统计不完整。上表保留上次完整统计，不计算本次变化。", "This reading is incomplete. The table retains the last complete reading; no change is calculated.")
+        : tr("本次统计不完整。上表仅列已观察到的文件；Shifu 关联占用未完整核对，不计算变化。", "This reading is incomplete. The table includes observed files only; the Shifu-linked subset is not fully verified. No change is calculated.");
       content.append(incomplete);
       for (const [key, count] of Object.entries(reading.issues)) { const line = document.createElement("p"); line.textContent = `${issueLabel(key)}: ${count}`; content.append(line); }
       if (previous) { const old = document.createElement("p"); old.textContent = `${tr("上次完整统计", "Last complete reading")}: ${new Date(previous.measured_at * 1000).toLocaleString()}`; content.append(old); }
