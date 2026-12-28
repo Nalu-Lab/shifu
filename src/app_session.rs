@@ -768,6 +768,7 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
         }
         let fresh = intent == agent::LaunchIntent::Fresh;
         let mut launch = launch_for(&intent, &current, &cfg.shifu_bin, &settings, &pick);
+        if !guarded { wake::forget_verified(&cfg.home, name)?; }
         let attempt = guarded.then(|| wake::Attempt::begin(&cfg.home, &current, task)).transpose()?;
         if let Some(ticket) = &attempt { launch = ticket.command(&launch); }
         // Reattaching a saved Codex conversation need not emit SessionStart, and does not submit a turn.

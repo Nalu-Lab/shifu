@@ -46,6 +46,7 @@ pub(super) struct Attempt {
     pub(super) was_asleep: bool,
     task: Option<String>,
     confirmed_pane: Option<String>,
+    codex_home: Option<PathBuf>,
     owner: Option<Target>,
     conflicting_session: bool,
 }
@@ -61,9 +62,9 @@ impl Attempt {
             created: a.created_at, cwd: a.cwd.clone(), kind: a.kind,
             was_asleep: a.asleep || previous.as_ref().is_some_and(|old| old.was_asleep),
             task: task.map(str::to_owned),
-            confirmed_pane: None, owner: None, conflicting_session: false,
+            confirmed_pane: None, codex_home: None, owner: None, conflicting_session: false,
         };
-        remove_if_present(&verified_path(home, &a.name))?;
+        forget_verified(home, &a.name)?;
         attempt.save(home, &a.name)?;
         Ok(attempt)
     }
@@ -159,8 +160,12 @@ pub(crate) fn finish_late(a: &Agent) -> Res<()> {
     Wake { before: a.clone(), attempt }.verify(&cfg, &Tmux::from_env())
 }
 
+pub(super) fn forget_verified(home: &Path, name: &str) -> Res<()> {
+    remove_if_present(&verified_path(home, name))
+}
+
 pub(crate) fn clear(home: &Path, name: &str) -> Res<()> {
-    remove_if_present(&verified_path(home, name))?;
+    forget_verified(home, name)?;
     remove_if_present(&path(home, name))
 }
 
@@ -176,16 +181,31 @@ pub(super) fn unconfirmed() -> String {
         "Resume is unconfirmed. Check the original conversation before sending again.").to_owned()
 }
 
+/// The background caller can have a different copy of the very same session.
+fn codex_home(tmux: &Tmux, pane: &str) -> Option<PathBuf> {
+    let paths = tmux.probe(&["display-message", "-p", "-t", pane, "#{CODEX_HOME}\t#{HOME}"]).ok()?;
+    let (custom, user) = paths.split_once('\t')?;
+    let home = if custom.is_empty() { Path::new(user).join(".codex") } else { PathBuf::from(custom) };
+    home.is_absolute().then_some(home)
+}
+
+/// Prefer the home verified at launch, even if tmux's environment has changed since.
+/// If the proof is unreadable, leave confirmation to a native hook.
+pub(crate) fn receipt_home(home: &Path, a: &Agent) -> Res<Option<PathBuf>> {
+    let ready = verified_path(home, &a.name);
+    if !ready.try_exists().map_err(|e| e.to_string())? { return Ok(None) }
+    let proof = Attempt::read(&ready)?;
+    if !proof.matches(a) || proof.confirmed_pane != a.pane_id { return Ok(None) }
+    if proof.conflicting_session || proof.owner.is_none_or(|t| Target::of(t.pid) != Some(t)) {
+        return Err(unconfirmed());
+    }
+    proof.codex_home.filter(|p| p.is_absolute()).map(Some).ok_or_else(unconfirmed)
+}
+
 /// Codex can resume without a SessionStart hook. Accept only the expected local writer in
 /// the live pane and a rendered prompt. A prompt also appears *while* loading the session.
-fn codex_ready(tmux: &Tmux, pane: &str, pid: i32, id: &str) -> bool {
+fn codex_ready(tmux: &Tmux, pane: &str, pid: i32, id: &str, home: &Path) -> bool {
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') { return false }
-    // A background caller may use a different home from the existing server. Inspect
-    // the session's environment without inheriting the caller's provider directory.
-    let Ok(paths) = tmux.probe(&["display-message", "-p", "-t", pane, "#{CODEX_HOME}\t#{HOME}"]) else { return false };
-    let Some((custom, user)) = paths.split_once('\t') else { return false };
-    let home = if custom.is_empty() { Path::new(user).join(".codex") } else { PathBuf::from(custom) };
-    if !home.is_absolute() { return false }
     let writer = home.join("thread-writer-locks").join(format!("{id}.lock"));
     if !writer.is_file() { return false }
     let Ok(screen) = tmux.probe(&["capture-pane", "-e", "-p", "-t", pane]) else { return false };
@@ -214,7 +234,7 @@ pub(crate) fn verified(home: &Path, tmux: &Tmux, a: &Agent) -> Res<bool> {
 pub(super) fn live_member(home: &Path, tmux: &Tmux, pane: &str, a: &Agent) -> bool {
     if a.kind != Kind::Codex || verified(home, tmux, a) == Ok(true) { return true }
     let Some(owner) = process(tmux, pane) else { return false };
-    a.session_id.as_ref().is_some_and(|id| codex_ready(tmux, pane, owner.pid, id))
+    a.session_id.as_ref().zip(codex_home(tmux, pane)).is_some_and(|(id, home)| codex_ready(tmux, pane, owner.pid, id, &home))
         && process(tmux, pane) == Some(owner)
 }
 
@@ -254,7 +274,8 @@ impl Wake {
                 }
                 if pending.owner != Some(target) { return Err(unconfirmed()) }
                 let ack = pending.confirmed_pane.as_deref() == Some(pane);
-                if !pending.conflicting_session && (ack || a.kind == Kind::Codex && codex_ready(tmux, pane, target.pid, &pending.session))
+                let provider = (a.kind == Kind::Codex).then(|| codex_home(tmux, pane)).flatten();
+                if !pending.conflicting_session && (ack || provider.as_deref().is_some_and(|p| codex_ready(tmux, pane, target.pid, &pending.session, p)))
                     && process(tmux, pane) == Some(target) {
                     let _lock = agent::lock()?;
                     let mut proof = Attempt::load(&cfg.home, name)?;
@@ -263,8 +284,9 @@ impl Wake {
                     let now = agent::load(name)?.ok_or_else(unconfirmed)?;
                     if !self.owns(&now, pane) || now.status == Status::Exited || Target::of(target.pid) != Some(target) { return Err(unconfirmed()) }
                     proof.check_task(cfg, &now)?;
-                    if !ack {
+                    if !ack || provider.is_some() {
                         proof.confirmed_pane = Some(pane.to_owned());
+                        proof.codex_home = provider;
                         proof.save(&cfg.home, name)?;
                     }
                     if now.status == Status::Starting && now.kind == Kind::Codex {

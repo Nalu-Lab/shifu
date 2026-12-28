@@ -560,6 +560,19 @@ fn only_the_selected_member_and_current_launch_can_confirm_a_resume() {
     server(&socket);
     let name = "codex-analyst";
     let program = home.join("check-resume");
+    // The background caller has its own copy with the same ID. Only the launched
+    // session's file can acknowledge anything this wake submits.
+    let provider = home.join("tmux provider");
+    let transcript = |dir: &Path| {
+        let dir = dir.join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("rollout-saved-id.jsonl");
+        fs::write(&log, "{}\n").unwrap();
+        log
+    };
+    let actual = transcript(&provider);
+    transcript(&PathBuf::from(std::env::var_os("HOME").unwrap()).join(".codex"));
+    tmux(&socket, &["set-environment", "-g", "CODEX_HOME", provider.to_str().unwrap()]);
     let cwd = home.to_str().unwrap();
     let members = ["lead", "records", name, "review", "finance"];
     let task = serde_json::json!({"id":"t","project":cwd,"name":"Five","created_at":1,"agents":members});
@@ -635,6 +648,7 @@ exec {runner} --exact sleeper --nocapture
     assert_eq!(others(), before);
     assert_eq!(shifu::inbox::queued(&home, &current, None).unwrap().unwrap().count, 1);
     assert_eq!(shifu::inbox::receipt(&home, name, "fixed").unwrap().session_id, record.session_id);
+    assert_eq!(shifu::inbox::receipt(&home, name, "fixed").unwrap().transcript, Some(actual));
     assert_eq!(shifu::sleep_log::entries(&home).len(), 1);
 
     // Recreate the instant after a hook confirmed the session but before verification

@@ -439,7 +439,7 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
     let wait_id = reply.as_ref().map(|target| target.wait_id.to_owned());
     let (transcript, checked_log) = match reply.and_then(|target| target.codex_log) {
         Some((path, stamp)) => (Some(path), Some(stamp)),
-        None => (session_id.as_deref().and_then(|id| transcript_path(agent.kind, id)), None),
+        None => (session_id.as_deref().and_then(|id| delivery_transcript(home, agent, id)), None),
     };
     let transcript_offset = transcript
         .as_ref()
@@ -1338,6 +1338,7 @@ impl InboxPump {
                 if startup && !crate::bridge::codex_welcome(tmux, &input.pane) {
                     return note_wait(&dest, &mut input, QueueWait::Welcome);
                 }
+                align_wake_transcript(home, agent, &mut input);
                 if !current_target(&input, tmux)? {
                     if input.wait_id.is_some() && !outlives_wait(home, &dest, &mut input)? {
                         return Ok(());
@@ -1462,16 +1463,39 @@ pub fn codex_reply_log(session: &str) -> Option<(PathBuf, FileStamp)> {
     Some((path, stamp))
 }
 
+/// A queued message may predate a wake, even in the same pane. Only an untouched
+/// ordinary message may follow its writer. Leave a guarded reply's log alone.
+fn align_wake_transcript(home: &Path, agent: &Agent, input: &mut Input) {
+    if agent.kind != Kind::Codex || input.wait_id.is_some() { return }
+    let Some(id) = input.session_id.as_deref() else { return };
+    match crate::app_session::wake::receipt_home(home, agent) {
+        Ok(Some(provider)) if !input.transcript.as_ref().is_some_and(|p| p.starts_with(provider.join("sessions"))) => {
+            input.transcript = codex_transcript(&provider, id);
+        }
+        Err(_) => input.transcript = None,
+        _ => {}
+    }
+}
+
+fn delivery_transcript(home: &Path, agent: &Agent, session: &str) -> Option<PathBuf> {
+    if agent.kind == Kind::Codex && let Some(provider) = crate::app_session::wake::receipt_home(home, agent).ok()? {
+        return codex_transcript(&provider, session);
+    }
+    transcript_path(agent.kind, session)
+}
+
+fn codex_transcript(provider: &Path, session: &str) -> Option<PathBuf> {
+    find_transcript(&provider.join("sessions"), &format!("-{session}.jsonl"), 6)
+}
+
 fn transcript_path(kind: Kind, session: &str) -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     match kind {
-        Kind::Codex => find_transcript(
+        Kind::Codex => codex_transcript(
             &std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".codex"))
-                .join("sessions"),
-            &format!("-{session}.jsonl"),
-            6,
+                .unwrap_or_else(|| home.join(".codex")),
+            session,
         ),
         Kind::Claude => find_transcript(
             &home.join(".claude/projects"),
