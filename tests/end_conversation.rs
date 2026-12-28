@@ -412,16 +412,7 @@ fn codex_end_distinguishes_a_draft_from_an_unrecognized_box() {
 
     // Same words as the typed draft, now the real dim placeholder between matching rules (#607).
     let empty = codex("empty", "\x1b[2mAsk Codex to do anything\x1b[0m");
-    // Keep the real server and its ownership checks. Fail only the read, without exposing tmux's error.
-    use std::os::unix::fs::PermissionsExt;
-    let wrapper = desk.user.join("no-capture");
-    fs::write(&wrapper, r#"#!/bin/sh
-for arg do
-    if [ "$arg" = capture-pane ]; then echo "private error" >&2; exit 1; fi
-done
-exec "$REAL_TMUX" "$@"
-"#).unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let wrapper = common::tmux_without_capture(desk.user.path());
     desk.refused(&empty, "could not read the terminal pane", || {
         let env = [("SHIFU_TMUX", wrapper.to_str().unwrap()), ("REAL_TMUX", desk.bin.to_str().unwrap())];
         let said = wait_for(&desk.tell("lead", &["end", "empty"], &env)).unwrap();

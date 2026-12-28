@@ -2366,6 +2366,8 @@ mod tests {
             "", "› old message", "› Ask Codex to do anything\n\n  footer",
             "\x1b[1;2m› \x1b[0mhelp\n\n• Press ? for shortcuts.",
             "\x1b[1m›\x1b[0m submitted\n\n  • Press ? for shortcuts.",
+            "\x1b[1m›\x1b[0m submitted\n\n  GPT-6.2-Sol high",
+            "\x1b[1m›\x1b[0m submitted\n\n  unrelated line\n  ? for shortcuts",
             "\x1b[1;2m› \x1b[0msubmitted\n\n  GPT-5 migration plan",
             "\x1b[1;2m› \x1b[0msubmitted\n\n  GPT-5 migration plan\n  ? for shortcuts",
             "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n────────────────────────────",

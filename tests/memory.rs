@@ -673,11 +673,42 @@ fn codex_bordered_box_sleeps_only_when_empty_and_alone() {
             assert!(after.asleep);
             assert_eq!(after.session_id, before.session_id);
         } else {
-            assert!(result.is_err(), "{name}");
+            let refused = result.unwrap_err();
+            if name == "codex-draft" {
+                assert!(refused.contains(shifu::lang::tr("未发送的文字", "unsent text")), "{refused}");
+                assert!(!refused.contains(text), "{refused}");
+            }
             assert!(alive(pid));
             assert_eq!(agent::load(name).unwrap().unwrap(), before);
         }
     }
+}
+
+#[test]
+fn a_failed_capture_keeps_codex_awake_without_logging_the_terminal_error() {
+    const TEST: &str = "a_failed_capture_keeps_codex_awake_without_logging_the_terminal_error";
+    if std::env::var_os("SHIFU_MEMORY_TEST_CHILD").is_none() {
+        let dir = TestDir::new("sleep-no-capture");
+        let wrapper = common::tmux_without_capture(dir.path());
+        let real = shifu::tmux::find_tmux_bin();
+        let out = run_in_private_tmux(TEST, &[("SHIFU_TMUX", wrapper.as_os_str()), ("REAL_TMUX", real.as_os_str())], |_| {});
+        assert!(out.status.success(), "{}", report(&out));
+        return;
+    }
+    let _ending = in_private_tmux(TEST).unwrap();
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    server(&socket);
+    let env = ["SHIFU_TEST_ALONE=1", "SHIFU_TEST_CODEX_COMPOSER=\x1b[2mAsk Codex to do anything\x1b[0m"];
+    let (agent, pid) = conversation_env(&socket, &home, "codex-unread", Status::NeedsReply, Some("saved"), &env);
+    agent::save(&Agent { kind: Kind::Codex, command: "codex".into(), ..agent }).unwrap();
+    let before = agent::load("codex-unread").unwrap().unwrap();
+    let refused = app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&before) }, &|_| Ok(())).unwrap_err();
+    assert!(refused.contains(shifu::lang::tr("读取终端窗格失败", "could not read the terminal pane")), "{refused}");
+    let log = fs::read_to_string(home.join("sleep.log")).unwrap();
+    assert!(log.contains(&refused) && !log.contains("private error"), "{log}");
+    assert!(alive(pid));
+    assert_eq!(agent::load("codex-unread").unwrap().unwrap(), before);
 }
 
 /// Shifu's own sleep of a waiting conversation (#361): it ends as the close by hand does and is marked asleep, which
