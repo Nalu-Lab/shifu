@@ -699,9 +699,16 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     let (helped, helped_pid) = conversation_env(&socket, &home, "claude-helped", Status::NeedsReply, Some("saved-h"), &["SHIFU_TEST_HELPER_JOB=1", empty, alone]);
     // A reply being typed, or a box that cannot be read, keeps it awake.
     let (drafting, drafting_pid) = conversation_env(&socket, &home, "claude-drafting", Status::NeedsReply, Some("saved-d"), &["SHIFU_TEST_COMPOSER=half a reply", alone]);
-    let (unread, unread_pid) = conversation(&socket, &home, "claude-unread", Status::NeedsReply, Some("saved-u"));
-    for (a, pid) in [(&drafting, drafting_pid), (&unread, unread_pid)] {
-        assert!(sleep(a).is_err(), "{}", a.name);
+    // No helpers: a running child would block sleep before the input box is checked.
+    let (unread, unread_pid) = conversation_env(&socket, &home, "claude-unread", Status::NeedsReply, Some("saved-u"), &[alone]);
+    for (a, pid, reason) in [
+        (&drafting, drafting_pid, shifu::lang::tr("未发送的文字", "unsent text")),
+        (&unread, unread_pid, shifu::lang::tr("无法确认输入框为空", "could not confirm that the input box was empty")),
+    ] {
+        let refused = sleep(a).unwrap_err();
+        assert!(refused.contains(reason), "{refused}");
+        let log = fs::read_to_string(home.join("sleep.log")).unwrap();
+        assert!(log.contains(&refused) && !log.contains("half a reply"), "{log}");
         assert!(alive(pid), "{}", a.name);
         assert_eq!(agent::load(&a.name).unwrap().unwrap(), *a, "not even rewritten");
     }

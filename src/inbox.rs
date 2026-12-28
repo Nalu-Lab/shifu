@@ -729,47 +729,56 @@ pub fn composer_empty(kind: Kind, screen: &str) -> bool {
     composer_empty_at(kind, screen, None)
 }
 
-/// Stricter than `composer_empty`, for closing a conversation (#361), where a draft taken for empty is lost: only the
-/// layouts the agents draw today with nothing typed count, and anything else is a draft. Claude: the box's line holds
+/// Stricter than `composer_empty` for closing a conversation (#361). Only a positively empty box is safe.
+pub fn box_surely_empty(kind: Kind, screen: &str) -> bool {
+    box_state(kind, screen) == BoxState::Empty
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoxState {
+    Empty,
+    PossibleDraft,
+    Unknown,
+}
+
+/// Keep an unrecognized layout distinct from visible text in a known box. Claude: the box's line holds
 /// nothing but dim text (its suggestion; with colour off, nothing at all), with the box's rules on the lines right
 /// above, which can carry a label, and below. They start at the screen's edge and a draft's further lines are
 /// indented, so a draft that ends in the prompt mark, or holds a pasted rule, is not taken for an empty box. Codex: the
 /// box's line holds only its dim placeholder, which it draws only while nothing is typed (on every Codex screen on
 /// Eddie's Mac, 2026-12-06). A blank line follows, or matching rules frame the single line (#607). With colour
 /// off nothing counts.
-pub fn box_surely_empty(kind: Kind, screen: &str) -> bool {
+pub(crate) fn box_state(kind: Kind, screen: &str) -> BoxState {
     let styled: Vec<Vec<(char, bool)>> = screen.lines().map(styled).collect();
     let plain: Vec<String> = styled.iter().map(|line| line.iter().map(|(c, _)| c).collect()).collect();
     let lines: Vec<&str> = plain.iter().map(String::as_str).collect();
-    let Some((at, marker)) = composer_line(kind, &lines) else { return false };
+    let Some((at, marker)) = composer_line(kind, &lines) else { return BoxState::Unknown };
+    let Some(below) = lines.get(at + 1) else { return BoxState::Unknown };
     let coloured = screen.contains("\x1b[");
     let after: Vec<(char, bool)> = styled[at].iter().copied().skip_while(|(c, _)| *c != marker).skip(1).collect();
     let only_dim = after.iter().all(|(c, dim)| c.is_whitespace() || (*dim && coloured));
-    let rest = &lines[at + 1..];
     match kind {
         Kind::Claude => {
             let upper = at > 0 && lines[at - 1].starts_with('─');
-            let lower = rest.first().is_some_and(|l| l.starts_with('─') && l.trim_end().chars().all(|c| c == '─'));
-            only_dim && upper && lower
+            let lower = below.starts_with('─') && below.trim_end().chars().all(|c| c == '─');
+            if !upper || !lower { return BoxState::Unknown }
+            if only_dim { BoxState::Empty } else { BoxState::PossibleDraft }
         }
         // Codex draws its placeholder, dim, only while nothing is typed; typed words are not dim, and without colour
         // the two cannot be told apart. Older versions leave a blank line before the footer.
         Kind::Codex => {
-            let text: String = after.iter().filter(|(_, dim)| *dim).map(|(c, _)| c).collect();
-            if !coloured || !only_dim || text.trim() != "Ask Codex to do anything" {
-                return false;
-            }
-            let Some(below) = rest.first() else { return false };
-            if below.trim().is_empty() {
-                return true;
-            }
+            if !coloured { return BoxState::Unknown }
             // Codex 0.180.0 draws both rules from the left edge across the box. A pasted rule inside a
             // multiline draft is indented. Never accept a lone divider, a partial border or a continuation.
             let rule = below.trim_end();
-            at > 0 && lines[at].starts_with(marker) && lines[at - 1].trim_end() == rule
-                && rule.chars().all(|c| c == '─') && rule.chars().count() >= lines[at].trim_end().chars().count()
+            let bordered = at > 0 && lines[at].starts_with(marker) && lines[at - 1].trim_end() == rule
+                && rule.chars().all(|c| c == '─') && rule.chars().count() >= lines[at].trim_end().chars().count();
+            if !rule.is_empty() && !bordered { return BoxState::Unknown }
+            if !only_dim { return BoxState::PossibleDraft }
+            let text: String = after.iter().filter(|(_, dim)| *dim).map(|(c, _)| c).collect();
+            if text.trim() == "Ask Codex to do anything" { BoxState::Empty } else { BoxState::Unknown }
         }
-        _ => false,
+        _ => BoxState::Unknown,
     }
 }
 
@@ -2341,6 +2350,18 @@ mod tests {
         assert!(!empty(&format!("─\n{line}\n─")));
         assert!(!empty(&format!("  {rule}\n{line}\n  {rule}")));
         assert!(!empty(&format!("{rule}\n› Ask Codex to do anything\n{rule}")));
+    }
+
+    #[test]
+    fn ambiguous_screens_do_not_diagnose_a_draft() {
+        for screen in [
+            "", "› old message", "› Ask Codex to do anything\n\n  footer",
+            "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n────────────────────────────",
+            "\x1b[1m»\x1b[0m draft\n  continuation\n\n  footer",
+        ] {
+            assert_eq!(box_state(Kind::Codex, screen), BoxState::Unknown, "{screen:?}");
+        }
+        assert_eq!(box_state(Kind::Claude, "❯ old message\n\n  footer"), BoxState::Unknown);
     }
 
     #[test]

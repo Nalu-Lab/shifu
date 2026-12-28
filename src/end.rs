@@ -147,9 +147,9 @@ fn at_rest(home: &Path, tmux: &Tmux, record: &Agent, scan: Option<&QuestionScan>
             "is of a kind whose input box Shifu cannot read, so it may hold unsent text; use End in the app",
         );
     }
-    if live && !pane.is_some_and(|pane| crate::app_session::composer_blank(tmux, pane, record.kind))
-    {
-        return left("的输入框里有没发出的字（或认不出输入框）", "has unsent text in its input box (or the box could not be read)");
+    if live {
+        crate::app_session::require_empty_composer(tmux, pane, record.kind)
+            .map_err(|reason| crate::trf!("「{name}」没有结束。{reason}", "{name} was left open. {reason}"))?;
     }
     Ok(())
 }
