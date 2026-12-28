@@ -774,7 +774,12 @@ pub(crate) fn box_state(kind: Kind, screen: &str) -> BoxState {
             let bordered = at > 0 && lines[at].starts_with(marker) && lines[at - 1].trim_end() == rule
                 && rule.chars().all(|c| c == '─') && rule.chars().count() >= lines[at].trim_end().chars().count();
             if !rule.is_empty() && !bordered { return BoxState::Unknown }
-            if !only_dim { return BoxState::PossibleDraft }
+            if !only_dim {
+                // Submitted messages also start with › and a blank line can follow them. On the older
+                // layout look for the footer before attributing visible text to the input box.
+                let footer = lines.get(at + 2).is_some_and(|line| footer_starts(line));
+                return if bordered || footer { BoxState::PossibleDraft } else { BoxState::Unknown };
+            }
             let text: String = after.iter().filter(|(_, dim)| *dim).map(|(c, _)| c).collect();
             if text.trim() == "Ask Codex to do anything" { BoxState::Empty } else { BoxState::Unknown }
         }
@@ -2373,8 +2378,11 @@ mod tests {
             \x20 GPT-6.2-Sol ultra · ~/Desktop/Workspace/nalu-dev · Review code · Main [default]\n\
             \x20 \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts      ⚠ 1 warning · \x1b[1mf2\x1b[0m to view\n";
         assert!(composer_empty(Kind::Codex, screen));
+        let (history, _) = screen.split_once("\x1b[1m»").unwrap();
+        assert_eq!(box_state(Kind::Codex, history), BoxState::Unknown);
         let drafted = screen.replace("\x1b[2mAsk Codex to do anything\x1b[0m", "half-written reply");
         assert!(!composer_empty(Kind::Codex, &drafted));
+        assert_eq!(box_state(Kind::Codex, &drafted), BoxState::PossibleDraft);
         let pasted = "› review these fixes\n\n» Please recheck the two PRs\n\n  GPT-6.2-Sol ultra · Main\n  ← for agents · ? for shortcuts\n";
         assert!(composer_contains(Kind::Codex, pasted, "Please recheck the two PRs"));
         assert!(!composer_contains(Kind::Codex, pasted, "review these fixes"));
