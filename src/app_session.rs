@@ -1086,6 +1086,10 @@ fn close_idle_now(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
         {
             let _lock = agent::lock()?;
             if ended() {
+                // A conversation that exited during the initial check must not wake on a later message.
+                if seen.sleep && signal == libc::SIGHUP {
+                    return Err(crate::trf!("「{name}」在检查休眠条件时已自行结束", "{name} ended during the sleep check"));
+                }
                 break;
             }
             let now = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;

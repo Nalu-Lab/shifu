@@ -665,6 +665,7 @@ fn codex_bordered_box_sleeps_only_when_empty_and_alone() {
         ("codex-busy", hint, false),
         ("codex-question", hint, true),
         ("codex-later", hint, true),
+        ("codex-exit", hint, true),
         ("codex-empty", hint, true),
     ] {
         let screen = format!("SHIFU_TEST_CODEX_COMPOSER={text}");
@@ -676,6 +677,11 @@ fn codex_bordered_box_sleeps_only_when_empty_and_alone() {
         let scans = std::cell::Cell::new(0);
         let result = app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&before) }, &|_| {
             scans.set(scans.get() + 1);
+            if name == "codex-exit" && scans.get() == 1 {
+                // An independent exit during the initial read. This private test server owns the pane.
+                tmux(&socket, &["kill-pane", "-t", before.pane_id.as_deref().unwrap()]);
+                wait_for("the agent did not exit", || !alive(pid));
+            }
             let asked = name == "codex-question" || (name == "codex-later" && scans.get() == 2);
             match shifu::codex_questions::strict_questions(if asked { &open } else { &clear })? {
                 0 => Ok(()),
@@ -684,6 +690,12 @@ fn codex_bordered_box_sleeps_only_when_empty_and_alone() {
         });
         match name {
             "codex-busy" => assert_eq!(scans.get(), 0, "a running job already ruled sleep out"),
+            "codex-exit" => {
+                assert!(result.is_err(), "Shifu did not put this conversation to sleep");
+                assert_eq!(scans.get(), 1);
+                assert_eq!(agent::load(name).unwrap().unwrap(), before);
+                continue;
+            }
             "codex-question" | "codex-later" => {
                 assert_eq!(result.as_ref().unwrap_err(), "unanswered question");
                 assert_eq!(scans.get(), if name == "codex-later" { 2 } else { 1 });
