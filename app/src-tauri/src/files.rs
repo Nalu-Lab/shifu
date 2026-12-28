@@ -363,14 +363,15 @@ mod tests {
         for n in 0..10_000 {
             drop(save_lock(&dir.join(format!("{n}.md"))));
         }
+        let retained = || SAVE_LOCKS.lock().unwrap().keys().filter(|path| path.starts_with(&*dir)).count();
+        assert_eq!(retained(), 2, "a held path must not pin other unused locks");
         let same = save_lock(&current);
         assert!(Arc::ptr_eq(&saving, &same));
         assert!(same.try_lock().is_err());
         drop(held);
         drop((saving, same));
         let _last = save_lock(&dir.join("last.md"));
-        let retained = SAVE_LOCKS.lock().unwrap().keys().filter(|path| path.starts_with(&*dir)).count();
-        assert_eq!(retained, 1, "only the last path should remain");
+        assert_eq!(retained(), 1, "only the last path should remain");
     }
 
     #[test]

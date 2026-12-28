@@ -626,6 +626,7 @@ mod tests {
         for n in 2..10_002 {
             assert_eq!(ptys.try_serialize_input(&format!("%{n}"), || n), Some(n));
         }
+        assert_eq!(ptys.inputs.lock().unwrap().len(), 3, "only a session, a write and the last pane should remain");
         assert!(Arc::ptr_eq(&session, &ptys.input_lock("%0")));
         assert!(ptys.try_serialize_input("%1", || ()).is_none());
         drop((session, write));
