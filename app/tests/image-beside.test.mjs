@@ -124,6 +124,9 @@ scene("task switches keep the latest terminals warm and shed only cold views on 
       if (name === "busy") {
         panel.term.input("typing");
         panel.term.input("next");
+        // The pane query can also fail before this panel parks, with its writes still outstanding.
+        setAgents(names.map(name => ({ name, kind: "claude", session_id: "s-" + name, cwd: "/tmp",
+          exited: name === "busy", status: name === "busy" ? "exited" : "idle" })));
       }
     }
     if (!release) throw Error("missing delayed write");
@@ -155,6 +158,70 @@ scene("task switches keep the latest terminals warm and shed only cold views on 
     fresh: [], transient: [], ended: true, warning: ["a", "b"], critical: ["a", "b", "c", "d"],
     closed: ["a", "b", "c", "d", "busy"], writes: ["typing", "next"], current: ["front"],
     attached: ["ended", "busy", "a", "b", "c", "d", "front", "a"],
+  });
+});
+
+scene("pressure protects reading, drafts, unfinished drops and unconfirmed writes", 1000, 600, async (page) => {
+  const result = await page.evaluate(`(async () => {
+    const { TerminalPanel } = await import("/src/terminal.ts");
+    const { onError } = await import("/src/store.ts");
+    const { startPtyBus } = await import("/src/ptybus.ts");
+    await startPtyBus();
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const attached = [], read = new Set(), closed = [], errors = [], left = [], writes = [];
+    let releaseDrop;
+    onError(e => errors.push(e));
+    window.__TAURI_INTERNALS__.invoke = async (cmd, args, options) => {
+      if (cmd === "term_attach") return attached.push(args.name);
+      if (cmd === "pty_read") read.add(attached[args.id - 1]);
+      if (cmd === "pty_kill") closed.push(attached[args.id - 1]);
+      if (cmd === "term_leave_scroll") left.push(args.name);
+      if (cmd === "drop_save") return new Promise(done => { releaseDrop = () => done("/tmp/synthetic.gif"); });
+      if (cmd === "pty_write") {
+        if (args.data === "stall") throw Error("write stalled");
+        writes.push(args.data);
+      }
+      return invoke(cmd, args, options);
+    };
+    const names = ["reading", "stalled", "draft", "drop", "ordinary", "front"];
+    const list = names.map(n => [n, [n]]);
+    window.agents(names);
+    async function open(name) {
+      window.tasks(list, name);
+      await window.showTask(name, [name]);
+      for (let i = 0; i < 50 && !read.has(name); i++) await window.settle();
+      if (!read.has(name)) throw Error("no attachment for " + name);
+      return ws.api.activePanel.view.content;
+    }
+    const reading = await open("reading");
+    reading.wheel(true, 1);
+    reading.term.input("\\x1b[O");
+    reading.term.input("\\x1b[22;5R");
+    (await open("stalled")).term.input("stall");
+    const draft = await open("draft");
+    draft.domInputAt = Date.now();
+    draft.term.input("保留的草稿");
+    const drop = await open("drop");
+    const data = new DataTransfer();
+    data.items.add(new File(["gif"], "synthetic.gif", { type: "image/gif" }));
+    drop.element.dispatchEvent(new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true }));
+    await open("ordinary");
+    await open("front");
+    await window.settle();
+    TerminalPanel.trimParked(true, performance.now() + 31_000);
+    const first = closed.slice(), beforeKeys = left.slice();
+    releaseDrop();
+    for (let i = 0; i < 50 && !writes.some(text => text.includes("synthetic.gif")); i++) await window.settle();
+    (await open("reading")).term.input("k");
+    (await open("stalled")).term.input("k");
+    await open("front");
+    await window.settle();
+    TerminalPanel.trimParked(true, performance.now() + 31_000);
+    return { first, beforeKeys, closed, left, attached, errors, pasted: writes.some(text => text.includes("synthetic.gif")) };
+  })()`);
+  expect(result).toEqual({
+    first: ["ordinary"], beforeKeys: [], closed: ["ordinary", "drop", "reading", "stalled"], left: ["reading"],
+    attached: ["reading", "stalled", "draft", "drop", "ordinary", "front"], errors: ["write stalled"], pasted: true,
   });
 });
 
