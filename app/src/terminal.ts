@@ -147,6 +147,12 @@ export function keepingKeyboard(change: () => void): void {
 }
 
 /** A dockview panel holding one xterm.js bound to `tmux attach` for one agent. */
+const personInputListeners = new Set<(name: string) => void>();
+export const onTerminalPersonInput = (listener: (name: string) => void): (() => void) => {
+  personInputListeners.add(listener);
+  return () => { personInputListeners.delete(listener); };
+};
+
 export class TerminalPanel implements IContentRenderer {
   readonly element = document.createElement("div");
   private readonly banner = document.createElement("div");
@@ -886,6 +892,7 @@ export class TerminalPanel implements IContentRenderer {
     // Counted once it reached the program: a key dropped with an attachment that went away answered nothing.
     const send = () => this.send(data).then((wrote) => {
       if (!wrote || kind === "none") return;
+      personInputListeners.forEach(listener => listener(this.name));
       this.personSentAt = Date.now();
       if (kind === "submit") this.personSubmittedAt = this.personSentAt;
       if (kind === "submit" || (picksOption(data) && this.draftSince === null)) this.personPickedAt = this.personSentAt;

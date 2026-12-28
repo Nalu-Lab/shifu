@@ -68,6 +68,19 @@ pub fn forget_launch(name: &str) {
     let _ = name;
 }
 
+/// Pending computer-use approval cards also keep the original task visible.
+pub fn has_pending_request(name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let home = crate::agent::shifu_home();
+        let home = std::path::absolute(&home).unwrap_or(home);
+        launch_registry(&home).is_some_and(|fixed| grants::list_requests(&fixed, std::time::SystemTime::now()).iter().any(|request|
+            request["conversation"].as_str() == Some(name) && request["home"].as_str() == home.to_str()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = name; false }
+}
+
 /// Whether conversation `name` of this Shifu home holds a computer-use grant its present launch can use now
 /// (`grants::holds_live_grant`). Shifu's idle sleep leaves it running: waking it would be a new launch, which the
 /// approval does not carry over to (#511).

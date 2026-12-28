@@ -750,6 +750,11 @@ async fn agent_peek(name: String, lines: u32) -> Result<Option<String>, String> 
 
 /// The task record (#359): what the task's conversations told, asked, answered and signed, the last 200.
 #[tauri::command]
+async fn pasttasks_open_deliverable(path: String) -> Result<(), String> {
+    off_main(move || pasttasks::open_deliverable(&path)).await?
+}
+
+#[tauri::command]
 async fn pasttasks_check(app: AppHandle, task_id: String) -> Result<pasttasks::Check, String> {
     off_main(move || pasttasks::check(&app.state::<Config>(), &task_id)).await?
 }
@@ -1345,6 +1350,7 @@ fn main() {
             task_reorder,
             agent_reorder,
             pasttasks_check,
+            pasttasks_open_deliverable,
             task_record,
             task_record_new,
             task_record_unread,

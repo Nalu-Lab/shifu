@@ -414,3 +414,5 @@ export const claudeReadFolders = (name: string, review: boolean) => invoke<void>
 export const agentResumeOriginal = (taskId: string, name: string, sessionId: string, cwd: string, kind: string) =>
   invoke<void>("agent_resume_original", { taskId, name, sessionId, cwd, kind });
 export const pastTasksCheck = (taskId: string) => invoke<import("./pasttasks").PastCheck>("pasttasks_check", { taskId });
+
+export const pastTasksOpenDeliverable = (path: string) => invoke<void>("pasttasks_open_deliverable", { path });

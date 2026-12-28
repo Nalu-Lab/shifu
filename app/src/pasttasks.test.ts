@@ -63,6 +63,7 @@ describe("local Past Tasks", () => {
     let finish!: (value: { fingerprint: string; reasons: string[] }) => void;
     s.check.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     const moving = s.move();
+    await Promise.resolve();
     s.setAgents(s.current().agents.map(agent => agent.name === "data" ? { ...agent, rev: 2, status: "needs_approval" } : agent));
     finish({ fingerprint: "old", reasons: [] });
     await expect(moving).rejects.toThrow("changed");
@@ -180,4 +181,36 @@ describe("B5 Resume Original Conversation", () => {
     await expect(resumeOriginal(f.s.current().tasks[0], f.s.current().agents[4], f.hooks)).rejects.toThrow("identity changed");
     expect(f.hooks.open).not.toHaveBeenCalled();
   });
+});
+
+import { originalResumeOffered, ORIGINAL_RESUME_KINDS_KEY } from "./pasttasks";
+it("keeps Resume Original Conversation off until that local kind is explicitly opted in", () => {
+  const disk = storage();
+  expect(originalResumeOffered("codex", disk)).toBe(false);
+  disk.setItem(ORIGINAL_RESUME_KINDS_KEY, '["codex"]');
+  expect(originalResumeOffered("codex", disk)).toBe(true);
+  expect(originalResumeOffered("claude", disk)).toBe(false);
+  disk.setItem(ORIGINAL_RESUME_KINDS_KEY, "{");
+  expect(originalResumeOffered("codex", disk)).toBe(false);
+});
+
+import { pastTaskOrder } from "./pasttasks";
+it("preserves historical order slots while active task rows are reordered", () => {
+  expect(pastTaskOrder(["a", "past", "b", "c"], ["c", "a", "b"])).toEqual(["c", "past", "a", "b"]);
+});
+it("rejects an in-flight move overtaken by a pending-state reconciliation", async () => {
+  const s = scene(); let finish!: (value: { fingerprint: string; reasons: string[] }) => void;
+  s.check.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const moving = s.move(); await Promise.resolve(); await s.reconcile(); finish({ fingerprint: "old", reasons: [] });
+  await expect(moving).rejects.toThrow("changed"); expect(s.past.has("t-1")).toBe(false);
+});
+it("keeps a returned task visible in this window after preference writing fails", async () => {
+  const s = scene(); await s.move();
+  s.disk.setItem = () => { throw Error("quota"); };
+  expect(() => s.past.returnToList("t-1")).toThrow("quota");
+  await s.reconcile(); expect(s.past.has("t-1")).toBe(false);
+});
+it("uses the existing balanced file-link parser for parentheses and source anchors", () => {
+  expect(deliverableLinks("[Result](/fixture/result(v2).csv#L12) [Handoff](</fixture/HANDOFF.md:12>)"))
+    .toEqual([{ label: "Result", path: "/fixture/result(v2).csv" }, { label: "Handoff", path: "/fixture/HANDOFF.md" }]);
 });

@@ -1,7 +1,7 @@
-import { pathOpen, taskRecord } from "./api";
+import { pastTasksOpenDeliverable, taskRecord } from "./api";
 import { agentLabel, type AgentView } from "./format";
 import { tr } from "./i18n";
-import { deliverableLinks } from "./pasttasks";
+import { deliverableLinks, originalResumeOffered } from "./pasttasks";
 import { reportError } from "./store";
 import { taskLabel, type Task } from "./tasks";
 
@@ -59,7 +59,7 @@ export class PastTaskView {
       const agent = this.agents.find(agent => agent.name === name);
       const row = el("div");
       row.append(el("span", agent ? agentLabel(agent) : name));
-      if (agent) {
+      if (agent && originalResumeOffered(agent.kind, localStorage)) {
         const resume = this.button(tr("接回原对话", "Resume Original Conversation"), () => {
           resume.disabled = true;
           void this.actions.resumePastMember(task, agent).catch(error => {
@@ -90,7 +90,7 @@ export class PastTaskView {
       for (const file of files) {
         const open = this.button(tr("打开成果文件", "Open Deliverable"), () => {
           open.disabled = true;
-          void pathOpen(file.path).catch(error => {
+          void pastTasksOpenDeliverable(file.path).catch(error => {
             note.hidden = false;
             note.textContent = tr(`无法打开已有文件：${file.path}`, `Could not open the existing file: ${file.path}`);
             reportError(error);

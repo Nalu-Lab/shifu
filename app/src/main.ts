@@ -1,4 +1,5 @@
-import { PastTasks, resumeOriginal, taskView } from "./pasttasks";
+import { onTerminalPersonInput } from "./terminal";
+import { PastTasks, originalResumeOffered, resumeOriginal, pastTaskOrder, pastTaskError, taskView } from "./pasttasks";
 import { agentResumeOriginal, pastTasksCheck } from "./api";
 import { listen } from "@tauri-apps/api/event";
 import { open as openPanel } from "@tauri-apps/plugin-dialog";
@@ -133,6 +134,8 @@ import {
   getCurrentId,
   getCurrentTask,
   getProjectOrder,
+  getTaskOrder,
+  getPinnedTasks,
   getTasks,
   findAgent,
   initSeen,
@@ -149,7 +152,7 @@ import {
   subscribe,
   windowRestored,
 } from "./store";
-import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
+import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, projectsOf, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -701,19 +704,20 @@ async function main() {
 
   const pastTasks = new PastTasks(localStorage, pastTasksCheck, () => sidebar.refreshPastTasks());
   const pastState = () => ({ tasks: getTasks(), agents: getAgents(), drafts: drafts() });
-  const pastResumePending = new Set<string>();
   const sidebar = new Sidebar({
     isPastTask: id => pastTasks.has(id),
     movePastTask: id => {
       const task = getTasks().find(task => task.id === id);
-      if (task) void pastTasks.move(task, getAgents(), drafts(), pastState).catch(reportError);
+      if (task) void pastTasks.move(task, getAgents(), drafts(), pastState).catch(error => reportError(pastTaskError(error)));
     },
     returnPastTask: id => { try { pastTasks.returnToList(id); } catch (error) { reportError(error); } },
     showAllTasks: () => pastTasks.setEnabled(false),
     resumePastMember: async (task, agent) => {
-      if (pastResumePending.has(agent.name)) return;
+      if (!originalResumeOffered(agent.kind, localStorage)) throw new Error(tr("此环境尚未启用接回原对话。", "Resume Original Conversation is not enabled for this environment."));
+      if (relaunching.has(agent.name)) return;
       const nav = beginNav();
-      pastResumePending.add(agent.name);
+      relaunching.add(agent.name);
+      showRelaunchBusy();
       try {
         await resumeOriginal(task, agent, {
           returnToList: id => pastTasks.returnToList(id),
@@ -725,7 +729,7 @@ async function main() {
             if (isLatestNav(nav)) await focusAgent(id, name, nav, true);
           },
         });
-      } finally { pastResumePending.delete(agent.name); }
+      } finally { relaunching.delete(agent.name); showRelaunchBusy(); }
     },
     selectTask: (id) => {
       hideProgress();
@@ -759,7 +763,10 @@ async function main() {
       workspace.open(shown);
     }).catch(reportError),
     reorderProject: (paths) => void projectReorder(paths).then(syncTasks).catch(reportError),
-    reorderTask: (project, ids) => void taskReorder(project, ids).then(syncTasks).catch(reportError),
+    reorderTask: (project, ids) => {
+      const full = projectsOf(getTasks(), getProjectOrder(), getTaskOrder(), getPinnedTasks()).find(item => item.path === project)?.tasks.map(task => task.id) ?? ids;
+      void taskReorder(project, pastTaskOrder(full, ids)).then(syncTasks).catch(reportError);
+    },
     reorderAgents: (task, names) => void agentReorder(task, names).then(syncTasks).catch(reportError),
     renameTask: (id, name) => void taskRename(id, name).then(syncTasks).catch(reportError),
     revealPath: (path) => void pathReveal(path).catch(reportError),
@@ -914,6 +921,13 @@ async function main() {
   };
   subscribe(() => reconcilePast());
   document.addEventListener("input", () => reconcilePast());
+  onTerminalPersonInput(name => {
+    const task = taskOfAgent(getTasks(), name);
+    if (task && pastTasks.has(task.id)) {
+      try { pastTasks.returnToList(task.id); } catch (error) { reportError(error); }
+    }
+    reconcilePast(true);
+  });
   reconcilePast();
   subscribe(() => progress.setAgents(getAgents()));
   let progressTimer: number | undefined;
@@ -1368,6 +1382,8 @@ async function main() {
   // A change written between the first read and the listener being in place would wait for the next one.
   void syncTasks();
   const signoffs = sidebarSignoffs(signoffsAwaiting, setAwaitingSignoffs, reportError);
+  await listen("computer", () => reconcilePast(true));
+  await listen("pasttasks-state-changed", () => reconcilePast(true));
   await listen("signoffs-changed", () => { reconcilePast(true); void signoffs.refresh(); });
   void signoffs.refresh();
   await prepareLaunchDir(taskDir(file.current));

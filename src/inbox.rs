@@ -1030,6 +1030,9 @@ pub struct InboxPump {
     parked: HashMap<String, Parked>,
     /// How many inboxes have been scanned (read in full) so far.
     scans: u64,
+    /// One fingerprint per current member, derived from the history already read by delivery.
+    /// None means that scan failed; message bodies and receipt ID lists are not retained.
+    pending_state: HashMap<String, Option<u64>>,
 }
 
 /// An inbox held because its conversation has ended (asleep included), as its last scan read it. Only a change to the
@@ -1077,6 +1080,7 @@ impl InboxPump {
     ) -> Res<()> {
         self.quiet.retain(|_, (_, checked)| checked.elapsed() < QUIET_RECHECK);
         self.held.retain(|name, _| agents.iter().any(|a| &a.name == name));
+        self.pending_state.retain(|name, _| agents.iter().any(|a| &a.name == name));
         self.parked.retain(|name, _| agents.iter().any(|a| &a.name == name));
         let start = self.last_served.as_ref()
             .and_then(|name| agents.iter().position(|a| &a.name == name))
@@ -1103,6 +1107,25 @@ impl InboxPump {
         &self.held
     }
 
+    /// Pending-state observations from existing scans only, including delivery-unconfirmed phases.
+    pub fn pending_state(&self) -> &HashMap<String, Option<u64>> {
+        &self.pending_state
+    }
+
+    fn observe_pending(&mut self, name: &str, history: &[(PathBuf, Input)]) {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for (_, row) in history {
+            if !matches!(row.phase, Phase::Received | Phase::Cancelled) {
+                row.id.hash(&mut hash);
+                row.agent.hash(&mut hash);
+                row.session_id.hash(&mut hash);
+                std::mem::discriminant(&row.phase).hash(&mut hash);
+            }
+        }
+        self.pending_state.insert(name.to_string(), Some(hash.finish()));
+    }
+
     /// How many inboxes this pump has scanned (read in full) so far; a settled or parked one it only looks at.
     pub fn scans(&self) -> u64 {
         self.scans
@@ -1122,6 +1145,7 @@ impl InboxPump {
         self.parked.remove(&agent.name);
         let (mut held, mut park) = (None, None);
         let result = self.scan(home, agent, tmux, serialize, &mut held, &mut park);
+        if result.is_err() { self.pending_state.insert(agent.name.clone(), None); }
         match held {
             Some(held) => { self.held.insert(agent.name.clone(), held); }
             // A scan that failed before it reached the queue says nothing about it.
@@ -1150,6 +1174,7 @@ impl InboxPump {
             Ok(stamp) => stamp,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.quiet.remove(&dir);
+                self.observe_pending(&agent.name, &[]);
                 return Ok(false);
             }
             Err(e) => return Err(e.to_string()),
@@ -1162,6 +1187,7 @@ impl InboxPump {
         let _lock = lock(&dir)?;
         let before_scan = FileStamp::read(&dir).map_err(|e| e.to_string())?;
         let mut history = inputs(home, &agent.name)?;
+        self.observe_pending(&agent.name, &history);
         if history.iter().all(|(_, row)| matches!(row.phase, Phase::Received | Phase::Cancelled | Phase::Unknown)) {
             // A folder changed moments ago may change again without a new stamp (a coarse file system clock); it is
             // scanned again next tick until its last change is old enough for the stamp to show the next one.
@@ -1827,6 +1853,36 @@ mod tests {
         tick(&mut pump, &[agent]).unwrap();
         assert_eq!(read(&dest).unwrap().phase, Phase::Unknown);
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn pending_state_uses_existing_history_and_keeps_only_one_fingerprint_per_member() {
+        let mut pump = InboxPump::default();
+        let mut row: Input = serde_json::from_value(serde_json::json!({
+            "id":"one", "agent":"demo", "session_id":"s", "pane":"%1", "cwd":"/work",
+            "agent_created_at":1, "created_at":200, "text":"private body", "phase":"queued"
+        })).unwrap();
+        let path = PathBuf::from("fixture-only.json");
+        pump.observe_pending("demo", &[(path.clone(), row.clone())]);
+        let queued = pump.pending_state().clone();
+        row.text = "another body".into();
+        pump.observe_pending("demo", &[(path.clone(), row.clone())]);
+        assert_eq!(pump.pending_state(), &queued, "bodies are not retained or hashed");
+        row.phase = Phase::Unknown;
+        pump.observe_pending("demo", &[(path.clone(), row.clone())]);
+        assert_ne!(pump.pending_state(), &queued, "delivery unconfirmed is a pending-state change");
+        let unknown = pump.pending_state().clone();
+        row.phase = Phase::Received;
+        pump.observe_pending("demo", &[(path.clone(), row.clone())]);
+        assert_ne!(pump.pending_state(), &unknown);
+        let empty = pump.pending_state().clone();
+        let receipts: Vec<_> = (0..1000).map(|n| {
+            let mut receipt = row.clone(); receipt.id = format!("received-{n}"); (path.clone(), receipt)
+        }).collect();
+        pump.observe_pending("demo", &receipts);
+        assert_eq!(pump.pending_state(), &empty, "previous receipt IDs do not accumulate");
+        assert_eq!(pump.pending_state().len(), 1);
+        assert_eq!(pump.scans(), 0, "observing the loaded history performs no new scan");
     }
 
     #[test]

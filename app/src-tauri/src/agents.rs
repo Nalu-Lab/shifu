@@ -619,6 +619,7 @@ pub fn spawn_watcher(app: AppHandle) {
         let held = app.state::<HeldMessages>();
         let clock = app.state::<SnapshotClock>();
         let mut input_error = None;
+        let mut pending_state = HashMap::new();
         let mut watch = Watch::default();
         let mut inbox = shifu::inbox::InboxPump::default();
         let mut newcomers = crate::taskgoals::NewcomerWatcher::default();
@@ -649,6 +650,14 @@ pub fn spawn_watcher(app: AppHandle) {
                 // tick; the other conversations are served meanwhile.
                 app.state::<crate::pty::Ptys>().try_serialize_input(pane, send).unwrap_or(Ok(()))
             });
+            // This consumes the inbox pump's existing observation: no extra directory scan or timer.
+            // Unlike the minute-old held-message hint, a newly pending or unknown input restores Past Tasks now.
+            if &pending_state != inbox.pending_state() {
+                pending_state.clone_from(inbox.pending_state());
+                if let Err(e) = app.emit("pasttasks-state-changed", ()) {
+                    eprintln!("shifu-app: emit pasttasks-state-changed failed: {e}");
+                }
+            }
             // Shown from the next poll on.
             held.replace(inbox.held());
             let goals = newcomers.tick(&app.state::<crate::config::Config>(), &records);

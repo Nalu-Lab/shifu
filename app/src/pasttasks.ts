@@ -1,8 +1,18 @@
+import { tr } from "./i18n";
+import { findLinks } from "./links";
 import type { AgentView } from "./format";
 import type { Draft } from "./store";
 import type { Task } from "./tasks";
 
 export const PAST_TASKS_KEY = "shifu.past-tasks.v1";
+/** Local per-kind opt-in until each native environment has Stage 2A acceptance evidence. */
+export const ORIGINAL_RESUME_KINDS_KEY = "shifu.original-resume.opt-in-kinds.v1";
+export function originalResumeOffered(kind: string, storage: Pick<globalThis.Storage, "getItem">): boolean {
+  try {
+    const allowed: unknown = JSON.parse(storage.getItem(ORIGINAL_RESUME_KINDS_KEY) ?? "[]");
+    return Array.isArray(allowed) && allowed.every(item => typeof item === "string") && allowed.includes(kind);
+  } catch { return false; }
+}
 export interface PastCheck { fingerprint: string; reasons: string[] }
 interface Entry { id: string; view: string; fingerprint: string }
 interface Preference { version: 1; entries: Entry[] }
@@ -30,6 +40,15 @@ export class PastTasks {
   private entries = new Map<string, Entry>();
   private validated = new Set<string>();
   private generation = 0;
+  private checkTail: Promise<void> = Promise.resolve();
+  private checked(id: string, current: () => boolean = () => true): Promise<PastCheck> {
+    const read = this.checkTail.then(() => {
+      if (!current()) throw new Error("Eligibility check was superseded");
+      return this.check(id);
+    });
+    this.checkTail = read.then(() => {}, () => {});
+    return read;
+  }
   private enabled = true;
   constructor(private readonly storage: Storage, private readonly check: (id: string) => Promise<PastCheck>, private readonly changed: () => void) {
     try {
@@ -60,17 +79,18 @@ export class PastTasks {
     next.delete(id);
     // A write failure still restores visibility for this window and is reported to the caller.
     this.validated.delete(id);
-    try { this.save(next); } finally { this.changed(); }
+    try { this.save(next); } finally { this.entries = next; this.changed(); }
   }
   async move(task: Task, agents: readonly AgentView[], drafts: readonly Draft[], current: () => { tasks: readonly Task[]; agents: readonly AgentView[]; drafts: readonly Draft[] }): Promise<void> {
+    const generation = this.generation;
     const view = taskView(task, agents);
     const typed = taskDrafts(task, drafts);
     if (typed.length) throw new Error(typed.map(draft => `${draft.label}: unsent draft`).join("\n"));
-    const checked = await this.check(task.id);
+    const checked = await this.checked(task.id, () => generation === this.generation);
     if (checked.reasons.length) throw new Error(checked.reasons.join("\n"));
     const now = current();
     const latest = now.tasks.find(item => item.id === task.id);
-    if (!latest || taskView(latest, now.agents) !== view || taskDrafts(latest, now.drafts).length) throw new Error("Task changed during the check");
+    if (generation !== this.generation || !latest || taskView(latest, now.agents) !== view || taskDrafts(latest, now.drafts).length) throw new Error("Task changed during the check");
     const next = new Map(this.entries);
     next.set(task.id, { id: task.id, view, fingerprint: checked.fingerprint });
     this.save(next);
@@ -98,7 +118,7 @@ export class PastTasks {
     await Promise.all(candidates.map(async entry => {
       let valid = false;
       try {
-        const result = await this.check(entry.id);
+        const result = await this.checked(entry.id, () => generation === this.generation && this.entries.get(entry.id) === entry);
         valid = !result.reasons.length && result.fingerprint === entry.fingerprint;
       } catch { /* Unknown state protects the task in the original list. */ }
       if (generation !== this.generation || this.entries.get(entry.id) !== entry) return;
@@ -118,11 +138,12 @@ export class PastTasks {
 /** Only existing absolute local Markdown links; no filesystem search or generated substitute. */
 export function deliverableLinks(text: string): { label: string; path: string }[] {
   const found = new Map<string, { label: string; path: string }>();
-  for (const match of text.matchAll(/\[([^\]\n]+)\]\((?:<([^>\n]+)>|([^\s)]+))\)/g)) {
-    let path = match[2] ?? match[3];
-    if (!path.startsWith("/") || path.startsWith("//") || /[\x00-\x1f]/.test(path)) continue;
-    path = path.replace(/:\d+(?::\d+)?$/, "");
-    found.set(path, { label: match[1], path });
+  for (const link of findLinks(text, false)) {
+    if (link.kind !== "path" || !link.target.startsWith("/") || link.target.startsWith("//") || /[\x00-\x1f]/.test(link.target)) continue;
+    const before = text.slice(0, link.start);
+    const label = before.match(/\[([^\]\n]+)\]\(<?$/)?.[1];
+    if (!label) continue;
+    found.set(link.target, { label, path: link.target });
   }
   return [...found.values()];
 }
@@ -146,4 +167,43 @@ export async function resumeOriginal(task: Task, agent: AgentView, hooks: {
     throw new Error("Conversation identity changed after resume");
   }
   await hooks.open(task.id, agent.name);
+}
+
+/** Reorder visible rows without removing the saved slots of historical tasks. */
+export function pastTaskOrder(full: readonly string[], visible: readonly string[]): string[] {
+  const moved = new Set(visible);
+  let index = 0;
+  return full.map(id => moved.has(id) ? visible[index++] : id);
+}
+
+/** Preserve native evidence while wording ordinary eligibility reasons in the selected UI language. */
+export function pastTaskError(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error);
+  const reasons = new Map([
+    ["unsent draft", tr("有未发送的草稿", "unsent draft")],
+    ["Task changed during the check", tr("检查期间任务发生了变化", "Task changed during the check")],
+    ["Awaiting your sign-off", tr("等你签字", "Awaiting your sign-off")],
+    ["Changes requested at sign-off", tr("签字时要求修改", "Changes requested at sign-off")],
+    ["original session identity is unavailable", tr("没有可核对的原会话身份", "original session identity is unavailable")],
+    ["background work or a scheduled wakeup is pending", tr("仍有后台工作或计划唤醒", "background work or a scheduled wakeup is pending")],
+    ["work or approval is pending", tr("仍在工作或等待审批", "work or approval is pending")],
+    ["the last turn is not confirmed finished", tr("尚未确认上一轮回复结束", "the last turn is not confirmed finished")],
+    ["an answer or approval is pending", tr("仍在等待回答或审批", "an answer or approval is pending")],
+    ["an answer is pending", tr("仍在等待回答", "an answer is pending")],
+    ["messages are pending", tr("仍有待送达消息", "messages are pending")],
+    ["messages are pending or delivery is unconfirmed", tr("仍有待送达消息或送达未确认", "messages are pending or delivery is unconfirmed")],
+    ["a later reminder is pending", tr("仍有稍后提醒", "a later reminder is pending")],
+    ["a computer-use approval is pending", tr("仍在等待电脑操作审批", "a computer-use approval is pending")],
+    ["a computer-use approval is still live", tr("仍持有有效的电脑操作授权", "a computer-use approval is still live")],
+    ["the input box has a draft or cannot be read", tr("输入框有草稿或无法确认", "the input box has a draft or cannot be read")],
+    ["background state is not confirmed", tr("后台状态无法确认", "background state is not confirmed")],
+    ["background programs exist or cannot be ruled out", tr("仍有后台程序或无法排除", "background programs exist or cannot be ruled out")],
+    ["a listening program exists or cannot be ruled out", tr("仍有监听端口的程序或无法排除", "a listening program exists or cannot be ruled out")],
+  ]);
+  return text.split("\n").map(line => {
+    const split = line.indexOf(": ");
+    const reason = split < 0 ? line : line.slice(split + 2);
+    const translated = reasons.get(reason) ?? reasons.get(line);
+    return translated ? `${split < 0 ? "" : line.slice(0, split + 2)}${translated}` : `${tr("本机状态无法确认", "Local state cannot be verified")}: ${line}`;
+  }).join("\n");
 }

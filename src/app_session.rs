@@ -837,7 +837,7 @@ pub fn past_task_ready(record: &Agent, check: &dyn Fn(&Agent) -> Res<()>) -> Res
     if record.approval.is_some() || matches!(record.status, Status::NeedsApproval | Status::Running | Status::Starting) {
         return refuse("work or approval is pending");
     }
-    if !record.turn_done { return refuse("the last turn is not confirmed finished"); }
+    if !record.asleep && !record.turn_done { return refuse("the last turn is not confirmed finished"); }
     if record.wait.current.as_ref().is_some_and(|wait| matches!(wait.kind, crate::status::WaitKind::Approval | crate::status::WaitKind::QuestionTool | crate::status::WaitKind::TurnQuestion)) {
         return refuse("an answer or approval is pending");
     }
@@ -863,6 +863,7 @@ pub fn past_task_ready(record: &Agent, check: &dyn Fn(&Agent) -> Res<()>) -> Res
     }
     if crate::ask_you::unanswered(&home, record).is_some() { return refuse("an answer is pending"); }
     if crate::inbox::undelivered(&home, record)? != 0 { return refuse("messages are pending"); }
+    if crate::computer::has_pending_request(&record.name) { return refuse("a computer-use approval is pending"); }
     if crate::computer::holds_live_grant(&record.name) { return refuse("a computer-use approval is still live"); }
     let tmux = Tmux::from_env();
     let panes = tmux.known_panes()?;
@@ -1406,6 +1407,8 @@ mod tests {
             assert!(error.contains(reason), "{error}");
             assert_eq!(record, before);
         }
+        let mut asleep = base.clone(); asleep.asleep = true; asleep.turn_done = false; asleep.status = Status::Exited;
+        assert!(past_task_ready(&asleep, &|_| Err("sleep probe reached".into())).unwrap_err().contains("sleep probe reached"));
         let before = base.clone();
         assert!(past_task_ready(&base, &|_| Err("data: question unknown".into())).unwrap_err().contains("question unknown"));
         assert_eq!(base, before);

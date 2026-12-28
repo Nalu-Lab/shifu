@@ -1303,8 +1303,15 @@ export class Sidebar {
     this.searchText(query);
   }
 
+  private pastSearch: { key: string; query: string; view: PastTaskView } | null = null;
   private renderResults(found: Found[]): void {
+    if (this.pastSearch?.query !== this.query) this.pastSearch = null;
     const rows = found.map((f) => {
+      const key = `${f.task.id}:${f.agent.name}`;
+      if (this.actions.isPastTask?.(f.task.id) && this.pastSearch?.key === key) {
+        this.pastSearch.view.update(f.task, getAgents());
+        return this.pastSearch.view.element;
+      }
       const row = el("div", "search-row");
       const head = el("div", "search-head");
       const name = el("span", "search-name");
@@ -1337,6 +1344,7 @@ export class Sidebar {
             revealPath: path => this.actions.revealPath(path),
           });
           detail.update(f.task, getAgents());
+          this.pastSearch = { key, query: this.query, view: detail };
           detail.element.open = true;
           row.replaceWith(detail.element);
         } else this.actions.focusAgent(f.task.id, f.agent.name);

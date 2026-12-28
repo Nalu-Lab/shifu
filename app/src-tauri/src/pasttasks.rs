@@ -81,21 +81,13 @@ fn snapshot(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(Stri
             }
         }
     }
-    if let Some(data) = add(&cfg.home.join("signoffs").join(format!("{}.jsonl", task.id)))? {
-        let text = std::str::from_utf8(&data).map_err(|_| "Sign-off state cannot be verified".to_string())?;
-        let mut latest = None;
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            let value: Value = serde_json::from_str(line).map_err(|_| "Sign-off state cannot be verified".to_string())?;
-            if !value.is_object() || (!value["by"].is_null() && !value["by"].is_string()) || value["task_id"].as_str() != Some(task.id.as_str()) || !matches!(value["verdict"].as_str(), Some("approved" | "changes")) {
-                return Err("Sign-off state cannot be verified".into());
-            }
-            latest = Some(value);
-        }
-        if let Some(last) = latest {
-            if let Some(by) = last["by"].as_str() { reasons.push(format!("{by}: awaiting your sign-off")); }
-            else if last["verdict"] == "changes" { reasons.push("Changes requested at sign-off".into()); }
-        }
+    add(&cfg.home.join("signoffs").join(format!("{}.jsonl", task.id)))?;
+    match shifu::sign::task_state(&cfg.home, &task.id)? {
+        Some(shifu::sign::SignState::AwaitingMasterSignoff) => reasons.push("Awaiting your sign-off".into()),
+        Some(shifu::sign::SignState::ChangesRequested) => reasons.push("Changes requested at sign-off".into()),
+        _ => {},
     }
+
     Ok((format!("{:016x}", hash.finish()), reasons))
 }
 
@@ -131,6 +123,27 @@ pub fn check(cfg: &Config, id: &str) -> Res<Check> {
     Ok(Check { fingerprint, reasons })
 }
 
+/// Resolve the actual target immediately before handing a known document to LaunchServices.
+/// Runnable, directory and uncertain types are revealed in Finder rather than launched.
+pub fn deliverable_target(written: &str) -> Res<(PathBuf, bool)> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = Path::new(written);
+    if !path.is_absolute() { return Err("Deliverable must be a local absolute path".into()); }
+    let actual = path.canonicalize().map_err(|e| e.to_string())?;
+    let meta = actual.metadata().map_err(|e| e.to_string())?;
+    let extension = actual.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    let document = meta.is_file() && meta.permissions().mode() & 0o111 == 0 && matches!(extension.as_str(),
+        "pdf" | "txt" | "md" | "markdown" | "csv" | "tsv" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" |
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "tif" | "tiff" | "json" | "log");
+    Ok((actual, document))
+}
+
+pub fn open_deliverable(written: &str) -> Res<()> {
+    let (actual, document) = deliverable_target(written)?;
+    let actual = actual.to_str().ok_or("Deliverable path is not valid text")?;
+    if document { crate::files::open(actual) } else { shifu::app_session::reveal(actual) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,7 +152,7 @@ mod tests {
         let cfg = Config { home: dir.path().to_path_buf(), socket: "past-tasks-private".into(), shifu_bin: "/fixture/shifu".into(), user_statusline: None };
         let task = serde_json::from_value(serde_json::json!({"id":"t-1", "project":"/fixture/project", "name":"Same name", "created_at":1, "agents":["data"]})).unwrap();
         let member: Agent = serde_json::from_value(serde_json::json!({"name":"data", "kind":"codex", "command":"codex", "cwd":"/fixture/project", "created_at":1,
-            "status":"exited", "status_since":1, "window_id":null, "pane_id":null, "session_id":"original", "last_message":null, "turn_done":true, "asleep":true})).unwrap();
+            "status":"exited", "status_since":1, "window_id":null, "pane_id":null, "session_id":"original", "last_message":null, "turn_done":false, "asleep":true})).unwrap();
         fs::create_dir(cfg.home.join("agents")).unwrap();
         fs::write(cfg.home.join("agents/data.json"), serde_json::to_vec(&member).unwrap()).unwrap();
         (dir, cfg, task, vec![member])
@@ -183,9 +196,9 @@ mod tests {
         let (_dir, cfg, task, members) = fixture("signoffs");
         fs::create_dir(cfg.home.join("signoffs")).unwrap();
         let path = cfg.home.join("signoffs/t-1.jsonl");
-        fs::write(&path, r#"{"task_id":"t-1","by":"data","verdict":"approved"}"#).unwrap();
-        assert_eq!(snapshot(&cfg, &task, &members).unwrap().1, ["data: awaiting your sign-off"]);
-        fs::write(&path, r#"{"task_id":"t-1","by":null,"verdict":"approved"}"#).unwrap();
+        fs::write(&path, "{\"task_id\":\"t-1\",\"by\":\"data\",\"verdict\":\"approved\",\"at\":1,\"task\":\"Task\",\"checked\":\"Checked rows\",\"commit\":null}\n").unwrap();
+        assert_eq!(snapshot(&cfg, &task, &members).unwrap().1, ["Awaiting your sign-off"]);
+        fs::write(&path, "{\"task_id\":\"t-1\",\"by\":null,\"verdict\":\"approved\",\"at\":2,\"task\":\"Task\",\"checked\":\"Accepted rows\",\"commit\":null}\n").unwrap();
         assert!(snapshot(&cfg, &task, &members).unwrap().1.is_empty());
         fs::write(&path, "{broken").unwrap();
         assert!(snapshot(&cfg, &task, &members).is_err());
@@ -200,5 +213,24 @@ mod tests {
         fs::remove_file(cfg.home.join("asks/ask-you-1.json")).unwrap();
         symlink(cfg.home.join("agents/data.json"), cfg.home.join("asks/ask-you-1.json")).unwrap();
         assert!(snapshot(&cfg, &task, &members).is_err());
+    }    #[test]
+    fn deliverable_gate_resolves_symlinks_and_never_launches_runnable_or_unknown_targets() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (_dir, cfg, _, _) = fixture("deliverables");
+        let document = cfg.home.join("result.csv"); fs::write(&document, "id,value\n1,2\n").unwrap();
+        fs::set_permissions(&document, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(deliverable_target(document.to_str().unwrap()).unwrap().1);
+        let script = cfg.home.join("run.command"); fs::write(&script, "fixture never executed").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let misleading = cfg.home.join("report.pdf"); symlink(&script, &misleading).unwrap();
+        assert!(!deliverable_target(misleading.to_str().unwrap()).unwrap().1);
+        let candidates = cfg.home.join("candidate.noindex"); fs::create_dir(&candidates).unwrap();
+        let bundle = candidates.join("Program.app"); fs::create_dir(&bundle).unwrap();
+        assert!(!deliverable_target(bundle.to_str().unwrap()).unwrap().1);
+        let unknown = cfg.home.join("unknown.bin"); fs::write(&unknown, "not a recognized document").unwrap();
+        assert!(!deliverable_target(unknown.to_str().unwrap()).unwrap().1);
+        assert!(deliverable_target("https://example.com/document.pdf").is_err());
+        assert!(deliverable_target(cfg.home.join("missing.pdf").to_str().unwrap()).is_err());
     }
+
 }
