@@ -394,11 +394,17 @@ pub fn collect(codex: &Path, shifu: &Path, screenshots: &Path, session_ids: Vec<
     let metadata = metadata_db.ok_or_else(|| "metadata_database_unavailable".to_string()).and_then(|path| metadata_rows(&path, stop));
     match metadata {
         Ok((threads, edges)) => {
-            loop {
+            let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for edge in edges {
                 check(stop)?;
-                let before = linked.len();
-                for edge in &edges { if linked.contains(&edge[0]) { linked.insert(edge[1].clone()); } }
-                if linked.len() == before { break; }
+                children.entry(edge[0].clone()).or_default().push(edge[1].clone());
+            }
+            let mut pending: std::collections::VecDeque<String> = linked.iter().cloned().collect();
+            while let Some(parent) = pending.pop_front() {
+                check(stop)?;
+                for child in children.remove(&parent).unwrap_or_default() {
+                    if linked.insert(child.clone()) { pending.push_back(child); }
+                }
             }
             let mut linked_files = BTreeSet::new();
             let mut indexed_files = BTreeSet::new();
