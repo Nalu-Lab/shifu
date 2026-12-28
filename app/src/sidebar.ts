@@ -1,3 +1,4 @@
+import { PastTaskView } from "./pasttasksview";
 import { botPortraits, residentPortrait } from "./botportraits";
 import { tr } from "./i18n";
 import { AskReply } from "./askreply";
@@ -33,6 +34,7 @@ import {
   ownTasks,
   type Project,
   projectsOf,
+  projectName,
   withPickedFolders,
   type Task,
   taskAgents,
@@ -57,6 +59,11 @@ import {
 
 export interface SidebarActions {
   selectTask(id: string): void;
+  isPastTask?(id: string): boolean;
+  movePastTask?(id: string): void;
+  returnPastTask?(id: string): void;
+  resumePastMember?(task: Task, agent: AgentView): Promise<void>;
+  showAllTasks?(): void;
   /** A "在等你" row: show its task and focus the agent. */
   focusAgent(taskId: string, name: string): void;
   /** Put the agent's open panel away, as its tab's 收起 does; undefined when it has no panel open. */
@@ -770,6 +777,7 @@ class TaskView {
       ...(mine.length === 1 ? restartItem(mine[0]) : []),
       ...(mine.length === 1 ? readFolderItems(mine[0]) : []),
       ...pinItem(id),
+      ...(this.actions.movePastTask ? [{ label: tr("移入历史任务", "Move to Past Tasks"), run: () => this.actions.movePastTask?.(id) }] : []),
       ...(this.actions.setTeam && teamDailyOffered(isTeam(this.task)) ? [isTeam(this.task) ? {
         label: tr("关闭团队模式", "Turn Off Team Mode"),
         hint: tr("回到简单模式：没有组长、团队栏和自动汇报；组长顺序留着", "Back to Simple: no lead, team bar or automatic reports; the lead is kept for later"),
@@ -949,6 +957,9 @@ class ProjectView {
   private readonly list = el("div", "project-tasks");
   private readonly emptyNote = el("div", "project-empty-note", tr("还没有任务，点 + 新建", "No tasks yet. Click + to create one"));
   private readonly tasks = new Map<string, TaskView>();
+  private readonly past = el("details", "past-tasks");
+  private readonly pastList = el("div", "past-tasks-list");
+  private readonly pastViews = new Map<string, PastTaskView>();
 
   constructor(
     private readonly actions: SidebarActions,
@@ -978,7 +989,13 @@ class ProjectView {
     });
     this.head.append(this.arrow, this.name, remove, add, this.count);
     this.head.addEventListener("click", toggle);
-    this.element.append(this.head, this.emptyNote, this.list);
+    const pastTitle = el("summary", "past-tasks-title", tr("历史任务", "Past Tasks"));
+    const all = el("button", "past-show-all", tr("显示全部任务", "Show All Tasks"));
+    all.type = "button";
+    all.addEventListener("click", () => this.actions.showAllTasks?.());
+    this.past.append(pastTitle, this.pastList, all);
+    this.past.hidden = true;
+    this.element.append(this.head, this.emptyNote, this.list, this.past);
     // A conversation dropped on a folder with no task yet starts that folder's first task (用户 11-23).
     this.element.addEventListener("dragover", (e) => {
       if (!this.element.classList.contains("no-tasks") || draggedAgent(e) === null) return;
@@ -1017,10 +1034,20 @@ class ProjectView {
     paintCount(this.count, waits);
     this.count.title = waitingText(waits.length);
     this.count.setAttribute("aria-label", this.count.title);
-    const views = cached(this.tasks, project.tasks.map((t) => t.id), (id) =>
-      new TaskView(this.actions, project.tasks.find((t) => t.id === id)!, this.render),
+    const active = project.tasks.filter(task => !this.actions.isPastTask?.(task.id));
+    const historical = project.tasks.filter(task => this.actions.isPastTask?.(task.id));
+    const views = cached(this.tasks, active.map((t) => t.id), (id) =>
+      new TaskView(this.actions, active.find((t) => t.id === id)!, this.render),
     );
-    project.tasks.forEach((t, i) => views[i].update(t, ctx));
+    active.forEach((t, i) => views[i].update(t, ctx));
+    const pastViews = cached(this.pastViews, historical.map(task => task.id), id => new PastTaskView(historical.find(task => task.id === id)!, {
+      returnPastTask: id => this.actions.returnPastTask?.(id),
+      resumePastMember: (task, agent) => this.actions.resumePastMember?.(task, agent) ?? Promise.reject(new Error("Resume Original Conversation is unavailable")),
+      revealPath: path => this.actions.revealPath(path),
+    }));
+    historical.forEach((task, i) => pastViews[i].update(task, getAgents()));
+    syncChildren(this.pastList, pastViews.map(view => view.element));
+    this.past.hidden = historical.length === 0;
     const focused = this.list.querySelector<HTMLButtonElement>(".task-reorder-handle:focus");
     syncChildren(this.list, views.map((v) => v.element));
     if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
@@ -1299,8 +1326,21 @@ export class Sidebar {
         if (f.count > 1) line.append(el("span", "search-count", tr(` ${f.count} 处`, ` ${f.count} matches`)));
         row.append(line);
       }
-      row.title = f.agent.name;
-      row.addEventListener("click", () => this.actions.focusAgent(f.task.id, f.agent.name));
+      const past = !!this.actions.isPastTask?.(f.task.id);
+      row.append(el("div", "search-task", `${projectName(f.task.project)}${past ? tr(" 历史任务", " Past Tasks") : ""}`));
+      row.title = `${f.task.project}\n${f.agent.name}`;
+      row.addEventListener("click", () => {
+        if (past) {
+          const detail = new PastTaskView(f.task, {
+            returnPastTask: id => this.actions.returnPastTask?.(id),
+            resumePastMember: (task, agent) => this.actions.resumePastMember?.(task, agent) ?? Promise.reject(new Error("Resume Original Conversation is unavailable")),
+            revealPath: path => this.actions.revealPath(path),
+          });
+          detail.update(f.task, getAgents());
+          detail.element.open = true;
+          row.replaceWith(detail.element);
+        } else this.actions.focusAgent(f.task.id, f.agent.name);
+      });
       return row;
     });
     if (rows.length === 0) rows.push(el("div", "search-empty", tr("开着的对话里没找到", "No match in open conversations")));
@@ -1574,6 +1614,8 @@ export class Sidebar {
     }
     return undefined;
   }
+
+  refreshPastTasks(): void { this.render(); }
 
   private render(): void {
     const waiting = this.shownWaiting();

@@ -409,3 +409,8 @@ export const computerShot = (name: string) => invoke<ArrayBuffer>("computer_shot
 export const computerGrantAnswer = (id: string, approve: boolean) => invoke<WatchSnapshot>("computer_grant_answer", { id, approve });
 
 export const claudeReadFolders = (name: string, review: boolean) => invoke<void>("claude_read_folders", { name, review });
+
+/** Exact identity-gated resume; never substitute the ordinary name-only relaunch. */
+export const agentResumeOriginal = (taskId: string, name: string, sessionId: string, cwd: string, kind: string) =>
+  invoke<void>("agent_resume_original", { taskId, name, sessionId, cwd, kind });
+export const pastTasksCheck = (taskId: string) => invoke<import("./pasttasks").PastCheck>("pasttasks_check", { taskId });
