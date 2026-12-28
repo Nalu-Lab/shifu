@@ -14,7 +14,11 @@ const turn = () => new Promise<void>(resolve => {
   channel.port2.postMessage(null);
 });
 const wait = async () => { await turn(); await turn(); };
-const assert = (value: unknown, message: string) => { if (!value) throw new Error(message); };
+// Chromium queues the dialog close event independently of MessageChannel turns.
+// Listen before dismissing so that cleanup and focus restoration have run.
+const closed = (dialog: HTMLDialogElement) => new Promise<void>(resolve => {
+  dialog.addEventListener("close", () => resolve(), { once: true });
+});
 
 export async function runStorageScene(): Promise<string> {
   localStorage.clear();
@@ -38,6 +42,7 @@ export async function runStorageScene(): Promise<string> {
     throw new Error(`unexpected IPC ${command}`);
   });
   let checks = 0;
+  const assert = (value: unknown, message: string) => { if (!value) throw new Error(message); checks++; };
   for (const chinese of [true, false]) {
     for (const light of [false, true]) {
       setChinese(chinese);
@@ -60,9 +65,9 @@ export async function runStorageScene(): Promise<string> {
       buttons[0].click();
       await wait();
       assert(dialog.textContent?.includes("+0 B"), "complete same-scope repeat compares allocations");
-      checks += 9;
+      const dismissed = closed(dialog);
       buttons[1].click();
-      await wait();
+      await dismissed;
       assert(!document.querySelector(".storage-dialog"), "Close dismisses the panel");
       assert(document.activeElement === anchor, "focus returns to invoking control");
       anchor.remove();
@@ -76,20 +81,25 @@ export async function runStorageScene(): Promise<string> {
   assert(partialDialog.textContent?.includes("30.00 MB"), "partial reading retains previous complete subset");
   assert(!partialDialog.textContent?.includes("(+"), "partial reading shows no change estimate");
   assert(localStorage.getItem("shifu.storageSummary.v1") === before, "partial reading never replaces complete summary");
-  partialDialog.close(); await wait(); partialAnchor.remove(); partial = false;
+  const partialClosed = closed(partialDialog);
+  partialDialog.close(); await partialClosed; partialAnchor.remove(); partial = false;
   const monitor = Object.assign(document.createElement("button"), { className: "membar-line", textContent: "Process Monitor" });
   const refreshedList = Object.assign(document.createElement("div"), { id: "process-monitor" });
   const detachedAnchor = storageButton(); refreshedList.append(detachedAnchor); document.body.append(monitor, refreshedList);
   detachedAnchor.click(); await wait(); refreshedList.remove();
-  document.querySelector<HTMLDialogElement>(".storage-dialog")!.close(); await wait();
+  const refreshedDialog = document.querySelector<HTMLDialogElement>(".storage-dialog")!;
+  const refreshedClosed = closed(refreshedDialog);
+  refreshedDialog.close(); await refreshedClosed;
   assert(document.activeElement === monitor, "focus returns to Process Monitor after its row was refreshed");
   monitor.remove();
   slow = true;
   const anchor = storageButton(); document.body.append(anchor); anchor.click();
   await wait();
   const dialog = document.querySelector<HTMLDialogElement>(".storage-dialog")!;
+  const slowClosed = closed(dialog);
   dialog.querySelectorAll<HTMLButtonElement>("button")[1].click();
   (pending as ((reading: StorageReading) => void) | null)?.({ ...sample, measured_at: 1800000000 });
+  await slowClosed;
   await wait();
   assert(calls.includes("storage_cancel"), "Close cancels an in-flight native inspection");
   assert(localStorage.getItem("shifu.storageSummary.v1") === before, "late response never persists");
@@ -97,12 +107,13 @@ export async function runStorageScene(): Promise<string> {
   // Leave a rendered page available to an offscreen visual capture.
   slow = false; anchor.click(); await wait();
   assert(storageMenu("new-task"), "workspace-changing native commands are consumed while inspection is open");
+  const menuClosed = closed(document.querySelector<HTMLDialogElement>(".storage-dialog")!);
   assert(storageMenu("close"), "native Close is routed to the modal");
-  await wait();
+  await menuClosed;
   assert(!document.querySelector(".storage-dialog"), "native Close dismisses the modal");
   anchor.click(); await wait();
   assert(calls.every(command => command === "storage_inspect" || command === "storage_cancel"), "no agent or content IPC");
-  return `${checks + 12} storage UI assertions; Chinese/English, dark/light, refresh, subset totals, partial-reading retention, close cancellation and late-result persistence`;
+  return `${checks} storage UI assertions; Chinese/English, dark/light, refresh, subset totals, partial-reading retention, close cancellation and late-result persistence`;
 }
 
 if (location.search.includes("offscreen")) {
