@@ -654,9 +654,17 @@ fn codex_bordered_box_sleeps_only_when_empty_and_alone() {
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     server(&socket);
     let hint = "\x1b[2mAsk Codex to do anything\x1b[0m";
+    let clear = home.join("clear.jsonl");
+    let open = home.join("open.jsonl");
+    let line = format!("{{\"type\":\"tool_result\",\"output\":\"{}\"}}\n", "x".repeat(32768));
+    write_new(&clear, &line.repeat(32));
+    let call = r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":"{\"questions\":[{\"title\":\"Ready?\"}]}"}}"#;
+    write_new(&open, &format!("{call}\n"));
     for (name, text, alone) in [
         ("codex-draft", "Ask Codex to do anything", true),
         ("codex-busy", hint, false),
+        ("codex-question", hint, true),
+        ("codex-later", hint, true),
         ("codex-empty", hint, true),
     ] {
         let screen = format!("SHIFU_TEST_CODEX_COMPOSER={text}");
@@ -665,7 +673,23 @@ fn codex_bordered_box_sleeps_only_when_empty_and_alone() {
         let (agent, pid) = conversation_env(&socket, &home, name, Status::NeedsReply, Some("saved-codex"), &env);
         agent::save(&Agent { kind: Kind::Codex, command: "codex".into(), ..agent }).unwrap();
         let before = agent::load(name).unwrap().unwrap();
-        let result = app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&before) }, &|_| Ok(()));
+        let scans = std::cell::Cell::new(0);
+        let result = app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&before) }, &|_| {
+            scans.set(scans.get() + 1);
+            let asked = name == "codex-question" || (name == "codex-later" && scans.get() == 2);
+            match shifu::codex_questions::strict_questions(if asked { &open } else { &clear })? {
+                0 => Ok(()),
+                _ => Err("unanswered question".into()),
+            }
+        });
+        match name {
+            "codex-busy" => assert_eq!(scans.get(), 0, "a running job already ruled sleep out"),
+            "codex-question" | "codex-later" => {
+                assert_eq!(result.as_ref().unwrap_err(), "unanswered question");
+                assert_eq!(scans.get(), if name == "codex-later" { 2 } else { 1 });
+            }
+            _ => assert!(scans.get() >= 2, "{name} needs a fresh check before the signal"),
+        }
         if name == "codex-empty" {
             result.unwrap();
             wait_for("the empty agent did not sleep", || !alive(pid));
@@ -725,7 +749,8 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     // Its own dev server would end with it: not put to sleep (where lsof can tell; elsewhere it is refused too).
     let (serving, serving_pid) = conversation_env(&socket, &home, "claude-serving", Status::NeedsReply, Some("saved-s"), &["SHIFU_TEST_LISTEN=1", empty, alone]);
     wait_for("the listener did not start", || home.join("listening-claude-serving").exists());
-    let refused = sleep(&serving).unwrap_err();
+    let refused = app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&serving) },
+        &|_| panic!("an open port already ruled sleep out")).unwrap_err();
     assert!(refused.contains("port") || refused.contains("端口"), "{refused}");
     assert!(alive(serving_pid));
     assert_eq!(agent::load(&serving.name).unwrap().unwrap(), serving, "not even rewritten");
@@ -817,7 +842,8 @@ fn sleep_spares_a_conversation_holding_a_computer_use_grant() {
     let (granted, granted_pid) = conversation_env(&socket, &home, "claude-granted", Status::NeedsReply, Some("saved-g"), &quiet);
     let token = launch("claude-granted");
     approved("claude-granted", &token);
-    let refused = sleep(&granted).unwrap_err();
+    let refused = app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&granted) },
+        &|_| panic!("a live approval already ruled sleep out")).unwrap_err();
     assert!(refused.contains("computer-use") || refused.contains("电脑操作"), "{refused}");
     assert!(alive(granted_pid));
     assert_eq!(agent::load(&granted.name).unwrap().unwrap(), granted, "not even rewritten");
