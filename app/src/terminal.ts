@@ -246,6 +246,8 @@ export class TerminalPanel implements IContentRenderer {
     this.dockVisible = () => params.api.isVisible;
     params.api.onDidGroupChange(() => (this.group = params.api.group));
     if (!this.opened) this.open();
+    this.unsubscribe ??= subscribe(() => this.onAgents());
+    this.onAgents();
     params.api.onDidActiveChange(({ isActive }) => {
       if (isActive && !keyboardStays) this.focusWhenShown(params.api);
     });
@@ -356,8 +358,6 @@ export class TerminalPanel implements IContentRenderer {
     // ends (refits.ts).
     this.resizeObserver = new ResizeObserver(() => refitAfterDrag(this.refit));
     this.resizeObserver.observe(this.host);
-    this.unsubscribe = subscribe(() => this.onAgents());
-    this.onAgents();
   }
 
   private onKey(e: KeyboardEvent): boolean {
@@ -958,8 +958,6 @@ export class TerminalPanel implements IContentRenderer {
 
   private onAgents(): void {
     const agent = findAgent(this.name);
-    // An agent can exit after the task switch. There is no visible banner or live view to keep warm.
-    if (agent?.exited && TerminalPanel.parked.get(this.name) === this) return this.destroy();
     // A press held on the conversation before this one is dropped at once: no menu for its file, no click joining it.
     if (this.held && agent?.session_id !== this.held.session) this.held.end();
     this.element.classList.toggle("codex-terminal", agent?.kind === "codex");
@@ -1080,6 +1078,10 @@ export class TerminalPanel implements IContentRenderer {
   private static readonly PARK_LIMIT = 6;
   private static readonly PARK_MS = 10 * 60_000;
 
+  private get sending(): boolean {
+    return this.outbox.busy || this.dropsInFlight > 0;
+  }
+
   /** Keep quick task switches warm even under pressure. At warning spare the two newest views,
    *  at critical consider all. Only the tmux client goes away. Its conversation stays running. */
   static trimParked(critical: boolean, now = performance.now()): void {
@@ -1088,7 +1090,7 @@ export class TerminalPanel implements IContentRenderer {
     for (const panel of pool.values()) {
       if (older-- <= 0) break;
       if (now - panel.parkedAt < 30_000 || panel.draftSince !== null || panel.scrolled) continue;
-      if (!panel.outbox.busy && !panel.dropsInFlight) panel.destroy();
+      if (!panel.sending) panel.destroy();
     }
   }
 
@@ -1105,10 +1107,17 @@ export class TerminalPanel implements IContentRenderer {
     // A press still waiting belongs to a screen that is leaving the page: it is dropped, not sent on later.
     this.held?.end();
     const pool = TerminalPanel.parked;
-    if (!this.opened || this.ptyId === null || pool.has(this.name) || findAgent(this.name)?.exited) {
+    if (!this.opened || this.ptyId === null || pool.has(this.name) || (findAgent(this.name)?.exited && !this.sending)) {
       this.destroy();
       return;
     }
+    // A failed pane lookup can briefly say "exited". Only the client's final read retires
+    // a parked view on disconnect. Refresh the banner and agent state on reuse in init().
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    this.group = undefined;
+    this.dockVisible = () => false;
+    window.clearTimeout(this.retryTimer);
     pool.set(this.name, this);
     this.parkedAt = performance.now();
     this.parkTimer = window.setTimeout(() => {

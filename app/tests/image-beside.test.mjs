@@ -93,15 +93,19 @@ scene("task switches keep the latest terminals warm and shed only cold views on 
   const result = await page.evaluate(`(async () => {
     const { TerminalPanel } = await import("/src/terminal.ts");
     const { setAgents } = await import("/src/store.ts");
+    const { startPtyBus } = await import("/src/ptybus.ts");
+    const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
+    await startPtyBus();
     const invoke = window.__TAURI_INTERNALS__.invoke;
     const attached = [], closed = [], read = new Set(), writes = [];
-    let release;
+    let release, first, disconnected = false;
     window.__TAURI_INTERNALS__.invoke = async (cmd, args, options) => {
       if (cmd === "term_attach") return attached.push(args.name);
+      if (cmd === "pty_read" && disconnected && args.id === 1) return { code: 0 };
       if (cmd === "pty_read") read.add(attached[args.id - 1]);
       if (cmd === "pty_kill") closed.push(attached[args.id - 1]);
-      if (cmd === "pty_write" && args.data === "typing") {
-        await new Promise(done => { release = done; });
+      if (cmd === "pty_write" && args.id === 2) {
+        if (args.data === "typing") await new Promise(done => { release = done; });
         writes.push(args.data);
       }
       if (cmd === "agent_close_idle") throw Error("unexpected sleep");
@@ -115,14 +119,24 @@ scene("task switches keep the latest terminals warm and shed only cold views on 
       await window.showTask(name, [name]);
       for (let i = 0; i < 50 && !read.has(name); i++) await window.settle();
       if (!read.has(name)) throw Error("no attachment for " + name);
-      if (name === "busy") ws.api.activePanel.view.content.term.input("typing");
+      const panel = ws.api.activePanel.view.content;
+      if (name === "ended") first = panel;
+      if (name === "busy") {
+        panel.term.input("typing");
+        panel.term.input("next");
+      }
     }
     if (!release) throw Error("missing delayed write");
     TerminalPanel.trimParked(true);
     const fresh = closed.slice();
-    setAgents(names.map(name => ({ name, kind: "claude", session_id: "s-" + name, cwd: "/tmp",
-      exited: name === "ended", status: name === "ended" ? "exited" : "idle" })));
-    const ended = closed.slice();
+    // A failed pane poll briefly reports every agent as exited. The next one can find them all alive.
+    setAgents(names.map(name => ({ name, kind: "claude", session_id: "s-" + name, cwd: "/tmp", exited: true, status: "exited" })));
+    window.agents(names);
+    const transient = closed.slice();
+    disconnected = true;
+    await emit("pty-ready", 1);
+    await window.settle();
+    const ended = !first.element.querySelector(".xterm");
     const later = performance.now() + 31_000;
     TerminalPanel.trimParked(false, later);
     const warning = closed.slice();
@@ -135,11 +149,11 @@ scene("task switches keep the latest terminals warm and shed only cold views on 
     window.tasks(list, "a");
     await window.showTask("a", ["a"]);
     for (let i = 0; i < 50 && attached.length < 8; i++) await window.settle();
-    return { fresh, ended, warning, critical, closed, writes, current, attached };
+    return { fresh, transient, ended, warning, critical, closed, writes, current, attached };
   })()`);
   expect(result).toEqual({
-    fresh: [], ended: ["ended"], warning: ["ended", "a", "b"], critical: ["ended", "a", "b", "c", "d"],
-    closed: ["ended", "a", "b", "c", "d", "busy"], writes: ["typing"], current: ["front"],
+    fresh: [], transient: [], ended: true, warning: ["a", "b"], critical: ["a", "b", "c", "d"],
+    closed: ["a", "b", "c", "d", "busy"], writes: ["typing", "next"], current: ["front"],
     attached: ["ended", "busy", "a", "b", "c", "d", "front", "a"],
   });
 });
