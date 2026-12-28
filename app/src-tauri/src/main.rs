@@ -35,6 +35,7 @@ mod lid;
 mod pty;
 mod read_grants;
 mod resources;
+mod storage;
 mod remote;
 mod remotecontrol;
 mod search;
@@ -223,6 +224,25 @@ fn search_sessions(agents: &[shifu::agent::Agent]) -> Vec<search::Session<'_>> {
 async fn resources_get() -> Result<resources::Resources, String> {
     off_main(resources::collect).await
 }
+
+/// Explicit, cancellable metadata inspection. No agent or transcript reader is started.
+#[tauri::command]
+async fn storage_inspect(app: AppHandle, id: String, session_ids: Vec<String>) -> Result<storage::Reading, String> {
+    let stop = app.state::<storage::Scans>().start(&id)?;
+    let home = app.state::<Config>().home.clone();
+    let codex = limits::codex_sessions_dir().parent().ok_or("missing Codex home")?.to_path_buf();
+    let screenshots = std::env::var_os("SHIFU_COMPUTER_HOME").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".shifu/computer")).join("screenshots");
+    let worker_app = app.clone();
+    off_main(move || {
+        let result = storage::collect(&codex, &home, &screenshots, session_ids, &stop);
+        worker_app.state::<storage::Scans>().finish(&id);
+        result
+    }).await?
+}
+
+#[tauri::command]
+fn storage_cancel(scans: State<'_, storage::Scans>, id: String) { scans.cancel(&id); }
 
 /// The conversations on screen in the window, sent by the page on every tab, split and focus change; a close in
 /// flight stops for one of them (`app_session::set_on_screen`). Cheap: no I/O.
@@ -1165,6 +1185,7 @@ fn main() {
         .manage(bots::Bots::default())
         .manage(limits::SlowLimits::default())
         .manage(search::SearchCache::default())
+        .manage(storage::Scans::default())
         .manage(power)
         .manage(remotecontrol::RemoteMacs::default())
         .manage(preview::Grants::default())
@@ -1283,6 +1304,8 @@ fn main() {
             bots_dir,
             role_refresh,
             resources_get,
+            storage_inspect,
+            storage_cancel,
             agent_close_idle,
             on_screen_set,
             hidden::window_hidden_set,

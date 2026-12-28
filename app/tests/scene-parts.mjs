@@ -32,6 +32,7 @@ export const parts = [
   {
     "tests/codex-title-real-bytes.test.mjs": 147,
     "tests/computer-watch.test.mjs": 119,
+    "tests/inspect-storage.test.mjs": 1,
   },
   {
     "tests/sidebar-resize.test.mjs": 141,

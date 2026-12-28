@@ -1,0 +1,14 @@
+.storage-dialog { color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 24px; width: min(850px, calc(100vw - 48px)); max-height: calc(100vh - 64px); overflow: hidden; box-sizing: border-box; font: inherit; }
+.storage-dialog[open] { display: flex; flex-direction: column; }
+.storage-content { overflow: auto; min-height: 0; }
+.storage-dialog > h2, .storage-dialog > p, .storage-actions { flex-shrink: 0; }
+.storage-dialog::backdrop { background: rgb(0 0 0 / 25%); }
+.storage-dialog h2 { font-size: 20px; margin: 0 0 20px; }
+.storage-dialog p { font-size: 13px; line-height: 1.6; }
+.storage-dialog table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.storage-dialog th { text-align: left; font-weight: 600; }
+.storage-dialog td, .storage-dialog th { padding: 10px 8px; vertical-align: top; }
+.storage-dialog td:not(:first-child) { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.storage-dialog small { display: block; font-size: 12px; overflow-wrap: anywhere; color: var(--text-2); max-width: 300px; }
+.storage-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 20px; }
+.membar-storage { margin: 12px 0 0; font: inherit; color: inherit; background: none; border: 0; padding: 6px 0; cursor: pointer; }
