@@ -775,10 +775,12 @@ pub(crate) fn box_state(kind: Kind, screen: &str) -> BoxState {
                 && rule.chars().all(|c| c == '─') && rule.chars().count() >= lines[at].trim_end().chars().count();
             if !rule.is_empty() && !bordered { return BoxState::Unknown }
             if !only_dim {
-                // Submitted messages also start with › and a blank line can follow them. On the older
-                // layout look for the footer before attributing visible text to the input box.
-                let footer = lines.get(at + 2).is_some_and(|line| footer_starts(line));
-                return if bordered || footer { BoxState::PossibleDraft } else { BoxState::Unknown };
+                // Submitted messages can start with a dim ›. For the older box require both the
+                // model line and the shortcut row below it, not a mention of shortcuts in a reply.
+                let legacy = lines[at].starts_with(marker) && !styled[at][0].1
+                    && lines.get(at + 2).is_some_and(|l| l.starts_with("  GPT-") || l.starts_with("  gpt-"))
+                    && lines.iter().skip(at + 3).any(|l| l.starts_with("  ← for agents · ? for shortcuts") || l.starts_with("  ? for shortcuts"));
+                return if bordered || legacy { BoxState::PossibleDraft } else { BoxState::Unknown };
             }
             let text: String = after.iter().filter(|(_, dim)| *dim).map(|(c, _)| c).collect();
             if text.trim() == "Ask Codex to do anything" { BoxState::Empty } else { BoxState::Unknown }
@@ -2320,6 +2322,7 @@ mod tests {
         // As captured from a real Codex (2026-12-06): plain model line, wrapped, bold marks in the footer.
         let real = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT-6.2-Astra medium · ~/Desktop/Workspace/nalu-dev · Review Shifu\n  code\n  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts";
         assert!(box_surely_empty(Kind::Codex, real));
+        assert_eq!(box_state(Kind::Codex, &real.replace("\x1b[2mAsk Codex to do anything\x1b[0m", "draft")), BoxState::PossibleDraft);
         // Without colour the placeholder and the same words typed look alike (review, 2026-12-06): awake.
         assert!(!box_surely_empty(Kind::Codex, "» Ask Codex to do anything\n\n  GPT-6.2-Sol xhigh\n  ← for agents · ? for shortcuts"));
         assert!(!box_surely_empty(Kind::Codex, "\x1b[0m» Ask Codex to do anything\n    the second line of a draft\n\n  GPT-6.2-Sol xhigh"));
@@ -2361,6 +2364,10 @@ mod tests {
     fn ambiguous_screens_do_not_diagnose_a_draft() {
         for screen in [
             "", "› old message", "› Ask Codex to do anything\n\n  footer",
+            "\x1b[1;2m› \x1b[0mhelp\n\n• Press ? for shortcuts.",
+            "\x1b[1m›\x1b[0m submitted\n\n  • Press ? for shortcuts.",
+            "\x1b[1;2m› \x1b[0msubmitted\n\n  GPT-5 migration plan",
+            "\x1b[1;2m› \x1b[0msubmitted\n\n  GPT-5 migration plan\n  ? for shortcuts",
             "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n────────────────────────────",
             "\x1b[1m»\x1b[0m draft\n  continuation\n\n  footer",
         ] {
