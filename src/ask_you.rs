@@ -258,7 +258,7 @@ fn cmd_withdraw(args: &[String]) -> Res<()> {
 /// its own (`asked_this_turn`), so that its record took the question for what it waits on: a finished turn that asks
 /// nothing, with no quick replies on its row. It is the same wait, so a row that was read stays read. None when its
 /// record does not say the question.
-fn asks_nothing(agent: &Agent, question: &str) -> Option<Agent> {
+pub(crate) fn asks_nothing(agent: &Agent, question: &str) -> Option<Agent> {
     let asked = crate::hook::asked_line(&printable(question)).unwrap_or_default();
     // 0.4.36 and earlier kept only the last 200 characters of that line.
     let on_question = agent.status == Status::NeedsReply

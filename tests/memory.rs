@@ -89,6 +89,12 @@ fn sleeper() {
         print!("\n{rule}\n\x1b[1m›\x1b[0m {text}\n{rule}\n  ? for shortcuts");
         std::io::stdout().flush().unwrap();
     }
+    // Any other screen, word for word.
+    if let Ok(screen) = std::env::var("SHIFU_TEST_SCREEN") {
+        use std::io::Write;
+        print!("\n{screen}");
+        std::io::stdout().flush().unwrap();
+    }
     write_new(&ready, "");
     std::thread::sleep(Duration::from_secs(600));
 }
@@ -1051,6 +1057,66 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     }
     // SAFETY: pids this test started.
     unsafe { libc::kill(drafting_pid, libc::SIGKILL); libc::kill(unread_pid, libc::SIGKILL) };
+}
+
+/// A task in Past Tasks stays there through what this Mac really does to its conversations (#636): Shifu's own sleep, the
+/// loss of every pane (a Mac restart), and the records written again at the next start of another conversation.
+#[test]
+fn a_past_task_stays_through_a_real_sleep_and_a_lost_server() {
+    let Some(_ending) = in_private_tmux("a_past_task_stays_through_a_real_sleep_and_a_lost_server") else { return };
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    server(&socket);
+    let cfg = app_session::Config { home: home.clone(), socket: socket.clone(), shifu_bin: "/usr/bin/false".into(), user_statusline: None };
+    let (empty, alone) = ("SHIFU_TEST_COMPOSER=", "SHIFU_TEST_ALONE=1");
+    let (first, first_pid) = conversation_env(&socket, &home, "claude-first", Status::NeedsReply, Some("saved-1"), &[empty, alone]);
+    let (second, second_pid) = conversation_env(&socket, &home, "claude-second", Status::NeedsReply, Some("saved-2"), &[empty, alone]);
+    // An older Codex, whose box has no rules around it.
+    let codex = |typed: &str| format!("SHIFU_TEST_SCREEN=\x1b[1m»\x1b[0m {typed}\n\n  \x1b[2mGPT-6.2-Sol xhigh · Main\x1b[0m\n  \x1b[2m← for agents · ? for shortcuts\x1b[0m");
+    let (third, third_pid) = conversation_env(&socket, &home, "codex-third", Status::NeedsReply, Some("saved-3"), &[&codex("\x1b[2mAsk Codex to do anything\x1b[0m"), alone]);
+    agent::save(&Agent { kind: Kind::Codex, command: "codex".into(), ..third }).unwrap();
+    let third = agent::load("codex-third").unwrap().unwrap();
+    write_new(&home.join("tasks.json"), &format!(r#"{{"current":"t-1","tasks":[{{"id":"t-1","project":"{0}","name":"Task","created_at":1,"agents":["claude-first","claude-second","codex-third"]}}]}}"#, home.display()));
+    let look = |kept: Option<&str>| app_session::past::check(&cfg, "t-1", kept, &|_| Ok(0)).unwrap();
+    let moved = look(None);
+    assert!(moved.reasons.is_empty() && moved.unclear.is_empty(), "{moved:?}");
+    let stays = |when: &str| {
+        let found = look(Some(&moved.fingerprint));
+        assert!(found.fingerprint == moved.fingerprint && found.reasons.is_empty() && found.unclear.is_empty(), "{when}: {found:?}");
+    };
+    stays("awake");
+    // Words typed there past Shifu's window are seen in the box alone, and a box that is not drawn yet may hold some. The task
+    // shows and its choice is kept.
+    let (mut others, mut missed) = (vec![], vec![]);
+    for (which, (member, shown)) in [(&second, "SHIFU_TEST_COMPOSER=half a reply".to_string()), (&second, "SHIFU_TEST_SCREEN=❯ an earlier prompt".into()),
+        (&second, "SHIFU_TEST_COMPOSER=\n  GPT-5 migration plan\n  Preserve the customer notes.".into()), (&third, codex("half a reply"))].into_iter().enumerate() {
+        let (other, pid) = conversation_env(&socket, &home, &format!("typing-{which}"), Status::NeedsReply, Some("saved-4"), &[&shown, alone]);
+        others.push(pid);
+        agent::save(&Agent { pane_id: other.pane_id, ..member.clone() }).unwrap();
+        let found = look(Some(&moved.fingerprint));
+        assert!(found.fingerprint == moved.fingerprint && found.reasons.is_empty(), "{shown}: {found:?}");
+        if found.unclear != [format!("{}: the input box has a draft or cannot be read", member.name)] { missed.push(shown); }
+        agent::save(member).unwrap();
+    }
+    assert!(missed.is_empty(), "not seen: {missed:#?}");
+    stays("its own box is empty");
+    app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&first) }, &|_| Ok(())).unwrap();
+    wait_for("the agent did not end", || !alive(first_pid));
+    assert!(agent::load("claude-first").unwrap().unwrap().asleep);
+    stays("one asleep, one awake");
+
+    tmux(&socket, &["kill-server"]);
+    wait_for("the panes did not close", || !alive(second_pid) && !alive(third_pid) && !others.iter().any(|pid| alive(*pid)));
+    wait_for("the server did not end", || Tmux::from_env().known_panes().is_ok_and(|panes| panes.is_empty()));
+    stays("every pane lost");
+    let launch = Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "/usr/bin/true"]).arg(&home).output().unwrap();
+    let after = agent::load("claude-second").unwrap().unwrap();
+    assert_eq!((after.status, after.asleep, after.pane_id.is_none()), (Status::Exited, false, true), "{launch:?}");
+    assert_ne!(after.rev, second.rev);
+    stays("their records written again");
+    // One that is not in Past Tasks is not moved so: only the first one is asleep.
+    let ended = "it ended without going to sleep: open it again and let it finish a turn first";
+    assert_eq!(look(None).unclear, [format!("claude-second: {ended}"), format!("codex-third: {ended}")]);
 }
 
 /// Shifu's own sleep leaves running a conversation whose present launch holds a live computer-use grant (#511): waking

@@ -6,7 +6,7 @@ use crate::agents_spec::{self, Launch};
 use crate::sign::Runner;
 use crate::app_session::FileStamp;
 use crate::launch::sh_word;
-use crate::status::{Status, WaitKind, ends_on_question};
+use crate::status::Status;
 use crate::taskfile::{self, TaskFile};
 use crate::tmux::Tmux;
 use std::path::{Path, PathBuf};
@@ -93,11 +93,6 @@ fn at_rest(home: &Path, tmux: &Tmux, record: &Agent, scan: Option<&QuestionScan>
     {
         status = Status::Idle;
     }
-    // A record from before waits had ids has only the line its turn ended on.
-    let question = || match &record.wait.current {
-        Some(wait) => matches!(wait.kind, WaitKind::QuestionTool | WaitKind::TurnQuestion),
-        None => record.waiting_for.as_deref().is_some_and(ends_on_question),
-    };
     match status {
         Status::Running => return left("还在干活", "is still working"),
         Status::Starting => return left("还在启动", "is still starting"),
@@ -105,8 +100,8 @@ fn at_rest(home: &Path, tmux: &Tmux, record: &Agent, scan: Option<&QuestionScan>
         Status::NeedsReply if !record.turn_done => {
             return left("上一轮没确认答完（可能在等回答提问）", "has no finished turn on record (it may be waiting on an answer to a question)");
         }
-        Status::NeedsReply if question() => return left("最后一句在提问，等人回答", "ended its last turn on a question and waits on the answer"),
-        Status::Exited if record.asleep && question() => return left("睡着前在提问，等人回答", "asked a question before it went to sleep and waits on the answer"),
+        Status::NeedsReply if record.asks_person() => return left("最后一句在提问，等人回答", "ended its last turn on a question and waits on the answer"),
+        Status::Exited if record.asleep && record.asks_person() => return left("睡着前在提问，等人回答", "asked a question before it went to sleep and waits on the answer"),
         Status::NeedsReply | Status::Idle | Status::Exited => {}
     }
     // One that ended by itself waits on nobody; one asleep still does, and comes back when answered.

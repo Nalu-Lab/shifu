@@ -413,6 +413,8 @@ export const claudeReadFolders = (name: string, review: boolean) => invoke<void>
 /** Exact identity-gated resume; never substitute the ordinary name-only relaunch. */
 export const agentResumeOriginal = (taskId: string, name: string, sessionId: string, cwd: string, kind: string) =>
   invoke<void>("agent_resume_original", { taskId, name, sessionId, cwd, kind });
-export const pastTasksCheck = (taskId: string) => invoke<import("./pasttasks").PastCheck>("pasttasks_check", { taskId });
+/** `kept`: the mark the task was moved with, to ask whether it stays; null to ask whether it may be moved. */
+export const pastTasksCheck = (taskId: string, kept: string | null) =>
+  invoke<import("./pasttasks").PastCheck>("pasttasks_check", { taskId, kept });
 
 export const pastTasksOpenDeliverable = (path: string) => invoke<void>("pasttasks_open_deliverable", { path });

@@ -65,7 +65,8 @@ pub struct Agent {
     pub session_id: Option<String>,
     pub last_message: Option<String>,
     /// One line on what it waits for while it needs the user: the question it asked, the command it wants approved,
-    /// or the closing line of its reply. `None` while it works, and in records written before this field existed.
+    /// or the closing line of its reply. `None` while it works, and in records written before this field existed. One that
+    /// ended keeps a question, or has an empty line when its last turn finished and asked nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
     /// Which tool call the pending approval is for (`hook::approval_key`: who asked, the tool, what it touches), so a
@@ -245,6 +246,15 @@ impl Agent {
     /// conversation it may have had is lost.
     pub fn never_began(&self) -> bool {
         self.prompted == Some(false)
+    }
+
+    /// Its record waits on the person's answer to a question. One from before waits had ids has only the line its turn
+    /// ended on.
+    pub fn asks_person(&self) -> bool {
+        match &self.wait.current {
+            Some(wait) => matches!(wait.kind, crate::status::WaitKind::QuestionTool | crate::status::WaitKind::TurnQuestion),
+            None => self.waiting_for.as_deref().is_some_and(crate::status::ends_on_question),
+        }
     }
 
     /// This record as a resume writes it before relaunching: `status` from now, and no finished turn on record
