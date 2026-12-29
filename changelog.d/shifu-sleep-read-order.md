@@ -1,2 +1,0 @@
-- 自动休眠检查发现还有程序在运行、端口在监听或电脑操作授权仍有效时，师傅会保留会话，跳过这次对整份 Codex 记录的读取。
-- When a running program, listening port or active computer-use approval rules out automatic sleep, Shifu leaves the conversation open without scanning its entire Codex transcript.
