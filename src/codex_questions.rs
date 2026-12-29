@@ -150,17 +150,29 @@ impl PendingQuestions {
                 .ok_or("a question call's arguments cannot be read")?;
             if let Some(h) = history.as_deref_mut() { h.track(event, items)?; }
         }
-        if event["type"] == "function_call_output"
-            && let Some(call) = event["call_id"].as_str().and_then(|id| self.calls.iter().find(|c| c.id == id))
-        {
+        if event["type"] == "function_call_output" && let Some(id) = event["call_id"].as_str() {
+            // An early answer can remove the open question before its receipt arrives.
+            // History checks track receipts independently until the end of the stream.
+            let open = self.calls.iter().find(|c| c.id == id);
+            let asynchronous = if let Some(h) = history.as_deref() {
+                matches!(h.receipts.get(id), Some(Receipt::Async))
+            } else {
+                let Some(call) = open else { return Ok(()) };
+                call.tool == "request_user_input_async"
+            };
             let output = match &event["output"] {
                 Value::String(raw) => serde_json::from_str::<Value>(raw).map_err(|e| format!("a question's result cannot be read: {e}"))?,
                 value => value.clone(),
             };
-            if call.tool == "request_user_input_async" && !output["accepted"].is_boolean() && !request_failed(&output) {
+            if asynchronous && !output["accepted"].is_boolean() && !request_failed(&output) {
                 return Err("a question's result says neither accepted, declined nor failed".into());
             }
-            if let Some(h) = history.as_deref_mut() { h.received(&call.id, &output)?; }
+            if let Some(h) = history.as_deref_mut() {
+                if asynchronous && output["accepted"] != true && open.is_none_or(|c| c.questions.iter().any(Option::is_none)) {
+                    return Err("a question was answered before it was declined".into());
+                }
+                h.received(id, &output)?;
+            }
         }
         self.observe_record(record, history.is_some());
         Ok(())
@@ -381,12 +393,28 @@ mod tests {
         assert!(read(&[call, output(json!({"accepted":true}))]).is_err());
     }
 
+    fn reply_with(fields: Value) -> Value {
+        let mut fields = fields;
+        fields["questionItemId"] = json!(["request_user_input_async", "q", 0]).to_string().into();
+        let body = json!([fields]);
+        json!({"type":"message","role":"user","content":[{
+            "type":"input_text","text":format!("<send_user_message_question_reply>{body}</send_user_message_question_reply>")}]})
+    }
+
+    #[test]
+    fn an_early_answer_does_not_bypass_later_receipt_checks() {
+        let call = question("request_user_input_async");
+        let reply = reply_with(json!({"answer":"Friday"}));
+        let accepted = output(json!({"accepted":true}));
+        assert_eq!(read(&[call.clone(), reply.clone(), accepted.clone()]), Ok(0));
+        assert!(read(&[call.clone(), reply.clone(), output(Value::Null)]).is_err());
+        assert!(read(&[call.clone(), reply.clone(), output(json!({"accepted":false}))]).is_err());
+        assert!(read(&[call, reply, accepted, output(json!({"accepted":false}))]).is_err());
+    }
+
     #[test]
     fn an_envelope_without_an_answer_cannot_clear_a_question() {
-        let id = json!(["request_user_input_async", "q", 0]).to_string();
-        let body = json!([{"questionItemId":id}]);
-        let reply = json!({"type":"message","role":"user","content":[{
-            "type":"input_text","text":format!("<send_user_message_question_reply>{body}</send_user_message_question_reply>")}]});
+        let reply = reply_with(json!({}));
         assert_ne!(read(&[question("request_user_input_async"), output(json!({"accepted":true})), reply]), Ok(0));
     }
 }

@@ -5,6 +5,8 @@ use shifu::agent::{Agent, Kind};
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
+#[cfg(target_os = "macos")]
+use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -23,6 +25,9 @@ struct Source {
 impl Source {
     fn at(path: PathBuf, m: &Metadata) -> Option<Self> {
         if !m.is_file() || m.nlink() != 1 || m.len() > MAX_BYTES { return None; }
+        // Do not open a File Provider placeholder and trigger a download during reconciliation.
+        #[cfg(target_os = "macos")]
+        if m.st_flags() & 0x4000_0000 != 0 { return None; } // UF_DATALESS
         Some(Self {
             path, identity: (m.dev(), m.ino()), length: m.len(),
             modified: (m.mtime(), m.mtime_nsec()), changed: (m.ctime(), m.ctime_nsec()),
@@ -69,6 +74,10 @@ impl<'a> Histories<'a> {
 
     pub(super) fn questions(&self, id: &str) -> io::Result<usize> {
         let source = self.0.get(id).and_then(Option::as_ref).ok_or_else(|| io::Error::other("no unique history"))?;
+        // Another member's check may have taken time since the directory walk.
+        if Source::at(source.path.clone(), &source.path.symlink_metadata()?).as_ref() != Some(source) {
+            return Err(io::Error::other("history changed"));
+        }
         let file = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&source.path)?;
         if Source::at(source.path.clone(), &file.metadata()?).as_ref() != Some(source) {
             return Err(io::Error::other("history changed"));
@@ -121,4 +130,20 @@ fn the_raw_limit_also_bounds_growth_that_decodes_to_nothing() {
     let mut growing = &bytes[..];
     assert!(read_source(&mut growing, size, true, "s").is_err());
     assert_eq!(growing.len(), 7, "the decoder must not consume the growing tail");
+}
+
+#[test]
+fn a_later_frame_cannot_request_a_larger_decoder_window() {
+    use std::io::Write;
+    let header = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\"}}\n";
+    let mut bytes = zstd::stream::encode_all(&header[..], 1).unwrap();
+    let mut encoder = zstd::stream::write::Encoder::new(&mut bytes, 1).unwrap();
+    encoder.window_log(24).unwrap();
+    encoder.write_all(b"{\"type\":\"event_msg\",\"payload\":{}}\n").unwrap();
+    // Emit the frame header before the encoder knows the small final content size.
+    encoder.flush().unwrap();
+    encoder.finish().unwrap();
+    let decoded = zstd::stream::decode_all(&bytes[..]).unwrap();
+    assert_eq!(count(&decoded[..], "s", MAX_BYTES).unwrap(), 0);
+    assert!(read_source(&bytes[..], bytes.len() as u64, true, "s").is_err());
 }

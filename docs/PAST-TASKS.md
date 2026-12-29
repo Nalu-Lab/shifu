@@ -24,7 +24,7 @@ The `shifu.past-tasks.v1` local preference stores one entry per task: task ident
 
 Past Tasks looks for one local transcript per Codex member under the configured sessions folder. A file ending in `-<session-id>.jsonl.zst` can be the only copy even when the Codex index still names `.jsonl`. Shifu reads either format directly, checks the opening session ID and follows questions, receipts and explicit answers to the end. An accepted asynchronous question still needs an answer. A lookup does not start a conversation, write a plain copy or change the index. Search, closing a conversation and delivering a reply keep their existing paths.
 
-Two matching files, a link in place of the file, a missing or conflicting identity, an unreadable event or an incomplete compressed stream keep the task in the Task List. Shifu checks for replacements, edits and new competing files before accepting a move. The lookup uses the existing search bounds of eight subdirectories and 200,000 entries. Each history is limited to 256 MiB on disk and after decoding, 16 MiB per line and an 8 MiB Zstandard window. Reaching a limit without verifying the entire history keeps the task visible.
+Two matching files, a link or an offloaded macOS file in place of a local transcript, a missing or conflicting identity, an unreadable event or an incomplete compressed stream keep the task in the Task List. Shifu checks for replacements, edits and new competing files before accepting a move. The lookup uses the existing search bounds of eight subdirectories and 200,000 entries. Each history is limited to 256 MiB on disk and after decoding, 16 MiB per line and an 8 MiB Zstandard window. Reaching a limit without verifying the entire history keeps the task visible.
 
 ## Read and resume paths
 
