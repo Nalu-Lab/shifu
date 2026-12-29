@@ -61,7 +61,8 @@ fn stand_in() {
     let mut it = StandIn {
         home, name, kind, run, hooks: plan["hook"].as_str().unwrap().into(), started: session.clone(), named: session.clone(), session, locks: Vec::new(),
         lock: plan["lock"].as_str().map(str::to_owned), hint: plan["hint"].as_str().unwrap_or("Ask Codex to do anything").into(),
-        phase: plan["mode"].as_str().unwrap().into(), draft: String::new(), unread: Vec::new(), told: false, told_new: false,
+        below: plan["below"].as_str().unwrap_or("").into(), codex_home: plan["codex_home"].as_str().unwrap_or("user/.codex").into(),
+        phase: plan["mode"].as_str().unwrap().into(), draft: plan["draft"].as_str().unwrap_or("").into(), unread: Vec::new(), told: false, told_new: false,
         ready: false, astray: false, done: 0, prompts: 0, marks: 0, turn: None,
     };
     it.live();
@@ -103,8 +104,11 @@ struct StandIn {
     locks: Vec<fs::File>,
     /// Codex: the conversation whose lock it takes instead of its own, or none at all (an empty name).
     lock: Option<String>,
-    /// What Codex writes in an empty box.
+    /// What Codex writes in an empty box, and what it asks below one.
     hint: String,
+    below: String,
+    /// Where Codex keeps its files: in the home of the person this child stands for (`elsewhere`).
+    codex_home: String,
     /// `load`, `load with a box` (as Codex shows it at times), `menu`, `box`, `approval`, or `exit`.
     phase: String,
     draft: String,
@@ -247,8 +251,7 @@ impl StandIn {
 
     fn take_lock(&mut self) {
         if self.kind != "codex" { return }
-        // Where Codex keeps them, in the home of the person this child stands for (`elsewhere`).
-        let locks = self.home.join("user/.codex/thread-writer-locks");
+        let locks = self.home.join(&self.codex_home).join("thread-writer-locks");
         fs::create_dir_all(&locks).unwrap();
         let held = self.lock.as_ref().unwrap_or(&self.session);
         if held.is_empty() { return }
@@ -318,7 +321,7 @@ impl StandIn {
             ("load", _) => screen.push_str("Resuming session\r\n"),
             ("menu", _) => screen.push_str("A new version is out\r\n\r\n› 1. Update now\r\n  2. Skip\r\n"),
             ("approval", _) => screen.push_str("Run make?\r\n\r\n› 1. Yes\r\n  2. No\r\n"),
-            (_, "codex") if draft.is_empty() => screen.push_str(&format!("\r\n› \x1b[2m{}\x1b[0m\r\n\r\n  gpt-5\r\n", self.hint)),
+            (_, "codex") if draft.is_empty() => screen.push_str(&format!("\r\n› \x1b[2m{}\x1b[0m\r\n\r\n  gpt-5\r\n{}", self.hint, self.below)),
             (_, "codex") => screen.push_str(&format!("\r\n› {draft}\x1b[2m\x1b[0m\r\n\r\n  gpt-5\r\n")),
             _ => screen.push_str(&format!("{rule}\r\n❯ {draft}\r\n{rule}\r\n  ⏵⏵ \x1b[2mbypass\x1b[0m")),
         }
@@ -360,7 +363,8 @@ fn elsewhere(test: &str) -> bool {
 }
 
 /// `faster`: how many times shorter the waits are. `logged`: Shifu runs tmux through a script that writes each command
-/// down in `tmux-calls` in the child's home, and fails to say what panes were started with while `tmux-deaf` is there.
+/// down in `tmux-calls` in the child's home, fails to say what panes were started with while `tmux-deaf` is there, and
+/// before it starts something in a pane runs the tmux command in `tmux-taken`, once.
 fn elsewhere_with(test: &str, faster: u32, logged: bool) -> bool {
     if std::env::var_os("SHIFU_WAKE_TEST_CHILD").is_some() {
         // SAFETY: getppid cannot fail.
@@ -376,9 +380,10 @@ fn elsewhere_with(test: &str, faster: u32, logged: bool) -> bool {
     let mut client = tmux.clone();
     if logged {
         client = home.join("tmux-logged");
-        let [calls, deaf, tmux] = [home.join("tmux-calls"), home.join("tmux-deaf"), tmux.clone()].map(|p| shifu::launch::sh_quote(p.to_str().unwrap()));
+        let [calls, deaf, taken, tmux] = [home.join("tmux-calls"), home.join("tmux-deaf"), home.join("tmux-taken"), tmux.clone()].map(|p| shifu::launch::sh_quote(p.to_str().unwrap()));
         common::write_script(&client, format!("#!/bin/sh\necho \"$*\" >> {calls}\n\
-            case \"$*\" in *pane_start_command*) if [ -e {deaf} ]; then exit 1; fi;; esac\nexec {tmux} \"$@\"\n"));
+            case \"$*\" in *pane_start_command*) if [ -e {deaf} ]; then exit 1; fi;;\n\
+            *respawn-pane*) if [ -e {taken} ]; then first=$(cat {taken}); rm {taken}; eval \"{tmux} -L $SHIFU_SOCKET $first\"; fi;; esac\nexec {tmux} \"$@\"\n"));
     }
     let mut child = Command::new(std::env::current_exe().unwrap());
     common::clean_env(&mut child, &user);
@@ -453,7 +458,7 @@ impl World {
         self.plan_with(mode, hook, json!({}));
     }
 
-    /// `more`: the `lock` it takes and the `hint` in its box, where they are not Codex's own.
+    /// `more`: what else `StandIn` reads from its plan, where it is not as in a Codex of today.
     fn plan_with(&self, mode: &str, hook: &str, mut more: Value) {
         more["mode"] = mode.into();
         more["hook"] = hook.into();
@@ -659,22 +664,29 @@ fn a_codex_behind_a_launcher_is_proven_back_by_the_lock_it_holds() {
 
 /// A Codex whose lock is held outside its pane (by its daemon, or by another Codex in the same session: here by this test),
 /// or that takes none, and that sends no hook, can prove nothing. Its message waits its whole time and then goes in. The
-/// second one stands for 0.140.0, which has no locks and other words in its empty box.
+/// second one stands for 0.140.0, which has no locks and other words in its empty box; the third has a launcher that sets
+/// another Codex home, where its receipts are read from then on.
 #[test]
 fn a_codex_that_can_prove_nothing_gets_its_message_when_the_whole_wait_is_over() {
     // Three seconds for the whole wait, well over what a start and a sender take by themselves.
     if elsewhere_with("a_codex_that_can_prove_nothing_gets_its_message_when_the_whole_wait_is_over", 10, false) { return }
-    for (name, hint, held) in [("codex-daemon", "Ask Codex to do anything", true), ("codex-old", "Explain this codebase", false)] {
+    for (name, plan, held) in [
+        ("codex-daemon", json!({"lock": ""}), true), ("codex-old", json!({"lock": "", "hint": "Explain this codebase"}), false),
+        ("codex-moved", json!({"codex_home": "user/codex-elsewhere"}), false),
+    ] {
         let world = World::new(name);
         let locks = world.home.join("user/.codex/thread-writer-locks");
         fs::create_dir_all(&locks).unwrap();
         let _held = held.then(|| fs::File::create(locks.join(format!("{FIRST}.lock"))).unwrap());
-        world.plan_with("box", "never", json!({"lock": "", "hint": hint}));
+        world.plan_with("box", "never", plan);
         let begun = Instant::now();
         let told = world.tell("without proof");
         assert!(told.status.success(), "{name}: {}", said(&told));
         assert!(begun.elapsed() >= Duration::from_secs(3), "{name}: it was taken to be back before the whole wait was over");
         assert!(!world.pending(), "{name}: the wait goes on");
+        let receipt: Value = serde_json::from_slice(&fs::read(world.home.join(format!("agents/.resumed-{name}"))).unwrap()).unwrap();
+        let moved = READS_LOCKS && name == "codex-moved";
+        assert!(receipt["codex_home"].as_str().unwrap().ends_with(if moved { "/user/codex-elsewhere" } else { "/user/.codex" }), "{receipt}");
         wait_for("the message did not go in", || { world.tick(); world.phase("without proof") == Some(Phase::Received) });
         assert_eq!((world.got(), world.runs()), (vec![(FIRST.into(), "without proof".into())], 1));
     }
@@ -690,6 +702,9 @@ fn a_codex_that_is_not_back_or_in_another_conversation_gets_nothing_however_long
     for (name, mode, plan, meanwhile) in [
         ("codex-loads", "load with a box", &none, ""), ("codex-menu", "menu", &none, ""), ("codex-words", "box", &none, "words"),
         ("codex-named", "box", &none, "names"), ("codex-astray", "box", &astray, ""),
+        // The box is there, with a question below it, or a draft that ends in the mark the box starts with.
+        ("codex-asks", "box", &json!({"lock": "", "below": "\r\nDo you trust the files in this folder?\r\nEnter to confirm\r\n"}), ""),
+        ("codex-mark", "box", &json!({"lock": "", "draft": "half a reply\n›"}), ""),
     ] {
         if name == "codex-astray" && !READS_LOCKS { continue }
         let world = World::new(name);
@@ -749,11 +764,11 @@ fn a_kind_that_can_prove_nothing_opens_without_waiting_for_a_proof() {
     }
 }
 
-/// What such an agent says of itself while it starts is taken at once, as after any other start: here that it is in another
-/// conversation.
+/// Such an agent that opens another conversation than the saved one holds up nobody either, and is followed there once its
+/// start has worked.
 #[test]
-fn a_kind_that_can_prove_nothing_is_followed_from_its_first_hook() {
-    if elsewhere("a_kind_that_can_prove_nothing_is_followed_from_its_first_hook") { return }
+fn a_kind_that_can_prove_nothing_is_followed_to_another_conversation() {
+    if elsewhere("a_kind_that_can_prove_nothing_is_followed_to_another_conversation") { return }
     let world = World::new("opencode-named");
     world.plan("load", "never");
     std::thread::scope(|scope| {
@@ -762,7 +777,31 @@ fn a_kind_that_can_prove_nothing_is_followed_from_its_first_hook() {
         world.act(&format!("names {SECOND}"));
         click.join().unwrap().unwrap();
     });
+    assert!(!world.pending(), "the start is still waited for");
+    world.act(&format!("names {SECOND}"));
     assert_eq!((world.record().session_id.as_deref(), world.pending()), (Some(SECOND), false));
+}
+
+/// Another program can take a conversation's free pane just before the wake starts in it. Whatever it shows, and however
+/// long that goes on, it is not what the wake started, and gets no message.
+#[test]
+fn a_program_that_took_the_pane_gets_no_message() {
+    if elsewhere_with("a_program_that_took_the_pane_gets_no_message", 30, true) { return }
+    let world = World::new("codex-taken");
+    world.click().unwrap();
+    world.sleep();
+    let pane = world.record().pane_id.unwrap();
+    let other = "printf '\\n› \\033[2mAsk Codex to do anything\\033[0m\\n\\n  gpt-5\\n'; exec sleep 60";
+    write_new(&world.home.join("tmux-taken"), &format!("respawn-pane -t {pane} {}", shifu::launch::sh_quote(other)));
+    assert!(!world.tell("too early").status.success());
+    assert!(!world.home.join("tmux-taken").exists() && world.pending(), "nothing took the pane");
+    // The wait of this one is the whole of it.
+    assert!(world.tell("for the other one").status.success());
+    let more = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < more { world.tick(); std::thread::sleep(Duration::from_millis(30)); }
+    let screen = world.tmux.run(["capture-pane", "-p", "-t", &pane]).unwrap();
+    assert!(screen.contains("Ask Codex to do anything") && !screen.contains("for the other one"), "{screen}");
+    assert_eq!((world.pending(), world.phase("for the other one"), world.runs()), (true, Some(Phase::Queued), 1));
 }
 
 /// Words typed before the box is there make its proof impossible (the box is not empty), and are no failed start: a click

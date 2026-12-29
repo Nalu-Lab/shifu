@@ -767,6 +767,16 @@ pub fn composer_empty(kind: Kind, screen: &str) -> bool {
     composer_empty_at(kind, screen, None)
 }
 
+/// `composer_empty`, for a Codex that nothing else shows to be back (`app_session::wake`): its box shows the words Codex
+/// writes in an empty one, whichever its version has, since a lone mark can be the last line of a draft; and nothing below
+/// the box waits for an answer.
+pub(crate) fn codex_box_waits(screen: &str) -> bool {
+    let plain: Vec<String> = screen.lines().map(|line| styled(line).iter().map(|(c, _)| c).collect()).collect();
+    let lines: Vec<&str> = plain.iter().map(String::as_str).collect();
+    composer_empty(Kind::Codex, screen) && composer_line(Kind::Codex, &lines).is_some_and(|(at, marker)|
+        lines[at].trim() != marker.to_string() && !crate::bridge::codex_asks(&lines[at..].join("\n")))
+}
+
 /// Stricter than `composer_empty`, for closing a conversation (#361), where a draft taken for empty is lost: only the
 /// layouts the agents draw today with nothing typed count, and anything else is a draft. Claude: the box's line holds
 /// nothing but dim text (its suggestion; with colour off, nothing at all), with the box's rules on the lines right

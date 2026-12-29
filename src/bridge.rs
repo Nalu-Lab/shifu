@@ -381,8 +381,12 @@ fn codex_startup_prompt(screen: &str) -> bool {
         // `»` from the Codex with the "← for agents" footer, `›` before it (see `inbox::composer_line`).
         && screen.lines().any(|line| matches!(line.trim(), "› Ask Codex to do anything" | "» Ask Codex to do anything"))
         && screen.contains("? for shortcuts")
-        && !["esc to interrupt", "Do you trust", "Would you like", "Enter to confirm", "› 1."]
-            .iter().any(|text| screen.contains(text))
+        && !codex_asks(screen)
+}
+
+/// Whether this part of Codex's screen says that it works, or waits for an answer.
+pub(crate) fn codex_asks(screen: &str) -> bool {
+    ["esc to interrupt", "Do you trust", "Would you like", "Enter to confirm", "› 1."].iter().any(|text| screen.contains(text))
 }
 
 const GROUPS: [(Status, &str, &str); 6] = [
