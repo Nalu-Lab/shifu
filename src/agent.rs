@@ -142,7 +142,8 @@ pub struct WaitRecord {
     /// can tell whether anything was started since (Past Tasks, `app_session::past`). 0 in records from before it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub begun: u64,
-    /// What `begun` was when a turn last finished, asking nothing and leaving nothing running (`Agent::settled`).
+    /// What `begun` was when the last turn finished, asking nothing and leaving nothing running (`Agent::settled`); 0
+    /// while it has not.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub done: u64,
 }
@@ -259,11 +260,11 @@ impl Agent {
         self.prompted == Some(false)
     }
 
-    /// Nothing is unfinished in it as far as its turns say: the last one that began also finished, asking nothing, or it
-    /// was never given one. Holds after it ended, which `turn_done` does not survive (a sleep, a wake, its own
-    /// SessionEnd). False when a record from before `WaitRecord::begun` cannot say.
+    /// Nothing is unfinished in it as far as its turns say: the last one that began also finished, asking nothing. Holds
+    /// after it ended, which `turn_done` does not survive (a sleep, a wake, its own SessionEnd). False for one never given
+    /// a turn, and when a record from before `WaitRecord::begun` cannot say.
     pub fn settled(&self) -> bool {
-        self.never_began() || (self.wait.begun > 0 && self.wait.done == self.wait.begun)
+        self.wait.begun > 0 && self.wait.done == self.wait.begun
     }
 
     /// This record as a resume writes it before relaunching: `status` from now, and no finished turn on record

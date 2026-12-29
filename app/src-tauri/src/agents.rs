@@ -604,6 +604,41 @@ impl SignoffsWatch {
     }
 }
 
+/// Whose questions were asked, answered or withdrawn since the last look. Each adds a file to `asks/`, which moves the
+/// folder's stamp: only then is it listed, and only the questions with a new file are read. An answer can come to a
+/// conversation that has ended and takes no message, so neither its record nor its inbox tells of it (#636). The first
+/// look only takes note.
+#[derive(Default)]
+struct AsksWatch {
+    stamp: Option<Option<FileStamp>>,
+    files: std::collections::HashSet<String>,
+}
+
+impl AsksWatch {
+    fn changed(&mut self, home: &Path) -> Vec<String> {
+        let dir = home.join("asks");
+        let real = dir.symlink_metadata().is_ok_and(|m| m.is_dir());
+        let stamp = if real { FileStamp::read(&dir).ok() } else { None };
+        let settled = stamp.as_ref().is_none_or(|stamp| !stamp.may_hide_changes(std::time::SystemTime::now()));
+        if settled && self.stamp.as_ref() == Some(&stamp) { return Vec::new(); }
+        let first = self.stamp.is_none();
+        let listed = if stamp.is_some() { std::fs::read_dir(&dir).ok() } else { None };
+        let files = listed.into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| [".json", ".reply", ".withdrawn"].iter().any(|end| name.ends_with(end))).collect();
+        self.stamp = Some(stamp);
+        let before = std::mem::replace(&mut self.files, files);
+        if first { return Vec::new(); }
+        let mut whose: Vec<String> = self.files.difference(&before).filter_map(|name| {
+            let record = dir.join(name.rsplit_once('.')?.0.to_string() + ".json");
+            let ask: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(record).ok()?).ok()?;
+            Some(["asker", "target"].iter().filter_map(|who| ask[who].as_str().map(str::to_string)).collect::<Vec<_>>())
+        }).flatten().collect();
+        whose.sort();
+        whose.dedup();
+        whose
+    }
+}
+
 /// The names whose value is not the same in both, sorted: one that came or went included.
 fn differing<T: PartialEq>(before: &HashMap<String, T>, now: &HashMap<String, T>) -> Vec<String> {
     let mut names: Vec<String> = before.keys().chain(now.keys()).filter(|name| before.get(*name) != now.get(*name)).cloned().collect();
@@ -648,6 +683,7 @@ pub fn spawn_watcher(app: AppHandle) {
         let mut newcomers = crate::taskgoals::NewcomerWatcher::default();
         let mut task_list = crate::tasks::FileWatch::default();
         let mut signoffs = SignoffsWatch::default();
+        let mut asks = AsksWatch::default();
         loop {
             // A sign-off was recorded (`shifu sign`): the page reads the tasks awaiting the master's again.
             let signed = signoffs.changed(&agent::shifu_home());
@@ -676,10 +712,11 @@ pub fn spawn_watcher(app: AppHandle) {
             });
             // This consumes the inbox pump's existing observation: no extra directory scan or timer.
             // Unlike the minute-old held-message hint, a newly pending or unknown input restores Past Tasks now: the
-            // event names whose inbox it is, so that only their own task is looked at.
-            let whose = differing(&pending_state, inbox.pending_state());
+            // event names whose inbox or question it is, so that only their own task is looked at.
+            let mut whose = differing(&pending_state, inbox.pending_state());
+            if !whose.is_empty() { pending_state.clone_from(inbox.pending_state()); }
+            whose.extend(asks.changed(&agent::shifu_home()));
             if !whose.is_empty() {
-                pending_state.clone_from(inbox.pending_state());
                 if let Err(e) = app.emit("pasttasks-state-changed", whose) {
                     eprintln!("shifu-app: emit pasttasks-state-changed failed: {e}");
                 }
@@ -1704,6 +1741,29 @@ mod tests {
         assert_eq!(watch.changed(&home), ["t-1"], "the other task's is as it was");
         std::fs::remove_file(home.join("signoffs/t-2.jsonl")).unwrap();
         assert_eq!(watch.changed(&home), ["t-2"]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_watcher_names_whose_question_was_asked_answered_or_withdrawn() {
+        let home = own_temp_dir("past-asks-watch");
+        let asks = home.join("asks");
+        let mut watch = AsksWatch::default();
+        assert!(watch.changed(&home).is_empty(), "no folder yet");
+        std::fs::create_dir(&asks).unwrap();
+        std::fs::write(asks.join("ask-1.json"), r#"{"id":"ask-1","asker":"a","target":"b"}"#).unwrap();
+        assert_eq!(watch.changed(&home), ["a", "b"]);
+        assert!(watch.changed(&home).is_empty(), "named once, also while the stamp could hide a change");
+        std::fs::write(asks.join("ask-you-2.json"), r#"{"id":"ask-you-2","asker":"c","target":null}"#).unwrap();
+        std::fs::write(asks.join("ask-1.wait"), "").unwrap();
+        assert_eq!(watch.changed(&home), ["c"]);
+        std::fs::write(asks.join("ask-1.reply"), "Yes").unwrap();
+        assert_eq!(watch.changed(&home), ["a", "b"]);
+        std::fs::write(asks.join("ask-you-2.withdrawn"), "{}").unwrap();
+        std::fs::write(asks.join("ask-bad.json"), "{").unwrap();
+        assert_eq!(watch.changed(&home), ["c"]);
+        // What was there when the app opened is seen by the first look at each task.
+        assert!(AsksWatch::default().changed(&home).is_empty());
         std::fs::remove_dir_all(home).unwrap();
     }
 

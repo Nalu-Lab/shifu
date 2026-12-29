@@ -59,13 +59,12 @@ fn check_with(cfg: &Config, id: &str, kept: Option<&str>, system: &dyn System) -
         return Err("Task identity is invalid".into());
     }
     let (task, members) = task_now(cfg, id)?;
-    let (fingerprint, mut reasons) = look(cfg, &task, &members)?;
+    let (fingerprint, found) = look(cfg, &task, &members)?;
     let moved_on = |now: &str| kept.is_some_and(|kept| kept != now).then(|| "Something came to this task since it was moved".to_string());
     if let Some(reason) = moved_on(&fingerprint) {
-        reasons.push(reason);
-        return Ok(Check { fingerprint, reasons, unclear: vec![] });
+        return Ok(Check { fingerprint, reasons: found.into_iter().chain([reason]).collect(), unclear: vec![] });
     }
-    let mut unclear = Vec::new();
+    let (mut reasons, mut unclear) = (Vec::new(), Vec::new());
     for member in members {
         match standing(&cfg.home, &member, kept.is_some(), system) {
             Ok(()) => {}
@@ -74,7 +73,9 @@ fn check_with(cfg: &Config, id: &str, kept: Option<&str>, system: &dyn System) -
         }
     }
     let (task, members) = task_now(cfg, id)?;
-    let (after, _) = look(cfg, &task, &members)?;
+    // What waits now, not what waited when the look began: a sign-off is in no mark.
+    let (after, found) = look(cfg, &task, &members)?;
+    reasons.splice(0..0, found);
     if after != fingerprint {
         let Some(reason) = moved_on(&after) else { return Err("Task changed during the check".into()) };
         reasons.push(reason);
@@ -180,8 +181,7 @@ fn look(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(String, 
         if ![&ask.asker, &ask.target].into_iter().flatten().any(|name| members.iter().any(|member| member.name == *name)) { continue; }
         mark.add(&id);
         for end in ["reply", "withdrawn"] {
-            let there = asks.join(format!("{id}.{end}")).try_exists().map_err(|e| e.to_string())?;
-            mark.add(if there { end } else { "" });
+            mark.add(if bytes(&asks.join(format!("{id}.{end}")))?.is_some() { end } else { "" });
         }
     }
     match crate::sign::task_state(&cfg.home, &task.id)? {

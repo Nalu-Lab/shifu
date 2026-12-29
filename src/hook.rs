@@ -396,8 +396,11 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     if (status == Status::Running && agent.status != Status::Running) || (agent.turn_done && !next.turn_done && TURN_EVENTS.contains(&event)) {
         next.wait.begun += 1;
     }
-    if next.turn_done && !next.pending_work && next.wait.current.as_ref().is_some_and(|wait| wait.kind == WaitKind::TurnDone) {
-        next.wait.done = next.wait.begun;
+    // Only the last thing a turn reported can say that all of it finished: a reply that takes a finished one's place and
+    // asks something opens it again.
+    if TURN_EVENTS.contains(&event) {
+        let finished = next.turn_done && !next.pending_work && next.wait.current.as_ref().is_some_and(|wait| wait.kind == WaitKind::TurnDone);
+        next.wait.done = if finished { next.wait.begun } else { 0 };
     }
     // The app knows by this time which reply the person has read: one that takes the place of another, with no work seen
     // in between, is not read yet.
@@ -1095,9 +1098,8 @@ mod tests {
         let step = |a: &Agent, event: &str, raw: &str| apply_event(a, event, &parse_input(raw), 200);
         let done = r#"{"session_id":"s","last_assistant_message":"Done."}"#;
         let fresh = Agent { prompted: Some(false), ..agent(Status::Starting) };
-        assert!(fresh.settled(), "never given a turn");
         let idle = step(&fresh, "SessionStart", r#"{"session_id":"s","source":"startup"}"#);
-        assert_eq!((idle.wait.begun, idle.settled()), (0, true));
+        assert_eq!((idle.wait.begun, idle.settled()), (0, false), "no turn, so none that finished");
         let running = step(&idle, "UserPromptSubmit", r#"{"session_id":"s"}"#);
         assert_eq!((running.wait.begun, running.settled()), (1, false));
         let busy = step(&step(&running, "PreToolUse", r#"{"session_id":"s","tool_name":"Bash"}"#), "PostToolUse", r#"{"session_id":"s","tool_name":"Bash"}"#);
@@ -1119,6 +1121,9 @@ mod tests {
             assert_eq!((open.wait.begun, open.settled()), (2, false), "{event}");
             assert!(step(&step(&open, "UserPromptSubmit", r#"{"session_id":"s"}"#), "Stop", done).settled());
         }
+        // Another reply in the place of the finished one, with no work seen in between.
+        let asks = step(&finished, "Stop", r#"{"session_id":"s","last_assistant_message":"Merge?"}"#);
+        assert!(asks.turn_done && !asks.settled() && !step(&asks, "SessionEnd", r#"{"session_id":"s"}"#).settled());
         // A record from before the counts says nothing either way, and is saved as it was.
         let old = agent(Status::Exited);
         assert!(!old.settled());

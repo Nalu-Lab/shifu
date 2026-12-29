@@ -233,6 +233,10 @@ fn questions_between_other_conversations_leave_a_past_task_where_it_is() {
     let you = world.ask_you("a");
     assert_eq!(world.verdict("t-1", &kept), Verdict::Returns);
     assert!(world.look("t-1", None).unwrap().reasons[0].contains("an answer is pending"));
+    // Something else in the answer's place is no answer.
+    fs::create_dir(world.cfg.home.join(format!("asks/{you}.reply"))).unwrap();
+    assert!(world.look("t-1", None).is_err());
+    fs::remove_dir(world.cfg.home.join(format!("asks/{you}.reply"))).unwrap();
     world.write(&format!("asks/{you}.reply"), "Yes");
     world.moved("t-1");
 }
@@ -346,6 +350,9 @@ fn a_task_whose_conversations_ended_without_sleeping_can_be_moved() {
     };
     refused(&|world| world.prompt("a"));
     refused(&|world| { world.prompt("a"); world.hook("a", "Interrupt", r#"{"session_id":"$"}"#); });
+    // Another reply in the finished one's place, which asks; its own end then takes the wait with it.
+    refused(&|world| { world.hook("a", "Stop", r#"{"session_id":"$","last_assistant_message":"Shall I merge?"}"#); world.hook("a", "SessionEnd", r#"{"session_id":"$"}"#); });
+    refused(&|world| { let new = world.load("a"); world.save(&Agent { prompted: Some(false), turn_done: false, wait: Default::default(), ..new }); });
     refused(&|world| world.hook("a", "PostToolUse", r#"{"session_id":"$","tool_name":"Bash","agent_id":"sub-1"}"#));
     refused(&|world| { world.prompt("a"); world.hook("a", "Stop", r#"{"session_id":"$","last_assistant_message":"Shall I merge?"}"#); });
     refused(&|world| { world.prompt("a"); world.hook("a", "Stop", r#"{"session_id":"$","last_assistant_message":"Done.","background_tasks":[{"id":"1"}]}"#); });
@@ -464,6 +471,32 @@ fn text_is_seen_only_in_a_box_that_is_drawn() {
     assert!(holds_text(Kind::Codex, &codex("half a reply"), None));
     assert!(!holds_text(Kind::Codex, &codex("\x1b[2mAsk Codex to do anything\x1b[0m"), None));
     assert!(!holds_text(Kind::Kimi, &codex("half a reply"), None), "a box Shifu cannot read");
+}
+
+/// `World`, where something happens while the check is at its members.
+struct Meanwhile<'a>(&'a World, &'a dyn Fn(&World));
+
+impl System for Meanwhile<'_> {
+    fn questions(&self, session: &str) -> Res<usize> { self.0.questions(session) }
+    fn approval(&self, name: &str) -> Option<&'static str> { (self.1)(self.0); self.0.approval(name) }
+    fn status(&self, record: &Agent) -> Res<Status> { self.0.status(record) }
+    fn at_rest(&self, record: &Agent) -> Result<(), Stop> { self.0.at_rest(record) }
+    fn drafted(&self, record: &Agent) -> bool { self.0.drafted(record) }
+}
+
+#[test]
+fn what_comes_while_a_task_is_looked_at_counts_against_it() {
+    let world = World::new("meanwhile");
+    let kept = world.moved("t-1");
+    let sign = |w: &World| w.write("signoffs/t-1.jsonl", "{\"task_id\":\"t-1\",\"by\":\"a\",\"verdict\":\"approved\",\"at\":1,\"task\":\"Task\",\"checked\":\"Checked rows\",\"commit\":null}\n");
+    for kept in [None, Some(kept.as_str())] {
+        assert_eq!(check_with(&world.cfg, "t-1", kept, &Meanwhile(&world, &sign)).unwrap().reasons, ["Awaiting your sign-off"]);
+        world.remove("signoffs/t-1.jsonl");
+    }
+    let message = |w: &World| w.message("a", "m", "received");
+    assert!(check_with(&world.cfg, "t-1", None, &Meanwhile(&world, &message)).unwrap_err().contains("changed during the check"));
+    world.remove("inbox/a/m.json");
+    assert_eq!(check_with(&world.cfg, "t-1", Some(&kept), &Meanwhile(&world, &message)).unwrap().reasons.len(), 1);
 }
 
 /// SplitMix64: the same walk on every run.
@@ -585,7 +618,7 @@ impl Walk {
         let idle = live && !self.truth[name].open && self.truth[name].question.is_none() && !self.world.body(name).approval;
         // Shifu's record of this one cannot be read: nothing Shifu does reaches it until it can.
         let lost = self.damage.as_ref().is_some_and(|(file, ..)| file.starts_with("agents/"));
-        let action = if lost { 20 } else { random.below(32) };
+        let action = if lost { 20 } else { random.below(35) };
         let said = |what: &str| format!("{what} {name}");
         if lost && random.below(3) > 0 { return "waiting".into(); }
         match action {
@@ -746,6 +779,14 @@ impl Walk {
                 self.world.write("asks/ask-1.lock", "");
                 "reordered".into()
             }
+            // The person clears what they had typed there.
+            33 | 34 if live && self.world.body(name).draft => { self.world.with(name, |body| body.draft = false); said("undrafted") }
+            32 if idle && !self.truth[name].woken => {
+                self.world.hook(name, "Stop", r#"{"session_id":"$","last_assistant_message":"Shall I merge?"}"#);
+                self.truth(name).open = true;
+                self.cause(name);
+                said("asks-after-all")
+            }
             // The person sees to everything that waits there, and it finishes its turn.
             27..=31 if !self.finished_one(name) || self.world.body(name).draft => {
                 self.cause(name);
@@ -768,7 +809,7 @@ impl Walk {
 fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one() {
     let mut random = Random(0x636);
     let mut reached = BTreeMap::new();
-    let (rounds, steps) = (120, 80);
+    let (rounds, steps) = (200, 80);
     for _ in 0..rounds {
         let mut walk = Walk::new(std::mem::take(&mut reached));
         for _ in 0..steps {
@@ -793,7 +834,7 @@ fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one(
         "Shows after damaged", "Shows after drafted",
         // With one.
         "Returns after asked", "Returns after replied", "Returns after asked-you", "Returns after messaged", "Returns after working",
-        "Returns after wants-an-answer", "Returns after sub-agent-of", "Returns after member", "Returns after signed", "Returns after repaired",
+        "Returns after asks-after-all", "Returns after wants-an-answer", "Returns after sub-agent-of", "Returns after member", "Returns after signed", "Returns after repaired",
     ] {
         assert!(reached.get(what).is_some_and(|times| *times >= 3), "the walk hardly reached {what:?}:\n{}", seen.join("\n"));
     }
