@@ -1057,6 +1057,7 @@ fn walk(name: &str, seed: u64, steps: usize, seen: &mut BTreeMap<String, usize>)
             let (runs, asleep, live) = (world.runs(), world.shown().asleep, world.live());
             let phase = live.as_ref().map_or(String::new(), |t| t["phase"].as_str().unwrap().into());
             let unproven = world.pending();
+            let session = world.record().session_id;
             // Who comes to it in this step.
             let mut clicks = 0;
             let mut commands = Vec::new();
@@ -1143,12 +1144,13 @@ fn walk(name: &str, seed: u64, steps: usize, seen: &mut BTreeMap<String, usize>)
             answers.extend(clicks.into_iter().map(|click| match click.join().unwrap() { Ok(()) => (false, true, String::new()), Err(e) => (false, false, e) }));
             let state = settle(world, &sent, &story);
             story.push_str(&format!(" => {state}"));
-            // A start is refused, or reported, only when it failed; a message also when the person went elsewhere under it,
-            // or an approval is up.
+            // A start is refused, or reported, only when it failed; a message also when the record followed the person
+            // elsewhere under it, or an approval is up.
+            let moved = world.record().session_id != session;
             let failed = (runs.max(1)..=world.runs()).any(|n| world.truth_of(n).is_none_or(|t| t["alive"] == false));
             for (message, ok, answer) in answers {
                 let still = answer.contains("still running");
-                let excused = failed || still && !message || message && (what == "new" || phase == "approval" || what == "approval");
+                let excused = failed || still && !message || message && (moved || phase == "approval" || what == "approval");
                 assert!(ok || excused, "refused for no reason: {answer}\n{story}");
             }
             count(state);
