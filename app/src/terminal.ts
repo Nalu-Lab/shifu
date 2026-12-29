@@ -182,6 +182,9 @@ export class TerminalPanel implements IContentRenderer {
   private ptyId: number | null = null;
   private opened = false;
   private parkTimer: number | undefined;
+  private parkedAt = 0;
+  private dropsInFlight = 0;
+  private writeUnconfirmed = false;
   private attaching = false;
   private needsReattach = false;
   /** Told about everything typed, so input-method text xterm.js dropped is sent once (see imeinput.ts). */
@@ -250,6 +253,8 @@ export class TerminalPanel implements IContentRenderer {
     this.dockVisible = () => params.api.isVisible;
     params.api.onDidGroupChange(() => (this.group = params.api.group));
     if (!this.opened) this.open();
+    this.unsubscribe ??= subscribe(() => this.onAgents());
+    this.onAgents();
     params.api.onDidActiveChange(({ isActive }) => {
       if (isActive && !keyboardStays) this.focusWhenShown(params.api);
     });
@@ -351,15 +356,15 @@ export class TerminalPanel implements IContentRenderer {
       e.preventDefault();
       e.stopPropagation();
       // The DataTransfer is emptied once this handler returns; take what is needed now.
-      void this.dropFiles(fileUris(data.getData("text/uri-list")), Array.from(data.files)).catch(reportError);
+      this.dropsInFlight++;
+      void this.dropFiles(fileUris(data.getData("text/uri-list")), Array.from(data.files))
+        .catch(reportError).finally(() => { this.dropsInFlight--; });
     });
     this.term.onResize(({ cols, rows }) => this.size?.want(cols, rows));
     // A hidden panel has no size; fit and attach only once it is laid out. While an edge is dragged, once the drag
     // ends (refits.ts).
     this.resizeObserver = new ResizeObserver(() => refitAfterDrag(this.refit));
     this.resizeObserver.observe(this.host);
-    this.unsubscribe = subscribe(() => this.onAgents());
-    this.onAgents();
   }
 
   private onKey(e: KeyboardEvent): boolean {
@@ -910,7 +915,8 @@ export class TerminalPanel implements IContentRenderer {
     }
     // Sending a message takes the program back to its latest output.
     if (data.includes("\r")) this.strip.reset();
-    this.afterScroll(send);
+    // A focus change or a reply to a terminal query does not end the person's reading.
+    this.afterScroll(send, !automaticReport(data));
   }
 
   /** Wheel turns from the scroll bar: the same reports a mouse over the middle of the terminal sends. */
@@ -943,7 +949,11 @@ export class TerminalPanel implements IContentRenderer {
   /** Writes `data` to the attached client; true once it was written. */
   private async send(data: string): Promise<boolean> {
     if (this.ptyId === null || !data) return false;
+    // A timeout can leave the native write queued. The next successful write through the
+    // same pane gate confirms that the earlier job has finished. Never retry its bytes here.
+    this.writeUnconfirmed = true;
     await ptyWrite(this.ptyId, data);
+    this.writeUnconfirmed = false;
     return true;
   }
 
@@ -1008,6 +1018,7 @@ export class TerminalPanel implements IContentRenderer {
         return;
       }
       this.ptyId = id;
+      this.writeUnconfirmed = false;
       this.size = new PtySize((c, r) => ptyResize(id, c, r), reportError, cols, rows);
       this.size.want(this.term.cols, this.term.rows);
       this.outbox.attach(id);
@@ -1020,6 +1031,7 @@ export class TerminalPanel implements IContentRenderer {
           this.held?.end();
           this.outbox.invalidate();
           this.ptyId = null;
+          if (TerminalPanel.parked.get(this.name) === this) return this.destroy();
           this.size = null;
           this.strip.setConnection(false, null);
           this.strip.reset();
@@ -1080,6 +1092,21 @@ export class TerminalPanel implements IContentRenderer {
   private static readonly PARK_LIMIT = 6;
   private static readonly PARK_MS = 10 * 60_000;
 
+  private get inUse(): boolean {
+    return this.draftSince !== null || this.scrolled || this.outbox.busy || this.writeUnconfirmed || this.dropsInFlight > 0;
+  }
+
+  /** Keep quick task switches warm even under pressure. At warning spare the two newest views,
+   *  at critical consider all. Only the tmux client goes away. Its conversation stays running. */
+  static trimParked(critical: boolean, now = performance.now()): void {
+    const pool = TerminalPanel.parked;
+    let older = pool.size - (critical ? 0 : 2);
+    for (const panel of pool.values()) {
+      if (older-- <= 0) break;
+      if (now - panel.parkedAt >= 30_000 && !panel.inUse) panel.destroy();
+    }
+  }
+
   /** The parked panel for `agent` if there is one, else a new panel. */
   static create(agent: string): TerminalPanel {
     const panel = TerminalPanel.parked.get(agent);
@@ -1093,27 +1120,29 @@ export class TerminalPanel implements IContentRenderer {
     // A press still waiting belongs to a screen that is leaving the page: it is dropped, not sent on later.
     this.held?.end();
     const pool = TerminalPanel.parked;
-    if (!this.opened || this.ptyId === null || pool.has(this.name) || findAgent(this.name)?.exited) {
+    if (!this.opened || this.ptyId === null || pool.has(this.name) || (findAgent(this.name)?.exited && !this.inUse)) {
       this.destroy();
       return;
     }
+    // A failed pane lookup can briefly say "exited". Only the client's final read retires
+    // a parked view on disconnect. Refresh the banner and agent state on reuse in init().
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    this.group = undefined;
+    this.dockVisible = () => false;
+    window.clearTimeout(this.retryTimer);
     pool.set(this.name, this);
+    this.parkedAt = performance.now();
     this.parkTimer = window.setTimeout(() => {
-      if (pool.get(this.name) === this) {
-        pool.delete(this.name);
-        this.destroy();
-      }
+      if (pool.get(this.name) === this) this.destroy();
     }, TerminalPanel.PARK_MS);
     // Over the limit: the longest parked goes (a Map iterates in insertion order).
-    while (pool.size > TerminalPanel.PARK_LIMIT) {
-      const [name, oldest] = pool.entries().next().value!;
-      pool.delete(name);
-      window.clearTimeout(oldest.parkTimer);
-      oldest.destroy();
-    }
+    while (pool.size > TerminalPanel.PARK_LIMIT) pool.values().next().value!.destroy();
   }
 
   private destroy(): void {
+    if (TerminalPanel.parked.get(this.name) === this) TerminalPanel.parked.delete(this.name);
+    window.clearTimeout(this.parkTimer);
     this.destroyed = true;
     this.held?.end();
     window.clearTimeout(this.retryTimer);

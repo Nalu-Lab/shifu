@@ -168,6 +168,7 @@ function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
   }
 }
 import { type Place, Workspace } from "./workspace";
+import { TerminalPanel } from "./terminal";
 import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
@@ -891,6 +892,7 @@ async function main() {
   /** The saved task is back on screen after startup (see `ready` below). */
   let startupShown = false;
   const memoryBar = new MemoryBar({
+    trimTerminals: TerminalPanel.trimParked,
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
     openAgent: (name) => { hideProgress(); workspace.open(name); },
     notify: (title, body) => void notifySend(MEMORY_NOTICE, title, body).catch(reportError),
