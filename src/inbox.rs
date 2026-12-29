@@ -979,7 +979,7 @@ fn current_target(input: &Input, tmux: &Tmux) -> Res<bool> {
         return Ok(agent.kind == Kind::Codex && matches!(status, Status::Starting | Status::Idle)
             && pane_pid(tmux, &input.pane)? == pid);
     }
-    Ok(takes_typing(input, &agent, status) && !crate::app_session::wake::moved_on(&crate::agent::shifu_home(), &agent))
+    Ok(takes_typing(input, &agent, status))
 }
 
 fn fifo_key(input: &Input) -> (u64, &str) {

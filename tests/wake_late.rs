@@ -59,9 +59,9 @@ fn stand_in() {
     let run = (1..).find(|n| fs::OpenOptions::new().write(true).create_new(true).open(home.join(format!("run-{name}-{n}"))).is_ok()).unwrap();
     let plan: Value = serde_json::from_slice(&fs::read(home.join(format!("plan-{name}"))).unwrap()).unwrap();
     let mut it = StandIn {
-        home, name, kind, run, hooks: plan["hook"].as_str().unwrap().into(), started: session.clone(), session, lock: None,
+        home, name, kind, run, hooks: plan["hook"].as_str().unwrap().into(), started: session.clone(), named: session.clone(), session, locks: Vec::new(),
         phase: plan["mode"].as_str().unwrap().into(), draft: String::new(), unread: Vec::new(), told: false, told_new: false,
-        ready: false, astray: false, done: 0, used: false, prompts: 0, marks: 0, turn: None,
+        ready: false, astray: false, done: 0, prompts: 0, marks: 0, turn: None,
     };
     it.live();
 }
@@ -74,10 +74,12 @@ struct StandIn {
     /// When it sends the hook that says the saved conversation is back: `early` (while it still loads), `now` (with the
     /// box), or only when told to (`never`).
     hooks: String,
-    /// The conversation it was started for, and the one it is in.
+    /// The conversation it was started for, the one it is in, and the last one its hooks have named.
     started: String,
     session: String,
-    lock: Option<fs::File>,
+    named: String,
+    /// Codex: the writer lock of every conversation it has been in. The real one (0.180.0-alpha.5.1) keeps them all.
+    locks: Vec<fs::File>,
     /// `load`, `menu`, `box`, `approval`, or `exit`.
     phase: String,
     draft: String,
@@ -85,12 +87,11 @@ struct StandIn {
     /// A hook has said it is back in the conversation it was started for; one has said it is in another.
     told: bool,
     told_new: bool,
-    /// Its box has been empty in the conversation it was started for, with that conversation's writer lock held.
+    /// Its box has been empty while it held the writer lock of the conversation it was started for (Codex), or in that
+    /// conversation (Claude).
     ready: bool,
     /// Something was pasted while no input box was there to take it.
     astray: bool,
-    /// Something happened in it since it started that its hooks tell: a prompt, an approval.
-    used: bool,
     done: usize,
     prompts: usize,
     /// How many times it has read `MARK`.
@@ -149,25 +150,21 @@ impl StandIn {
         match words[..] {
             ["box"] if matches!(self.phase.as_str(), "load" | "menu") => self.show_box(),
             ["hook"] if self.session == self.started && !self.told => self.resumed(),
-            ["new", id, how] if self.phase == "box" => {
-                let left = std::mem::replace(&mut self.session, id.into());
+            ["new", id, ref lost @ ..] if self.phase == "box" => {
+                self.session = id.into();
                 self.told_new = false;
                 self.draft.clear();
-                // `lazy`: the new conversation's lock is taken only with the first prompt there.
-                self.lock = None;
-                if how != "lazy" { self.take_lock() }
+                self.take_lock();
                 self.draw();
-                // Codex says that it went on only with the first prompt there. Here it says so at once where nothing
-                // else could tell; a look that began before the old lock was let go has ended by then.
-                std::thread::sleep(Duration::from_millis(if how == "loud" { 0 } else { 500 }));
-                if how == "loud" || !self.can_be_known(&left, how) {
+                // Claude says at once that the person went on, unless that hook is lost. Codex says so only with the first
+                // prompt there (`submit`).
+                if self.kind == "claude" && lost.is_empty() {
                     self.hook("SessionStart", json!({"source": "clear"}));
-                    self.told_new = true;
+                    self.said();
                 }
             }
             ["approval"] if self.phase == "box" && self.draft.is_empty() => {
                 self.phase = "approval".into();
-                self.used = true;
                 self.draw();
                 self.hook("PermissionRequest", json!({"tool_name": "Bash", "tool_input": {"command": "make"}}));
                 self.said();
@@ -181,17 +178,6 @@ impl StandIn {
             ["exit"] => self.exit(),
             _ => {}
         }
-    }
-
-    /// Whether Shifu can know without a hook that this has left conversation `left`: from an unfinished wake, which proves
-    /// nothing any more, or, when `left` is the one that was woken, from the writer locks it holds. Holding none says
-    /// something only when the old one was seen at the proof, and nothing has happened in the conversation since.
-    fn can_be_known(&self, left: &str, how: &str) -> bool {
-        let agents = self.home.join("agents");
-        if agents.join(format!(".wake-{}", self.name)).exists() { return true }
-        let Ok(proof) = fs::read(agents.join(format!(".resumed-{}", self.name))) else { return false };
-        let proof: Value = serde_json::from_slice(&proof).unwrap();
-        READS_LOCKS && proof["session"] == left && (how == "quiet" || proof["held_lock"] == true && !self.used)
     }
 
     fn exit(&mut self) -> ! {
@@ -229,6 +215,7 @@ impl StandIn {
 
     fn said(&mut self) {
         if self.session == self.started { self.told = true } else { self.told_new = true }
+        self.named = self.session.clone();
     }
 
     fn take_lock(&mut self) {
@@ -237,7 +224,7 @@ impl StandIn {
         let locks = self.home.join("user/.codex/thread-writer-locks");
         fs::create_dir_all(&locks).unwrap();
         let lock = locks.join(format!("{}.lock", self.session));
-        self.lock = Some(fs::OpenOptions::new().create(true).append(true).open(lock).unwrap());
+        self.locks.push(fs::OpenOptions::new().create(true).append(true).open(lock).unwrap());
     }
 
     /// Reads what is there within `wait` milliseconds; whether there was anything.
@@ -282,16 +269,13 @@ impl StandIn {
         if self.draft.is_empty() { return }
         let text = std::mem::take(&mut self.draft);
         self.prompts += 1;
-        self.used = true;
-        if self.lock.is_none() { self.take_lock() }
-        let got = json!({"session": self.session, "text": text}).to_string();
+        // The first prompt of a conversation it has said nothing about yet.
+        let unsaid = self.session != self.started && !self.told_new && self.turn.is_none();
+        let got = json!({"session": self.session, "text": text, "unsaid": unsaid}).to_string();
         write_new(&self.home.join(format!("got-{}-{}-{}", self.name, self.run, self.prompts)), &got);
         self.draw();
         let mut hooks = vec![("UserPromptSubmit", json!({"prompt": text})), ("Stop", json!({"last_assistant_message": "Done."}))];
-        // The first prompt of a conversation it went on to quietly (`act`).
-        if self.kind == "codex" && self.session != self.started && !self.told_new && self.turn.is_none() {
-            hooks.insert(0, ("SessionStart", json!({"source": "startup"})));
-        }
+        if self.kind == "codex" && unsaid { hooks.insert(0, ("SessionStart", json!({"source": "startup"}))) }
         self.send(hooks);
     }
 
@@ -311,7 +295,7 @@ impl StandIn {
         let mut out = std::io::stdout().lock();
         out.write_all(screen.as_bytes()).unwrap();
         out.flush().unwrap();
-        self.ready |= self.phase == "box" && self.draft.is_empty() && self.session == self.started;
+        self.ready |= self.phase == "box" && self.draft.is_empty() && (self.kind == "codex" || self.session == self.started);
     }
 
     fn hook(&self, event: &str, input: Value) {
@@ -320,7 +304,7 @@ impl StandIn {
 
     fn write_truth(&self) {
         let truth = json!({
-            "pid": std::process::id(), "phase": self.phase, "started": self.started, "session": self.session, "draft": self.draft,
+            "pid": std::process::id(), "phase": self.phase, "started": self.started, "session": self.session, "named": self.named, "draft": self.draft,
             "told": self.told, "told_new": self.told_new, "ready": self.ready, "astray": self.astray, "done": self.done, "busy": self.turn.is_some(),
         });
         let path = self.home.join(format!("truth-{}-{}", self.name, self.run));
@@ -532,10 +516,15 @@ impl World {
 
     /// Every prompt submitted to the stand-in: the conversation it was in, and the text.
     fn got(&self) -> Vec<(String, String)> {
+        self.prompts().into_iter().map(|(session, text, _)| (session, text)).collect()
+    }
+
+    /// `got`, and whether it was the first prompt in a conversation the program had said nothing about.
+    fn prompts(&self) -> Vec<(String, String, bool)> {
         let start = format!("got-{}-", self.name);
         fs::read_dir(&self.home).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&start)).filter_map(|e| {
             let got: Value = serde_json::from_slice(&fs::read(e.path()).ok()?).ok()?;
-            Some((got["session"].as_str()?.into(), got["text"].as_str()?.into()))
+            Some((got["session"].as_str()?.into(), got["text"].as_str()?.into(), got["unsaid"] == true))
         }).collect()
     }
 
@@ -662,19 +651,19 @@ fn panes_are_read_whole_without_a_utf8_locale() {
 #[test]
 fn a_new_conversation_after_a_late_wake_is_followed_and_gets_no_message_of_the_old_one() {
     if elsewhere("a_new_conversation_after_a_late_wake_is_followed_and_gets_no_message_of_the_old_one") { return }
-    // Said by the start of the new conversation, or only by the first prompt in it.
-    for (name, how) in [("codex-new", "loud"), ("claude-new", "loud"), ("codex-quiet", "quiet"), ("claude-quiet", "quiet")] {
+    // Claude says it at once, or, when that hook is lost, with the first prompt in the new conversation, as Codex does.
+    for (name, lost) in [("codex-new", ""), ("claude-new", ""), ("claude-lost", " lost")] {
         let world = World::new(name);
         world.plan("load", "never");
         assert!(world.tell("for the old one").status.success());
-        // Its box is never empty, so only a hook could prove it back.
+        // Its box is never seen empty, so only a hook could prove it back.
         world.person("typed");
         world.act("box");
         world.person("clear");
-        world.act(&format!("new {SECOND} {how}"));
-        if how == "quiet" {
-            for _ in 0..3 { world.tick() }
+        world.act(&format!("new {SECOND}{lost}"));
+        if name != "claude-new" {
             world.person("typed there");
+            for _ in 0..3 { world.tick() }
             world.person("submit");
         }
         wait_for("the record did not follow the person", || { world.tick(); world.record().session_id.as_deref() == Some(SECOND) });
@@ -782,30 +771,6 @@ fn the_queue_asks_tmux_nothing_about_a_conversation_without_an_unfinished_wake()
     assert_eq!([look(&shown), look(&shown), look(&shown)], [0, 0, 0], "back");
 }
 
-/// A Codex that was proven back, and in which the person then goes on to another conversation, says so only with their first
-/// prompt there. What was sent to the old conversation is held until then, and goes into neither.
-#[test]
-fn a_new_conversation_codex_has_not_said_gets_no_message_of_the_old_one() {
-    // Only the writer locks can tell, and Shifu reads them on macOS only.
-    if !READS_LOCKS || elsewhere("a_new_conversation_codex_has_not_said_gets_no_message_of_the_old_one") { return }
-    for how in ["quiet", "lazy"] { for hook in ["never", "now"] {
-        let world = World::new(&format!("codex-{how}-{hook}"));
-        world.plan("box", hook);
-        world.click().unwrap();
-        assert!(!world.pending());
-        world.act(&format!("new {SECOND} {how}"));
-        assert_eq!(world.truth().unwrap()["told_new"], false, "{how} {hook}: it said so");
-        assert!(world.tell("for the old one").status.success());
-        for _ in 0..4 { world.tick() }
-        assert_eq!((world.phase("for the old one"), world.got()), (Some(Phase::Queued), vec![]), "{how} {hook}");
-        world.person("mine");
-        world.person("submit");
-        wait_for("the record did not follow", || world.record().session_id.as_deref() == Some(SECOND));
-        wait_for("the message was not given up", || { world.tick(); world.phase("for the old one") == Some(Phase::Cancelled) });
-        assert_eq!(world.got(), [(SECOND.into(), "mine".into())], "{how} {hook}");
-    } }
-}
-
 /// A wake that ends because the person went on elsewhere leaves no moment in which the old conversation looks open.
 #[test]
 fn a_wake_is_over_only_once_the_record_has_moved_on() {
@@ -815,12 +780,15 @@ fn a_wake_is_over_only_once_the_record_has_moved_on() {
         world.plan("load", "never");
         world.click().unwrap();
         world.act("box");
-        assert!(name.starts_with("claude") || !READS_LOCKS || world.pending());
+        assert!(world.pending());
         // Whatever the hook that ends the wake has to wait for: here the log it writes to.
         let log = fs::OpenOptions::new().create(true).truncate(false).write(true).open(world.home.join(".sleep.log.lock")).unwrap();
         log.lock().unwrap();
         std::thread::scope(|scope| {
-            let moved = scope.spawn(|| world.act(&format!("new {SECOND} loud")));
+            let moved = scope.spawn(|| {
+                world.act(&format!("new {SECOND}"));
+                if name.starts_with("codex") { for what in ["mine", "submit"] { world.person(what) } }
+            });
             wait_for("the wake did not end", || !world.pending() || world.record().session_id.as_deref() == Some(SECOND));
             assert_eq!(world.record().session_id.as_deref(), Some(SECOND), "{name}: the wake was over before the record moved");
             log.unlock().unwrap();
@@ -828,6 +796,88 @@ fn a_wake_is_over_only_once_the_record_has_moved_on() {
         });
         assert!(!world.pending());
     }
+}
+
+/// Two conversations: one asks the other, its wait runs out, and the answer comes later. `goes`: what the asker does.
+fn a_late_answer(asker: &str, goes: &str) {
+    let (asker, target) = (World::new(asker), World::new(&format!("claude-knows-{asker}")));
+    let back = |world: &World| { world.plan("box", "now"); world.click().unwrap(); assert!(!world.pending()) };
+    let wakes = |world: &World| { world.plan("load", "never"); world.click().unwrap(); assert!(world.pending()) };
+    let goes_on = || {
+        asker.act(&format!("new {SECOND}"));
+        // Codex says so only now, and until then nobody can tell (`KNOWN_LIMIT`): no queue looks in between here.
+        if asker.name.starts_with("codex") { for what in ["mine", "submit"] { asker.person(what) } }
+        wait_for("the record did not follow", || asker.record().session_id.as_deref() == Some(SECOND));
+    };
+    back(&asker);
+    let mut ask = asker.shifu(&["ask", &target.name, "--wait", "0", "the question"]);
+    ask.env("SHIFU_ID", &asker.name).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let asked = if goes == "on while the question waits for its target" {
+        target.plan("load", "never");
+        let asking = ask.spawn().unwrap();
+        wait_for("the target was not woken", || target.pending() && target.live().is_some());
+        goes_on();
+        target.act("box");
+        asking.wait_with_output().unwrap()
+    } else {
+        back(&target);
+        ask.output().unwrap()
+    };
+    assert!(asked.status.success(), "{}", said(&asked));
+    let id = fs::read_dir(asker.home.join("asks")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .map(|e| serde_json::from_slice::<Value>(&fs::read(e.path()).unwrap()).unwrap())
+        .find(|ask| ask["asker"] == *asker.name).unwrap()["id"].as_str().unwrap().to_owned();
+    let mut reply = target.shifu(&["reply", &id, "the answer"]);
+    let saved = asker.home.join("asks").join(format!("{id}.reply"));
+    let arrived = || asker.got().into_iter().filter(|(_, text)| text.contains("the answer") || text.contains("the question")).map(|(session, _)| session).collect::<Vec<_>>();
+    match goes {
+        "nowhere" => {
+            let mut replying = reply.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            wait_for("the answer did not go in", || { asker.tick(); asker.phase("the answer") == Some(Phase::Received) });
+            assert!(replying.wait().unwrap().success());
+            assert_eq!(arrived(), [FIRST]);
+        }
+        "on once the answer waits for it" => {
+            asker.sleep();
+            wakes(&asker);
+            let mut replying = reply.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            wait_for("the answer was not queued", || asker.phase("the answer") == Some(Phase::Queued));
+            asker.act("box");
+            goes_on();
+            wait_for("the answer was not given up", || { asker.tick(); asker.phase("the answer") == Some(Phase::Cancelled) });
+            replying.wait().unwrap();
+            assert!(arrived().is_empty(), "{:?}", asker.got());
+        }
+        _ => {
+            if !goes.starts_with("on while") { goes_on() }
+            if goes == "on, and that one is being woken" { asker.sleep(); wakes(&asker) }
+            let replied = reply.output().unwrap();
+            assert!(replied.status.success() && said(&replied).contains(saved.to_str().unwrap()), "{}", said(&replied));
+            for _ in 0..4 { asker.tick() }
+            assert!(asker.messages("the answer").is_empty() && arrived().is_empty(), "{goes}: {:?} {:?}", asker.messages("the answer"), asker.got());
+        }
+    }
+    assert_eq!(fs::read_to_string(saved).unwrap(), "the answer");
+}
+
+/// A question's answer is for the conversation that asked, not for whichever is open under its name by then.
+#[test]
+fn a_late_answer_goes_only_into_the_claude_conversation_that_asked() {
+    if elsewhere("a_late_answer_goes_only_into_the_claude_conversation_that_asked") { return }
+    a_late_answer("claude-asks-1", "nowhere");
+    a_late_answer("claude-asks-2", "on");
+    a_late_answer("claude-asks-3", "on, and that one is being woken");
+    a_late_answer("claude-asks-4", "on once the answer waits for it");
+    a_late_answer("claude-asks-5", "on while the question waits for its target");
+}
+
+#[test]
+fn a_late_answer_goes_only_into_the_codex_conversation_that_asked() {
+    if elsewhere("a_late_answer_goes_only_into_the_codex_conversation_that_asked") { return }
+    a_late_answer("codex-asks-1", "nowhere");
+    a_late_answer("codex-asks-2", "on");
+    a_late_answer("codex-asks-3", "on, and that one is being woken");
+    a_late_answer("codex-asks-4", "on once the answer waits for it");
 }
 
 /// tmux not saying which pane is whose is no sign that none is open: nothing else is started, and nothing is given up.
@@ -933,6 +983,19 @@ struct Sent {
     stopped: bool,
 }
 
+/// What no test here asks for, because nothing outside Codex can tell: after `/new` it sends no hook before the first prompt
+/// there, and keeps the old conversation's writer lock. A message still waiting for the old one can then become that first
+/// prompt. The walk counts how often it does. Everything after it is held to the rule again.
+const KNOWN_LIMIT: &str = "(known limit: a waiting message was the first prompt after a silent /new)";
+
+/// How many of `sent` met `KNOWN_LIMIT`.
+fn strayed(world: &World, sent: &[Sent]) -> usize {
+    let prompts = world.prompts();
+    sent.iter().filter(|message| world.messages(&message.text).first().is_some_and(|now| prompts.iter().any(|(session, prompt, unsaid)| {
+        *unsaid && Some(session) != now.session_id.as_ref() && (*prompt == now.text || prompt.contains(&message.text))
+    }))).count()
+}
+
 /// What the rule says about how things stand, given what the program itself says. `Ok` with a word for the state once
 /// they stand as they should; `Err` with what is still wrong.
 fn settled(world: &World, sent: &[Sent], story: &str) -> Result<String, String> {
@@ -953,27 +1016,27 @@ fn settled(world: &World, sent: &[Sent], story: &str) -> Result<String, String> 
         // One that had come back and then ended by itself has ended; any other is asleep as before.
         if !shown.asleep && !is("told") && !is("told_new") && !is("ready") { return Err("a start that failed did not leave it asleep".into()) }
     } else {
-        let here = record.session_id.as_deref() == truth.as_ref().and_then(|t| t["session"].as_str());
         let by_lock = READS_LOCKS && record.kind == Kind::Codex;
-        // Proven, now or at some time in this run; and whether a look now must find it so.
-        let could = if went_on { is("told_new") } else { is("told") || by_lock && is("ready") };
-        let must = if went_on { is("told_new") } else { is("told") || by_lock && phase == "box" && !draft };
-        if went_on && !is("told_new") && !is("told") && !is("ready") && !pending { return Err("nothing proved the wake, and it is over".into()) }
-        if !went_on && !could && !pending { return Err("nothing proved the wake, and it is over".into()) }
+        // What its hooks have said, or, for Codex, its locks: it keeps that of the conversation it was started for wherever
+        // the person goes in it. Whether a look now must find the wake proven, and whether one can have.
+        let said = is("told") || word("named") != word("started");
+        let must = said || by_lock && phase == "box" && !draft;
+        if !said && !(by_lock && is("ready")) && !pending { return Err("nothing proved the wake, and it is over".into()) }
         if must && pending { return Err("it is back and the wake is still open".into()) }
-        if must && !here { return Err("the record is in another conversation than the program".into()) }
+        if must && record.session_id != Some(word("named")) { return Err("the record is in another conversation than the program has said".into()) }
         if record.pane_id.is_none() { return Err("the record does not name the pane its program runs in".into()) }
         if pending != (shown.status == Status::Starting) { return Err(format!("the wake is {} and it shows as {:?}", if pending { "open" } else { "over" }, shown.status)) }
         if phase == "approval" && shown.status != Status::NeedsApproval { return Err("an approval does not show".into()) }
         if is("busy") { return Err("it is still in a turn".into()) }
-        open = must && phase == "box" && !draft;
+        // Whether a held message is still held or goes in while the program has not said where it is: see `KNOWN_LIMIT`.
+        open = must && phase == "box" && !draft && (!went_on || is("told_new"));
     }
-    let got = world.got();
+    let got = world.prompts();
     let mut held = 0;
     for message in sent {
         let text = &message.text;
         let records = world.messages(text);
-        let inside: Vec<_> = got.iter().filter(|(_, prompt)| prompt.contains(text.as_str()) || records.iter().any(|r| r.text == *prompt)).collect();
+        let inside: Vec<_> = got.iter().filter(|(_, prompt, _)| prompt.contains(text.as_str()) || records.iter().any(|r| r.text == *prompt)).collect();
         if records.len() > 1 || inside.len() > 1 { panic!("{text} went in twice: {records:?} {inside:?}\n{story}") }
         match message.taken {
             Some(true) if records.is_empty() => panic!("{text} was taken and is nowhere\n{story}"),
@@ -981,8 +1044,12 @@ fn settled(world: &World, sent: &[Sent], story: &str) -> Result<String, String> 
             _ => {}
         }
         let Some(now) = records.first() else { assert!(inside.is_empty(), "{text} went in without a record"); continue };
-        if inside.iter().any(|(session, _)| Some(session) != now.session_id.as_ref()) { panic!("{text} went into another conversation: {now:?} {inside:?}\n{story}") }
         if message.stopped && !inside.is_empty() { panic!("{text} was stopped and went in\n{story}") }
+        if let Some((_, _, unsaid)) = inside.first().filter(|(session, ..)| Some(session) != now.session_id.as_ref()) {
+            // Only as the very first prompt there, and only once: it never counts as received, nor is it sent again.
+            if *unsaid && record.kind == Kind::Codex && now.phase == Phase::Written { continue }
+            panic!("{text} went into another conversation: {now:?} {inside:?}\n{story}");
+        }
         match &now.phase {
             Phase::Received if inside.len() == 1 => {}
             Phase::Cancelled if inside.is_empty() => {
@@ -1033,6 +1100,7 @@ fn walk(name: &str, seed: u64, steps: usize, seen: &mut BTreeMap<String, usize>)
     let mut sent: Vec<Sent> = Vec::new();
     let mut story = format!("{name}, seed {seed}:");
     let mut sessions = 0;
+    let mut astray = 0;
     let over = AtomicBool::new(false);
     struct Stop<'a>(&'a AtomicBool);
     impl Drop for Stop<'_> {
@@ -1119,9 +1187,7 @@ fn walk(name: &str, seed: u64, steps: usize, seen: &mut BTreeMap<String, usize>)
                         "submit" | "clear" => world.person(what),
                         "new" => {
                             sessions += 1;
-                            // Claude says at once that it went on; Codex, for /new, only with the first prompt.
-                            let how = if name.starts_with("codex") { dice.of(&["loud", "quiet", "quiet", "lazy", "lazy"]) } else { "loud" };
-                            world.act(&format!("new 0a1b2c3d-0000-4000-8000-{sessions:012x} {how}"));
+                            world.act(&format!("new 0a1b2c3d-0000-4000-8000-{sessions:012x}"));
                         }
                         "sleep" => world.sleep(),
                         _ => world.act(what),
@@ -1144,6 +1210,12 @@ fn walk(name: &str, seed: u64, steps: usize, seen: &mut BTreeMap<String, usize>)
             answers.extend(clicks.into_iter().map(|click| match click.join().unwrap() { Ok(()) => (false, true, String::new()), Err(e) => (false, false, e) }));
             let state = settle(world, &sent, &story);
             story.push_str(&format!(" => {state}"));
+            let now = strayed(world, &sent);
+            if now > astray {
+                story.push_str(&format!(" {KNOWN_LIMIT}"));
+                count(KNOWN_LIMIT.into());
+                astray = now;
+            }
             // A start is refused, or reported, only when it failed; a message also when the record followed the person
             // elsewhere under it, or an approval is up.
             let moved = world.record().session_id != session;

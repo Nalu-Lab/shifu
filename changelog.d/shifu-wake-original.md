@@ -1,2 +1,2 @@
-- 叫醒休眠对话时，Shifu 会确认原会话已经接回，启动再慢，消息也会在它回来后送到，只送一次，只送进原来的对话。程序刚启动就退出时可按原编号重试。命令行会区分「未入队」「已排队」「送达未确认」和「已收到」。（还没装）
-- Shifu verifies that the original conversation has resumed. However long the start takes, a message arrives once the conversation is back, exactly once and only there. If the program exits on startup, retry with the saved session ID. The CLI distinguishes Not queued, Queued, Delivery unconfirmed and Received. (Not installed yet.)
+- 叫醒休眠对话时，Shifu 会确认原会话已经接回，启动再慢，消息也会在它回来后送到，只送一次。`shifu ask` 迟到的答复只送进当初提问的对话。程序刚启动就退出时可按原编号重试。命令行会区分「未入队」「已排队」「送达未确认」和「已收到」。（还没装）
+- Shifu verifies that the original conversation has resumed. However long the start takes, a message arrives once the conversation is back, and only once. A late answer to `shifu ask` goes only to the conversation that asked. If the program exits on startup, retry with the saved session ID. The CLI distinguishes Not queued, Queued, Delivery unconfirmed and Received. (Not installed yet.)

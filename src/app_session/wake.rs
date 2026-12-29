@@ -50,9 +50,6 @@ pub(super) struct Attempt {
     codex_home: Option<PathBuf>,
     owner: Option<Target>,
     conflicting_session: bool,
-    /// Codex's process held this conversation's writer lock when it was proven back (`moved_on`).
-    #[serde(default)]
-    held_lock: bool,
 }
 
 impl Attempt {
@@ -66,7 +63,7 @@ impl Attempt {
             created: a.created_at, cwd: a.cwd.clone(), kind: a.kind,
             was_asleep: a.asleep || previous.as_ref().is_some_and(|old| old.was_asleep),
             task: task.map(str::to_owned),
-            confirmed_pane: None, codex_home: None, owner: None, conflicting_session: false, held_lock: false,
+            confirmed_pane: None, codex_home: None, owner: None, conflicting_session: false,
         };
         forget_verified(home, &a.name)?;
         attempt.save(home, &a.name)?;
@@ -337,49 +334,20 @@ pub(crate) fn receipt_home(home: &Path, a: &Agent) -> Res<Option<PathBuf>> {
 /// This relies on the pane's own process holding the writer lock, which is so for a Codex started with the
 /// `-c hooks…` flags Shifu passes (`launch`; seen with 0.180.0-alpha.5.1). Started without them, Codex leaves the lock
 /// to its background app-server daemon, and then only a hook can confirm the session.
+///
+/// Known limit: after `/new` that process holds the new conversation's lock and still this one's, and Codex sends no hook
+/// before the first prompt there. Until then nothing here can tell that the person has gone on.
 fn codex_ready(tmux: &Tmux, pane: &str, pid: i32, id: &str, home: &Path) -> bool {
-    let Ok(screen) = tmux.probe(&["capture-pane", "-e", "-p", "-t", pane]) else { return false };
-    !screen.contains("Resuming session") && crate::inbox::box_surely_empty(Kind::Codex, &screen) && holds_writer(pid, id, home)
-}
-
-/// Whether process `pid` has the writer lock of conversation `id` open.
-fn holds_writer(pid: i32, id: &str, home: &Path) -> bool {
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') { return false }
     let writer = home.join("thread-writer-locks").join(format!("{id}.lock"));
     if !writer.is_file() { return false }
+    let Ok(screen) = tmux.probe(&["capture-pane", "-e", "-p", "-t", pane]) else { return false };
+    if screen.contains("Resuming session") || !crate::inbox::box_surely_empty(Kind::Codex, &screen) { return false }
     let mut cmd = std::process::Command::new("/usr/sbin/lsof");
     cmd.args(["-nP", "-a", "-p", &pid.to_string(), "-t", "--"]).arg(&writer);
     let limits = crate::subprocess::Limits { timeout: Duration::from_secs(1), max_bytes: 256, own_group: true };
     crate::subprocess::run(&mut cmd, &limits).is_ok_and(|o| !o.timed_out() && o.status.is_some_and(|s| s.success())
         && String::from_utf8_lossy(&o.stdout).trim() == pid.to_string())
-}
-
-/// Whether the person has gone on to another conversation in a woken Codex that has not said so: its hook for that can
-/// come only with the first prompt there, and a message for the saved conversation must not be that prompt (#637). Asked
-/// right before one is typed.
-///
-/// Its process then has another conversation's writer lock open and no longer this one's. Or none at all: that counts only
-/// when it held this one's as it was proven back and nothing has happened in the conversation since, for nobody promises
-/// that an idle Codex keeps the lock for good. What cannot be told is no sign that it moved, as on Linux without `lsof`.
-pub(crate) fn moved_on(home: &Path, a: &Agent) -> bool {
-    if a.kind != Kind::Codex { return false }
-    let ready = verified_path(home, &a.name);
-    let Ok(proof) = Attempt::read(&ready) else { return false };
-    if !proof.matches(a) || proof.confirmed_pane != a.pane_id { return false }
-    let (Some(owner), Some(locks)) = (proof.owner, proof.codex_home.map(|h| h.join("thread-writer-locks"))) else { return false };
-    // As `lsof` names the files, with every link followed.
-    let Ok(locks) = locks.canonicalize() else { return false };
-    let mut cmd = std::process::Command::new("/usr/sbin/lsof");
-    cmd.args(["-nP", "-a", "-p", &owner.pid.to_string(), "-Fn"]);
-    let limits = crate::subprocess::Limits { timeout: Duration::from_secs(1), max_bytes: 1024 * 1024, own_group: true };
-    let Ok(out) = crate::subprocess::run(&mut cmd, &limits) else { return false };
-    if out.timed_out() || !out.status.is_some_and(|s| s.success()) { return false }
-    let files = String::from_utf8_lossy(&out.stdout);
-    let held: Vec<&Path> = files.lines().filter_map(|line| line.strip_prefix('n')).map(Path::new).filter(|file| file.parent() == Some(&locks)).collect();
-    if held.contains(&locks.join(format!("{}.lock", proof.session)).as_path()) { return false }
-    let untouched = || fs::metadata(&ready).and_then(|file| file.modified()).ok()
-        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).is_some_and(|at| a.status_since <= at.as_secs());
-    !held.is_empty() || proof.held_lock && untouched()
 }
 
 /// The current member's last successful wake is the only proof retained. Replace it
@@ -475,7 +443,6 @@ impl Wake {
         let proven = !attempt.conflicting_session
             && (ack || provider.as_deref().is_some_and(|p| codex_ready(tmux, pane, target.pid, &attempt.session, p)));
         if !proven || process(tmux, pane) != Some(target) { return Ok(Seen::NotYet) }
-        let held_lock = provider.as_deref().is_some_and(|p| !ack || holds_writer(target.pid, &attempt.session, p));
 
         let _lock = agent::lock()?;
         let Some((now, mut proof)) = self.current(cfg)? else { return Ok(Seen::Elsewhere) };
@@ -484,16 +451,13 @@ impl Wake {
         if proof.conflicting_session || (ack && proof.confirmed_pane.as_deref() != Some(pane))
             || now.status == Status::Exited || Target::of(target.pid) != Some(target) { return Ok(Seen::NotYet) }
         self.attempt.check_task(cfg, &now)?;
-        // Not after the time of the proof's file, or it would look as if something had happened since (`moved_on`).
-        let at = now_secs();
         if !ack || provider.is_some() {
             proof.confirmed_pane = Some(pane.to_owned());
             proof.codex_home = provider;
-            proof.held_lock = held_lock;
             proof.save(&cfg.home, name)?;
         }
         if now.status == Status::Starting && now.kind == Kind::Codex {
-            agent::save(&Agent { status: Status::Idle, status_since: at, ..now })?;
+            agent::save(&Agent { status: Status::Idle, status_since: now_secs(), ..now })?;
         }
         fs::rename(path(&cfg.home, name), verified_path(&cfg.home, name)).map_err(|e| e.to_string())?;
         drop(_lock);

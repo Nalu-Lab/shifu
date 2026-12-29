@@ -84,6 +84,14 @@ impl Home {
         fs::write(self.root.join(format!("asks/{id}.json")), ask.to_string()).unwrap();
     }
 
+    /// Changes one field of conversation `name`'s record.
+    fn change(&self, name: &str, field: &str, value: serde_json::Value) {
+        let path = self.root.join(format!("agents/{name}.json"));
+        let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record[field] = value;
+        fs::write(path, record.to_string()).unwrap();
+    }
+
     fn reply_path(&self, id: &str) -> PathBuf {
         self.root.join(format!("asks/{id}.reply"))
     }
@@ -268,6 +276,69 @@ fn an_asker_that_cannot_print_the_answer_still_gets_it_once_in_its_conversation(
     let ask = finish_within(ask, 20).expect("ask hung");
     assert!(!ask.status.success(), "ask could not print, yet reported success: {ask:?}");
     assert_eq!(home.times_queued("claude-asker", "use the blue file"), 1, "reply: {reply:?}\nask: {ask:?}");
+}
+
+/// The conversation that asked is no longer the one open under its name: another session, or another member that was
+/// given the name. The answer stays saved, nothing of it or of the question goes there, and `shifu reply` says where it is.
+#[test]
+fn a_late_answer_for_a_conversation_that_is_no_longer_open_stays_saved() {
+    let cases = [("claude-asker", "session_id", json!("session-other")), ("claude-asker", "session_id", json!(null)),
+        ("claude-asker", "created_at", json!(200)), ("antigravity-peer", "session_id", json!("session-other"))];
+    for (n, (asker, field, value)) in cases.into_iter().enumerate() {
+        let home = Home::new(&format!("moved-{n}"));
+        home.peer("idle");
+        home.change("antigravity-peer", "session_id", json!("session-peer"));
+        let asked = output("ask", home.cli(&["ask", "claude-target", "--wait", "0", "Which file?"]).env("SHIFU_ID", asker).spawn().unwrap());
+        assert!(asked.contains("has not answered yet"), "{asked}");
+        let id = home.asked_id();
+        home.change(asker, field, value);
+        let reply = output("reply", home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap());
+        assert!(reply.contains("another conversation") && reply.contains(&home.reply_path(&id).display().to_string()), "{asker} {field}: {reply}");
+        assert_eq!(fs::read_to_string(home.reply_path(&id)).unwrap(), "use the blue file");
+        assert_eq!((home.queued_texts(asker).len(), home.typed()), (0, String::new()), "{asker} {field}");
+    }
+}
+
+/// An asker that is still there gets its late answer: with its session on record, and in a record that has none, as an
+/// older `shifu` writes it.
+#[test]
+fn a_late_answer_reaches_the_conversation_that_asked_with_or_without_its_session_on_record() {
+    for keeps in [true, false] {
+        let home = Home::new(&format!("same-{keeps}"));
+        output("ask", home.cli(&["ask", "claude-target", "--wait", "0", "Which file?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap());
+        let id = home.asked_id();
+        let path = home.root.join(format!("asks/{id}.json"));
+        let mut ask: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!((&ask["session"], &ask["created"]), (&json!("session-claude-asker"), &json!(100)));
+        if !keeps {
+            for field in ["session", "created"] { ask.as_object_mut().unwrap().remove(field); }
+            fs::write(&path, ask.to_string()).unwrap();
+            home.change("claude-asker", "session_id", json!("session-later"));
+        }
+        let mut reply = home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !home.queued_to("claude-asker", "use the blue file") {
+            assert!(Instant::now() < deadline && reply.try_wait().unwrap().is_none(), "keeps {keeps}: nothing queued to the asker");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        reply.kill().unwrap();
+        reply.wait().unwrap();
+    }
+}
+
+#[test]
+fn an_answer_the_asker_cannot_print_does_not_go_to_another_conversation() {
+    let home = Home::new("closed-moved");
+    let mut ask = home.cli(&["ask", "claude-target", "--wait", "3", "Which file?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap();
+    drop(ask.stdout.take());
+    let id = home.asked_id();
+    home.change("claude-asker", "session_id", json!("session-other"));
+    let reply = finish_within(home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap(), 20).expect("reply hung");
+    assert!(reply.status.success(), "{reply:?}");
+    let ask = finish_within(ask, 20).expect("ask hung");
+    let why = String::from_utf8_lossy(&ask.stderr);
+    assert!(!ask.status.success() && why.contains("another conversation") && why.contains(&home.reply_path(&id).display().to_string()), "{ask:?}");
+    assert_eq!(home.times_queued("claude-asker", "use the blue file"), 0);
 }
 
 /// A long answer cannot go through the queue whole; the asking conversation gets one note pointing at the reply file,
