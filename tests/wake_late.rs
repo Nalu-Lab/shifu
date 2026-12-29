@@ -429,12 +429,14 @@ impl World {
         let program = kind_of(name).1;
         for program in ["claude", "codex", program] {
             // The saved id is the last word every one of them is resumed with. `starts_by` says how the stand-in is started:
-            // in the pane's own process, or as a child of what stays there, a launcher or this shell or one in the other.
+            // in the pane's own process, or as a child of what stays there, a launcher or this shell or one in the other; or
+            // not at all.
             common::write_script(&bin.join(program), format!("#!/bin/sh\nfor id do :; done\nexport SHIFU_TEST_STAND_IN=\"$SHIFU_ID\" SHIFU_TEST_SESSION=\"$id\"\n\
                 how=\nif [ -e \"$SHIFU_HOME/start-$SHIFU_ID\" ]; then read -r how < \"$SHIFU_HOME/start-$SHIFU_ID\"; fi\ncase $how in\n\
                 launcher) exec {runner} --exact launcher --nocapture;;\n\
                 shell) {runner} --exact stand_in --nocapture; exit $?;;\n\
-                both) {runner} --exact launcher --nocapture; exit $?;;\nesac\nexec {runner} --exact stand_in --nocapture\n"));
+                both) {runner} --exact launcher --nocapture; exit $?;;\n\
+                fails) sleep 0.1; exit 1;;\nesac\nexec {runner} --exact stand_in --nocapture\n"));
             // Before anything is started by that name: a pane of this server, opened as a wake opens one, finds this file.
             let found = home.join(format!("found-{program}-{name}"));
             let quoted = shifu::launch::sh_quote(found.to_str().unwrap());
@@ -737,9 +739,10 @@ fn a_kind_that_can_prove_nothing_opens_without_waiting_for_a_proof() {
     let soon = |what: &str, begun: Instant| assert!(begun.elapsed() < Duration::from_secs(6), "{what} took {:?}", begun.elapsed());
     for kind in ["opencode", "pi", "agy"] {
         let world = World::new(&format!("{kind}-quick"));
-        world.plan("exit", "never");
+        world.starts_by("fails");
         assert!(world.click().is_err());
         assert_eq!((world.shown().asleep, world.pending(), world.events(Event::WakeFailed)), (true, false, 1), "{kind}");
+        world.starts_by("itself");
         world.plan("box", "never");
         let begun = Instant::now();
         world.click().unwrap();
