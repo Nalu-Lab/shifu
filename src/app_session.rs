@@ -730,13 +730,19 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool, original: Option<Exact<'
 /// promised that conversation); anything else is refused before the record is touched, for the Resume banner.
 fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bool, original: Option<Exact<'_>>) -> Res<Option<wake::Wake>> {
     // Read now, not before the wait: the launch waited for may have given it a live pane.
-    let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    let mut record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     // An unanswered query is not an exited agent: restarting a live one would collide with its session.
-    let panes = tmux.known_panes()?;
+    let mut panes = tmux.known_panes()?;
+    let pending = wake::pending(&cfg.home, name);
+    if pending && record.status == Status::Starting && !record.pane_id.as_ref().is_some_and(|p| panes.get(p).is_some_and(|i| !i.dead))
+        && wake::reclaim(cfg, tmux, &record)?
+    {
+        record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+        panes = tmux.known_panes()?;
+    }
     // Starting with no pane, while this holds its `Launch`: no launch of it is running, so one died.
     let abandoned = record.pane_id.is_none() && record.status == Status::Starting;
     if let Some(want) = original { want.check(cfg, &record)?; }
-    let pending = wake::pending(&cfg.home, name);
     let task = match original { Some(Exact::Member(want)) => Some(want.task_id), _ => None };
     if (record.asleep || original.is_some() || pending) && record.pane_id.as_ref().is_some_and(|p| panes.contains_key(p))
         && agent::list().0.iter().any(|other| other.name != name && other.pane_id == record.pane_id)

@@ -1077,8 +1077,12 @@ struct WakeLook {
     unconfirmed: Option<(Instant, Instant)>,
 }
 
-/// The longest a wake nobody confirmed goes without another look, however long its program sits at a menu.
-const WAKE_RECHECK: Duration = Duration::from_secs(10);
+/// How long a wake nobody confirmed goes without another look, once it has lasted for `lasted`: an eighth of that, so a
+/// message never waits much longer than the start itself took, and ten seconds at most, however long its program sits
+/// at a menu. For the first four seconds that is less than the time between two ticks.
+fn wake_gap(lasted: Duration) -> Duration {
+    (lasted / 8).min(Duration::from_secs(10))
+}
 
 /// An inbox held because its conversation has ended (asleep included), as its last scan read it. Only a change to the
 /// folder or to the record (the status shown included), the held message's deadline or its stop file can end that
@@ -1214,8 +1218,7 @@ impl InboxPump {
     /// nobody doing anything (#637). `true` when that look settled it.
     ///
     /// A conversation with no such wake costs nothing: a wake is written down before the record that starts it, so its
-    /// file is looked for once per saved record. One that lasts is looked at less and less often, after an eighth of
-    /// the time it has lasted, so a message never waits much longer than the start itself took.
+    /// file is looked for once per saved record.
     fn recheck_wake(&mut self, home: &Path, agent: &Agent, tmux: &Tmux) -> bool {
         use crate::app_session::wake;
         if self.wakes.get(&agent.name).is_none_or(|look| look.rev != agent.rev) {
@@ -1225,7 +1228,7 @@ impl InboxPump {
             self.wakes.insert(agent.name.clone(), WakeLook { rev: agent.rev, unconfirmed });
         }
         let Some((since, last)) = self.wakes.get_mut(&agent.name).and_then(|look| look.unconfirmed.as_mut()) else { return false };
-        if last.elapsed() < (*last - *since).div_f32(8.0).min(WAKE_RECHECK) { return false; }
+        if last.elapsed() < wake_gap(*last - *since) { return false; }
         *last = Instant::now();
         let settled = wake::recheck(home, tmux, &agent.name);
         if settled { self.wakes.remove(&agent.name); }
@@ -2062,6 +2065,12 @@ mod tests {
         tick(&mut pump, &[]).unwrap();
         assert!(pump.held().is_empty());
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_wake_that_lasts_is_looked_at_less_often_but_never_forgotten() {
+        let gap = |seconds| wake_gap(Duration::from_secs(seconds)).as_millis();
+        assert_eq!([0, 4, 40, 80, 3600].map(gap), [0, 500, 5000, 10_000, 10_000]);
     }
 
     /// #531: a queue held because its conversation has ended is scanned again only once something can end the hold:

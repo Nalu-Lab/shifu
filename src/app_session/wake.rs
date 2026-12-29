@@ -114,6 +114,56 @@ impl Attempt {
     pub(super) fn command(&self, launch: &str) -> String {
         format!("SHIFU_WAKE_ID={} {launch}", self.nonce)
     }
+
+    /// The pane this attempt started its program in, found by its command: whoever started it can have been killed before
+    /// writing the pane down, and even before tmux had opened it.
+    fn opened(&self, tmux: &Tmux) -> Opened {
+        let Ok(panes) = tmux.probe_panes() else { return Opened::Unknown };
+        let command = format!("SHIFU_WAKE_ID={} ", self.nonce);
+        let listed = if panes.is_empty() { String::new() } else {
+            let Ok(listed) = tmux.probe(&["list-panes", "-a", "-F", "#{pane_dead} #{pane_id} #{window_id} #{pane_start_command}"]) else { return Opened::Unknown };
+            listed
+        };
+        if let Some(found) = listed.lines().find(|line| line.contains(&command)) {
+            return match found.split(' ').collect::<Vec<_>>()[..] {
+                ["0", pane, window, ..] => Opened::Pane(pane.to_owned(), window.to_owned()),
+                _ => Opened::Nothing,
+            };
+        }
+        // The tmux command the killed caller had started outlives it, and may still be opening the pane.
+        let begun = self.nonce.rsplit('-').next().and_then(|n| n.parse::<u128>().ok()).unwrap_or_default();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        if now.saturating_sub(begun) < OPENING.as_nanos() { Opened::Unknown } else { Opened::Nothing }
+    }
+}
+
+/// How long after an attempt began tmux may still be opening its pane.
+const OPENING: Duration = Duration::from_secs(2);
+
+enum Opened {
+    /// Its program runs there: the pane and its window.
+    Pane(String, String),
+    /// It ended, or no pane was ever opened.
+    Nothing,
+    /// Not to be told now.
+    Unknown,
+}
+
+/// For a record with an attempt and no live pane, before anything else is started for it: finds the program of a caller
+/// that was killed, and writes its pane down. Another start would fail on the session's name, or open the conversation
+/// twice. For a caller that holds this member's launch lock. Whether there is such a program.
+pub(super) fn reclaim(cfg: &Config, tmux: &Tmux, a: &Agent) -> Res<bool> {
+    let attempt = Attempt::load(&cfg.home, &a.name)?;
+    if !attempt.matches(a) { return Err(super::original_changed()) }
+    let wake = Wake { before: a.clone(), attempt };
+    let until = Instant::now() + OPENING;
+    loop {
+        match wake.attempt.opened(tmux) {
+            Opened::Pane(pane, window) => return wake.write_pane(cfg, pane, window).map(|_| true),
+            Opened::Unknown if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            _ => return Ok(false),
+        }
+    }
 }
 
 /// Under the record lock, filter stale events *before* they can replace the saved id.
@@ -339,11 +389,17 @@ impl Wake {
     fn look(&self, cfg: &Config, tmux: &Tmux) -> Res<Seen> {
         let name = &self.before.name;
         let Some((current, mut attempt)) = self.current(cfg)? else { return Ok(Seen::Elsewhere) };
-        // No launch is running (this caller holds the lock), so one that left no pane has died.
-        let Some(pane) = current.pane_id.as_deref() else { return self.failed(cfg, None) };
         // A tmux that does not answer now says nothing about the program.
         let Ok(panes) = tmux.probe_panes() else { return Ok(Seen::NotYet) };
-        let Some(info) = panes.get(pane).filter(|i| !i.dead) else { return self.failed(cfg, Some(pane)) };
+        let live = current.pane_id.as_deref().and_then(|pane| Some((pane, panes.get(pane).filter(|i| !i.dead)?)));
+        let Some((pane, info)) = live else {
+            // No launch is running (this caller holds the lock), so its program has ended, or its caller was killed.
+            return match attempt.opened(tmux) {
+                Opened::Pane(pane, window) => self.write_pane(cfg, pane, window),
+                Opened::Nothing => self.failed(cfg, current.pane_id.as_deref()),
+                Opened::Unknown => Ok(Seen::NotYet),
+            };
+        };
         if current.window_id.as_ref().is_some_and(|w| w != &info.window_id) { return Err(unconfirmed()) }
         let Some(target) = process(tmux, pane) else { return Ok(Seen::NotYet) };
         if attempt.owner.is_none() {
@@ -381,6 +437,13 @@ impl Wake {
         drop(_lock);
         if proof.was_asleep { sleep_log::record(Event::Woke, name, ""); }
         Ok(Seen::Back)
+    }
+
+    fn write_pane(&self, cfg: &Config, pane: String, window: String) -> Res<Seen> {
+        let _lock = agent::lock()?;
+        let Some((now, _)) = self.current(cfg)? else { return Ok(Seen::Elsewhere) };
+        if now.pane_id.as_deref() != Some(&pane) { agent::save(&Agent { pane_id: Some(pane), window_id: Some(window), ..now })? }
+        Ok(Seen::NotYet)
     }
 
     /// The record and this attempt as they are now; `None` once the record follows another conversation. Read together:
