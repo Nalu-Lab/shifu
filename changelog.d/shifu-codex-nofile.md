@@ -1,2 +1,0 @@
-- 在 macOS 上，新建或接回 Codex 对话时，Shifu 会在系统允许的范围内提高该进程的文件描述符上限，减少长对话中钩子和命令因打开文件过多而启动失败的情况。（还没装）
-- On macOS, new and resumed Codex conversations get a higher open-file limit where permitted, reducing “Too many open files” failures when starting hooks and commands in long sessions.
