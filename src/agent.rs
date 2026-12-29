@@ -260,6 +260,15 @@ impl Agent {
         self.prompted == Some(false)
     }
 
+    /// Its record waits on the person's answer to a question. One from before waits had ids has only the line its turn
+    /// ended on.
+    pub fn asks_person(&self) -> bool {
+        match &self.wait.current {
+            Some(wait) => matches!(wait.kind, crate::status::WaitKind::QuestionTool | crate::status::WaitKind::TurnQuestion),
+            None => self.waiting_for.as_deref().is_some_and(crate::status::ends_on_question),
+        }
+    }
+
     /// Nothing is unfinished in it as far as its turns say: the last one that began also finished, asking nothing. Holds
     /// after it ended, which `turn_done` does not survive (a sleep, a wake, its own SessionEnd). False for one never given
     /// a turn, and when a record from before `WaitRecord::begun` cannot say.

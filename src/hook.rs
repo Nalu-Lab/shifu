@@ -396,10 +396,10 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     if (status == Status::Running && agent.status != Status::Running) || (agent.turn_done && !next.turn_done && TURN_EVENTS.contains(&event)) {
         next.wait.begun += 1;
     }
-    // Only the last thing a turn reported can say that all of it finished: a reply that takes a finished one's place and
-    // asks something opens it again.
+    // Only the last thing a turn reported can say that all of it finished, and only its own Stop says so, not a failure: a
+    // reply that takes a finished one's place and asks something opens it again.
     if TURN_EVENTS.contains(&event) {
-        let finished = next.turn_done && !next.pending_work && next.wait.current.as_ref().is_some_and(|wait| wait.kind == WaitKind::TurnDone);
+        let finished = event == "Stop" && next.turn_done && !next.pending_work && next.wait.current.as_ref().is_some_and(|wait| wait.kind == WaitKind::TurnDone);
         next.wait.done = if finished { next.wait.begun } else { 0 };
     }
     // The app knows by this time which reply the person has read: one that takes the place of another, with no work seen
@@ -1124,6 +1124,9 @@ mod tests {
         // Another reply in the place of the finished one, with no work seen in between.
         let asks = step(&finished, "Stop", r#"{"session_id":"s","last_assistant_message":"Merge?"}"#);
         assert!(asks.turn_done && !asks.settled() && !step(&asks, "SessionEnd", r#"{"session_id":"s"}"#).settled());
+        // A turn that failed did not finish, also where it is known to have left nothing running (Kimi).
+        let failed = step(&Agent { kind: agent::Kind::Kimi, ..running.clone() }, "StopFailure", r#"{"session_id":"s"}"#);
+        assert!(failed.turn_done && !failed.settled());
         // A record from before the counts says nothing either way, and is saved as it was.
         let old = agent(Status::Exited);
         assert!(!old.settled());

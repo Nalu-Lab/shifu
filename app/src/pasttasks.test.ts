@@ -168,6 +168,18 @@ describe("local Past Tasks", () => {
     await first;
     expect(hidden).toEqual([false]);
   });
+  it("looks again at whatever moment of a look something comes to the task", async () => {
+    // Each moment a promise can settle in, from before the look begins to well after it ended.
+    for (let moment = 0; moment < 24; moment++) {
+      const s = scene(); await s.move(); s.check.mockClear();
+      const first = s.past.recheck(["t-1"]);
+      for (let tick = 0; tick < moment; tick++) await Promise.resolve();
+      s.setReasons(["data: messages are pending"]);
+      await Promise.all([first, s.past.recheck(["t-1"])]);
+      expect(s.past.has("t-1"), `after ${moment} ticks`).toBe(false);
+      expect(s.check.mock.calls.length, `after ${moment} ticks`).toBeLessThanOrEqual(2);
+    }
+  });
   it("forgets the choice of a task that is gone, and of none when the list could not be read", async () => {
     const s = scene(); await s.move();
     await s.past.reconcile([], [], []);
@@ -239,7 +251,8 @@ describe("local Past Tasks", () => {
     expect(tasks.filter(task => past.has(task.id))).toHaveLength(100);
   });
   /** The backend's side of the rule is walked in `src/app_session/past_tests.rs`, over real records. Here it is a table:
-   *  a task's mark counts what came to it, `needs` holds what waits there for the person, `unread` what cannot be read. */
+   *  a task's mark counts what came to it, `asks` holds what each conversation asked its person and has no answer to,
+   *  whatever its record says by now, and `unread` what cannot be read. */
   it("seeded random walk: a past task stays without a cause, comes back with one, and nothing else is touched", async () => {
     let seed = 0x636;
     const below = (end: number) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return Math.floor(seed / 2 ** 32 * end); };
@@ -248,7 +261,7 @@ describe("local Past Tasks", () => {
     const reached = new Map<string, number>();
     const note = (what: string) => reached.set(what, (reached.get(what) ?? 0) + 1);
     let steps = 0, checks = 0;
-    for (let round = 0; round < 200; round++) {
+    for (let round = 0; round < 300; round++) {
       const disk = storage();
       const broken = { writes: false };
       const kept = { getItem: disk.getItem, setItem: (key: string, value: string) => { if (broken.writes) throw Error("quota"); disk.setItem(key, value); } };
@@ -256,14 +269,15 @@ describe("local Past Tasks", () => {
       let agents = names.map(member);
       let drafts: Draft[] = [];
       const came = new Map(ids.map(id => [id, 0]));
-      const needs = new Set<string>(), unread = new Set<string>();
+      const asks = new Map<string, string>(), unread = new Set<string>();
+      const waits = (id: string) => tasks.find(task => task.id === id)!.agents.filter(name => asks.has(name));
       /** The tasks in Past Tasks as the person sees it: moved there, and nothing has come to them since. */
       const there = new Set<string>();
       const asked: string[] = [];
       const check = async (id: string): Promise<PastCheck> => {
         checks++; asked.push(id);
-        const answer = { fingerprint: `${id}:${came.get(id)}:${tasks.find(task => task.id === id)!.agents}`, reasons: needs.has(id) ? ["needs you"] : [], unclear: unread.has(id) ? ["unclear"] : [] };
-        await Promise.resolve();
+        const answer = { fingerprint: `${id}:${came.get(id)}:${tasks.find(task => task.id === id)!.agents}`, reasons: waits(id).map(name => `${name}: ${asks.get(name)}`), unclear: unread.has(id) ? ["unclear"] : [] };
+        for (let tick = below(3); tick >= 0; tick--) await Promise.resolve();
         if (unread.has(id) && below(2)) throw Error("unreadable");
         return answer;
       };
@@ -277,8 +291,10 @@ describe("local Past Tasks", () => {
         const name = names[below(names.length)], id = owner(name);
         const saved = disk.getItem(PAST_TASKS_KEY);
         asked.length = 0;
-        const what = ["slept", "woke", "lost panes", "restarted", "asked elsewhere", "asked", "messaged", "wants approval", "approved", "drafted", "sent",
-          "typed", "moved a member", "damaged preference", "unreadable", "readable", "moved", "moved", "moved", "returned", "showed all"][below(21)];
+        const what = ["slept", "slept", "ended", "woke", "lost panes", "restarted", "asked elsewhere", "went to work", "messaged", "messaged", "wants approval",
+          "asks in words", "asks by tool", "asks in its transcript", "answered", "answered", "drafted", "sent", "typed", "moved a member", "damaged preference",
+          "unreadable", "readable", "moved", "moved", "moved", "moved", "returned", "showed all"][below(29)];
+        const ended = agents.find(agent => agent.name === name)!.exited;
         // Now and then the preference cannot be written; what the person sees is the same.
         broken.writes = !below(10);
         let own: string[] = [];
@@ -293,11 +309,29 @@ describe("local Past Tasks", () => {
             const other = ids[(ids.indexOf(id) + 1) % 3];
             cause(other); own = [other]; await past.recheck([other]); break;
           }
-          case "asked": change(name, { status: "running" }); cause(id); own = [id]; await see(); break;
-          // Two events of one message, the second while the first is being looked at.
-          case "messaged": cause(id); own = [id]; void past.recheck([id]); await past.recheck([id]); break;
-          case "wants approval": change(name, { status: "needs_approval" }); needs.add(id); cause(id); own = [id]; await see(); break;
-          case "approved": for (const one of ids) needs.delete(one); change(name, { status: "needs_reply", turn_done: true }); own = ids; await see(); break;
+          case "ended": change(name, { status: "exited", exited: true, asleep: false }); own = [id]; await see(); break;
+          case "went to work": change(name, { status: "running", exited: false }); asks.delete(name); cause(id); own = [id]; await see(); break;
+          // Something else is looked at, and the message comes at any moment of that look, or just after it.
+          case "messaged": {
+            own = [id];
+            const first = past.recheck([id]);
+            for (let tick = below(16); tick > 0; tick--) await Promise.resolve();
+            cause(id);
+            await Promise.all([first, past.recheck([id])]); break;
+          }
+          case "wants approval": change(name, { status: "needs_approval", exited: false }); asks.set(name, "an approval"); cause(id); own = [id]; await see(); break;
+          // Its record says so for as long as it is awake; asleep or ended, only the backend can tell.
+          case "asks in words": change(name, { status: "needs_reply", exited: false, turn_done: true, wait_kind: "turn_question" }); asks.set(name, "a question in words"); cause(id); own = [id]; await see(); break;
+          case "asks by tool": change(name, { status: "needs_reply", exited: false, turn_done: false, wait_kind: "question_tool" }); asks.set(name, "a question by tool"); cause(id); own = [id]; await see(); break;
+          // No hook and no mark: the app's own reading of a live transcript tells, or the end of its conversation does.
+          case "asks in its transcript":
+            if (ended) break;
+            if (below(2)) change(name, { status: "exited", exited: true }); else agents = agents.map(agent => agent.name === name ? { ...agent, pending_question_ids: [`q-${step}`] } : agent);
+            asks.set(name, "a question in its transcript"); there.delete(id); own = [id]; await see(); break;
+          case "answered": {
+            const waiting = [...asks.keys()][0] ?? name, its = owner(waiting);
+            asks.delete(waiting); change(waiting, { status: "needs_reply", exited: false, turn_done: true, wait_kind: "turn_done", pending_question_ids: [] }); cause(its); own = [its]; await see(); break;
+          }
           case "drafted": drafts = [{ of: name, field: "reply", label: name, text: "half a reply" }]; there.delete(id); past.drafted(tasks, drafts); await see(); break;
           case "sent": drafts = []; await see(); break;
           case "typed": there.delete(id); try { past.typed(id); } catch (error) { expect(String(error)).toContain("quota"); } break;
@@ -315,18 +349,21 @@ describe("local Past Tasks", () => {
           case "unreadable": unread.add(id); own = [id]; await past.recheck([id]); break;
           case "readable": for (const one of ids) unread.delete(one); own = ids; await past.recheck(ids); break;
           case "moved": {
-            const against = needs.has(id) || unread.has(id) || drafts.some(draft => owner(draft.of) === id) || broken.writes;
+            const against = waits(id).length > 0 || unread.has(id) || drafts.some(draft => owner(draft.of) === id) || broken.writes;
             const moving = past.move(tasks.find(task => task.id === id)!, agents, drafts, () => ({ tasks, agents, drafts }));
             own = [id];
             if (!against && !below(4)) { cause(id); void past.recheck([id]); await expect(moving).rejects.toThrow("changed"); note("overtaken"); }
-            else if (against) { await expect(moving).rejects.toThrow(); note("move refused"); }
+            else if (against) {
+              await expect(moving).rejects.toThrow(); note("move refused");
+              for (const one of waits(id)) note(`refused with ${asks.get(one)}, ${agents.find(agent => agent.name === one)!.status}`);
+            }
             else { await moving; there.add(id); }
             break;
           }
           case "returned": there.delete(id); try { past.returnToList(id); } catch (error) { expect(String(error)).toContain("quota"); } break;
           case "showed all": past.setEnabled(false); expect(ids.some(id => past.has(id))).toBe(false); past.setEnabled(true); break;
         }
-        await past.recheck([]);
+        // Nothing here asks for another look: one that is left waiting now would wait until something else happens.
         expect(asked.every(id => own.includes(id)), `${what} ${id} asked about ${asked}`).toBe(true);
         for (const id of ids) {
           expect(past.has(id), `${what} ${name}: ${id}`).toBe(there.has(id) && !unread.has(id));
@@ -346,11 +383,15 @@ describe("local Past Tasks", () => {
         expect(choices.filter(id => !there.has(id) && !unread.has(id)), `${what}: a choice outlived its task's place`).toEqual([]);
       }
     }
-    expect(steps).toBe(12000);
-    for (const what of ["slept", "woke", "lost panes", "restarted", "asked elsewhere", "asked", "messaged", "wants approval", "approved", "drafted", "sent", "typed",
-      "moved a member", "unreadable", "readable", "returned", "showed all"]) {
+    expect(steps).toBe(18000);
+    for (const what of ["slept", "ended", "woke", "lost panes", "restarted", "asked elsewhere", "went to work", "messaged", "wants approval", "asks in words", "asks by tool",
+      "asks in its transcript", "answered", "drafted", "sent", "typed", "moved a member", "unreadable", "readable", "returned", "showed all"]) {
       expect(reached.get(`${what}: stays`) ?? 0, `${what}: stays`).toBeGreaterThan(5);
       expect(reached.get(`${what}: in the list`) ?? 0, `${what}: in the list`).toBeGreaterThan(5);
+    }
+    for (const how of ["needs_reply", "exited"]) for (const what of ["words", "tool", "transcript"]) {
+      const said = `refused with a question ${what === "words" ? "in words" : what === "tool" ? "by tool" : "in its transcript"}, ${how}`;
+      expect(reached.get(said) ?? 0, said).toBeGreaterThan(5);
     }
     for (const what of ["slept: shown for now", "restarted: shown for now", "overtaken", "move refused", "not written"]) expect(reached.get(what) ?? 0, what).toBeGreaterThan(5);
     console.info(`Past Tasks page walk: ${steps} steps, ${checks} checks, ${reached.size} states, seed 0x636`);

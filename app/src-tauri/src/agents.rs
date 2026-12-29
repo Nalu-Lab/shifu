@@ -612,6 +612,9 @@ impl SignoffsWatch {
 struct AsksWatch {
     stamp: Option<Option<FileStamp>>,
     files: std::collections::HashSet<String>,
+    /// New files whose question could not be told yet, each tried again at the next look. With its record's stamp when
+    /// that was read and made no sense: it is read again only once it is another.
+    untold: HashMap<String, Option<FileStamp>>,
 }
 
 impl AsksWatch {
@@ -620,19 +623,36 @@ impl AsksWatch {
         let real = dir.symlink_metadata().is_ok_and(|m| m.is_dir());
         let stamp = if real { FileStamp::read(&dir).ok() } else { None };
         let settled = stamp.as_ref().is_none_or(|stamp| !stamp.may_hide_changes(std::time::SystemTime::now()));
-        if settled && self.stamp.as_ref() == Some(&stamp) { return Vec::new(); }
-        let first = self.stamp.is_none();
-        let listed = if stamp.is_some() { std::fs::read_dir(&dir).ok() } else { None };
-        let files = listed.into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| [".json", ".reply", ".withdrawn"].iter().any(|end| name.ends_with(end))).collect();
-        self.stamp = Some(stamp);
-        let before = std::mem::replace(&mut self.files, files);
-        if first { return Vec::new(); }
-        let mut whose: Vec<String> = self.files.difference(&before).filter_map(|name| {
-            let record = dir.join(name.rsplit_once('.')?.0.to_string() + ".json");
-            let ask: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(record).ok()?).ok()?;
-            Some(["asker", "target"].iter().filter_map(|who| ask[who].as_str().map(str::to_string)).collect::<Vec<_>>())
-        }).flatten().collect();
+        if !settled || self.stamp.as_ref() != Some(&stamp) {
+            let listed = if stamp.is_some() { std::fs::read_dir(&dir).and_then(|all| all.collect::<Result<Vec<_>, _>>()) } else { Ok(vec![]) };
+            // One that cannot be listed now is listed at the next look.
+            let Ok(listed) = listed else { return Vec::new() };
+            let files = listed.into_iter().filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| [".json", ".reply", ".withdrawn"].iter().any(|end| name.ends_with(end))).collect();
+            let before = std::mem::replace(&mut self.files, files);
+            if self.stamp.replace(stamp).is_some() {
+                self.untold.extend(self.files.difference(&before).map(|name| (name.clone(), None)));
+            }
+        }
+        let mut whose = Vec::new();
+        for (name, tried) in std::mem::take(&mut self.untold) {
+            // Gone again, and with it the question.
+            if !self.files.contains(&name) { continue; }
+            let Some((id, _)) = name.rsplit_once('.') else { continue };
+            let record = dir.join(format!("{id}.json"));
+            let stamp = FileStamp::read(&record).ok();
+            if tried.is_some() && tried == stamp {
+                self.untold.insert(name, tried);
+                continue;
+            }
+            match shifu::app_session::past::read_own(&record) {
+                Ok(Some(text)) => match serde_json::from_slice::<serde_json::Value>(&text) {
+                    Ok(ask) => whose.extend(["asker", "target"].iter().filter_map(|who| ask[who].as_str().map(str::to_string))),
+                    Err(_) => { self.untold.insert(name, stamp); }
+                },
+                Ok(None) | Err(_) => { self.untold.insert(name, None); }
+            }
+        }
         whose.sort();
         whose.dedup();
         whose
@@ -1762,6 +1782,26 @@ mod tests {
         std::fs::write(asks.join("ask-you-2.withdrawn"), "{}").unwrap();
         std::fs::write(asks.join("ask-bad.json"), "{").unwrap();
         assert_eq!(watch.changed(&home), ["c"]);
+        // One that could not be told is not lost: its question is read again when its record is another.
+        assert!(watch.changed(&home).is_empty());
+        std::fs::write(asks.join("ask-bad.json"), r#"{"id":"ask-bad","asker":"d"}"#).unwrap();
+        assert_eq!(watch.changed(&home), ["d"]);
+        assert!(watch.changed(&home).is_empty(), "once");
+        // An answer whose question's record is away for a moment, though the folder has long been still.
+        std::fs::rename(asks.join("ask-1.json"), home.join("away.json")).unwrap();
+        std::fs::write(asks.join("ask-1.withdrawn"), "{}").unwrap();
+        assert!(watch.changed(&home).is_empty());
+        std::fs::rename(home.join("away.json"), asks.join("ask-1.json")).unwrap();
+        assert_eq!(watch.changed(&home), ["a", "b"]);
+        // Nothing but a file of its own is read: not what a link points to, not a pipe nobody writes to, not too much.
+        std::os::unix::fs::symlink(asks.join("ask-1.json"), asks.join("ask-link.json")).unwrap();
+        let pipe = std::ffi::CString::new(asks.join("ask-pipe.json").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        std::fs::write(asks.join("ask-long.json"), format!(r#"{{"asker":"e","question":"{}"}}"#, "x".repeat(4 << 20))).unwrap();
+        assert!(watch.changed(&home).is_empty());
+        std::fs::remove_file(asks.join("ask-pipe.json")).unwrap();
+        std::fs::write(asks.join("ask-pipe.json"), r#"{"asker":"f"}"#).unwrap();
+        assert_eq!(watch.changed(&home), ["f"]);
         // What was there when the app opened is seen by the first look at each task.
         assert!(AsksWatch::default().changed(&home).is_empty());
         std::fs::remove_dir_all(home).unwrap();

@@ -161,7 +161,9 @@ export class PastTasks {
       this.overtake(id);
       if (this.entries.has(id)) this.waiting.add(id);
     }
-    if (this.waiting.size && !this.looking) this.looking = this.look().finally(() => { this.looking = null; });
+    // What comes after the last look ended and before `looking` is cleared found it still set: that is looked at here, and
+    // whoever waits for `looking` waits for that too.
+    if (this.waiting.size && !this.looking) this.looking = this.look().finally(() => { this.looking = null; return this.recheck([]); });
     return this.looking ?? Promise.resolve();
   }
   private async look(): Promise<void> {

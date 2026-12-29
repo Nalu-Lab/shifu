@@ -1,11 +1,12 @@
 //! Whether a task may go to the app's local Past Tasks, and whether it still belongs there (docs/PAST-TASKS.md).
 //! Read-only: nothing here wakes, sleeps or marks a conversation read.
 //!
-//! A task goes there only while every member is positively finished. It then stays until something in that task needs
-//! the person or changes who is in it. The task's `mark` holds who is in it and what has come to it: the turns its
-//! members began, their waits, their messages and the questions they asked or were asked. Another task's events are
-//! not in it, and neither is what sleeping, waking, a lost pane or a restart changes in a record. So while the mark is
-//! the one the task was moved with, nothing has begun in it, and what was finished then is finished now.
+//! A task goes there only while every member is positively finished, and it stays only while every member is: one
+//! decision for both (`finished`). It comes back when something in that task needs the person or changes who is in it.
+//! The task's `mark` holds who is in it and what has come to it: the turns its members began, their waits, their
+//! messages and the questions they asked or were asked. Another task's events are not in it, and neither is what
+//! sleeping, waking, a lost pane or a restart changes in a record. So while the mark is the one the task was moved with,
+//! nothing has begun in it, and a conversation found at rest then does not have to be found at rest again.
 use super::{Agent, Config, Owner, Path, PathBuf, Res, Status, Target, Tmux};
 use super::{composer_blank, owns, pane_process, read_bounded_record, resumable_later, serves, stray_work};
 use crate::agent::{self, Kind, now_secs};
@@ -97,12 +98,12 @@ fn task_now(cfg: &Config, id: &str) -> Res<(taskfile::Task, Vec<Agent>)> {
 fn record(cfg: &Config, name: &str) -> Res<Agent> {
     agent::check_name(name)?;
     let unavailable = || format!("{name}: conversation record is unavailable");
-    let data = bytes(&cfg.home.join("agents").join(format!("{name}.json")))?.ok_or_else(unavailable)?;
+    let data = read_own(&cfg.home.join("agents").join(format!("{name}.json")))?.ok_or_else(unavailable)?;
     serde_json::from_slice::<Agent>(&data).ok().filter(|record| record.name == name).ok_or_else(unavailable)
 }
 
-/// The file at `path`, which is Shifu's own: a link, a folder or an oversized file there is an error, never no file.
-fn bytes(path: &Path) -> Res<Option<Vec<u8>>> {
+/// The file at `path`, which is Shifu's own: a link, a folder, a pipe or an oversized file there is an error, never no file.
+pub fn read_own(path: &Path) -> Res<Option<Vec<u8>>> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_file() => read_bounded_record(path, TOO_LARGE, "Pending state cannot be verified").map(Some).map_err(|e| e.to_string()),
         Ok(_) => Err("Pending state cannot be verified".into()),
@@ -158,7 +159,7 @@ fn look(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(String, 
         let mut unresolved = false;
         // Each message by its id: its record is written again as it is delivered, and by a wake.
         for (id, path) in records(&cfg.home.join("inbox").join(&member.name))? {
-            let Some(data) = bytes(&path)? else { continue };
+            let Some(data) = read_own(&path)? else { continue };
             let value: serde_json::Value = serde_json::from_slice(&data).map_err(|_| "Message state cannot be verified")?;
             match value["phase"].as_str() {
                 Some("received" | "cancelled") => {}
@@ -168,7 +169,7 @@ fn look(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(String, 
             mark.add(&id);
         }
         if unresolved { reasons.push(format!("{}: messages are pending or delivery is unconfirmed", member.name)); }
-        if let Some(wait) = &wait.current && let Some(data) = bytes(&cfg.home.join("snoozes").join(format!("{}.json", wait.id)))? {
+        if let Some(wait) = &wait.current && let Some(data) = read_own(&cfg.home.join("snoozes").join(format!("{}.json", wait.id)))? {
             serde_json::from_slice::<crate::snooze::Snooze>(&data).map_err(|_| "Reminder state cannot be verified")?;
         }
     }
@@ -176,12 +177,12 @@ fn look(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(String, 
     // be this task's, so it never means no question.
     let asks = cfg.home.join("asks");
     for (id, path) in records(&asks)? {
-        let Some(data) = bytes(&path)? else { continue };
+        let Some(data) = read_own(&path)? else { continue };
         let ask: crate::bridge::Ask = serde_json::from_slice(&data).map_err(|_| "Question state cannot be verified")?;
         if ![&ask.asker, &ask.target].into_iter().flatten().any(|name| members.iter().any(|member| member.name == *name)) { continue; }
         mark.add(&id);
         for end in ["reply", "withdrawn"] {
-            mark.add(if bytes(&asks.join(format!("{id}.{end}")))?.is_some() { end } else { "" });
+            mark.add(if read_own(&asks.join(format!("{id}.{end}")))?.is_some() { end } else { "" });
         }
     }
     match crate::sign::task_state(&cfg.home, &task.id)? {
@@ -192,18 +193,18 @@ fn look(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(String, 
     Ok((format!("{:016x}", mark.0), reasons))
 }
 
-/// Whether `record` needs nothing from the person. `kept`: its task is in Past Tasks and its mark is the one it was moved
-/// with, so nothing has begun in it since it was found finished and at rest. It may have slept, woken or lost its pane;
-/// whether that can be confirmed at this moment says nothing about its work, so only what is seen there counts.
-fn standing(home: &Path, record: &Agent, kept: bool, system: &dyn System) -> Result<(), Stop> {
+/// The one decision: whether everything in `record`'s conversation is finished. It is the same to move its task and to
+/// keep it in Past Tasks, and the same however the conversation is now: a sleep, an end, a lost pane or a restart
+/// finishes nothing, so none of them is asked less. What is positively open comes first. Then its turns have to say
+/// that the last one finished and asked nothing (`Agent::settled`). A record that does not say so (written before turns
+/// were counted, or whose turn was cut off) is not known to be finished.
+fn finished(home: &Path, record: &Agent, system: &dyn System) -> Result<(), Stop> {
     let needs = |reason: &str| Err(Stop::Needs(format!("{}: {reason}", record.name)));
     let unclear = |reason: &str| Err(Stop::Unclear(format!("{}: {reason}", record.name)));
     if !resumable_later(record) { return unclear("original session identity is unavailable"); }
     if record.pending_work { return needs("background work or a scheduled wakeup is pending"); }
-    if record.approval.is_some() || matches!(record.status, Status::NeedsApproval | Status::Running) || (!kept && record.status == Status::Starting) {
-        return needs("work or approval is pending");
-    }
-    if record.wait.current.as_ref().is_some_and(|wait| matches!(wait.kind, WaitKind::Approval | WaitKind::QuestionTool | WaitKind::TurnQuestion)) {
+    if record.approval.is_some() || matches!(record.status, Status::NeedsApproval | Status::Running) { return needs("work or approval is pending"); }
+    if record.asks_person() || record.wait.current.as_ref().is_some_and(|wait| wait.kind == WaitKind::Approval) {
         return needs("an answer or approval is pending");
     }
     match crate::supervision::read(home, record) {
@@ -219,30 +220,34 @@ fn standing(home: &Path, record: &Agent, kept: bool, system: &dyn System) -> Res
         Err(e) => return unclear(&e),
     }
     if let Some(reason) = system.approval(&record.name) { return needs(reason); }
-    let asked = || if record.kind == Kind::Codex { system.questions(record.session_id.as_deref().unwrap_or_default()) } else { Ok(0) };
+    // No hook has to tell of a question tool, and a transcript keeps its question after the conversation ended.
+    if record.kind == Kind::Codex {
+        match system.questions(record.session_id.as_deref().unwrap_or_default()) {
+            Ok(0) => {}
+            Ok(_) => return needs("an answer is pending"),
+            Err(_) => return unclear("unanswered questions cannot be verified"),
+        }
+    }
+    if record.settled() { return Ok(()); }
+    // Every conversation is so after the update that began to count, until its next turn.
+    unclear(if record.wait.begun == 0 { "the last turn is not confirmed finished: none has been counted yet" } else { "the last turn is not confirmed finished" })
+}
+
+/// Whether `record` lets its task go to Past Tasks, or stay there (`kept`: with the mark it was moved with). Both take a
+/// finished conversation. One that is moved must also be at rest. One that is kept was, and nothing has begun in it since,
+/// so whether that can be confirmed again now says nothing about its work; only a draft seen in its box counts.
+fn standing(home: &Path, record: &Agent, kept: bool, system: &dyn System) -> Result<(), Stop> {
+    finished(home, record, system)?;
+    let unclear = |reason: &str| Err(Stop::Unclear(format!("{}: {reason}", record.name)));
     if kept {
-        if record.status == Status::Exited { return Ok(()); }
-        // Neither of these has to reach its record: a question tool's hook can fail, and no hook tells of a draft.
-        if asked().is_ok_and(|open| open > 0) { return needs("an answer is pending"); }
-        return if system.drafted(record) { unclear("the input box has a draft or cannot be read") } else { Ok(()) };
+        let typed = record.status != Status::Exited && system.drafted(record);
+        return if typed { unclear("the input box has a draft or cannot be read") } else { Ok(()) };
     }
-    let status = match system.status(record) {
-        Ok(status) => status,
-        Err(e) => return unclear(&e),
-    };
-    // One that ended was finished if it was before it ended, asleep or not (as after a Mac restart): `Agent::settled`.
-    if !record.turn_done && !(status == Status::Exited && (record.asleep || record.settled())) {
-        return unclear("the last turn is not confirmed finished");
-    }
-    match asked() {
-        Ok(0) => {}
-        Ok(_) => return needs("an answer is pending"),
-        Err(_) => return unclear("unanswered questions cannot be verified"),
-    }
-    match status {
-        Status::Exited => Ok(()),
-        Status::NeedsReply => system.at_rest(record),
-        _ => unclear("background state is not confirmed"),
+    match system.status(record) {
+        Ok(Status::Exited) => Ok(()),
+        Ok(Status::NeedsReply) => system.at_rest(record),
+        Ok(_) => unclear("background state is not confirmed"),
+        Err(e) => unclear(&e),
     }
 }
 
