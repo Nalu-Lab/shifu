@@ -1,2 +1,0 @@
-- 在 Mac 上收起侧栏后，窗口左上角的按钮不再挡住「你不在时」的文字。（还没装）
-- On Mac, the window controls no longer cover “Since you looked” when the sidebar is hidden.
