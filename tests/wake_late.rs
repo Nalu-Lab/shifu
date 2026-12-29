@@ -436,7 +436,7 @@ impl World {
                 launcher) exec {runner} --exact launcher --nocapture;;\n\
                 shell) {runner} --exact stand_in --nocapture; exit $?;;\n\
                 both) {runner} --exact launcher --nocapture; exit $?;;\n\
-                fails) sleep 0.1; exit 1;;\nesac\nexec {runner} --exact stand_in --nocapture\n"));
+                fails) sleep 0.3; exit 1;;\nesac\nexec {runner} --exact stand_in --nocapture\n"));
             // Before anything is started by that name: a pane of this server, opened as a wake opens one, finds this file.
             let found = home.join(format!("found-{program}-{name}"));
             let quoted = shifu::launch::sh_quote(found.to_str().unwrap());
