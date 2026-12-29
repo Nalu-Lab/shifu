@@ -79,8 +79,10 @@ impl Home {
 
     /// An ask record as `shifu ask` leaves it, with the given waiting PID and no asker of ours holding it.
     fn record(&self, id: &str, asker: Option<&str>, pid: u32) {
+        // The peer never reports a session; the others have the one `new` gives them.
+        let session = asker.filter(|name| *name != "antigravity-peer").map(|name| format!("session-{name}"));
         let ask = json!({"id": id, "asker": asker, "asker_title": "Asker", "target_title": "Target",
-            "question": "Which file?", "pid": pid});
+            "question": "Which file?", "pid": pid, "session": session, "created": asker.map(|_| 100)});
         fs::write(self.root.join(format!("asks/{id}.json")), ask.to_string()).unwrap();
     }
 
@@ -278,52 +280,65 @@ fn an_asker_that_cannot_print_the_answer_still_gets_it_once_in_its_conversation(
     assert_eq!(home.times_queued("claude-asker", "use the blue file"), 1, "reply: {reply:?}\nask: {ask:?}");
 }
 
-/// The conversation that asked is no longer the one open under its name: another session, or another member that was
-/// given the name. The answer stays saved, nothing of it or of the question goes there, and `shifu reply` says where it is.
+/// Only an asker that is proven to be the same conversation gets a late answer. For any other the answer stays saved,
+/// nothing of it or of the question goes there, and `shifu reply` says where it is and how to send it on.
 #[test]
-fn a_late_answer_for_a_conversation_that_is_no_longer_open_stays_saved() {
-    let cases = [("claude-asker", "session_id", json!("session-other")), ("claude-asker", "session_id", json!(null)),
-        ("claude-asker", "created_at", json!(200)), ("antigravity-peer", "session_id", json!("session-other"))];
-    for (n, (asker, field, value)) in cases.into_iter().enumerate() {
+fn a_late_answer_stays_saved_unless_the_asker_is_proven_to_be_the_conversation_that_asked() {
+    let other = || json!("session-other");
+    let (claude, peer) = ("claude-asker", "antigravity-peer");
+    // Who asked, what an older `shifu` left out of the question's record, and what has changed in the asker's record since.
+    let cases: Vec<(&str, &[&str], Option<(&str, serde_json::Value)>)> = vec![
+        // Another conversation is open there, or another member took the name.
+        (claude, &[], Some(("session_id", other()))),
+        (claude, &[], Some(("session_id", json!(null)))),
+        (claude, &[], Some(("created_at", json!(200)))),
+        (peer, &[], Some(("session_id", other()))),
+        (peer, &[], Some(("created_at", json!(200)))),
+        // A record without the fields proves nothing, whoever is there now.
+        (claude, &["session", "created"], Some(("session_id", other()))),
+        (claude, &["session", "created"], Some(("created_at", json!(200)))),
+        (claude, &["session", "created"], None),
+        (peer, &["created"], None),
+        (claude, &["session"], None),
+        (claude, &["created"], None),
+    ];
+    for (n, (asker, left_out, change)) in cases.into_iter().enumerate() {
+        let what = format!("{asker}, without {left_out:?}, then {change:?}");
         let home = Home::new(&format!("moved-{n}"));
         home.peer("idle");
-        home.change("antigravity-peer", "session_id", json!("session-peer"));
         let asked = output("ask", home.cli(&["ask", "claude-target", "--wait", "0", "Which file?"]).env("SHIFU_ID", asker).spawn().unwrap());
-        assert!(asked.contains("has not answered yet"), "{asked}");
-        let id = home.asked_id();
-        home.change(asker, field, value);
-        let reply = output("reply", home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap());
-        assert!(reply.contains("another conversation") && reply.contains(&home.reply_path(&id).display().to_string()), "{asker} {field}: {reply}");
-        assert_eq!(fs::read_to_string(home.reply_path(&id)).unwrap(), "use the blue file");
-        assert_eq!((home.queued_texts(asker).len(), home.typed()), (0, String::new()), "{asker} {field}");
-    }
-}
-
-/// An asker that is still there gets its late answer: with its session on record, and in a record that has none, as an
-/// older `shifu` writes it.
-#[test]
-fn a_late_answer_reaches_the_conversation_that_asked_with_or_without_its_session_on_record() {
-    for keeps in [true, false] {
-        let home = Home::new(&format!("same-{keeps}"));
-        output("ask", home.cli(&["ask", "claude-target", "--wait", "0", "Which file?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap());
+        assert!(asked.contains("has not answered yet"), "{what}: {asked}");
         let id = home.asked_id();
         let path = home.root.join(format!("asks/{id}.json"));
         let mut ask: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!((&ask["session"], &ask["created"]), (&json!("session-claude-asker"), &json!(100)));
-        if !keeps {
-            for field in ["session", "created"] { ask.as_object_mut().unwrap().remove(field); }
-            fs::write(&path, ask.to_string()).unwrap();
-            home.change("claude-asker", "session_id", json!("session-later"));
-        }
-        let mut reply = home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !home.queued_to("claude-asker", "use the blue file") {
-            assert!(Instant::now() < deadline && reply.try_wait().unwrap().is_none(), "keeps {keeps}: nothing queued to the asker");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        reply.kill().unwrap();
-        reply.wait().unwrap();
+        for field in left_out { ask.as_object_mut().unwrap().remove(*field).unwrap(); }
+        fs::write(&path, ask.to_string()).unwrap();
+        if let Some((field, value)) = change { home.change(asker, field, value) }
+        let reply = finish_within(home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap(), 10);
+        assert_eq!((home.queued_texts(asker).len(), home.typed()), (0, String::new()), "{what}");
+        let reply = reply.unwrap_or_else(|| panic!("{what}: reply hung"));
+        let told = String::from_utf8_lossy(&reply.stdout);
+        assert!(reply.status.success(), "{what}: {reply:?}");
+        assert!(told.contains(&home.reply_path(&id).display().to_string()) && told.contains(&format!("shifu tell {asker}")), "{what}: {told}");
+        assert_eq!(fs::read_to_string(home.reply_path(&id)).unwrap(), "use the blue file", "{what}");
     }
+}
+
+#[test]
+fn a_late_answer_reaches_the_conversation_that_asked() {
+    let home = Home::new("same");
+    output("ask", home.cli(&["ask", "claude-target", "--wait", "0", "Which file?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap());
+    let id = home.asked_id();
+    let ask: serde_json::Value = serde_json::from_slice(&fs::read(home.root.join(format!("asks/{id}.json"))).unwrap()).unwrap();
+    assert_eq!((&ask["session"], &ask["created"]), (&json!("session-claude-asker"), &json!(100)));
+    let mut reply = home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !home.queued_to("claude-asker", "use the blue file") {
+        assert!(Instant::now() < deadline && reply.try_wait().unwrap().is_none(), "nothing queued to the asker");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    reply.kill().unwrap();
+    reply.wait().unwrap();
 }
 
 #[test]
@@ -337,7 +352,7 @@ fn an_answer_the_asker_cannot_print_does_not_go_to_another_conversation() {
     assert!(reply.status.success(), "{reply:?}");
     let ask = finish_within(ask, 20).expect("ask hung");
     let why = String::from_utf8_lossy(&ask.stderr);
-    assert!(!ask.status.success() && why.contains("another conversation") && why.contains(&home.reply_path(&id).display().to_string()), "{ask:?}");
+    assert!(!ask.status.success() && why.contains("not queued") && why.contains(&home.reply_path(&id).display().to_string()), "{ask:?}");
     assert_eq!(home.times_queued("claude-asker", "use the blue file"), 0);
 }
 
