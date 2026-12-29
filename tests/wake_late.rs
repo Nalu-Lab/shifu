@@ -91,7 +91,9 @@ struct StandIn {
     prompts: usize,
     /// How many times it has read `MARK`.
     marks: usize,
-    /// The hooks of the turn it is in, which it sends while it goes on taking keys.
+    /// Sends, one after another, the hooks of its turns and the one that says it is back, while it goes on taking keys and
+    /// drawing, as the agents do: a message may be pasted as soon as Shifu has read a hook, before the hook's own process
+    /// has ended, and one that is not drawn in time counts as interrupted.
     turn: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -130,7 +132,7 @@ impl StandIn {
         }
     }
 
-    /// Waits until the hooks of the turn it is in have been sent.
+    /// Waits until every hook has been sent.
     fn end_turn(&mut self) {
         if let Some(turn) = self.turn.take() {
             turn.join().unwrap();
@@ -195,9 +197,16 @@ impl StandIn {
     }
 
     fn resumed(&mut self) {
-        self.hook("SessionStart", json!({"source": "resume"}));
-        self.said();
+        self.send(vec![("SessionStart", json!({"source": "resume"}))]);
         self.write_truth();
+    }
+
+    fn send(&mut self, hooks: Vec<(&'static str, Value)>) {
+        let (kind, session, before) = (self.kind, self.session.clone(), self.turn.take());
+        self.turn = Some(std::thread::spawn(move || {
+            if let Some(before) = before { before.join().unwrap() }
+            for (event, input) in hooks { send_hook(kind, &session, event, input) }
+        }));
     }
 
     fn said(&mut self) {
@@ -258,14 +267,12 @@ impl StandIn {
         let got = json!({"session": self.session, "text": text}).to_string();
         write_new(&self.home.join(format!("got-{}-{}-{}", self.name, self.run, self.prompts)), &got);
         self.draw();
-        self.end_turn();
-        let (kind, session) = (self.kind, self.session.clone());
-        let first = kind == "codex" && session != self.started && !self.told_new;
-        self.turn = Some(std::thread::spawn(move || {
-            if first { send_hook(kind, &session, "SessionStart", json!({"source": "startup"})) }
-            send_hook(kind, &session, "UserPromptSubmit", json!({"prompt": text}));
-            send_hook(kind, &session, "Stop", json!({"last_assistant_message": "Done."}));
-        }));
+        let mut hooks = vec![("UserPromptSubmit", json!({"prompt": text})), ("Stop", json!({"last_assistant_message": "Done."}))];
+        // The first prompt of a conversation it went on to quietly (`act`).
+        if self.kind == "codex" && self.session != self.started && !self.told_new && self.turn.is_none() {
+            hooks.insert(0, ("SessionStart", json!({"source": "startup"})));
+        }
+        self.send(hooks);
     }
 
     fn draw(&mut self) {
@@ -835,7 +842,10 @@ fn settled(world: &World, sent: &[Sent], story: &str) -> Result<String, String> 
                 if open { return Err(format!("{text} is still held though its conversation is open: {now:?}")) }
                 held += 1;
             }
-            Phase::Unknown => panic!("the delivery of {text} was interrupted: {now:?}\n{story}"),
+            Phase::Unknown => {
+                let screen = record.pane_id.as_ref().map(|pane| world.tmux.run(["capture-pane", "-p", "-t", pane]));
+                panic!("the delivery of {text} was interrupted: {now:?}\n{story}\ntruth {truth:?}\nrecord {record:?}\nscreen {screen:?}")
+            }
             other => return Err(format!("{text} is {other:?}, and is in the conversation {} times", inside.len())),
         }
     }
@@ -1010,24 +1020,27 @@ fn walk(name: &str, seed: u64, steps: usize, seen: &mut BTreeMap<String, usize>)
     println!("{story}\n{} messages, {} starts", sent.len(), world.runs());
 }
 
-fn walks(test: &str, name: &str, own: u64, reached: &[&str]) {
+fn walks(test: &str, name: &str, own: u64) {
     if elsewhere(test) { return }
     let mut seen = BTreeMap::new();
     let given = std::env::var(SEEDS).ok();
     let (first, last) = given.as_deref().and_then(|s| s.split_once('-')).map_or((own, own), |(a, b)| (a.parse().unwrap(), b.parse().unwrap()));
     for seed in first..=last { walk(&format!("{name}-{seed}"), seed, 40, &mut seen) }
-    println!("states and callers reached: {seen:#?}");
-    for state in reached {
-        assert!(seen.contains_key(*state), "the walk never came to {state:?}: {seen:#?}");
+    println!("states and visitors reached: {seen:#?}");
+    // Seeds given by hand are there to look for a broken rule; one walk of theirs may miss a state.
+    if given.is_some() { return }
+    // How long each thing takes decides some of the way, so only what this seed comes to every time is asked for.
+    for what in ["asleep", "unproven", "held", "words", "went on", "killed", "several"] {
+        assert!(seen.keys().any(|state| state.contains(what)), "the walk never came to {what:?}: {seen:#?}");
     }
 }
 
 #[test]
 fn a_random_walk_keeps_the_rule_for_codex() {
-    walks("a_random_walk_keeps_the_rule_for_codex", "codex-walk", 1, &[]);
+    walks("a_random_walk_keeps_the_rule_for_codex", "codex-walk", 1);
 }
 
 #[test]
 fn a_random_walk_keeps_the_rule_for_claude() {
-    walks("a_random_walk_keeps_the_rule_for_claude", "claude-walk", 2, &[]);
+    walks("a_random_walk_keeps_the_rule_for_claude", "claude-walk", 2);
 }
