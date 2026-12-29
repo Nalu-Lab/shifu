@@ -1249,25 +1249,21 @@ fn main() {
             computerwatch::register_hotkey(app);
             // After a restart of the Mac nothing is reopened here: a conversation comes back when it is opened
             // (Eddie 11-22), so starting up does not relaunch every agent at once.
-            // Read the open conversations once now, so the first search does not wait (about a second for 150 MB).
+            // Publish pending questions before reading the rest of the history for search.
+            // Keep both off the UI and inbox pump threads.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                let agents = shifu::agent::list().0;
-                handle.state::<search::SearchCache>().warm(&search_sessions(&agents));
-                // Async question tools can be answered without changing the agent's running status.
-                // Keep this transcript work off the UI and the inbox pump's polling thread.
+                let mut records = shifu::agent::Records::default();
+                let pending = handle.state::<PendingQuestions>();
+                let cache = handle.state::<search::SearchCache>();
+                {
+                    let mut rest = pending.poll(&mut records, &cache);
+                    rest.retain(|a| !PendingQuestions::watches(a));
+                    cache.warm(&search_sessions(&rest));
+                }
+                // Check again immediately. A reply could have arrived during the warm-up.
                 loop {
-                    let agents = shifu::agent::list().0;
-                    // A conversation that was removed, or started over under a new id, gives its messages back.
-                    handle.state::<search::SearchCache>().keep_only(&search_sessions(&agents));
-                    let sessions: Vec<_> = agents.iter().filter_map(|agent| {
-                        if agent.kind != shifu::agent::Kind::Codex || agent.status == shifu::status::Status::Exited {
-                            return None;
-                        }
-                        Some(search::Session { agent: &agent.name, kind: "codex", session_id: agent.session_id.as_deref()? })
-                    }).collect();
-                    let pending = handle.state::<search::SearchCache>().pending_questions(&sessions);
-                    handle.state::<PendingQuestions>().replace(&agents, pending);
+                    pending.poll(&mut records, &cache);
                     // Not slowed while the window is hidden: it feeds the needs-you state notifications come from.
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }

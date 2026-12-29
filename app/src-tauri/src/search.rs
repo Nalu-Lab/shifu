@@ -646,6 +646,11 @@ fn reject_conflicting_file_labels(text: &str, labels: &mut [CodexFileLink]) {
 }
 
 impl SearchCache {
+    #[cfg(test)]
+    pub fn indexed_files(&self) -> usize {
+        self.files.lock().unwrap().len()
+    }
+
     /// Index the existing transcripts once at startup.
     pub fn warm(&self, sessions: &[Session]) {
         self.each(sessions, |_, _, _| {});
