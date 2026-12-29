@@ -641,6 +641,8 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
 
 /// A typed topic may resolve to someone else after a wake. Keep the selected member, native
 /// conversation and task fixed while the pane changes. Never infer a successful wake from Idle.
+/// One whose program still runs, and has not shown the conversation, stays Starting with its wake pending: a message
+/// is then queued for it, and the queue holds it until the conversation is proven back (#637).
 pub(crate) fn woken(rows: Vec<Row>, target: &str) -> Res<Vec<Row>> {
     let row = resolve(&rows, target)?;
     let home = shifu_home();
@@ -654,13 +656,13 @@ pub(crate) fn woken(rows: Vec<Row>, target: &str) -> Res<Vec<Row>> {
         return Err(crate::app_session::original_changed());
     }
     eprintln!("{}", crate::trf!("正在接回「{title}」…", "Resuming \"{title}\"…"));
-    crate::app_session::wake_for_delivery(&crate::app_session::cli_config(), &before)?;
+    let back = crate::app_session::wake_for_delivery(&crate::app_session::cli_config(), &before)?;
     let latest = self::rows();
     let now = resolve(&latest, target)?;
     if &now.name != name || now.session_id != row.session_id || now.created_at != row.created_at
         || now.kind != row.kind || now.cwd != row.cwd || now.task_id != row.task_id
-        || crate::app_session::wake::pending(&home, name)
-        || !matches!(now.status, Status::Idle | Status::NeedsReply | Status::Running)
+        || back && crate::app_session::wake::pending(&home, name)
+        || !(matches!(now.status, Status::Idle | Status::NeedsReply | Status::Running) || !back && now.status == Status::Starting)
     {
         return Err(crate::app_session::original_changed());
     }

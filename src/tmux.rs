@@ -197,9 +197,18 @@ impl Tmux {
         Self::pane_result(self.run(["list-panes", "-a", "-F", "#{pane_id} #{pane_dead} #{window_id} #{pane_index}"]))
     }
 
+    /// A question for the running server whose answer holds a tab, a path or a title. tmux writes `_` for a tab and for
+    /// each byte outside ASCII to a client whose locale is not UTF-8, as that of a launchd or cron job is not (#637): this
+    /// client says that it is.
+    fn question(&self) -> Command {
+        let mut command = self.command();
+        command.env("LC_ALL", "en_US.UTF-8");
+        command
+    }
+
     /// Wake polling can run in a native hook. A stuck server must not hold the record lock.
     pub(crate) fn probe(&self, args: &[&str]) -> Res<String> {
-        let mut command = self.command();
+        let mut command = self.question();
         command.args(args);
         let limits = crate::subprocess::Limits {
             timeout: std::time::Duration::from_millis(750), max_bytes: 1024 * 1024, own_group: true,
@@ -260,7 +269,9 @@ impl Tmux {
             return Ok(PaneSnapshot::default());
         }
         let format = "#{pane_id} #{pane_dead} #{window_id} #{pane_index} #{pane_pid}\t#{pane_title}";
-        match self.run(["list-panes", "-a", "-F", format]) {
+        let mut command = self.question();
+        command.args(["list-panes", "-a", "-F", format]);
+        match run_command(command) {
             Ok(out) => Ok(parse_snapshot(&out)),
             Err(e) if reports_no_server(&e) => Ok(PaneSnapshot::default()),
             Err(e) => Err(format!("tmux could not list panes: {e}")),
