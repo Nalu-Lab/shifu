@@ -673,10 +673,20 @@ fn what_comes_while_a_task_is_looked_at_counts_against_it() {
     for kept in [None, Some(kept.as_str())] {
         assert_eq!(check_with(&world.cfg, "t-1", kept, &Meanwhile(&world, &observe)).unwrap().reasons, ["a: an active observation is pending"]);
         world.remove("supervision/a.json");
-        let before = world.load("a");
-        assert_eq!(check_with(&world.cfg, "t-1", kept, &Meanwhile(&world, &reopen)).unwrap().reasons, ["a: the last turn is not confirmed finished"]);
-        world.save(&before);
     }
+    let before = world.load("a");
+    assert_eq!(check_with(&world.cfg, "t-1", Some(&kept), &Meanwhile(&world, &reopen)).unwrap().reasons, ["a: the last turn is not confirmed finished"]);
+    world.save(&before);
+    // A record that changes at all is not moved as it was looked at, as on main; one that starts again by itself stays.
+    let mut slept = World::new("meanwhile-asleep");
+    slept.sleep("b", false);
+    let again = |w: &World| w.save(&w.load("b").relaunching(Status::Starting, false));
+    assert!(check_with(&slept.cfg, "t-1", None, &Meanwhile(&slept, &again)).unwrap_err().contains("changed during the check"));
+    let asleep = Agent { status: Status::Exited, asleep: true, ..slept.load("b") };
+    slept.save(&asleep);
+    let kept_asleep = slept.moved("t-1");
+    let found = check_with(&slept.cfg, "t-1", Some(&kept_asleep), &Meanwhile(&slept, &again)).unwrap();
+    assert!(found.reasons.is_empty() && found.unclear.is_empty(), "{found:?}");
     let message = |w: &World| w.message("a", "m", "received");
     assert!(check_with(&world.cfg, "t-1", None, &Meanwhile(&world, &message)).unwrap_err().contains("changed during the check"));
     world.remove("inbox/a/m.json");

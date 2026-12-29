@@ -66,14 +66,17 @@ fn check_with(cfg: &Config, id: &str, kept: Option<&str>, system: &dyn System) -
         return Ok(Check { fingerprint, reasons: found.into_iter().chain([reason]).collect(), unclear: vec![] });
     }
     let (mut reasons, mut unclear) = (Vec::new(), Vec::new());
-    for member in members {
-        match standing(&cfg.home, &member, kept.is_some(), system) {
+    for member in &members {
+        match standing(&cfg.home, member, kept.is_some(), system) {
             Ok(()) => {}
             Err(Stop::Needs(reason)) => reasons.push(reason),
             Err(Stop::Unclear(reason)) => unclear.push(reason),
         }
     }
+    let looked_at = members;
     let (task, members) = task_now(cfg, id)?;
+    // A move is of what was looked at, whatever changed in its records since: one that slept may be starting again.
+    if kept.is_none() && members != looked_at { return Err("Task changed during the check".into()); }
     // What waits now, not what waited when the look began: a sign-off is in no mark.
     let (after, found) = look(cfg, &task, &members)?;
     reasons.splice(0..0, found);
