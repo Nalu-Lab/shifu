@@ -431,7 +431,7 @@ impl World {
             // The saved id is the last word every one of them is resumed with. `starts_by` says how the stand-in is started:
             // in the pane's own process, or as a child of what stays there, a launcher or this shell or one in the other; or
             // not at all.
-            common::write_script(&bin.join(program), format!("#!/bin/sh\nfor id do :; done\nexport SHIFU_TEST_STAND_IN=\"$SHIFU_ID\" SHIFU_TEST_SESSION=\"$id\"\n\
+            common::write_script(&bin.join(program), format!("#!/bin/sh\nif [ \"$1\" = --check-stand-in ]; then exit 0; fi\nfor id do :; done\nexport SHIFU_TEST_STAND_IN=\"$SHIFU_ID\" SHIFU_TEST_SESSION=\"$id\"\n\
                 how=\nif [ -e \"$SHIFU_HOME/start-$SHIFU_ID\" ]; then read -r how < \"$SHIFU_HOME/start-$SHIFU_ID\"; fi\ncase $how in\n\
                 launcher) exec {runner} --exact launcher --nocapture;;\n\
                 shell) {runner} --exact stand_in --nocapture; exit $?;;\n\
@@ -444,6 +444,10 @@ impl World {
             wait_for("a pane did not say what it would start", || found.exists());
             assert_eq!(fs::read_to_string(&found).unwrap().trim(), bin.join(program).to_str().unwrap());
         }
+        // On macOS the first execution of a newly written script can exceed both the shortened
+        // wake wait and the 500 ms exit check. Verify the stand-in itself before timing launches.
+        #[cfg(target_os = "macos")]
+        assert!(Command::new(bin.join(program)).arg("--check-stand-in").status().unwrap().success());
         agent::save(&Agent {
             name: name.into(), kind: kind_of(name).0, command: bin.join(program).display().to_string(),
             cwd: home.to_string_lossy().into(), created_at: 1, status: Status::Exited, status_since: 1, window_id: None, pane_id: None,
