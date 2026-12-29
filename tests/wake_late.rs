@@ -662,7 +662,8 @@ fn a_codex_behind_a_launcher_is_proven_back_by_the_lock_it_holds() {
 /// second one stands for 0.140.0, which has no locks and other words in its empty box.
 #[test]
 fn a_codex_that_can_prove_nothing_gets_its_message_when_the_whole_wait_is_over() {
-    if elsewhere("a_codex_that_can_prove_nothing_gets_its_message_when_the_whole_wait_is_over") { return }
+    // Three seconds for the whole wait, well over what a start and a sender take by themselves.
+    if elsewhere_with("a_codex_that_can_prove_nothing_gets_its_message_when_the_whole_wait_is_over", 10, false) { return }
     for (name, hint, held) in [("codex-daemon", "Ask Codex to do anything", true), ("codex-old", "Explain this codebase", false)] {
         let world = World::new(name);
         let locks = world.home.join("user/.codex/thread-writer-locks");
@@ -672,7 +673,7 @@ fn a_codex_that_can_prove_nothing_gets_its_message_when_the_whole_wait_is_over()
         let begun = Instant::now();
         let told = world.tell("without proof");
         assert!(told.status.success(), "{name}: {}", said(&told));
-        assert!(begun.elapsed() >= Duration::from_secs(1), "{name}: it was taken to be back before the whole wait was over");
+        assert!(begun.elapsed() >= Duration::from_secs(3), "{name}: it was taken to be back before the whole wait was over");
         assert!(!world.pending(), "{name}: the wait goes on");
         wait_for("the message did not go in", || { world.tick(); world.phase("without proof") == Some(Phase::Received) });
         assert_eq!((world.got(), world.runs()), (vec![(FIRST.into(), "without proof".into())], 1));
