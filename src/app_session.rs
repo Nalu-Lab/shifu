@@ -926,11 +926,11 @@ pub struct Seen {
     pub sleep: bool,
 }
 
-/// Why `record` may not be closed now, or `Ok` when it may: still the revision seen, of the same saved conversation
+/// Whether the record and pane allow a close: still the revision seen, of the same saved conversation
 /// in the same pane, its last report a finished turn (`Agent::turn_done`, which records from before it lack) with
-/// nothing still coming (`Agent::pending_work`), still waiting on a reply, resumable by its id, and passing `check`
-/// (the app's fresh look for open Codex questions).
-fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collections::HashMap<String, agent::PaneInfo>, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
+/// nothing still coming (`Agent::pending_work`), still waiting on a reply and resumable by its id.
+/// The caller must also ask the app to check for open questions.
+fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collections::HashMap<String, agent::PaneInfo>) -> Res<()> {
     let name = &record.name;
     if !resumable_later(record) || record.session_id.as_deref() != Some(seen.session_id.as_str()) {
         return Err(crate::trf!("「{name}」没有存下能原样接回的会话，没有关闭", "{name} has no saved conversation to reopen exactly; it was left open"));
@@ -952,7 +952,7 @@ fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collec
     if status != Status::NeedsReply {
         return Err(crate::trf!("「{name}」{}，只关在等回复的对话", "{name} is {}; only conversations waiting on a reply are closed", status.label()));
     }
-    check(record)
+    Ok(())
 }
 
 /// Read-only Past Tasks preflight. It neither sleeps nor marks a conversation read.
@@ -1233,7 +1233,10 @@ fn close_idle_now(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     let tmux = Tmux::from_env();
     let _starting = tmux.start_lock()?;
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
-    closable(&record, seen, None, &tmux.known_panes()?, check)?;
+    closable(&record, seen, None, &tmux.known_panes()?)?;
+    if !seen.sleep {
+        check(&record)?;
+    }
     let pane = record.pane_id.clone().ok_or_else(|| format!("{name} has no pane"))?;
     if agent::list().0.iter().any(|other| other.name != record.name && other.pane_id.as_deref() == Some(pane.as_str())) {
         return Err(format!("{name}: another conversation refers to pane {pane}; nothing was closed"));
@@ -1254,16 +1257,24 @@ fn close_idle_now(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
             None => return Err(crate::trf!("「{name}」没能确认它启动的程序没在监听端口，没有让它睡", "{name}: could not confirm nothing it started listens on a port; it was left running")),
         }
         stray_refusal(name, target.pid)?;
+        // The app reads the entire Codex transcript for this check. A protected conversation
+        // can be refused without it. Still check afresh before each signal below.
+        check(&record)?;
     }
     let ended = || Target::of(target.pid) != Some(target);
     for signal in [libc::SIGHUP, libc::SIGKILL] {
         {
             let _lock = agent::lock()?;
             if ended() {
+                // A conversation that exited during the initial check must not wake on a later message.
+                if seen.sleep && signal == libc::SIGHUP {
+                    return Err(crate::trf!("「{name}」在检查休眠条件时已自行结束", "{name} ended during the sleep check"));
+                }
                 break;
             }
             let now = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
-            closable(&now, seen, Some(&pane), &tmux.known_panes()?, check)?;
+            closable(&now, seen, Some(&pane), &tmux.known_panes()?)?;
+            check(&now)?;
             if !target.current(&tmux, &pane) {
                 return Err(format!("{name}: pane {pane} has another process now; nothing more was signalled"));
             }
