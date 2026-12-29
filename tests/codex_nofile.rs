@@ -46,16 +46,22 @@ print("done")
 struct Fixture {
     home: TestDir,
     server: TmuxServer,
+    desktop: bool,
 }
 
 impl Fixture {
-    fn start(soft: u64, hard: u64) -> Self {
+    fn start(soft: u64, hard: u64, desktop: bool) -> Self {
         let (home, server) = common::child::issue("shifu-nofile", "pane", shifu::tmux::find_tmux_bin());
         common::write_script(&home.join("codex"), CODEX);
         std::os::unix::fs::symlink(home.join("codex"), home.join("other-agent")).unwrap();
         // A shell function can choose a different Codex home from the installed executable's default.
         fs::write(home.join(".zshenv"), "codex() { export CODEX_HOME=\"$HOME/selected\"; command codex \"$@\"; }\n").unwrap();
-        let fixture = Self { home, server };
+        // A separately configured companion may only understand the original two arguments.
+        common::write_script(&home.join("companion"), r#"#!/bin/sh
+if [ "$1" = _with-token ] && [ "$#" -ne 3 ]; then echo "unexpected launcher arguments"; exit 2; fi
+exec "$TEST_SHIFU" "$@"
+"#);
+        let fixture = Self { home, server, desktop };
         let mut cmd = fixture.server.tmux();
         cmd.args(["-f", "/dev/null", "new-session", "-d", "-s", "seed", "/bin/sleep 90"]);
         // SAFETY: only setrlimit in the forked child. The test runner keeps its own limits.
@@ -76,9 +82,12 @@ impl Fixture {
         self.server.env(&mut cmd)
             .env("SHELL", "/bin/zsh").env("ZDOTDIR", self.home.path())
             .env("SHIFU_HOME", self.home.path()).env("SHIFU_SOCKET", self.server.name())
-            .env("SHIFU_APP_SHIFU", SHIFU).env("SHIFU_TMUX", shifu::tmux::find_tmux_bin())
+            .env("SHIFU_TMUX", shifu::tmux::find_tmux_bin())
             .env("SHIFU_COMPUTER_TEST_FIXED_HOME", self.home.join("fixed"))
             .env("TEST_SHIFU", SHIFU).env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.home.display()));
+        if self.desktop {
+            cmd.env("SHIFU_APP_SOCKET", self.server.name()).env("SHIFU_APP_SHIFU", self.home.join("companion"));
+        }
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
@@ -110,9 +119,11 @@ impl Fixture {
         let mut cmd = Command::new(SHIFU);
         cmd.args(["new", agent]).arg(dir);
         self.run(cmd);
-        let path = self.home.join(format!("agents/{agent}-{project}.json"));
-        let record: shifu::agent::Agent = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        self.result(&record.pane_id.unwrap())
+        self.result(&self.record(&format!("{agent}-{project}")).pane_id.unwrap())
+    }
+
+    fn record(&self, name: &str) -> shifu::agent::Agent {
+        serde_json::from_slice(&fs::read(self.home.join(format!("agents/{name}.json"))).unwrap()).unwrap()
     }
 }
 
@@ -127,16 +138,20 @@ fn hard_limit() -> u64 {
 fn a_low_limit_server_can_start_and_resume_independent_codex_panes() {
     let hard = hard_limit();
     if hard < 512 { return; } // Cannot exercise the post-256 workload on this host.
-    let f = Fixture::start(256, hard);
     let expected = |phase: &str| format!("{} {hard}\n{phase} token\nhook ok\nexec ok", hard.min(4096));
-    assert_eq!(f.open("codex", "first"), expected("new"));
-    assert_eq!(f.open("codex", "second"), expected("new"));
-    let mut resume = Command::new(SHIFU);
-    resume.args(["resume", "codex-first"]);
-    f.run(resume);
-    let record: shifu::agent::Agent = serde_json::from_slice(&fs::read(f.home.join("agents/codex-first.json")).unwrap()).unwrap();
-    assert_eq!(f.result(&record.pane_id.unwrap()), expected("resume"));
-    assert_eq!(f.open("other-agent", "sibling"), format!("256 {hard}"));
+    for desktop in [true, false] {
+        let f = Fixture::start(256, hard, desktop);
+        for (project, id) in [("first", "0199a2b4-1111-7000-8000-000000000001"), ("second", "0199a2b4-1111-7000-8000-000000000002")] {
+            assert_eq!(f.open("codex", project), expected("new"));
+            assert_eq!(f.record(&format!("codex-{project}")).session_id.as_deref(), Some(id));
+        }
+        let mut resume = Command::new(SHIFU);
+        if !desktop { resume.arg("act"); }
+        resume.args(["resume", "codex-first"]);
+        f.run(resume);
+        assert_eq!(f.result(&f.record("codex-first").pane_id.unwrap()), expected("resume"));
+        assert_eq!(f.open("other-agent", "sibling"), format!("256 {hard}"));
+    }
 }
 
 #[test]
@@ -144,7 +159,7 @@ fn codex_preserves_higher_limits_and_respects_the_hard_cap() {
     let host = hard_limit();
     for (soft, hard, expected) in [(256, 512, 512), (8192, 8192, 8192), (256, 256, 256)] {
         if host < hard { continue; }
-        let f = Fixture::start(soft, hard);
+        let f = Fixture::start(soft, hard, false);
         let outcome = if expected == 256 { "EMFILE" } else { "ok" };
         assert_eq!(f.open("codex", "first"), format!("{expected} {hard}\nnew token\nhook {outcome}\nexec {outcome}"));
         assert_eq!(f.open("other-agent", "sibling"), format!("{soft} {hard}"));
@@ -154,7 +169,7 @@ fn codex_preserves_higher_limits_and_respects_the_hard_cap() {
 #[test]
 fn the_limit_still_applies_if_no_launch_token_can_be_written() {
     if hard_limit() < 512 { return; }
-    let f = Fixture::start(256, 512);
+    let f = Fixture::start(256, 512, true);
     fs::write(f.home.join("launch-tokens"), "occupied").unwrap();
     assert_eq!(f.open("codex", "first"), "512 512\nnew no-token\nhook ok\nexec ok");
 }

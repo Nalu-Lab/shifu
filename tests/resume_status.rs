@@ -439,13 +439,12 @@ case " $* " in
     esac
     ;;
   *" new-session "*|*" respawn-pane "*)
-    # Capture the agent command from `shifu _with-token [--codex] <id> <launch>`.
+    # Skip the macOS limit setup, then capture the command from the one-shot launcher.
     (eval "set -- $last"
+     if [ "$1" = /bin/sh ] && [ "$4" = shifu-codex ]; then shift 4; fi
      if [ "$2" = _with-token ]; then
-       shift 2
-       if [ "$1" = --codex ]; then shift; fi
-       if [ "$1" != - ]; then rm -f "$SHIFU_HOME/launch-tokens/$1"; fi
-       printf '%s' "$2"
+       rm -f "$SHIFU_HOME/launch-tokens/$3"
+       printf '%s' "$4"
      else
        printf '%s' "$last"
      fi) > "$SHIFU_HOME/launch.txt"
