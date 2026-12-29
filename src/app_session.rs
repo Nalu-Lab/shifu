@@ -764,7 +764,6 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
         if original.is_some() {
             if let Some(pane) = record.pane_id.as_deref()
                 && panes.get(pane).is_some_and(|p| !p.dead && Some(&p.window_id) == record.window_id.as_ref())
-                && matches!(owns(tmux, pane, &record), Owner::Yes)
                 && !matches!(record.status, Status::Starting | Status::Exited)
                 && wake::live_member(&cfg.home, tmux, pane, &record) {
                 return Ok(None);
