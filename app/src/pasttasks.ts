@@ -13,13 +13,16 @@ export function originalResumeOffered(kind: string, storage: Pick<globalThis.Sto
     return Array.isArray(allowed) && allowed.every(item => typeof item === "string") && allowed.includes(kind);
   } catch { return false; }
 }
-export interface PastCheck { fingerprint: string; reasons: string[] }
-interface Entry { id: string; view: string; fingerprint: string }
+/** A native look at a task (`app_session::past`): its mark now, what in it needs the person, and what could not be told
+ *  this time. */
+export interface PastCheck { fingerprint: string; reasons: string[]; unclear: string[] }
+/** The task and the mark it was moved with. While its mark is that one, nothing has come to it since. */
+interface Entry { id: string; fingerprint: string }
 interface Preference { version: 1; entries: Entry[] }
 type Storage = Pick<globalThis.Storage, "getItem" | "setItem">;
 
-/** Read-only changes that affect identity or outstanding work restore the original list row.
- * UI-only read marks and task selection do not: moving a current task must not move its focus. */
+/** What the page knows of a task's members. Another view asks for one native look at that task, which alone says whether
+ * it goes back to the list. Read marks and task selection are not in it: moving a current task must not move its focus. */
 export function taskView(task: Task, agents: readonly AgentView[]): string {
   return JSON.stringify([[task.id, task.project, task.created_at, task.agents], task.agents.map(name => {
     const agent = agents.find(agent => agent.name === name);
@@ -35,22 +38,29 @@ export function taskDrafts(task: Task, drafts: readonly Draft[]): Draft[] {
   return drafts.filter(draft => draft.text.trim() && (draft.of === task.id || task.agents.includes(draft.of)));
 }
 
-/** Local display preference only. No task, layout, unread mark or session is written here. */
+/** Local display preference only. No task, layout, unread mark or session is written here.
+ *
+ *  A task that was moved stays until something in that task needs the person or changes who is in it. The native check
+ *  tells which it is, for the one task an event names; no event of another task asks for one. */
 export class PastTasks {
   private entries = new Map<string, Entry>();
+  /** The entries whose last look found nothing against them: only these are hidden. */
   private validated = new Set<string>();
-  private generation = 0;
-  private checkTail: Promise<void> = Promise.resolve();
-  private checked(id: string, current: () => boolean = () => true): Promise<PastCheck> {
-    const read = this.checkTail.then(() => {
-      if (!current()) throw new Error("Eligibility check was superseded");
-      return this.check(id);
-    });
-    this.checkTail = read.then(() => {}, () => {});
+  /** Each entry's view when a look at it was last asked for. */
+  private seen = new Map<string, string>();
+  /** The entries waiting for a look, each once however many events named it. */
+  private waiting = new Set<string>();
+  private looking: Promise<void> | null = null;
+  private moves = new Set<{ id: string; overtaken: boolean }>();
+  /** One native check at a time. */
+  private checkTail: Promise<unknown> = Promise.resolve();
+  private checked(id: string, kept: string | null): Promise<PastCheck> {
+    const read = this.checkTail.then(() => this.check(id, kept));
+    this.checkTail = read.catch(() => {});
     return read;
   }
   private enabled = true;
-  constructor(private readonly storage: Storage, private readonly check: (id: string) => Promise<PastCheck>, private readonly changed: () => void) {
+  constructor(private readonly storage: Storage, private readonly check: (id: string, kept: string | null) => Promise<PastCheck>, private readonly changed: () => void) {
     try {
       const saved: unknown = JSON.parse(storage.getItem(PAST_TASKS_KEY) ?? "null");
       if (!saved || typeof saved !== "object") return;
@@ -58,10 +68,10 @@ export class PastTasks {
       if (pref.version !== 1 || !Array.isArray(pref.entries) || pref.entries.length > 10000) return;
       const seen = new Set<string>();
       for (const entry of pref.entries) {
-        if (!entry || typeof entry.id !== "string" || typeof entry.view !== "string" || typeof entry.fingerprint !== "string" || seen.has(entry.id)) return;
+        if (!entry || typeof entry.id !== "string" || typeof entry.fingerprint !== "string" || seen.has(entry.id)) return;
         seen.add(entry.id);
       }
-      this.entries = new Map(pref.entries.map(entry => [entry.id, entry]));
+      this.entries = new Map(pref.entries.map(({ id, fingerprint }) => [id, { id, fingerprint }]));
     } catch { /* A lost or damaged preference shows every original task. */ }
   }
   has(id: string): boolean { return this.enabled && this.validated.has(id); }
@@ -79,59 +89,94 @@ export class PastTasks {
     next.delete(id);
     // A write failure still restores visibility for this window and is reported to the caller.
     this.validated.delete(id);
+    this.seen.delete(id);
+    this.waiting.delete(id);
     try { this.save(next); } finally { this.entries = next; this.changed(); }
   }
+  /** Something in the task needs the person: its choice goes, also when the preference cannot be written now. */
+  private bringBack(id: string): void {
+    try { this.returnToList(id); } catch { /* It shows in this window all the same. */ }
+  }
+  /** The person typed in a conversation of this task: it is theirs again, whether it was hidden just now or not. */
+  typed(id: string): void {
+    this.overtake(id);
+    if (this.entries.has(id)) this.returnToList(id);
+  }
+  /** Moves of this task still being checked were checked too early. */
+  private overtake(id: string): void {
+    for (const move of this.moves) if (move.id === id) move.overtaken = true;
+  }
   async move(task: Task, agents: readonly AgentView[], drafts: readonly Draft[], current: () => { tasks: readonly Task[]; agents: readonly AgentView[]; drafts: readonly Draft[] }): Promise<void> {
-    const generation = this.generation;
     const view = taskView(task, agents);
     const typed = taskDrafts(task, drafts);
     if (typed.length) throw new Error(typed.map(draft => `${draft.label}: unsent draft`).join("\n"));
-    const checked = await this.checked(task.id, () => generation === this.generation);
-    if (checked.reasons.length) throw new Error(checked.reasons.join("\n"));
-    const now = current();
-    const latest = now.tasks.find(item => item.id === task.id);
-    if (generation !== this.generation || !latest || taskView(latest, now.agents) !== view || taskDrafts(latest, now.drafts).length) throw new Error("Task changed during the check");
-    const next = new Map(this.entries);
-    next.set(task.id, { id: task.id, view, fingerprint: checked.fingerprint });
-    this.save(next);
-    this.enabled = true;
-    this.validated.add(task.id);
-    this.changed();
+    const move = { id: task.id, overtaken: false };
+    this.moves.add(move);
+    try {
+      const checked = await this.checked(task.id, null);
+      const against = [...checked.reasons, ...checked.unclear];
+      if (against.length) throw new Error(against.join("\n"));
+      const now = current();
+      const latest = now.tasks.find(item => item.id === task.id);
+      if (move.overtaken || !latest || taskView(latest, now.agents) !== view || taskDrafts(latest, now.drafts).length) throw new Error("Task changed during the check");
+      const next = new Map(this.entries);
+      next.set(task.id, { id: task.id, fingerprint: checked.fingerprint });
+      this.save(next);
+      this.enabled = true;
+      this.validated.add(task.id);
+      this.seen.set(task.id, view);
+      this.changed();
+    } finally { this.moves.delete(move); }
   }
-  /** Driven by existing task/agent/sign-off events and input changes; never a resident scanner. */
-  async reconcile(tasks: readonly Task[], agents: readonly AgentView[], drafts: readonly Draft[]): Promise<void> {
-    const generation = ++this.generation;
-    const candidates: Entry[] = [];
-    let changed = false;
-    const next = new Map(this.entries);
-    for (const [id, entry] of this.entries) {
-      const task = tasks.find(task => task.id === id);
-      if (!task || taskView(task, agents) !== entry.view || taskDrafts(task, drafts).length) {
-        next.delete(id);
-        changed = this.validated.delete(id) || changed;
-      } else candidates.push(entry);
-    }
-    if (next.size !== this.entries.size) {
-      try { this.save(next); } catch { this.entries = next; }
-    }
-    if (changed) this.changed();
-    await Promise.all(candidates.map(async entry => {
-      let valid = false;
-      try {
-        const result = await this.checked(entry.id, () => generation === this.generation && this.entries.get(entry.id) === entry);
-        valid = !result.reasons.length && result.fingerprint === entry.fingerprint;
-      } catch { /* Unknown state protects the task in the original list. */ }
-      if (generation !== this.generation || this.entries.get(entry.id) !== entry) return;
-      if (valid) {
-        if (!this.validated.has(entry.id)) { this.validated.add(entry.id); this.changed(); }
-      } else {
-        const next = new Map(this.entries);
-        next.delete(entry.id);
-        this.validated.delete(entry.id);
-        try { this.save(next); } catch { this.entries = next; }
-        this.changed();
+  /** A draft in Shifu's own fields brings its task back at once; nothing native is asked. */
+  drafted(tasks: readonly Task[], drafts: readonly Draft[]): void {
+    if (!this.entries.size || !drafts.length) return;
+    for (const task of tasks) if (this.entries.has(task.id) && taskDrafts(task, drafts).length) this.bringBack(task.id);
+  }
+  /** Driven by the page's task and agent lists and by input; never a resident scanner. Each entry is looked at once
+   *  when the window opens, and after that only when its own members changed. */
+  reconcile(tasks: readonly Task[], agents: readonly AgentView[], drafts: readonly Draft[]): Promise<void> {
+    if (!this.entries.size) return this.looking ?? Promise.resolve();
+    this.drafted(tasks, drafts);
+    const listed = new Map(tasks.map(task => [task.id, task]));
+    const changed: string[] = [];
+    for (const id of [...this.entries.keys()]) {
+      const task = listed.get(id);
+      if (!task) {
+        // A deleted task has no choice to keep; an empty list may be one that could not be read.
+        if (tasks.length) this.bringBack(id);
+        continue;
       }
-    }));
+      const view = taskView(task, agents);
+      if (this.seen.get(id) === view) continue;
+      this.seen.set(id, view);
+      changed.push(id);
+    }
+    return this.recheck(changed);
+  }
+  /** Something these tasks' own records hold may have changed (a message, a sign-off, an approval, a member): one look
+   *  at each that is in Past Tasks. Settles when no look is left to take. */
+  recheck(ids: readonly string[]): Promise<void> {
+    for (const id of ids) {
+      this.overtake(id);
+      if (this.entries.has(id)) this.waiting.add(id);
+    }
+    if (this.waiting.size && !this.looking) this.looking = this.look().finally(() => { this.looking = null; });
+    return this.looking ?? Promise.resolve();
+  }
+  private async look(): Promise<void> {
+    for (let [id] = this.waiting; id !== undefined; [id] = this.waiting) {
+      this.waiting.delete(id);
+      const entry = this.entries.get(id);
+      if (!entry) continue;
+      // What cannot be told shows the task and keeps its choice for the next look.
+      const found = await this.checked(id, entry.fingerprint).catch(() => null);
+      if (this.entries.get(id) !== entry) continue;
+      if (found && (found.reasons.length || found.fingerprint !== entry.fingerprint)) this.bringBack(id);
+      else if (!found || found.unclear.length) { if (this.validated.delete(id)) this.changed(); }
+      // Something came to it during this look: the next one says whether it stays.
+      else if (!this.waiting.has(id) && !this.validated.has(id)) { this.validated.add(id); this.changed(); }
+    }
   }
 }
 

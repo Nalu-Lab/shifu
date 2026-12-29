@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { deliverableLinks, PastTasks, PAST_TASKS_KEY, taskView } from "./pasttasks";
+import { deliverableLinks, PastTasks, PAST_TASKS_KEY, taskView, type PastCheck } from "./pasttasks";
 import type { AgentView } from "./format";
 import type { Task } from "./tasks";
 import type { Draft } from "./store";
@@ -18,12 +18,14 @@ function scene() {
   let drafts: Draft[] = [];
   let fingerprint = "local-mac-original";
   let reasons: string[] = [];
-  const check = vi.fn(async () => ({ fingerprint, reasons }));
+  let unclear: string[] = [];
+  const check = vi.fn(async (_id: string, _kept: string | null): Promise<PastCheck> => ({ fingerprint, reasons, unclear }));
   const changed = vi.fn();
   const past = new PastTasks(disk, check, changed);
   return { disk, past, check, changed, current: () => ({ tasks, agents, drafts }),
     setTasks: (value: Task[]) => { tasks = value; }, setAgents: (value: AgentView[]) => { agents = value; },
     setDrafts: (value: Draft[]) => { drafts = value; }, setFingerprint: (value: string) => { fingerprint = value; }, setReasons: (value: string[]) => { reasons = value; },
+    setUnclear: (value: string[]) => { unclear = value; }, saved: () => JSON.parse(disk.getItem(PAST_TASKS_KEY) ?? '{"entries":[]}').entries.map((entry: { id: string }) => entry.id),
     move: () => past.move(tasks[0], agents, drafts, () => ({ tasks, agents, drafts })), reconcile: () => past.reconcile(tasks, agents, drafts) };
 }
 
@@ -60,41 +62,132 @@ describe("local Past Tasks", () => {
   });
   it("B6 lets a new event overtake an in-flight move", async () => {
     const s = scene();
-    let finish!: (value: { fingerprint: string; reasons: string[] }) => void;
+    let finish!: (value: PastCheck) => void;
     s.check.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     const moving = s.move();
     await Promise.resolve();
     s.setAgents(s.current().agents.map(agent => agent.name === "data" ? { ...agent, rev: 2, status: "needs_approval" } : agent));
-    finish({ fingerprint: "old", reasons: [] });
+    finish({ fingerprint: "old", reasons: [], unclear: [] });
     await expect(moving).rejects.toThrow("changed");
     expect(s.past.has("t-1")).toBe(false);
   });
-  it.each(["message", "approval", "membership", "session", "draft"])("B6 restores immediately on %s and preserves the event", async kind => {
-    const s = scene(); await s.move();
+  it.each(["approval", "membership", "session"])("B6 asks once when a member changes and restores the task on what the check finds: %s", async kind => {
+    const s = scene(); await s.move(); s.check.mockClear();
     if (kind === "membership") s.setTasks([{ ...s.current().tasks[0], agents: ["data"] }]);
-    else if (kind === "draft") s.setDrafts([{ of: "data", field: "reply", label: "Data", text: "new draft" }]);
-    else s.setAgents(s.current().agents.map(agent => agent.name === "data" ? { ...agent, rev: 2, ...(kind === "session" ? { session_id: "new-session" } : kind === "approval" ? { status: "needs_approval" as const } : {}) } : agent));
+    else s.setAgents(s.current().agents.map(agent => agent.name === "data" ? { ...agent, rev: 2, ...(kind === "session" ? { session_id: "new-session" } : { status: "needs_approval" as const }) } : agent));
+    if (kind === "approval") s.setReasons(["data: work or approval is pending"]); else s.setFingerprint("someone-else");
     const expected = JSON.stringify(s.current());
     await s.reconcile();
+    expect(s.check).toHaveBeenCalledExactlyOnceWith("t-1", "local-mac-original");
     expect(s.past.has("t-1")).toBe(false);
+    expect(s.saved()).toEqual([]);
     expect(JSON.stringify(s.current())).toBe(expected);
+  });
+  it("B6 restores at once on a draft in one of its members, and asks nothing", async () => {
+    const s = scene(); await s.move(); s.check.mockClear();
+    s.setDrafts([{ of: "data", field: "reply", label: "Data", text: "new draft" }]);
+    s.past.drafted(s.current().tasks, s.current().drafts);
+    expect(s.past.has("t-1")).toBe(false);
+    expect(s.saved()).toEqual([]);
+    expect(s.check).not.toHaveBeenCalled();
   });
   it("B6 restores for inbox/sign-off changes without waking any member", async () => {
     const s = scene(); await s.move();
-    s.setFingerprint("new-message-or-signoff"); await s.reconcile();
+    s.setFingerprint("new-message-or-signoff"); await s.past.recheck(["t-1"]);
     expect(s.past.has("t-1")).toBe(false);
     expect(s.current().agents.every(agent => agent.rev === 1)).toBe(true);
   });
+  // #636: a member that slept, woke by itself or lost its pane. The check finds nothing against it.
+  it.each(["asleep", "awake again", "ended"])("keeps a task whose member is %s, hidden the whole time", async how => {
+    const s = scene(); await s.move(); s.changed.mockClear();
+    s.setAgents(s.current().agents.map(agent => agent.name === "data" ? { ...agent, rev: 5, status_since: 9, turn_done: false,
+      ...(how === "awake again" ? { status: "idle" as const } : { status: "exited" as const, exited: true, asleep: how === "asleep" }) } : agent));
+    await s.reconcile();
+    expect(s.past.has("t-1")).toBe(true);
+    expect(s.saved()).toEqual(["t-1"]);
+    expect(s.changed).not.toHaveBeenCalled();
+  });
+  it("asks nothing about a past task when something happens in another one", async () => {
+    const s = scene(); await s.move(); s.check.mockClear();
+    s.setAgents([...s.current().agents, member("elsewhere")]);
+    s.setFingerprint("not to be read");
+    await s.reconcile();
+    await s.past.recheck(["t-2"]);
+    s.past.typed("t-2");
+    s.setDrafts([{ of: "elsewhere", field: "reply", label: "Elsewhere", text: "a draft" }]);
+    s.past.drafted(s.current().tasks, s.current().drafts);
+    expect(s.check).not.toHaveBeenCalled();
+    expect(s.past.has("t-1")).toBe(true);
+  });
+  it.each(["throws", "unclear"])("shows a task whose state cannot be read (%s) and keeps its choice, which holds again once it can", async how => {
+    const s = scene(); await s.move();
+    if (how === "throws") s.check.mockRejectedValueOnce(new Error("unreadable")); else s.setUnclear(["data: background state is not confirmed"]);
+    await s.past.recheck(["t-1"]);
+    expect(s.past.has("t-1")).toBe(false);
+    expect(s.saved()).toEqual(["t-1"]);
+    s.setUnclear([]);
+    await s.past.recheck(["t-1"]);
+    expect(s.past.has("t-1")).toBe(true);
+  });
+  it("does not move a task with something unclear in it", async () => {
+    const s = scene(); s.setUnclear(["data: the last turn is not confirmed finished"]);
+    await expect(s.move()).rejects.toThrow("data: the last turn is not confirmed finished");
+    expect(s.saved()).toEqual([]);
+  });
+  it("returns only the task that is typed into, also one shown because it could not be read", async () => {
+    const s = scene(); await s.move();
+    s.setUnclear(["data: unknown"]); await s.past.recheck(["t-1"]); s.check.mockClear();
+    s.past.typed("t-1");
+    expect(s.saved()).toEqual([]);
+    expect(s.check).not.toHaveBeenCalled();
+  });
+  it("looks again when something comes to a task while it is being looked at, and only once however much does", async () => {
+    const s = scene(); await s.move(); s.check.mockClear();
+    let finish!: (value: PastCheck) => void;
+    s.check.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const first = s.past.recheck(["t-1"]);
+    await Promise.resolve();
+    void s.past.recheck(["t-1"]); void s.past.recheck(["t-1", "t-1"]);
+    s.setReasons(["data: messages are pending"]);
+    finish({ fingerprint: "local-mac-original", reasons: [], unclear: [] });
+    await first;
+    expect(s.check).toHaveBeenCalledTimes(2);
+    expect(s.past.has("t-1")).toBe(false);
+  });
+  it("never hides a task, not for a moment, on a look that something has overtaken", async () => {
+    const s = scene(); await s.move();
+    const hidden: boolean[] = [];
+    const opened: PastTasks = new PastTasks(s.disk, s.check, () => hidden.push(opened.has("t-1")));
+    let finish!: (value: PastCheck) => void;
+    s.check.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const first = opened.reconcile(s.current().tasks, s.current().agents, []);
+    await Promise.resolve();
+    void opened.recheck(["t-1"]);
+    s.setReasons(["data: messages are pending"]);
+    finish({ fingerprint: "local-mac-original", reasons: [], unclear: [] });
+    await first;
+    expect(hidden).toEqual([false]);
+  });
+  it("forgets the choice of a task that is gone, and of none when the list could not be read", async () => {
+    const s = scene(); await s.move();
+    await s.past.reconcile([], [], []);
+    expect(s.saved()).toEqual(["t-1"]);
+    await s.past.reconcile([task("t-2")], s.current().agents, []);
+    expect(s.saved()).toEqual([]);
+  });
   it("B7 validates a restart against this Mac and never hides a same-name task by name", async () => {
     const s = scene(); await s.move();
-    const restarted = new PastTasks(s.disk, s.check, () => {});
-    expect(restarted.has("t-1")).toBe(false);
-    await restarted.reconcile(...[s.current().tasks, s.current().agents, []] as const);
-    expect(restarted.has("t-1")).toBe(true);
-    expect(restarted.has("t-2")).toBe(false);
+    const restarted = () => new PastTasks(s.disk, s.check, () => {});
+    const same = restarted();
+    expect(same.has("t-1")).toBe(false);
+    await same.reconcile(...[s.current().tasks, s.current().agents, []] as const);
+    expect(same.has("t-1")).toBe(true);
+    expect(same.has("t-2")).toBe(false);
     s.setFingerprint("another-mac");
-    await restarted.reconcile(s.current().tasks, s.current().agents, []);
-    expect(restarted.has("t-1")).toBe(false);
+    const other = restarted();
+    await other.reconcile(s.current().tasks, s.current().agents, []);
+    expect(other.has("t-1")).toBe(false);
+    expect(s.saved()).toEqual([]);
   });
   it.each(["{", "null", '{"version":2,"entries":[]}', '{"version":1,"entries":[{},{}]}'])("B7 fails open on damaged preferences: %s", async saved => {
     const s = scene(); s.disk.setItem(PAST_TASKS_KEY, saved);
@@ -112,9 +205,8 @@ describe("local Past Tasks", () => {
     s.past.setEnabled(false);
     expect(s.past.has("t-1")).toBe(false);
   });
-  it("fails open on rejected checks and storage failures", async () => {
-    const s = scene(); await s.move(); s.check.mockRejectedValueOnce(new Error("unreadable"));
-    await s.reconcile(); expect(s.past.has("t-1")).toBe(false);
+  it("fails open on storage failures", async () => {
+    const s = scene();
     const bad = new PastTasks({ getItem: () => null, setItem: () => { throw Error("quota"); } }, s.check, () => {});
     await expect(bad.move(s.current().tasks[0], s.current().agents, [], s.current)).rejects.toThrow("quota");
     expect(bad.has("t-1")).toBe(false);
@@ -123,27 +215,145 @@ describe("local Past Tasks", () => {
     const s = scene(); const t = s.current().tasks[0];
     expect(taskView(t, s.current().agents)).toBe(taskView(t, s.current().agents.map(agent => ({ ...agent, mark: "parked" }))));
   });
-  it("seeded random walk: display changes never mutate task identity, members or active work", async () => {
-    const s = scene(); let seed = 0x2468ace; const reached = new Set<string>();
-    let steps = 0;
-    for (; steps < 1000; steps++) {
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-      const action = seed % 6;
-      const before = JSON.stringify(s.current());
-      if (action === 0) await s.move();
-      if (action === 1) s.past.returnToList("t-1");
-      if (action === 2) await s.reconcile();
-      if (action === 3) s.past.setEnabled(false);
-      if (action === 4) s.past.setEnabled(true);
-      if (action === 5) { s.setFingerprint(`event-${steps}`); await s.reconcile(); }
-      expect(JSON.stringify(s.current())).toBe(before);
-      expect(s.current().tasks).toHaveLength(2);
-      const saved = JSON.parse(s.disk.getItem(PAST_TASKS_KEY) ?? '{"entries":[]}');
-      expect(saved.entries.length).toBeLessThanOrEqual(1);
-      reached.add(`${action}:${s.past.has("t-1")}:${s.past.showing}`);
+  it("asks the backend nothing for sixty keys and once for one member's change, with a hundred past tasks", async () => {
+    const tasks = Array.from({ length: 101 }, (_, n) => ({ ...task(`t-${n}`), agents: [`m-${n}`] }));
+    let agents = tasks.map(task => member(task.agents[0]));
+    const check = vi.fn(async (_id: string, _kept: string | null): Promise<PastCheck> => ({ fingerprint: "mark", reasons: [], unclear: [] }));
+    const disk = storage();
+    disk.setItem(PAST_TASKS_KEY, JSON.stringify({ version: 1, entries: tasks.slice(1).map(task => ({ id: task.id, fingerprint: "mark" })) }));
+    const past = new PastTasks(disk, check, () => {});
+    await past.reconcile(tasks, agents, []);
+    expect(check).toHaveBeenCalledTimes(100);
+    check.mockClear();
+    const change = async (name: string, status: AgentView["status"]) => {
+      agents = agents.map(agent => agent.name === name ? { ...agent, status, status_since: agent.status_since + 1 } : agent);
+      await past.reconcile(tasks, agents, []);
+    };
+    // Every key goes to the terminal of the one task in the list, and is an input event in the page as well.
+    for (let key = 0; key < 60; key++) { past.typed("t-0"); past.drafted(tasks, []); await past.reconcile(tasks, agents, []); }
+    expect(check).toHaveBeenCalledTimes(0);
+    await change("m-0", "running");
+    expect(check).toHaveBeenCalledTimes(0);
+    await change("m-7", "exited");
+    expect(check.mock.calls).toEqual([["t-7", "mark"]]);
+    expect(tasks.filter(task => past.has(task.id))).toHaveLength(100);
+  });
+  /** The backend's side of the rule is walked in `src/app_session/past_tests.rs`, over real records. Here it is a table:
+   *  a task's mark counts what came to it, `needs` holds what waits there for the person, `unread` what cannot be read. */
+  it("seeded random walk: a past task stays without a cause, comes back with one, and nothing else is touched", async () => {
+    let seed = 0x636;
+    const below = (end: number) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return Math.floor(seed / 2 ** 32 * end); };
+    const ids = ["t-1", "t-2", "t-3"];
+    const names = ids.flatMap(id => [`${id}-a`, `${id}-b`]);
+    const reached = new Map<string, number>();
+    const note = (what: string) => reached.set(what, (reached.get(what) ?? 0) + 1);
+    let steps = 0, checks = 0;
+    for (let round = 0; round < 200; round++) {
+      const disk = storage();
+      const broken = { writes: false };
+      const kept = { getItem: disk.getItem, setItem: (key: string, value: string) => { if (broken.writes) throw Error("quota"); disk.setItem(key, value); } };
+      let tasks = ids.map(id => ({ ...task(id), agents: names.filter(name => name.startsWith(id)) }));
+      let agents = names.map(member);
+      let drafts: Draft[] = [];
+      const came = new Map(ids.map(id => [id, 0]));
+      const needs = new Set<string>(), unread = new Set<string>();
+      /** The tasks in Past Tasks as the person sees it: moved there, and nothing has come to them since. */
+      const there = new Set<string>();
+      const asked: string[] = [];
+      const check = async (id: string): Promise<PastCheck> => {
+        checks++; asked.push(id);
+        const answer = { fingerprint: `${id}:${came.get(id)}:${tasks.find(task => task.id === id)!.agents}`, reasons: needs.has(id) ? ["needs you"] : [], unclear: unread.has(id) ? ["unclear"] : [] };
+        await Promise.resolve();
+        if (unread.has(id) && below(2)) throw Error("unreadable");
+        return answer;
+      };
+      let past = new PastTasks(kept, check, () => {});
+      const see = () => past.reconcile(tasks, agents, drafts);
+      const owner = (name: string) => tasks.find(task => task.agents.includes(name))!.id;
+      const change = (name: string, to: Partial<AgentView>) => { agents = agents.map(agent => agent.name === name ? { ...agent, rev: agent.rev! + 1, status_since: agent.status_since + 1, ...to } : agent); };
+      /** Something that asks for the person came to this task. */
+      const cause = (id: string) => { came.set(id, came.get(id)! + 1); there.delete(id); };
+      for (let step = 0; step < 60; step++, steps++) {
+        const name = names[below(names.length)], id = owner(name);
+        const saved = disk.getItem(PAST_TASKS_KEY);
+        asked.length = 0;
+        const what = ["slept", "woke", "lost panes", "restarted", "asked elsewhere", "asked", "messaged", "wants approval", "approved", "drafted", "sent",
+          "typed", "moved a member", "damaged preference", "unreadable", "readable", "moved", "moved", "moved", "returned", "showed all"][below(21)];
+        // Now and then the preference cannot be written; what the person sees is the same.
+        broken.writes = !below(10);
+        let own: string[] = [];
+        switch (what) {
+          case "slept": change(name, { status: "exited", exited: true, asleep: true, turn_done: false }); own = [id]; await see(); break;
+          case "woke": change(name, { status: "starting", exited: false, asleep: false }); own = [id]; void see(); change(name, { status: "idle" }); await see(); break;
+          case "lost panes": for (const one of names) change(one, { status: "exited", exited: true, asleep: false }); own = ids; await see(); break;
+          case "restarted": past = new PastTasks(kept, check, () => {}); own = ids;
+            expect(ids.some(id => past.has(id)), "nothing is hidden before it was looked at").toBe(false);
+            await see(); break;
+          case "asked elsewhere": {
+            const other = ids[(ids.indexOf(id) + 1) % 3];
+            cause(other); own = [other]; await past.recheck([other]); break;
+          }
+          case "asked": change(name, { status: "running" }); cause(id); own = [id]; await see(); break;
+          // Two events of one message, the second while the first is being looked at.
+          case "messaged": cause(id); own = [id]; void past.recheck([id]); await past.recheck([id]); break;
+          case "wants approval": change(name, { status: "needs_approval" }); needs.add(id); cause(id); own = [id]; await see(); break;
+          case "approved": for (const one of ids) needs.delete(one); change(name, { status: "needs_reply", turn_done: true }); own = ids; await see(); break;
+          case "drafted": drafts = [{ of: name, field: "reply", label: name, text: "half a reply" }]; there.delete(id); past.drafted(tasks, drafts); await see(); break;
+          case "sent": drafts = []; await see(); break;
+          case "typed": there.delete(id); try { past.typed(id); } catch (error) { expect(String(error)).toContain("quota"); } break;
+          case "moved a member": {
+            const to = ids[below(3)];
+            if (to !== id) {
+              tasks = tasks.map(task => ({ ...task, agents: task.id === to ? [...task.agents, name] : task.agents.filter(one => one !== name) }));
+              there.delete(id); there.delete(to); own = [id, to];
+            }
+            await see(); break;
+          }
+          case "damaged preference":
+            disk.setItem(PAST_TASKS_KEY, ["{", "null", '{"version":2,"entries":[]}', '{"version":1,"entries":[{}]}'][below(4)]); there.clear();
+            past = new PastTasks(kept, check, () => {}); own = ids; await see(); break;
+          case "unreadable": unread.add(id); own = [id]; await past.recheck([id]); break;
+          case "readable": for (const one of ids) unread.delete(one); own = ids; await past.recheck(ids); break;
+          case "moved": {
+            const against = needs.has(id) || unread.has(id) || drafts.some(draft => owner(draft.of) === id) || broken.writes;
+            const moving = past.move(tasks.find(task => task.id === id)!, agents, drafts, () => ({ tasks, agents, drafts }));
+            own = [id];
+            if (!against && !below(4)) { cause(id); void past.recheck([id]); await expect(moving).rejects.toThrow("changed"); note("overtaken"); }
+            else if (against) { await expect(moving).rejects.toThrow(); note("move refused"); }
+            else { await moving; there.add(id); }
+            break;
+          }
+          case "returned": there.delete(id); try { past.returnToList(id); } catch (error) { expect(String(error)).toContain("quota"); } break;
+          case "showed all": past.setEnabled(false); expect(ids.some(id => past.has(id))).toBe(false); past.setEnabled(true); break;
+        }
+        await past.recheck([]);
+        expect(asked.every(id => own.includes(id)), `${what} ${id} asked about ${asked}`).toBe(true);
+        for (const id of ids) {
+          expect(past.has(id), `${what} ${name}: ${id}`).toBe(there.has(id) && !unread.has(id));
+          note(`${what}: ${there.has(id) ? unread.has(id) ? "shown for now" : "stays" : "in the list"}`);
+        }
+        if (broken.writes) {
+          if (what !== "damaged preference") expect(disk.getItem(PAST_TASKS_KEY)).toBe(saved);
+          note("not written");
+          broken.writes = false;
+          past.returnToList("none");
+        }
+        // The choices themselves. One of a task that cannot be read may stand until it can, whatever came to it.
+        const choices = (() => {
+          try { return (JSON.parse(disk.getItem(PAST_TASKS_KEY)!).entries as { id: string }[]).flatMap(entry => entry.id ?? []); } catch { return []; }
+        })();
+        expect([...there].filter(id => !choices.includes(id)), `${what}: a choice was lost`).toEqual([]);
+        expect(choices.filter(id => !there.has(id) && !unread.has(id)), `${what}: a choice outlived its task's place`).toEqual([]);
+      }
     }
-    expect(steps).toBe(1000); expect(reached.size).toBeGreaterThanOrEqual(10);
-    console.info(`Past Tasks random walk: ${steps} steps, ${reached.size} action/display states, seed 0x2468ace`);
+    expect(steps).toBe(12000);
+    for (const what of ["slept", "woke", "lost panes", "restarted", "asked elsewhere", "asked", "messaged", "wants approval", "approved", "drafted", "sent", "typed",
+      "moved a member", "unreadable", "readable", "returned", "showed all"]) {
+      expect(reached.get(`${what}: stays`) ?? 0, `${what}: stays`).toBeGreaterThan(5);
+      expect(reached.get(`${what}: in the list`) ?? 0, `${what}: in the list`).toBeGreaterThan(5);
+    }
+    for (const what of ["slept: shown for now", "restarted: shown for now", "overtaken", "move refused", "not written"]) expect(reached.get(what) ?? 0, what).toBeGreaterThan(5);
+    console.info(`Past Tasks page walk: ${steps} steps, ${checks} checks, ${reached.size} states, seed 0x636`);
   });
 });
 
@@ -199,9 +409,9 @@ it("preserves historical order slots while active task rows are reordered", () =
   expect(pastTaskOrder(["a", "past", "b", "c"], ["c", "a", "b"])).toEqual(["c", "past", "a", "b"]);
 });
 it("rejects an in-flight move overtaken by a pending-state reconciliation", async () => {
-  const s = scene(); let finish!: (value: { fingerprint: string; reasons: string[] }) => void;
+  const s = scene(); let finish!: (value: PastCheck) => void;
   s.check.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-  const moving = s.move(); await Promise.resolve(); await s.reconcile(); finish({ fingerprint: "old", reasons: [] });
+  const moving = s.move(); await Promise.resolve(); await s.past.recheck(["t-1"]); finish({ fingerprint: "old", reasons: [], unclear: [] });
   await expect(moving).rejects.toThrow("changed"); expect(s.past.has("t-1")).toBe(false);
 });
 it("keeps a returned task visible in this window after preference writing fails", async () => {

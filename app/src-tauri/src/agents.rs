@@ -584,23 +584,32 @@ fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages,
     (agents, views)
 }
 
-/// Whether any task's sign-off history changed since the last look, by the name, size and time of each file in
-/// `signoffs/` (each sign-off appends a line to its task's file). The first look only takes note.
+/// Which tasks' sign-off history changed since the last look, by the name, size and time of each file in `signoffs/`
+/// (each sign-off appends a line to its task's file). The first look only takes note.
 #[derive(Default)]
-struct SignoffsWatch(Option<Vec<(std::ffi::OsString, u64, std::time::SystemTime)>>);
+struct SignoffsWatch(Option<HashMap<String, (u64, std::time::SystemTime)>>);
 
 impl SignoffsWatch {
-    fn changed(&mut self, home: &Path) -> bool {
+    fn changed(&mut self, home: &Path) -> Vec<String> {
         // Not followed through a link, as `shifu::sign` refuses one.
         let dir = home.join("signoffs");
         let real = dir.symlink_metadata().is_ok_and(|m| m.is_dir());
         let listed = if real { std::fs::read_dir(&dir).ok() } else { None };
-        let mut now: Vec<_> = listed.into_iter().flatten().flatten()
-            .filter_map(|e| e.metadata().ok().map(|m| (e.file_name(), m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH))))
-            .collect();
-        now.sort();
-        matches!(self.0.replace(now.clone()), Some(before) if before != now)
+        let now: HashMap<_, _> = listed.into_iter().flatten().flatten().filter_map(|e| {
+            let (meta, id) = (e.metadata().ok()?, e.path().file_stem()?.to_str()?.to_string());
+            Some((id, (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH))))
+        }).collect();
+        let before = self.0.replace(now.clone());
+        before.map(|before| differing(&before, &now)).unwrap_or_default()
     }
+}
+
+/// The names whose value is not the same in both, sorted: one that came or went included.
+fn differing<T: PartialEq>(before: &HashMap<String, T>, now: &HashMap<String, T>) -> Vec<String> {
+    let mut names: Vec<String> = before.keys().chain(now.keys()).filter(|name| before.get(*name) != now.get(*name)).cloned().collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 pub fn window_title(waiting: usize) -> String {
@@ -641,8 +650,9 @@ pub fn spawn_watcher(app: AppHandle) {
         let mut signoffs = SignoffsWatch::default();
         loop {
             // A sign-off was recorded (`shifu sign`): the page reads the tasks awaiting the master's again.
-            if signoffs.changed(&agent::shifu_home())
-                && let Err(e) = app.emit("signoffs-changed", ())
+            let signed = signoffs.changed(&agent::shifu_home());
+            if !signed.is_empty()
+                && let Err(e) = app.emit("signoffs-changed", signed)
             {
                 eprintln!("shifu-app: emit signoffs-changed failed: {e}");
             }
@@ -665,10 +675,12 @@ pub fn spawn_watcher(app: AppHandle) {
                 app.state::<crate::pty::Ptys>().try_serialize_input(pane, send).unwrap_or(Ok(()))
             });
             // This consumes the inbox pump's existing observation: no extra directory scan or timer.
-            // Unlike the minute-old held-message hint, a newly pending or unknown input restores Past Tasks now.
-            if &pending_state != inbox.pending_state() {
+            // Unlike the minute-old held-message hint, a newly pending or unknown input restores Past Tasks now: the
+            // event names whose inbox it is, so that only their own task is looked at.
+            let whose = differing(&pending_state, inbox.pending_state());
+            if !whose.is_empty() {
                 pending_state.clone_from(inbox.pending_state());
-                if let Err(e) = app.emit("pasttasks-state-changed", ()) {
+                if let Err(e) = app.emit("pasttasks-state-changed", whose) {
                     eprintln!("shifu-app: emit pasttasks-state-changed failed: {e}");
                 }
             }
@@ -1682,13 +1694,16 @@ mod tests {
     fn the_watcher_notices_a_new_sign_off_line() {
         let home = own_temp_dir("dq5-signoffs-watch");
         let mut watch = SignoffsWatch::default();
-        assert!(!watch.changed(&home), "the first look only takes note");
+        assert!(watch.changed(&home).is_empty(), "the first look only takes note");
         std::fs::create_dir(home.join("signoffs")).unwrap();
         std::fs::write(home.join("signoffs/t-1.jsonl"), "one\n").unwrap();
-        assert!(watch.changed(&home));
-        assert!(!watch.changed(&home));
+        std::fs::write(home.join("signoffs/t-2.jsonl"), "one\n").unwrap();
+        assert_eq!(watch.changed(&home), ["t-1", "t-2"]);
+        assert!(watch.changed(&home).is_empty());
         std::fs::write(home.join("signoffs/t-1.jsonl"), "one\ntwo\n").unwrap();
-        assert!(watch.changed(&home));
+        assert_eq!(watch.changed(&home), ["t-1"], "the other task's is as it was");
+        std::fs::remove_file(home.join("signoffs/t-2.jsonl")).unwrap();
+        assert_eq!(watch.changed(&home), ["t-2"]);
         std::fs::remove_dir_all(home).unwrap();
     }
 

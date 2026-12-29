@@ -391,6 +391,14 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
         next.pending_work = false;
     }
     next.wait = wait_after(agent, &next, event, input);
+    // A turn began, or something of one came after it had finished (a sub-agent's call, Esc). Not a session that starts
+    // or ends: those begin nothing.
+    if (status == Status::Running && agent.status != Status::Running) || (agent.turn_done && !next.turn_done && TURN_EVENTS.contains(&event)) {
+        next.wait.begun += 1;
+    }
+    if next.turn_done && !next.pending_work && next.wait.current.as_ref().is_some_and(|wait| wait.kind == WaitKind::TurnDone) {
+        next.wait.done = next.wait.begun;
+    }
     // The app knows by this time which reply the person has read: one that takes the place of another, with no work seen
     // in between, is not read yet.
     if status == Status::NeedsReply && next.wait.seq != agent.wait.seq {
@@ -1078,6 +1086,43 @@ mod tests {
         assert!(!step(&agent(Status::Running), "Interrupt", "{}").turn_done, "an interrupted turn did not finish");
         // Antigravity's Stop while its background tasks still run is no finished turn either.
         assert!(!step(&agent(Status::Running), "Stop", r#"{"session_id":"s","fullyIdle":false}"#).turn_done);
+    }
+
+    /// `begun` counts what starts something here, `done` says up to where all of it finished: together they outlast the
+    /// ends, sleeps and wakes that clear `turn_done` (#636).
+    #[test]
+    fn turns_are_counted_as_they_begin_and_a_conversation_is_settled_once_the_last_one_finished() {
+        let step = |a: &Agent, event: &str, raw: &str| apply_event(a, event, &parse_input(raw), 200);
+        let done = r#"{"session_id":"s","last_assistant_message":"Done."}"#;
+        let fresh = Agent { prompted: Some(false), ..agent(Status::Starting) };
+        assert!(fresh.settled(), "never given a turn");
+        let idle = step(&fresh, "SessionStart", r#"{"session_id":"s","source":"startup"}"#);
+        assert_eq!((idle.wait.begun, idle.settled()), (0, true));
+        let running = step(&idle, "UserPromptSubmit", r#"{"session_id":"s"}"#);
+        assert_eq!((running.wait.begun, running.settled()), (1, false));
+        let busy = step(&step(&running, "PreToolUse", r#"{"session_id":"s","tool_name":"Bash"}"#), "PostToolUse", r#"{"session_id":"s","tool_name":"Bash"}"#);
+        assert_eq!((busy.wait.begun, busy.settled()), (1, false), "the same turn");
+        let finished = step(&busy, "Stop", done);
+        assert_eq!((finished.wait.begun, finished.wait.done, finished.settled()), (1, 1, true));
+        // Its end, a sleep, a wake and a compaction begin nothing and leave nothing open.
+        let ended = step(&finished, "SessionEnd", r#"{"session_id":"s"}"#);
+        assert_eq!((ended.turn_done, &ended.wait.begun, ended.settled()), (false, &1, true));
+        let back = step(&ended.relaunching(Status::Starting, false), "SessionStart", r#"{"session_id":"s","source":"resume"}"#);
+        assert_eq!((back.status, back.wait.begun, back.settled()), (Status::Idle, 1, true));
+        assert_eq!(step(&finished, "SessionStart", r#"{"session_id":"s","source":"compact"}"#).wait, finished.wait);
+        // What leaves something open: another turn, a question, work still coming, Esc, a sub-agent still at it.
+        assert!(!step(&back, "UserPromptSubmit", r#"{"session_id":"s"}"#).settled());
+        assert!(!step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"Merge?"}"#).settled());
+        assert!(!step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"Done.","session_crons":[{"id":"1"}]}"#).settled());
+        for (event, raw) in [("Interrupt", r#"{"session_id":"s"}"#), ("PostToolUse", r#"{"session_id":"s","tool_name":"Bash","agent_id":"sub-1"}"#)] {
+            let open = step(&finished, event, raw);
+            assert_eq!((open.wait.begun, open.settled()), (2, false), "{event}");
+            assert!(step(&step(&open, "UserPromptSubmit", r#"{"session_id":"s"}"#), "Stop", done).settled());
+        }
+        // A record from before the counts says nothing either way, and is saved as it was.
+        let old = agent(Status::Exited);
+        assert!(!old.settled());
+        assert!(!serde_json::to_string(&old).unwrap().contains("begun"));
     }
 
     /// What Claude Code 2.1.357 sent when the API answered 429, with a background shell of that turn still running

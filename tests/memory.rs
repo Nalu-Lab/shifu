@@ -1053,6 +1053,52 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     unsafe { libc::kill(drafting_pid, libc::SIGKILL); libc::kill(unread_pid, libc::SIGKILL) };
 }
 
+/// A task in Past Tasks stays there through what this Mac really does to its conversations (#636): Shifu's own sleep, the
+/// loss of every pane (a Mac restart), and the records written again at the next start of another conversation.
+#[test]
+fn a_past_task_stays_through_a_real_sleep_and_a_lost_server() {
+    let Some(_ending) = in_private_tmux("a_past_task_stays_through_a_real_sleep_and_a_lost_server") else { return };
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    server(&socket);
+    let cfg = app_session::Config { home: home.clone(), socket: socket.clone(), shifu_bin: "/usr/bin/false".into(), user_statusline: None };
+    let (empty, alone) = ("SHIFU_TEST_COMPOSER=", "SHIFU_TEST_ALONE=1");
+    let (first, first_pid) = conversation_env(&socket, &home, "claude-first", Status::NeedsReply, Some("saved-1"), &[empty, alone]);
+    let (second, second_pid) = conversation_env(&socket, &home, "claude-second", Status::NeedsReply, Some("saved-2"), &[empty, alone]);
+    write_new(&home.join("tasks.json"), &format!(r#"{{"current":"t-1","tasks":[{{"id":"t-1","project":"{0}","name":"Task","created_at":1,"agents":["claude-first","claude-second"]}}]}}"#, home.display()));
+    let look = |kept: Option<&str>| app_session::past::check(&cfg, "t-1", kept, &|_| panic!("no Codex here")).unwrap();
+    let moved = look(None);
+    assert!(moved.reasons.is_empty() && moved.unclear.is_empty(), "{moved:?}");
+    let stays = |when: &str| {
+        let found = look(Some(&moved.fingerprint));
+        assert!(found.fingerprint == moved.fingerprint && found.reasons.is_empty() && found.unclear.is_empty(), "{when}: {found:?}");
+    };
+    stays("awake");
+    // Words typed there past Shifu's window: seen in the box alone. The task shows and its choice is kept.
+    let (typing, typing_pid) = conversation_env(&socket, &home, "claude-typing", Status::NeedsReply, Some("saved-3"), &["SHIFU_TEST_COMPOSER=half a reply", alone]);
+    agent::save(&Agent { pane_id: typing.pane_id, ..second.clone() }).unwrap();
+    let found = look(Some(&moved.fingerprint));
+    assert!(found.fingerprint == moved.fingerprint && found.reasons.is_empty() && found.unclear.len() == 1, "{found:?}");
+    agent::save(&second).unwrap();
+    stays("its own box is empty");
+    app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&first) }, &|_| Ok(())).unwrap();
+    wait_for("the agent did not end", || !alive(first_pid));
+    assert!(agent::load("claude-first").unwrap().unwrap().asleep);
+    stays("one asleep, one awake");
+
+    tmux(&socket, &["kill-server"]);
+    wait_for("the panes did not close", || !alive(second_pid) && !alive(typing_pid));
+    wait_for("the server did not end", || Tmux::from_env().known_panes().is_ok_and(|panes| panes.is_empty()));
+    stays("every pane lost");
+    let launch = Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "/usr/bin/true"]).arg(&home).output().unwrap();
+    let after = agent::load("claude-second").unwrap().unwrap();
+    assert_eq!((after.status, after.asleep, after.pane_id.is_none()), (Status::Exited, false, true), "{launch:?}");
+    assert_ne!(after.rev, second.rev);
+    stays("their records written again");
+    // Neither asleep nor running, with nothing unfinished: such a task can be moved too.
+    assert!(look(None).unclear.is_empty());
+}
+
 /// Shifu's own sleep leaves running a conversation whose present launch holds a live computer-use grant (#511): waking
 /// it would be a new launch, and the approval would end with this one. Once the grant is taken back, it sleeps; a
 /// close by hand is the person's word and goes ahead either way. Debug builds only: a release build's computer-use

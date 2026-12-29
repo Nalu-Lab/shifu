@@ -775,8 +775,8 @@ async fn pasttasks_open_deliverable(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn pasttasks_check(app: AppHandle, task_id: String) -> Result<pasttasks::Check, String> {
-    off_main(move || pasttasks::check(&app.state::<Config>(), &task_id)).await?
+async fn pasttasks_check(app: AppHandle, task_id: String, kept: Option<String>) -> Result<pasttasks::Check, String> {
+    off_main(move || pasttasks::check(&app.state::<Config>(), &task_id, kept.as_deref())).await?
 }
 
 #[tauri::command]
