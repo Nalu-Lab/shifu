@@ -2,6 +2,7 @@
 //! still open. The app lists them and leaves such a conversation open; `shifu end` refuses to end one. Tests are in
 //! the app's `search.rs`, which reads the same lines for its search.
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// A question keeps its identity when other questions in the same call are answered.
@@ -21,6 +22,53 @@ struct QuestionCall {
     tool: String,
     questions: Vec<Option<String>>,
     accepted: bool,
+}
+
+/// Additional evidence for one Past Tasks scan. Keep IDs after a decline so a
+/// contradictory later receipt cannot be mistaken for an unrelated tool output.
+enum Receipt {
+    Async,
+    Sync(HashSet<String>),
+    Received,
+}
+
+struct History<'a> {
+    session: &'a str,
+    receipts: HashMap<String, Receipt>,
+}
+
+impl History<'_> {
+    fn track(&mut self, event: &Value, items: &[Value]) -> Result<(), String> {
+        let id = event["call_id"].as_str().filter(|s| !s.trim().is_empty()).ok_or("missing question call ID")?;
+        if items.is_empty() || items.iter().any(|q| question_title(q).is_none()) || self.receipts.contains_key(id) {
+            return Err("a question cannot be identified".into());
+        }
+        let receipt = if event["name"].as_str().is_some_and(|name| name.ends_with("_async")) {
+            Receipt::Async
+        } else {
+            let ids: HashSet<_> = items.iter().filter_map(|q| q["id"].as_str())
+                .filter(|key| !key.trim().is_empty()).map(str::to_owned).collect();
+            if ids.len() != items.len() { return Err("missing or duplicate question ID".into()); }
+            Receipt::Sync(ids)
+        };
+        self.receipts.insert(id.to_string(), receipt);
+        Ok(())
+    }
+
+    fn received(&mut self, id: &str, output: &Value) -> Result<(), String> {
+        let receipt = self.receipts.get_mut(id).ok_or("unknown question call")?;
+        if let Receipt::Sync(ids) = receipt && !request_failed(output) {
+            let answers = output["answers"].as_object().ok_or("missing question answers")?;
+            if answers.len() != ids.len() || !ids.iter().all(|key| {
+                answers.get(key).and_then(|v| v["answers"].as_array())
+                    .is_some_and(|values| !values.is_empty() && values.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())))
+            }) {
+                return Err("a question's result is incomplete".into());
+            }
+        }
+        *receipt = Receipt::Received;
+        Ok(())
+    }
 }
 
 /// A non-empty error or an explicit failed status settles a request without an answer.
@@ -48,7 +96,7 @@ impl PendingQuestions {
 
     /// Validate the envelope without retaining or decoding arbitrary tool output as a JSON tree.
     /// Only project a full event when it can open a question or settle one we have seen.
-    fn history_event(&self, line: &[u8], expected: &str, first: bool) -> Result<bool, String> {
+    fn history_event(&self, line: &[u8], history: &History<'_>, first: bool) -> Result<bool, String> {
         #[derive(serde::Deserialize)]
         struct Record {
             #[serde(rename = "type")]
@@ -68,7 +116,7 @@ impl PendingQuestions {
         let text = std::str::from_utf8(line).map_err(|e| e.to_string())?;
         let Record { kind, payload } = serde_json::from_str(text).map_err(|e| format!("unreadable Codex event: {e}"))?;
         if first || kind == "session_meta" {
-            if !first || kind != "session_meta" || payload.id.as_deref() != Some(expected) {
+            if !first || kind != "session_meta" || payload.id.as_deref() != Some(history.session) {
                 return Err("Codex session cannot be verified".into());
             }
             return Ok(false);
@@ -79,7 +127,11 @@ impl PendingQuestions {
                 let name = payload.name.as_deref().ok_or("missing tool name")?;
                 Ok(matches!(name.rsplit('.').next(), Some("request_user_input" | "request_user_input_async")))
             }
-            "function_call_output" => Ok(self.calls.iter().any(|c| payload.call_id.as_deref() == Some(&c.id))),
+            "function_call_output" => match payload.call_id.as_ref().and_then(|id| history.receipts.get(id)) {
+                Some(Receipt::Received) => Err("duplicate question receipt".into()),
+                Some(_) => Ok(true),
+                None => Ok(false),
+            },
             "message" => Ok(!self.calls.is_empty() && payload.role.as_deref() == Some("user")),
             _ => Ok(false),
         }
@@ -87,19 +139,13 @@ impl PendingQuestions {
 
     /// Both strict paths reject unreadable arguments and ambiguous async receipts.
     /// History also needs identifiable questions and an unambiguous synchronous result.
-    fn observe_strict(&mut self, record: &Value, history: bool) -> Result<(), String> {
+    fn observe_strict(&mut self, record: &Value, mut history: Option<&mut History<'_>>) -> Result<(), String> {
         let event = &record["payload"];
         if event["type"] == "function_call" && event["name"].as_str().is_some_and(|n| n.contains("request_user_input")) {
             let arguments = event["arguments"].as_str().and_then(|a| serde_json::from_str::<Value>(a).ok());
             let items = arguments.as_ref().and_then(|a| a["questions"].as_array())
                 .ok_or("a question call's arguments cannot be read")?;
-            // The sidebar skips incomplete calls. A history may only be hidden when every
-            // question can be tracked through its own call ID and position in that call.
-            if history && (items.is_empty() || items.iter().any(|q| question_title(q).is_none())
-                || event["call_id"].as_str().is_none_or(|id| id.trim().is_empty() || self.calls.iter().any(|c| c.id == id)))
-            {
-                return Err("a question cannot be identified".into());
-            }
+            if let Some(h) = history.as_deref_mut() { h.track(event, items)?; }
         }
         if event["type"] == "function_call_output"
             && let Some(call) = event["call_id"].as_str().and_then(|id| self.calls.iter().find(|c| c.id == id))
@@ -108,23 +154,12 @@ impl PendingQuestions {
                 Value::String(raw) => serde_json::from_str::<Value>(raw).map_err(|e| format!("a question's result cannot be read: {e}"))?,
                 value => value.clone(),
             };
-            if call.tool == "request_user_input_async" {
-                if !output["accepted"].is_boolean() && !request_failed(&output) {
-                    return Err("a question's result says neither accepted, declined nor failed".into());
-                }
-                if history && call.accepted && output["accepted"] != true {
-                    return Err("conflicting question receipts".into());
-                }
-            } else if history && !request_failed(&output)
-                && output["answers"].as_object().is_none_or(|answers| {
-                    answers.len() != call.questions.len() || answers.values().any(|item|
-                        item["answers"].as_array().is_none_or(|values| values.is_empty() || !values.iter().all(Value::is_string)))
-                })
-            {
-                return Err("a question's result is incomplete".into());
+            if call.tool == "request_user_input_async" && !output["accepted"].is_boolean() && !request_failed(&output) {
+                return Err("a question's result says neither accepted, declined nor failed".into());
             }
+            if let Some(h) = history.as_deref_mut() { h.received(&call.id, &output)?; }
         }
-        self.observe_record(record);
+        self.observe_record(record, history.is_some());
         Ok(())
     }
 
@@ -139,10 +174,10 @@ impl PendingQuestions {
             return;
         }
         let Ok(record) = serde_json::from_slice::<Value>(line) else { return };
-        self.observe_record(&record);
+        self.observe_record(&record, false);
     }
 
-    fn observe_record(&mut self, record: &Value) {
+    fn observe_record(&mut self, record: &Value, require_answer: bool) {
         if record["type"] != "response_item" { return }
         let event = &record["payload"];
         match event["type"].as_str() {
@@ -176,6 +211,7 @@ impl PendingQuestions {
                         .and_then(|s| s.trim().strip_suffix("</send_user_message_question_reply>")) else { continue };
                     let Some(replies) = serde_json::from_str::<Value>(body.trim()).ok().and_then(|v| v.as_array().cloned()) else { continue };
                     for reply in replies {
+                        if require_answer && reply["answer"].as_str().is_none_or(|s| s.trim().is_empty()) { continue; }
                         let Some(key) = reply["questionItemId"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) else { continue };
                         let (Some(tool), Some(id), Some(index)) = (key[0].as_str(), key[1].as_str(), key[2].as_u64()) else { continue };
                         if let Some(question) = self.calls.iter_mut().find(|c| c.id == id && c.tool == tool.rsplit('.').next().unwrap_or(tool))
@@ -245,6 +281,7 @@ fn scan(input: impl std::io::Read, shown: impl std::fmt::Display, session: Optio
     use std::io::BufRead;
     let mut reader = std::io::BufReader::with_capacity(256 * 1024, input);
     let mut questions = PendingQuestions::default();
+    let mut history = session.map(|session| History { session, receipts: HashMap::new() });
     let (mut line, mut read, mut n) = (Vec::new(), 0u64, 0usize);
     loop {
         line.clear();
@@ -261,13 +298,13 @@ fn scan(input: impl std::io::Read, shown: impl std::fmt::Display, session: Optio
         }
         let text = &line[..line.len() - 1];
         if !text.is_empty() {
-            let relevant = match session {
-                Some(id) => questions.history_event(text, id, n == 0)?,
+            let relevant = match &history {
+                Some(h) => questions.history_event(text, h, n == 0)?,
                 None => questions.relevant(text),
             };
             if relevant {
                 let record: Value = serde_json::from_slice(text).map_err(|e| format!("{shown}: a question event cannot be read: {e}"))?;
-                questions.observe_strict(&record, session.is_some()).map_err(|e| format!("{shown}: {e}"))?;
+                questions.observe_strict(&record, history.as_mut()).map_err(|e| format!("{shown}: {e}"))?;
             }
             after_line(n);
             n += 1;
@@ -305,16 +342,40 @@ mod tests {
         assert_eq!(read(&[call, shown, answer(1), answer(0)]), Ok(0));
     }
 
+    fn question(tool: &str) -> Value {
+        json!({"type":"function_call","name":tool,"call_id":"q",
+            "arguments":json!({"questions":[{"id":"date","question":"Which day?"}]}).to_string()})
+    }
+
+    fn output(value: Value) -> Value {
+        json!({"type":"function_call_output","call_id":"q","output":value})
+    }
+
     #[test]
-    fn missing_and_conflicting_receipts_do_not_settle_history() {
-        let mut call = json!({"type":"function_call","name":"request_user_input","call_id":"q",
-            "arguments":json!({"questions":[{"id":"date","question":"Which day?"}]}).to_string()});
-        let output = |value: Value| json!({"type":"function_call_output","call_id":"q","output":value});
-        assert_eq!(read(&[call.clone()]), Ok(1));
+    fn a_synchronous_result_must_answer_the_requested_question() {
+        let call = question("request_user_input");
+        assert_eq!(read(std::slice::from_ref(&call)), Ok(1));
         assert_eq!(read(&[call.clone(), output(json!({"answers":{"date":{"answers":["Monday"]}}}))]), Ok(0));
         assert!(read(&[call.clone(), output(Value::Null)]).is_err());
-        call["name"] = json!("request_user_input_async");
-        assert_eq!(read(&[call.clone(), output(json!({"accepted":false}))]), Ok(0));
-        assert!(read(&[call, output(json!({"accepted":true})), output(json!({"accepted":false}))]).is_err());
+        assert!(read(&[call, output(json!({"answers":{"city":{"answers":["London"]}}}))]).is_err());
+    }
+
+    #[test]
+    fn conflicting_receipts_in_either_order_do_not_settle_history() {
+        let call = question("request_user_input_async");
+        let shown = output(json!({"accepted":true}));
+        let declined = output(json!({"accepted":false}));
+        assert_eq!(read(&[call.clone(), declined.clone()]), Ok(0));
+        assert!(read(&[call.clone(), shown.clone(), declined.clone()]).is_err());
+        assert!(read(&[call, declined, shown]).is_err());
+    }
+
+    #[test]
+    fn an_envelope_without_an_answer_cannot_clear_a_question() {
+        let id = json!(["request_user_input_async", "q", 0]).to_string();
+        let body = json!([{"questionItemId":id}]);
+        let reply = json!({"type":"message","role":"user","content":[{
+            "type":"input_text","text":format!("<send_user_message_question_reply>{body}</send_user_message_question_reply>")}]});
+        assert_ne!(read(&[question("request_user_input_async"), output(json!({"accepted":true})), reply]), Ok(0));
     }
 }

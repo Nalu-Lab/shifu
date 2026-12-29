@@ -65,6 +65,7 @@
       "cli-bundle/": "bin/",
       "helpers-bundle/": "helpers/",
       "licenses-bundle/": "licenses/",
+      "../../THIRD_PARTY_NOTICES.md": "licenses/THIRD_PARTY_NOTICES.md",
       "../../docs/third-party/Steamcup-LICENSE": "licenses/Steamcup-LICENSE"
     }
   },
