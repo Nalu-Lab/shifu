@@ -20,7 +20,7 @@ it.skipIf(!connector)("Past Tasks actual sidebar keeps records read-only and res
 
 /** The app's own page (main.ts) over a small backend, with a hundred past tasks (#636): what typing and another task's
  *  events ask of the backend, where one look at a past task reads its records and can probe its processes. */
-it.skipIf(!connector)("sixty keys in a terminal and another task's events look at no past task, one member's change at its own", async () => {
+it.skipIf(!connector)("typing and another task's events look at no past task, one member's change or a click in its terminal at its own", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
     configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
@@ -39,24 +39,32 @@ it.skipIf(!connector)("sixty keys in a terminal and another task's events look a
     await page.evaluate(`(async () => {
       const ids = Array.from({ length: 101 }, (_, n) => n);
       const file = { current: "t-0", project_order: ["/w"], tasks: ids.map((n) => ({ id: "t-" + n, project: "/w", name: "Task " + n, auto_name: false, created_at: 1, agents: ["m-" + n] })) };
-      const state = window.__state = { checks: [], writes: 0, agents: ids.map((n) => ({ name: "m-" + n, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title: "Member " + n,
+      const state = window.__state = { checks: [], writes: 0, box: "", agents: ids.map((n) => ({ name: "m-" + n, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title: "Member " + n,
         status: n ? "exited" : "idle", status_since: 1, last_message: null, exited: n > 0, asleep: n > 0, session_id: "s-" + n, pane_id: "%" + n, rev: 1, turn_done: false })) };
       localStorage.setItem("shifu.past-tasks.v1", JSON.stringify({ version: 1, entries: ids.slice(1).map((n) => ({ id: "t-" + n, fingerprint: "mark" })) }));
       let seq = 0;
       const listed = () => ({ seq: ++seq, agents: JSON.parse(JSON.stringify(state.agents)) });
       const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
       const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
+      const output = await import("/tests/pty-output.mjs");
+      // The program in the terminal takes the mouse. It draws the line that Up recalls, and the empty box after Down, a
+      // moment after the key, as an agent does.
+      const draw = (box) => setTimeout(() => { state.box = box; void output.send(1, "\\r\\x1b[K> " + box); }, 100);
       window.__emit = emit;
       window.__push = () => emit("agents", listed());
       mockIPC(async (cmd, args) => {
         switch (cmd) {
-          case "pasttasks_check": state.checks.push(args); return { fingerprint: "mark", reasons: [], unclear: [] };
-          case "pty_write": state.writes++; return null;
+          case "pasttasks_check": state.checks.push(args); return { fingerprint: "mark", reasons: [], unclear: args.taskId === "t-0" && state.box ? ["m-0: the input box has a draft"] : [] };
+          case "pty_write":
+            state.writes++;
+            if (/^\x1b[[O]A$/.test(args.data)) draw("an earlier prompt"); else if (/^\x1b[[O]B$/.test(args.data)) draw("");
+            return null;
+          case "pty_read": return output.read(args.id);
           case "app_name": return "Shifu";
           case "agents_list": return listed();
           case "seen_load": case "task_goals_get": case "task_record_new": return {};
           case "tasks_load": return JSON.parse(JSON.stringify(file));
-          case "term_attach": return 1;
+          case "term_attach": void output.send(1, "\\x1b[?1000h\\x1b[?1006h> "); return 1;
           case "pm_dir": return "/h/pm";
           case "daily_dir": return "/h/daily";
           case "bots_dir": return "/h/bots";
@@ -103,5 +111,36 @@ it.skipIf(!connector)("sixty keys in a terminal and another task's events look a
     console.info(`Past Tasks, 100 of them: ${opening} checks as the window opens, ${typing} for 60 keys, ${other.length} for another task's change, ${own.length} for a member's`);
     expect({ opening, typing, other, inbox, computer, signed, own, message })
       .toEqual({ opening: 100, typing: 0, other: [], inbox: [], computer: [], signed: [], own: ["t-7"], message: ["t-9"] });
+
+    // The task of that terminal goes to Past Tasks too, and the terminal stays open.
+    await page.locator('[data-task-id="t-0"] .task-solo').click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Move to Past Tasks" }).click();
+    const terminal = page.locator(".xterm-screen").first();
+    const now = async () => { const { checks } = await state(); await forget(); return { looks: checks.length, at: [...new Set(checks)], ...await page.evaluate(() => ({
+      listed: !!document.querySelector('[data-task-id="t-0"]'), kept: JSON.parse(localStorage.getItem("shifu.past-tasks.v1")).entries.some((entry) => entry.id === "t-0") })) }; };
+    await settle();
+    expect(await now()).toEqual({ looks: 1, at: ["t-0"], listed: false, kept: true });
+    const before = (await state()).writes;
+    for (let click = 0; click < 3; click++) await terminal.click();
+    await settle();
+    const clicks = await now();
+    expect((await state()).writes - before, "each click reports a press and a release").toBe(6);
+    expect(clicks).toEqual({ looks: clicks.looks, at: ["t-0"], listed: false, kept: true });
+    expect(clicks.looks).toBeLessThanOrEqual(6);
+    // A recalled line is an unsent draft, which only the box tells of, and only once the agent has drawn it.
+    await page.keyboard.press("ArrowUp");
+    await settle();
+    const up = await now();
+    expect(up).toEqual({ looks: up.looks, at: ["t-0"], listed: true, kept: true });
+    expect(up.looks).toBeLessThanOrEqual(2);
+    await page.keyboard.press("ArrowDown");
+    await settle();
+    const down = await now();
+    expect(down).toEqual({ looks: down.looks, at: ["t-0"], listed: false, kept: true });
+    console.info(`Past Tasks, in a past task's own terminal: ${clicks.looks} checks for three clicks, ${up.looks} for Up, ${down.looks} for Down`);
+    // Typing there makes the task the person's again, and looks at none.
+    await page.keyboard.press("a");
+    await settle();
+    expect(await now()).toEqual({ looks: 0, at: [], listed: true, kept: false });
   } finally { await page.context().close(); await browser.close(); await server.close(); }
 }, 60000);

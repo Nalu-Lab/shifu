@@ -269,7 +269,9 @@ describe("local Past Tasks", () => {
       let agents = names.map(member);
       let drafts: Draft[] = [];
       const came = new Map(ids.map(id => [id, 0]));
-      const asks = new Map<string, string>(), unread = new Set<string>();
+      const asks = new Map<string, string>(), damaged = new Set<string>(), boxes = new Set<string>();
+      /** Something about this task cannot be told: a record, or a draft in a member's box. */
+      const unread = { has: (id: string) => damaged.has(id) || tasks.find(task => task.id === id)!.agents.some(name => boxes.has(name)) };
       const waits = (id: string) => tasks.find(task => task.id === id)!.agents.filter(name => asks.has(name));
       /** The tasks in Past Tasks as the person sees it: moved there, and nothing has come to them since. */
       const there = new Set<string>();
@@ -278,7 +280,7 @@ describe("local Past Tasks", () => {
         checks++; asked.push(id);
         const answer = { fingerprint: `${id}:${came.get(id)}:${tasks.find(task => task.id === id)!.agents}`, reasons: waits(id).map(name => `${name}: ${asks.get(name)}`), unclear: unread.has(id) ? ["unclear"] : [] };
         for (let tick = below(3); tick >= 0; tick--) await Promise.resolve();
-        if (unread.has(id) && below(2)) throw Error("unreadable");
+        if (damaged.has(id) && below(2)) throw Error("unreadable");
         return answer;
       };
       let past = new PastTasks(kept, check, () => {});
@@ -291,9 +293,10 @@ describe("local Past Tasks", () => {
         const name = names[below(names.length)], id = owner(name);
         const saved = disk.getItem(PAST_TASKS_KEY);
         asked.length = 0;
-        const what = ["slept", "slept", "ended", "woke", "lost panes", "restarted", "asked elsewhere", "went to work", "messaged", "messaged", "wants approval",
+        // Written past Shifu's own fields, a recalled line say: only the member's input box tells of it.
+        const what = ["clicked", "recalled", "recalled", "cleared", "slept", "slept", "ended", "woke", "lost panes", "restarted", "asked elsewhere", "went to work", "messaged", "messaged", "wants approval",
           "asks in words", "asks by tool", "asks in its transcript", "answered", "answered", "drafted", "sent", "typed", "moved a member", "damaged preference",
-          "unreadable", "unreadable", "readable", "moved", "moved", "moved", "moved", "returned", "showed all"][below(30)];
+          "unreadable", "unreadable", "readable", "moved", "moved", "moved", "moved", "returned", "showed all"][below(34)];
         const ended = agents.find(agent => agent.name === name)!.exited;
         // Now and then the preference cannot be written; what the person sees is the same.
         broken.writes = !below(10);
@@ -334,6 +337,14 @@ describe("local Past Tasks", () => {
           }
           case "drafted": drafts = [{ of: name, field: "reply", label: name, text: "half a reply" }]; there.delete(id); past.drafted(tasks, drafts); await see(); break;
           case "sent": drafts = []; await see(); break;
+          // Any other key or click in its terminal: one look at that one task, or the one already due.
+          case "clicked": case "recalled": case "cleared": {
+            const before = checks, running = below(2) > 0;
+            if (running) void past.recheck([id]);
+            if (what === "recalled") boxes.add(name); else if (what === "cleared") boxes.delete(name);
+            own = [id]; await past.recheck([id]);
+            expect(checks - before, `${what}: looks`).toBeLessThanOrEqual(running ? 2 : 1); break;
+          }
           case "typed": there.delete(id); try { past.typed(id); } catch (error) { expect(String(error)).toContain("quota"); } break;
           case "moved a member": {
             const to = ids[below(3)];
@@ -346,8 +357,8 @@ describe("local Past Tasks", () => {
           case "damaged preference":
             disk.setItem(PAST_TASKS_KEY, ["{", "null", '{"version":2,"entries":[]}', '{"version":1,"entries":[{}]}'][below(4)]); there.clear();
             past = new PastTasks(kept, check, () => {}); own = ids; await see(); break;
-          case "unreadable": unread.add(id); own = [id]; await past.recheck([id]); break;
-          case "readable": for (const one of ids) unread.delete(one); own = ids; await past.recheck(ids); break;
+          case "unreadable": damaged.add(id); own = [id]; await past.recheck([id]); break;
+          case "readable": damaged.clear(); boxes.clear(); own = ids; await past.recheck(ids); break;
           case "moved": {
             const against = waits(id).length > 0 || unread.has(id) || drafts.some(draft => owner(draft.of) === id) || broken.writes;
             const moving = past.move(tasks.find(task => task.id === id)!, agents, drafts, () => ({ tasks, agents, drafts }));
@@ -385,7 +396,7 @@ describe("local Past Tasks", () => {
     }
     expect(steps).toBe(24000);
     for (const what of ["slept", "ended", "woke", "lost panes", "restarted", "asked elsewhere", "went to work", "messaged", "wants approval", "asks in words", "asks by tool",
-      "asks in its transcript", "answered", "drafted", "sent", "typed", "moved a member", "unreadable", "readable", "returned", "showed all"]) {
+      "asks in its transcript", "answered", "drafted", "sent", "typed", "clicked", "recalled", "cleared", "moved a member", "unreadable", "readable", "returned", "showed all"]) {
       expect(reached.get(`${what}: stays`) ?? 0, `${what}: stays`).toBeGreaterThan(5);
       expect(reached.get(`${what}: in the list`) ?? 0, `${what}: in the list`).toBeGreaterThan(5);
     }

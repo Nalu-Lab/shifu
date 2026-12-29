@@ -925,7 +925,9 @@ async function main() {
   };
   subscribe(reconcilePast);
   document.addEventListener("input", () => pastTasks.drafted(getTasks(), drafts()));
-  onTerminalPersonInput(name => {
+  // Text written there makes the task the person's again. What anything else did, its member's input box tells.
+  onTerminalPersonInput((name, input) => {
+    if (input === "other") return recheckPast([name]);
     const task = taskOfAgent(getTasks(), name);
     if (!task) return;
     try { pastTasks.typed(task.id); } catch (error) { reportError(error); }

@@ -10,7 +10,7 @@ import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
 import { wrapComposition } from "./composition";
 import { inPlaceText, saveDroppedFiles } from "./drops";
-import { answerKind, automaticReport, picksOption } from "./personinput";
+import { answerKind, automaticReport, inputKind, picksOption } from "./personinput";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
 import { type Cell, type FileChoice, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, titleLinksAt, underlinedFileLinks } from "./links";
@@ -147,8 +147,10 @@ export function keepingKeyboard(change: () => void): void {
 }
 
 /** A dockview panel holding one xterm.js bound to `tmux attach` for one agent. */
-const personInputListeners = new Set<(name: string) => void>();
-export const onTerminalPersonInput = (listener: (name: string) => void): (() => void) => {
+const personInputListeners = new Set<PersonInputListener>();
+/** `input`: what it does to the program's input box (`inputKind`). */
+type PersonInputListener = (name: string, input: "text" | "other") => void;
+export const onTerminalPersonInput = (listener: PersonInputListener): (() => void) => {
   personInputListeners.add(listener);
   return () => { personInputListeners.delete(listener); };
 };
@@ -209,6 +211,8 @@ export class TerminalPanel implements IContentRenderer {
   private draftSince: number | null = null;
   /** When the person last pressed a key, clicked, pasted or committed input-method text in this terminal. */
   private domInputAt = -Infinity;
+  /** The person's last input was no text, and nothing was drawn since (`tellInput`). */
+  private inputUndrawn = false;
   /** Dockview's view of whether this panel is on screen (an inactive tab is not), read by the OSC 52 gate. */
   private dockVisible: () => boolean = () => true;
   /** The one reconnect check after the client exited; cancelled when the panel goes. */
@@ -375,7 +379,7 @@ export class TerminalPanel implements IContentRenderer {
       if (e.type === "keydown") {
         this.flushHeld();
         const kind = findAgent(this.name)?.kind;
-        if (kind === "claude" || kind === "codex" || kind === "codebuddy") this.afterScroll(() => termShiftEnter(this.name, this.ptyId ?? undefined).catch(reportError));
+        if (kind === "claude" || kind === "codex" || kind === "codebuddy") this.afterScroll(() => termShiftEnter(this.name, this.ptyId ?? undefined).then(() => this.tellInput("other")).catch(reportError));
         // Kimi and Antigravity take Ctrl-J as a new line.
         else if (kind === "kimi" || kind === "antigravity") this.key("\n");
         else this.key("\r");
@@ -894,10 +898,12 @@ export class TerminalPanel implements IContentRenderer {
     const mouse = mouseReport(data);
     // Shifu's own buttons ("back to latest") send keys too; those are no answer to anything.
     const kind = fromPerson ? answerKind(data, Date.now() - this.domInputAt) : "none";
+    const input = fromPerson ? inputKind(data) : null;
     // Counted once it reached the program: a key dropped with an attachment that went away answered nothing.
     const send = () => this.send(data).then((wrote) => {
-      if (!wrote || kind === "none") return;
-      personInputListeners.forEach(listener => listener(this.name));
+      if (!wrote) return;
+      if (input) this.tellInput(input);
+      if (kind === "none") return;
       this.personSentAt = Date.now();
       if (kind === "submit") this.personSubmittedAt = this.personSentAt;
       if (kind === "submit" || (picksOption(data) && this.draftSince === null)) this.personPickedAt = this.personSentAt;
@@ -917,6 +923,12 @@ export class TerminalPanel implements IContentRenderer {
     if (data.includes("\r")) this.strip.reset();
     // A focus change or a reply to a terminal query does not end the person's reading.
     this.afterScroll(send, !automaticReport(data));
+  }
+
+  /** What anything but text did to its input box the program draws after the key: told once more with its next output. */
+  private tellInput(input: "text" | "other", drawn = false): void {
+    this.inputUndrawn = input === "other" && !drawn;
+    personInputListeners.forEach((listener) => listener(this.name, input));
   }
 
   /** Wheel turns from the scroll bar: the same reports a mouse over the middle of the terminal sends. */
@@ -1024,7 +1036,10 @@ export class TerminalPanel implements IContentRenderer {
       this.outbox.attach(id);
       this.syncScrollStrip();
       register(id, {
-        data: (data, done) => this.term.write(data, done),
+        data: (data, done) => this.term.write(data, () => {
+          done();
+          if (this.inputUndrawn) this.tellInput("other", true);
+        }),
         exit: (code) => {
           if (this.ptyId !== id) return;
           // A press held on this attachment goes nowhere: what it was on has gone with it.

@@ -216,10 +216,27 @@ fn look(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(String, 
 /// Whether its last turn asked the person something that they have not answered. One put to sleep by an earlier version may
 /// have lost that line at its own end: then its reply tells, when the record has all of it. This version leaves the line, or an
 /// empty one for a turn that asked nothing (`hook::apply_event`, `closed`), whatever the reply says.
-fn asks(record: &Agent) -> bool {
+fn asks(home: &Path, record: &Agent) -> bool {
     let lost = record.asleep && !record.silent && record.wait.current.is_none() && record.waiting_for.is_none();
     let whole = record.last_message.as_deref().filter(|said| lost && said.chars().count() < crate::hook::LAST_MESSAGE_CHARS);
-    record.asks_person() || whole.and_then(crate::hook::closing_line).is_some_and(|line| crate::status::ends_on_question(&line))
+    record.asks_person() || whole.and_then(crate::hook::closing_line)
+        .is_some_and(|line| crate::status::ends_on_question(&line) && !settled(home, record, &line))
+}
+
+/// Whether `line`, which `record`'s last reply ended on, is a question that turn asked with `shifu ask --you`, withdrawn or
+/// answered since. Only one that is surely this conversation's, from this session and this very turn, says so: no turn has
+/// begun since it asked, and only its own has ended. The same words can ask again in a later turn.
+fn settled(home: &Path, record: &Agent, line: &str) -> bool {
+    let (asks, session) = (home.join("asks"), record.session_id.as_deref());
+    let before = inbox::turns_ended(home, &record.name, session).and_then(|ended| ended.checked_sub(1));
+    let (Some(before), Some(started)) = (before, inbox::turns_started(home, &record.name, session)) else { return false };
+    records(&asks).unwrap_or_default().iter().any(|(id, path)| {
+        let ask = read_own(path).ok().flatten().and_then(|data| serde_json::from_slice::<crate::bridge::Ask>(&data).ok());
+        ask.is_some_and(|ask| ask.you && ask.id == *id && ask.asker.as_ref() == Some(&record.name) && ask.at != 0 && ask.at >= record.created_at
+            && ask.session.as_deref() == session && ask.turns == Some(before) && ask.started == Some(started)
+            && crate::hook::asked_line(&crate::ask_you::printable(&ask.question)).as_deref() == Some(line)
+            && (crate::ask_you::withdrawn(&asks, id) || crate::ask_you::answered(home, &asks, id)))
+    })
 }
 
 /// What Shifu's own files say is open in `record`'s conversation, however the conversation is now: a sleep, an end, a lost
@@ -230,7 +247,7 @@ fn open(home: &Path, record: &Agent) -> Result<(), Stop> {
     if !resumable_later(record) { return unclear("original session identity is unavailable"); }
     if record.pending_work { return needs("background work or a scheduled wakeup is pending"); }
     if record.approval.is_some() || matches!(record.status, Status::NeedsApproval | Status::Running) { return needs("work or approval is pending"); }
-    if asks(record) || record.wait.current.as_ref().is_some_and(|wait| wait.kind == WaitKind::Approval) {
+    if asks(home, record) || record.wait.current.as_ref().is_some_and(|wait| wait.kind == WaitKind::Approval) {
         return needs("an answer or approval is pending");
     }
     match crate::supervision::read(home, record) {
