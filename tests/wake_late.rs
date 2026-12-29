@@ -11,7 +11,7 @@ mod common;
 
 use common::child::{self, issue, issued, write_new};
 use serde_json::{Value, json};
-use shifu::inbox::{InboxPump, Phase};
+use shifu::inbox::{self, InboxPump, Phase, SentAs};
 use shifu::sleep_log::Event;
 use shifu::{agent::{self, Agent, Kind}, app_session, status::Status, tmux::Tmux};
 use std::collections::BTreeMap;
@@ -441,11 +441,6 @@ impl World {
         }
     }
 
-    /// What its pane shows, and showed before.
-    fn screen(&self) -> String {
-        self.record().pane_id.and_then(|pane| self.tmux.run(["capture-pane", "-p", "-S", "-", "-t", &pane]).ok()).unwrap_or_default()
-    }
-
     fn pending(&self) -> bool {
         self.home.join("agents").join(format!(".wake-{}", self.name)).exists()
     }
@@ -803,153 +798,30 @@ fn a_wake_is_over_only_once_the_record_has_moved_on() {
     }
 }
 
-/// Two conversations: one asks the other, its wait runs out, and the answer comes later. `goes`: what the asker does.
-fn a_late_answer(asker: &str, goes: &str) {
-    let (asker, target) = (World::new(asker), World::new(&format!("claude-knows-{asker}")));
-    let back = |world: &World| { world.plan("box", "now"); world.click().unwrap(); assert!(!world.pending()) };
-    let wakes = |world: &World| { world.plan("load", "never"); world.click().unwrap(); assert!(world.pending()) };
-    let goes_on = || {
-        asker.act(&format!("new {SECOND}"));
-        // Codex says so only now, and until then nobody can tell (`KNOWN_LIMIT`): no queue looks in between here.
-        if asker.name.starts_with("codex") { for what in ["mine", "submit"] { asker.person(what) } }
-        wait_for("the record did not follow", || asker.record().session_id.as_deref() == Some(SECOND));
-    };
-    back(&asker);
-    let mut ask = asker.shifu(&["ask", &target.name, "--wait", "0", "the question"]);
-    ask.env("SHIFU_ID", &asker.name).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let asked = if goes == "on while the question waits for its target" {
-        target.plan("load", "never");
-        let asking = ask.spawn().unwrap();
-        wait_for("the target was not woken", || target.pending() && target.live().is_some());
-        goes_on();
-        target.act("box");
-        asking.wait_with_output().unwrap()
-    } else {
-        back(&target);
-        ask.output().unwrap()
-    };
-    assert!(asked.status.success(), "{}", said(&asked));
-    let id = fs::read_dir(asker.home.join("asks")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .map(|e| serde_json::from_slice::<Value>(&fs::read(e.path()).unwrap()).unwrap())
-        .find(|ask| ask["asker"] == *asker.name).unwrap()["id"].as_str().unwrap().to_owned();
-    let mut reply = target.shifu(&["reply", &id, "the answer"]);
-    let saved = asker.home.join("asks").join(format!("{id}.reply"));
-    let arrived = || asker.got().into_iter().filter(|(_, text)| text.contains("the answer") || text.contains("the question")).map(|(session, _)| session).collect::<Vec<_>>();
-    match goes {
-        "nowhere" => {
-            let mut replying = reply.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-            wait_for("the answer did not go in", || { asker.tick(); asker.phase("the answer") == Some(Phase::Received) });
-            assert!(replying.wait().unwrap().success());
-            assert_eq!(arrived(), [FIRST]);
-        }
-        "on once the answer waits for it" => {
-            asker.sleep();
-            wakes(&asker);
-            let mut replying = reply.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-            wait_for("the answer was not queued", || asker.phase("the answer") == Some(Phase::Queued));
-            asker.act("box");
-            goes_on();
-            wait_for("the answer was not given up", || { asker.tick(); asker.phase("the answer") == Some(Phase::Cancelled) });
-            replying.wait().unwrap();
-            assert!(arrived().is_empty(), "{:?}", asker.got());
-        }
-        _ => {
-            if !goes.starts_with("on while") { goes_on() }
-            if goes == "on, and that one is being woken" { asker.sleep(); wakes(&asker) }
-            let replied = reply.output().unwrap();
-            assert!(replied.status.success() && said(&replied).contains(saved.to_str().unwrap()), "{}", said(&replied));
-            for _ in 0..4 { asker.tick() }
-            assert!(asker.messages("the answer").is_empty() && arrived().is_empty(), "{goes}: {:?} {:?}", asker.messages("the answer"), asker.got());
-        }
-    }
-    assert_eq!(fs::read_to_string(saved).unwrap(), "the answer");
-}
-
-/// A question's answer is for the conversation that asked, not for whichever is open under its name by then.
+/// A late answer to `shifu ask` finds the asker by its name only (#642). So one that comes while a conversation of that name
+/// is being woken is refused, as it was before a message could wait for a wake; what `tell` sends then does wait.
 #[test]
-fn a_late_answer_goes_only_into_the_claude_conversation_that_asked() {
-    if elsewhere("a_late_answer_goes_only_into_the_claude_conversation_that_asked") { return }
-    a_late_answer("claude-asks-1", "nowhere");
-    a_late_answer("claude-asks-2", "on");
-    a_late_answer("claude-asks-3", "on, and that one is being woken");
-    a_late_answer("claude-asks-4", "on once the answer waits for it");
-    a_late_answer("claude-asks-5", "on while the question waits for its target");
-}
-
-#[test]
-fn a_late_answer_goes_only_into_the_codex_conversation_that_asked() {
-    if elsewhere("a_late_answer_goes_only_into_the_codex_conversation_that_asked") { return }
-    a_late_answer("codex-asks-1", "nowhere");
-    a_late_answer("codex-asks-2", "on");
-    a_late_answer("codex-asks-3", "on, and that one is being woken");
-    a_late_answer("codex-asks-4", "on once the answer waits for it");
-}
-
-/// An asker whose program never says which conversation it is in. Started again, it is a new conversation under the same
-/// name and creation time; only its pane's process tells the two launches apart.
-fn a_late_answer_without_a_session(name: &str, kind: Kind) {
-    let (asker, target) = (World::new(name), World::new(&format!("claude-knows-{name}")));
-    target.click().unwrap();
-    // A start runs `codex` by that name, which `World::new` has shown to be this file, and the other by its whole path. What
-    // is typed into it shows.
-    let program = asker.home.join("bin").join(if kind == Kind::Codex { "codex" } else { "silent" });
-    common::write_script(&program, "#!/bin/sh\nprintf '>_ OpenAI Codex (test)\\n\\n› Ask Codex to do anything\\n\\n  ? for shortcuts\\n'\nexec /bin/cat\n");
-    let save = |status: Status| {
-        let _lock = agent::lock().unwrap();
-        agent::save(&Agent { kind, command: program.display().to_string(), session_id: None, prompted: Some(false), asleep: false, status, ..asker.record() }).unwrap();
-    };
-    save(Status::Exited);
-    let start = || {
-        asker.click().unwrap();
-        // A Codex shows that it is ready by its welcome; the other has no hook to say so either, so it is said for it.
-        if kind != Kind::Codex { save(Status::Idle) }
-        wait_for("the program did not come up", || asker.screen().contains("? for shortcuts"));
-        (asker.record(), asker.tmux.run(["display-message", "-p", "-t", asker.record().pane_id.as_deref().unwrap(), "#{pane_pid}"]).unwrap())
-    };
-    let ask = |question: &str| {
-        let mut ask = asker.shifu(&["ask", &target.name, "--wait", "0", question]);
-        let asked = ask.env("SHIFU_ID", name).output().unwrap();
+fn a_late_answer_does_not_wait_for_a_conversation_that_is_being_woken() {
+    if elsewhere("a_late_answer_does_not_wait_for_a_conversation_that_is_being_woken") { return }
+    for name in ["claude-asks", "codex-asks"] {
+        let (asker, target) = (World::new(name), World::new(&format!("claude-knows-{name}")));
+        for world in [&asker, &target] { world.click().unwrap() }
+        let asked = asker.shifu(&["ask", &target.name, "--wait", "0", "the question"]).env("SHIFU_ID", name).output().unwrap();
         assert!(asked.status.success(), "{}", said(&asked));
-        fs::read_dir(asker.home.join("asks")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        let id = fs::read_dir(asker.home.join("asks")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json"))
             .map(|e| serde_json::from_slice::<Value>(&fs::read(e.path()).unwrap()).unwrap())
-            .find(|ask| ask["question"] == question).unwrap()["id"].as_str().unwrap().to_owned()
-    };
-    let stays_saved = |id: &str, answer: &str| {
-        let replied = target.shifu(&["reply", id, answer]).output().unwrap();
-        for _ in 0..4 { asker.tick() }
-        assert!(asker.messages(answer).is_empty() && !asker.screen().contains(answer), "{answer}: {:?}\n{}", asker.messages(answer), asker.screen());
-        let saved = asker.home.join("asks").join(format!("{id}.reply"));
-        assert!(replied.status.success() && said(&replied).contains(saved.to_str().unwrap()) && said(&replied).contains(&format!("shifu tell {name}")), "{}", said(&replied));
-        assert_eq!(fs::read_to_string(saved).unwrap(), answer);
-    };
-    let (before, first) = start();
-    let (one, two) = (ask("question one"), ask("question two"));
-    if kind == Kind::Codex {
-        // Codex names every conversation it says anything about, so a missing name proves nothing, whatever runs there.
-        stays_saved(&one, "answer one");
-    } else {
-        let replied = target.shifu(&["reply", &one, "answer one"]).output().unwrap();
-        assert!(replied.status.success(), "{}", said(&replied));
-        wait_for("the answer did not go in", || asker.screen().contains("answer one"));
+            .find(|ask| ask["asker"] == name).unwrap()["id"].as_str().unwrap().to_owned();
+        asker.sleep();
+        asker.plan("load", "never");
+        asker.click().unwrap();
+        assert!(asker.pending());
+        let replied = target.shifu(&["reply", &id, "the answer"]).output().unwrap();
+        assert!(!replied.status.success() && said(&replied).contains("cannot receive queued input"), "{name}: {}", said(&replied));
+        assert!(asker.messages("the answer").is_empty());
+        assert_eq!(fs::read_to_string(asker.home.join("asks").join(format!("{id}.reply"))).unwrap(), "the answer");
+        assert!(asker.tell("told meanwhile").status.success());
+        assert_eq!(asker.phase("told meanwhile"), Some(Phase::Queued));
     }
-    asker.tmux.run(["send-keys", "-t", before.pane_id.as_deref().unwrap(), "C-d"]).unwrap();
-    wait_for("the program did not end", || asker.shown().status == Status::Exited);
-    let (after, second) = start();
-    assert_eq!((after.created_at, after.session_id), (before.created_at, None));
-    assert_ne!(first, second);
-    stays_saved(&two, "answer two");
-}
-
-#[test]
-fn a_late_answer_does_not_go_into_a_codex_that_was_started_again_without_a_session() {
-    if elsewhere("a_late_answer_does_not_go_into_a_codex_that_was_started_again_without_a_session") { return }
-    a_late_answer_without_a_session("codex-bare", Kind::Codex);
-}
-
-#[test]
-fn a_late_answer_reaches_a_program_without_sessions_only_while_it_runs_on() {
-    if elsewhere("a_late_answer_reaches_a_program_without_sessions_only_while_it_runs_on") { return }
-    a_late_answer_without_a_session("other-bare", Kind::Other);
 }
 
 /// tmux not saying which pane is whose is no sign that none is open: nothing else is started, and nothing is given up.
@@ -981,10 +853,11 @@ fn a_start_that_was_proven_meanwhile_takes_a_message() {
     world.click().unwrap();
     let read_before = Agent { status: Status::Starting, ..world.record() };
     assert!(!world.pending() && world.record().status != Status::Starting);
-    shifu::inbox::enqueue(&world.home, &read_before, "meanwhile", "in the meantime", None, None).unwrap();
+    let send = |id: &str, text: &str| inbox::enqueue_sent(&world.home, &read_before, id, text, None, SentAs::Tell, None, None);
+    send("meanwhile", "in the meantime").unwrap();
     wait_for("the message did not go in", || { world.tick(); world.phase("in the meantime") == Some(Phase::Received) });
     world.sleep();
-    assert!(shifu::inbox::enqueue(&world.home, &read_before, "ended", "too late", None, None).is_err());
+    assert!(send("ended", "too late").is_err());
 }
 
 /// Two senders at one slow start wait for it together, not one after the other.

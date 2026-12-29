@@ -333,9 +333,10 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         return Err("queued input currently supports Codex and Claude conversations".into());
     }
     let answer = crate::ask_you::question_of(id, sent_as).is_some();
-    // Being woken for its saved conversation: the message is that conversation's, and held until it is proven back. The
-    // proof may also have come since `agent` was read; the record says so before the wake is over.
-    let waking = agent.status == Status::Starting && agent.named_session().is_some()
+    // Being woken for its saved conversation: what `tell` and `ask` send is that conversation's, and held until it is proven
+    // back. The proof may also have come since `agent` was read; the record says so before the wake is over. Nothing else
+    // waits like this: a late answer finds the asker by its name only (#642).
+    let waking = matches!(sent_as, Some(SentAs::Tell | SentAs::Ask)) && agent.status == Status::Starting && agent.named_session().is_some()
         && (crate::app_session::wake::pending(home, &agent.name) || current_conversation(home, &agent.name).is_ok_and(|now| {
             now.created_at == agent.created_at && now.session_id == agent.session_id
                 && matches!(now.status, Status::Running | Status::Idle | Status::NeedsReply)

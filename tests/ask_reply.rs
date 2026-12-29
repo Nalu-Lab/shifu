@@ -34,10 +34,8 @@ impl Home {
         fs::create_dir_all(root.join("agents")).unwrap();
         fs::create_dir_all(root.join("asks")).unwrap();
         fs::write(root.join("system-language"), "en-US").unwrap();
-        // Pane %3 is for `peer`, and `pid-3` names its process. What would type into a pane is written to `tmux.log`, one
-        // line per argument.
-        common::write_script(&root.join("tmux"), "#!/bin/sh\ncase \" $* \" in\n  *\" list-panes \"*) printf '%%1 0 @1 0 9000001\\tAsker\\n%%2 0 @2 0 9000002\\tTarget\\n%%3 0 @3 0 %s\\tPeer\\n' \"$(cat \"$(dirname \"$0\")/pid-3\")\" ;;\n  *\" set-buffer \"*|*\" paste-buffer \"*|*\" send-keys \"*) printf '%s\\n' \"$@\" >> \"$(dirname \"$0\")/tmux.log\" ;;\nesac\n");
-        fs::write(root.join("pid-3"), "9000003").unwrap();
+        // Pane %3 is for `peer`. What would type into a pane is written to `tmux.log`, one line per argument.
+        common::write_script(&root.join("tmux"), "#!/bin/sh\ncase \" $* \" in\n  *\" list-panes \"*) printf '%%1 0 @1 0\\tAsker\\n%%2 0 @2 0\\tTarget\\n%%3 0 @3 0\\tPeer\\n' ;;\n  *\" set-buffer \"*|*\" paste-buffer \"*|*\" send-keys \"*) printf '%s\\n' \"$@\" >> \"$(dirname \"$0\")/tmux.log\" ;;\nesac\n");
         for (name, pane, window) in [("claude-asker", "%1", "@1"), ("claude-target", "%2", "@2")] {
             let record = json!({"name": name, "kind": "claude", "command": "claude", "cwd": "/test/work",
                 "created_at": 100, "status": "running", "status_since": 100, "window_id": window, "pane_id": pane,
@@ -81,20 +79,9 @@ impl Home {
 
     /// An ask record as `shifu ask` leaves it, with the given waiting PID and no asker of ours holding it.
     fn record(&self, id: &str, asker: Option<&str>, pid: u32) {
-        // The peer never reports a session; the others have the one `new` gives them.
-        let session = asker.filter(|name| *name != "antigravity-peer").map(|name| format!("session-{name}"));
         let ask = json!({"id": id, "asker": asker, "asker_title": "Asker", "target_title": "Target",
-            "question": "Which file?", "pid": pid, "session": session, "created": asker.map(|_| 100),
-            "pane_pid": asker.map(|name| if name == "antigravity-peer" { 9000003 } else { 9000001 })});
+            "question": "Which file?", "pid": pid});
         fs::write(self.root.join(format!("asks/{id}.json")), ask.to_string()).unwrap();
-    }
-
-    /// Changes one field of conversation `name`'s record.
-    fn change(&self, name: &str, field: &str, value: serde_json::Value) {
-        let path = self.root.join(format!("agents/{name}.json"));
-        let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        record[field] = value;
-        fs::write(path, record.to_string()).unwrap();
     }
 
     fn reply_path(&self, id: &str) -> PathBuf {
@@ -281,92 +268,6 @@ fn an_asker_that_cannot_print_the_answer_still_gets_it_once_in_its_conversation(
     let ask = finish_within(ask, 20).expect("ask hung");
     assert!(!ask.status.success(), "ask could not print, yet reported success: {ask:?}");
     assert_eq!(home.times_queued("claude-asker", "use the blue file"), 1, "reply: {reply:?}\nask: {ask:?}");
-}
-
-/// Only an asker that is proven to be the same conversation gets a late answer. For any other the answer stays saved,
-/// nothing of it or of the question goes there, and `shifu reply` says where it is and how to send it on.
-#[test]
-fn a_late_answer_stays_saved_unless_the_asker_is_proven_to_be_the_conversation_that_asked() {
-    let other = || json!("session-other");
-    let (claude, peer) = ("claude-asker", "antigravity-peer");
-    // Who asked, what an older `shifu` left out of the question's record, and what has changed since: in the asker's
-    // record, or its pane's process (`pid-3`).
-    let cases: Vec<(&str, &[&str], Option<(&str, serde_json::Value)>)> = vec![
-        // Another conversation is open there, or another member took the name.
-        (claude, &[], Some(("session_id", other()))),
-        (claude, &[], Some(("session_id", json!(null)))),
-        (claude, &[], Some(("created_at", json!(200)))),
-        (peer, &[], Some(("session_id", other()))),
-        (peer, &[], Some(("created_at", json!(200)))),
-        // It reports no session, and its program was started again, or tmux does not say which one runs there.
-        (peer, &[], Some(("pid-3", json!("9000004")))),
-        (peer, &[], Some(("pid-3", json!("")))),
-        (peer, &["pane_pid"], None),
-        (peer, &["pane_pid"], Some(("pid-3", json!("")))),
-        // A record without the fields proves nothing, whoever is there now.
-        (claude, &["session", "created"], Some(("session_id", other()))),
-        (claude, &["session", "created"], Some(("created_at", json!(200)))),
-        (claude, &["session", "created"], None),
-        (peer, &["created"], None),
-        (claude, &["session"], None),
-        (claude, &["created"], None),
-    ];
-    for (n, (asker, left_out, change)) in cases.into_iter().enumerate() {
-        let what = format!("{asker}, without {left_out:?}, then {change:?}");
-        let home = Home::new(&format!("moved-{n}"));
-        home.peer("idle");
-        let asked = output("ask", home.cli(&["ask", "claude-target", "--wait", "0", "Which file?"]).env("SHIFU_ID", asker).spawn().unwrap());
-        assert!(asked.contains("has not answered yet"), "{what}: {asked}");
-        let id = home.asked_id();
-        let path = home.root.join(format!("asks/{id}.json"));
-        let mut ask: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        for field in left_out { ask.as_object_mut().unwrap().remove(*field).unwrap(); }
-        fs::write(&path, ask.to_string()).unwrap();
-        match change {
-            Some(("pid-3", pid)) => fs::write(home.root.join("pid-3"), pid.as_str().unwrap()).unwrap(),
-            Some((field, value)) => home.change(asker, field, value),
-            None => {}
-        }
-        let reply = finish_within(home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap(), 10);
-        assert_eq!((home.queued_texts(asker).len(), home.typed()), (0, String::new()), "{what}");
-        let reply = reply.unwrap_or_else(|| panic!("{what}: reply hung"));
-        let told = String::from_utf8_lossy(&reply.stdout);
-        assert!(reply.status.success(), "{what}: {reply:?}");
-        assert!(told.contains(&home.reply_path(&id).display().to_string()) && told.contains(&format!("shifu tell {asker}")), "{what}: {told}");
-        assert_eq!(fs::read_to_string(home.reply_path(&id)).unwrap(), "use the blue file", "{what}");
-    }
-}
-
-#[test]
-fn a_late_answer_reaches_the_conversation_that_asked() {
-    let home = Home::new("same");
-    output("ask", home.cli(&["ask", "claude-target", "--wait", "0", "Which file?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap());
-    let id = home.asked_id();
-    let ask: serde_json::Value = serde_json::from_slice(&fs::read(home.root.join(format!("asks/{id}.json"))).unwrap()).unwrap();
-    assert_eq!((&ask["session"], &ask["created"]), (&json!("session-claude-asker"), &json!(100)));
-    let mut reply = home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !home.queued_to("claude-asker", "use the blue file") {
-        assert!(Instant::now() < deadline && reply.try_wait().unwrap().is_none(), "nothing queued to the asker");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    reply.kill().unwrap();
-    reply.wait().unwrap();
-}
-
-#[test]
-fn an_answer_the_asker_cannot_print_does_not_go_to_another_conversation() {
-    let home = Home::new("closed-moved");
-    let mut ask = home.cli(&["ask", "claude-target", "--wait", "3", "Which file?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap();
-    drop(ask.stdout.take());
-    let id = home.asked_id();
-    home.change("claude-asker", "session_id", json!("session-other"));
-    let reply = finish_within(home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap(), 20).expect("reply hung");
-    assert!(reply.status.success(), "{reply:?}");
-    let ask = finish_within(ask, 20).expect("ask hung");
-    let why = String::from_utf8_lossy(&ask.stderr);
-    assert!(!ask.status.success() && why.contains("not queued") && why.contains(&home.reply_path(&id).display().to_string()), "{ask:?}");
-    assert_eq!(home.times_queued("claude-asker", "use the blue file"), 0);
 }
 
 /// A long answer cannot go through the queue whole; the asking conversation gets one note pointing at the reply file,

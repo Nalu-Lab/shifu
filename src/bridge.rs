@@ -797,12 +797,6 @@ pub(crate) struct Ask {
     /// The asker's session when it asked: an answer goes only to that conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) session: Option<String>,
-    /// When the asking member was created: its name can belong to another one by the time of the answer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) created: Option<u64>,
-    /// The process in the asker's pane when it asked: a program started again there is another one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) pane_pid: Option<i32>,
     /// How many turns of that session had ended when it asked (`inbox::turns_ended`): the question is shown once the
     /// turn that asked has ended too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -870,14 +864,10 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
         return Err(crate::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>").into());
     };
     let question = rest[1..].join(" ");
-    let own = std::env::var("SHIFU_ID").ok();
-    let rows = rows();
-    // Read before the target is woken: that can take long enough for the asker to go on to another conversation.
-    let asking = own.as_deref().and_then(|n| rows.iter().find(|r| r.name == n)).cloned();
-    let rows = wake_for_message(rows, target, None)?;
+    let rows = wake_for_message(rows(), target, None)?;
     let row = resolve(&rows, target)?;
     // As in `tell`: only a conversation of this Shifu is an asker.
-    let asker = own.filter(|n| rows.iter().any(|r| r.name == *n));
+    let asker = std::env::var("SHIFU_ID").ok().filter(|n| rows.iter().any(|r| r.name == *n));
     if asker.as_deref() == Some(row.name.as_str()) {
         return Err(crate::lang::tr("不能问自己", "cannot ask yourself").into());
     }
@@ -897,9 +887,7 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     waiting.lock().map_err(|e| e.to_string())?;
     let ask = Ask { id: id.clone(), asker, asker_title: asker_title.clone(), target: Some(row.name.clone()), target_title: row.title.clone(),
         question: question.chars().take(80).collect(), pid: std::process::id(), you: false, options: Vec::new(),
-        session: asking.as_ref().and_then(|r| r.session_id.clone()).filter(|s| !s.is_empty()),
-        created: asking.as_ref().map(|r| r.created_at), pane_pid: asking.and_then(|r| r.pane_pid),
-        turns: None, started: None, person: None, at: now_secs() };
+        session: None, turns: None, started: None, person: None, at: now_secs() };
     crate::app_session::write_atomic(&record, &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
     let text = question_text(&asker_title, &id, &question);
     if let Some(pane) = direct {
@@ -963,19 +951,6 @@ fn late_answer(ask: &Ask, answer: &str, reply: &Path) -> String {
         ask.target_title, ask.question, reply.display())
 }
 
-/// Whether `row`, the member of the asker's name, is proven to be the conversation that asked: only that one may read the
-/// question and the answer. The member's creation time and the session must be those in the question's record. Without a
-/// session then and now, Claude and Codex prove nothing, for they name every conversation; a kind that reports none is the
-/// same one while the launch that asked still runs, which its pane's process tells. A record from an older `shifu` has
-/// none of this and proves nothing.
-fn asked_by(ask: &Ask, row: &Row) -> bool {
-    let named = |id: &Option<String>| id.clone().filter(|id| !id.is_empty());
-    ask.created == Some(row.created_at) && match (named(&ask.session), named(&row.session_id)) {
-        (None, None) => !queue_takes(&row.kind) && ask.pane_pid.is_some() && ask.pane_pid == row.pane_pid,
-        (asked, now) => asked == now,
-    }
-}
-
 /// The asker claimed the answer but could not print it (its output was closed): `shifu reply` already counts it
 /// as taken, so the asker itself queues it into its conversation, as a late answer would be; outside Shifu it
 /// stays saved in the reply file.
@@ -987,9 +962,6 @@ fn hand_on_unprinted(ask: &Ask, answer: &str, reply: &Path, error: std::io::Erro
     if !queue_takes(&row.kind) {
         // This conversation is the one running `shifu ask`, so its input box is not free to paste into.
         return Err(saved);
-    }
-    if !asked_by(ask, row) {
-        return Err(crate::trf!("{saved}。没有排队送进「{}」：它可能已经不是当初提问的那个对话。", "{saved}. It was not queued into {}, which may no longer be the conversation that asked.", ask.asker_title));
     }
     // An answer is in the record from its reply file (`record`), so its delivery names no sender.
     let input = enqueue_to(row, &late_answer(ask, answer, reply), None, None).map_err(|e| format!("{saved}; {e}"))?;
@@ -1067,13 +1039,6 @@ pub fn cmd_reply(args: &[String]) -> Res<()> {
     };
     let rows = rows();
     let row = rows.iter().find(|r| r.name == asker).ok_or_else(|| crate::trf!("提问的对话 {asker} 已经不在了；答复存在 {}", "The conversation that asked, {asker}, is gone; the answer is saved in {}", reply.display()))?;
-    if !asked_by(&ask, row) {
-        // The answer is recorded and counts as given, as one for an asker that is still at work (`late_answer_direct`).
-        println!("{}", crate::trf!("没送进去：「{}」可能已经不是当初提问的那个对话。答复存在 {}；确认还是它的话，用 shifu tell {} 发给它。",
-            "Not sent in: {} may no longer be the conversation that asked. The answer is saved in {}; if that is still the conversation that asked, send it with shifu tell {}.",
-            ask.asker_title, reply.display(), row.name));
-        return Ok(());
-    }
     let text = late_answer(&ask, &answer, &reply);
     if !queue_takes(&row.kind) {
         println!("{}", late_answer_direct(row, &text, &reply)?);
