@@ -352,6 +352,7 @@ fn an_open_question_is_open_however_its_conversation_ended() {
         for (asked, name, ask) in [
             ("in words", "a", (&|w: &mut World| { w.prompt("a"); w.hook("a", "Stop", ASKS); }) as &dyn Fn(&mut World)),
             ("in the place of a finished reply", "a", &|w| w.hook("a", "Stop", ASKS)),
+            ("in words its agent did not tell", "a", &|w| { w.prompt("a"); w.hook("a", "Stop", r#"{"session_id":"$"}"#); }),
             ("by tool", "a", &|w| { w.prompt("a"); w.hook("a", "PreToolUse", MENU); }),
             ("in the transcript", "b", &|w| w.with("b", |body| body.questions = 1)),
         ] {
@@ -516,6 +517,36 @@ fn links_are_never_followed_and_never_read_as_nothing_there() {
     assert!(world.look("t-1", None).is_err());
     world.remove("asks");
     world.moved("t-1");
+    // Nor is a link that leads nowhere no observation, no sign-off or no word on an answer.
+    fs::create_dir(home.join("asks")).unwrap();
+    let kept = world.moved("t-1");
+    world.write("asks/ask-2.json", &json!({"id": "ask-2", "asker": "c", "asker_title": "C", "target_title": "you", "question": "Which?", "pid": 1, "you": true}).to_string());
+    world.write("asks/ask-2.reply", "Yes");
+    for file in ["supervision/a.json", "signoffs/t-1.jsonl", "asks/ask-2.delivery"] {
+        symlink(home.join("nowhere"), home.join(file)).unwrap();
+        assert!(world.look("t-1", None).is_err(), "{file}");
+        assert_eq!(world.verdict("t-1", &kept), Verdict::Shows, "{file}");
+        world.remove(file);
+        assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "{file}");
+    }
+}
+
+/// Checks go one after another: one that waited on a pipe would hold up every past task.
+#[test]
+fn a_pipe_in_the_place_of_a_record_holds_nothing_up() {
+    for file in ["asks/ask-2.delivery", "asks/ask-2.reply", "supervision/a.json", "signoffs/t-1.jsonl", "inbox/a/m.json", "agents/a.json"] {
+        let world = World::new(&format!("pipe-{}", file.replace('/', "-")));
+        world.write("asks/ask-2.json", &json!({"id": "ask-2", "asker": "a", "asker_title": "A", "target_title": "you", "question": "Which?", "pid": 1, "you": true}).to_string());
+        world.write("asks/ask-2.reply", "Yes");
+        let path = world.cfg.home.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _ = fs::remove_file(&path);
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (told, tell) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = told.send(world.look("t-1", None).is_err()); });
+        assert_eq!(tell.recv_timeout(std::time::Duration::from_secs(20)), Ok(true), "{file}");
+    }
 }
 
 /// A saved mark is compared by later versions too.
@@ -561,6 +592,17 @@ fn what_comes_while_a_task_is_looked_at_counts_against_it() {
         assert_eq!(check_with(&world.cfg, "t-1", kept, &Meanwhile(&world, &sign)).unwrap().reasons, ["Awaiting your sign-off"]);
         world.remove("signoffs/t-1.jsonl");
     }
+    // Neither of these is in the mark: an observation that starts, and a late word of a sub-agent.
+    let observe = |w: &World| w.write("supervision/a.json", &json!({"run_id": "r", "agent": "a", "session_id": "a.0", "cwd": "/fixture/project", "deadline": "", "batch": null,
+        "completed": 1, "target": 2, "last_progress_at": 1, "phase": "observing", "error": null}).to_string());
+    let reopen = |w: &World| { let record = w.load("a"); w.save(&Agent { wait: crate::agent::WaitRecord { done: 0, ..record.wait.clone() }, ..record }); };
+    for kept in [None, Some(kept.as_str())] {
+        assert_eq!(check_with(&world.cfg, "t-1", kept, &Meanwhile(&world, &observe)).unwrap().reasons, ["a: an active observation is pending"]);
+        world.remove("supervision/a.json");
+        let before = world.load("a");
+        assert_eq!(check_with(&world.cfg, "t-1", kept, &Meanwhile(&world, &reopen)).unwrap().unclear, ["a: the last turn is not confirmed finished"]);
+        world.save(&before);
+    }
     let message = |w: &World| w.message("a", "m", "received");
     assert!(check_with(&world.cfg, "t-1", None, &Meanwhile(&world, &message)).unwrap_err().contains("changed during the check"));
     world.remove("inbox/a/m.json");
@@ -601,9 +643,10 @@ struct Truth {
     question: Option<String>,
     /// Its last turn is not over, was cut off, or left work behind.
     open: bool,
-    /// Its record is from before turns were counted: nothing says that the last one finished, until one more does.
+    /// Nothing says that its last turn finished, until one more does: its record is from before turns were counted, or its
+    /// agent did not tell what the reply said.
     uncounted: bool,
-    /// It came back by itself and was given nothing since.
+    /// It came back by itself, or to a session of before, and was given nothing since.
     woken: bool,
     /// Its messages that have not reached it.
     messages: Vec<String>,
@@ -615,6 +658,8 @@ struct Truth {
 struct Walk {
     world: World,
     truth: HashMap<&'static str, Truth>,
+    /// The other session of each: its number, how it was left, and what its transcript asks.
+    elsewhere: HashMap<&'static str, (usize, Truth, usize)>,
     tasks: BTreeMap<&'static str, Vec<&'static str>>,
     /// The mark each task was moved with, and whether something has since come to it or changed who is in it.
     past: HashMap<&'static str, (String, bool)>,
@@ -635,6 +680,7 @@ impl Walk {
     fn new(reached: BTreeMap<String, usize>, wrong: BTreeMap<String, (usize, String)>) -> Walk {
         Walk {
             world: World::new("walk"), truth: EVERYONE.iter().map(|name| (*name, Truth { how: "awake", ..Default::default() })).collect(),
+            elsewhere: EVERYONE.iter().map(|name| (*name, (1, Truth::default(), 0))).collect(),
             tasks: [("t-1", vec!["a", "b"]), ("t-2", vec!["c", "d"])].into(), past: HashMap::new(), asks: vec![], damage: None, signed: false, reached, wrong,
         }
     }
@@ -731,7 +777,7 @@ impl Walk {
         let over = live && !truth.open && !body.approval;
         // Shifu's record of this one cannot be read: nothing Shifu does reaches it until it can.
         let lost = self.damage.as_ref().is_some_and(|(file, ..)| file.starts_with("agents/"));
-        let action = if lost { 20 } else { random.below(46) };
+        let action = if lost { 20 } else { random.below(48) };
         let said = |what: &str| format!("{what} {name}");
         if lost && random.below(3) > 0 { return "waiting".into(); }
         match action {
@@ -777,6 +823,18 @@ impl Walk {
                 "restarted".into()
             }
             43 if EVERYONE.iter().all(|one| !self.world.body(one).live) => { self.world.forget_lost_panes(); "forgot-the-panes".into() }
+            // `/clear`, or `/resume` of the session it left before: what each was left on, it is on still, and nothing in the
+            // one says that the other finished.
+            46 | 47 if over => {
+                self.cause(name);
+                let (number, then, questions) = self.elsewhere[name].clone();
+                let source = random.of(&["clear", "resume"]);
+                self.world.hook(name, "SessionStart", &format!(r#"{{"session_id":"{name}.{number}","source":"{source}"}}"#));
+                self.world.with(name, |live| live.questions = questions);
+                self.elsewhere.insert(name, (1 - number, Truth { messages: vec![], ..truth.clone() }, body.questions));
+                *self.truth(name) = Truth { uncounted: true, woken: true, messages: truth.messages, how: "awake", ..then };
+                said("switched-session")
+            }
             // It ends by itself or its pane closes, told of or not, at any time.
             35 | 36 if live => {
                 if random.below(2) == 0 { self.world.hook(name, "SessionEnd", r#"{"session_id":"$"}"#); }
@@ -852,9 +910,11 @@ impl Walk {
                 self.cause(name);
                 self.world.prompt(name);
                 *self.truth(name) = Truth { open: true, messages: truth.messages, how: "awake", ..Default::default() };
+                // A question asked with `--you` in either session has their word.
+                self.elsewhere.get_mut(name).unwrap().1.question = None;
                 self.world.with(name, |body| { body.questions = 0; body.approval = false; });
                 self.check("working");
-                match random.below(9) {
+                match random.below(10) {
                     0 => { self.world.hook(name, "Interrupt", r#"{"session_id":"$"}"#); said("interrupted") }
                     1..=3 => {
                         self.world.hook(name, "Stop", ASKS);
@@ -869,6 +929,11 @@ impl Walk {
                     5 => {
                         self.world.hook(name, "PermissionRequest", r#"{"session_id":"$","tool_name":"Bash","tool_input":{"command":"git push"}}"#);
                         said("wants-approval")
+                    }
+                    7 => {
+                        self.world.hook(name, "Stop", r#"{"session_id":"$"}"#);
+                        *self.truth(name) = Truth { open: false, uncounted: true, ..self.truth[name].clone() };
+                        said("ended-without-its-words")
                     }
                     6 => { self.world.hook(name, "PreToolUse", MENU); self.truth(name).asked.insert(Asked::ByTool); said("asks-by-tool") }
                     _ => { self.world.hook(name, "Stop", STOP); self.truth(name).open = false; said("finished-a-turn") }
@@ -954,6 +1019,7 @@ impl Walk {
                 self.world.with(name, |body| *body = Body { live: true, ..Default::default() });
                 self.world.turn(name);
                 *self.truth(name) = Truth { how: "awake", ..Default::default() };
+                self.elsewhere.get_mut(name).unwrap().1.question = None;
                 said("settled")
             }
             _ => "waiting".into(),
@@ -989,15 +1055,15 @@ fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one(
         // Without a cause.
         "Stays after slept", "Stays after sleeping", "Stays after woke", "Stays after restarted", "Stays after forgot-the-panes", "Stays after ended",
         "Stays after asked", "Stays after replied", "Stays after asked-you", "Stays after answered-you", "Stays after messaged", "Stays after delivered",
-        "Stays after working", "Stays after finished-a-turn", "Stays after ended-on-a-question", "Stays after asks-by-tool", "Stays after wants-approval",
-        "Stays after asks-in-its-transcript", "Stays after member", "Stays after signed", "Stays after compacted", "Stays after reordered",
+        "Stays after working", "Stays after finished-a-turn", "Stays after ended-on-a-question", "Stays after ended-without-its-words", "Stays after asks-by-tool", "Stays after wants-approval",
+        "Stays after asks-in-its-transcript", "Stays after member", "Stays after signed", "Stays after switched-session", "Stays after compacted", "Stays after reordered",
         "Stays after repaired", "Stays after undrafted", "Stays after transcript-back",
         // In doubt.
         "Shows after damaged", "Shows after drafted", "Shows after transcript-away",
         // With one.
         "Returns after asked", "Returns after replied", "Returns after asked-you", "Returns after messaged", "Returns after working",
         "Returns after asks-after-all", "Returns after asks-in-its-transcript", "Returns after wants-computer-use", "Returns after sub-agent-of",
-        "Returns after member", "Returns after signed", "Returns after repaired",
+        "Returns after switched-session", "Returns after member", "Returns after signed", "Returns after repaired",
         // One question of each kind, and nothing else, in a conversation in each state it can be left in.
         "refused: InWords awake", "refused: InWords asleep", "refused: InWords ended", "refused: InWords lost",
         "refused: ByTool+open awake", "refused: ByTool+open ended", "refused: ByTool+open lost",

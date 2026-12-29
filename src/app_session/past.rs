@@ -77,6 +77,16 @@ fn check_with(cfg: &Config, id: &str, kept: Option<&str>, system: &dyn System) -
     // What waits now, not what waited when the look began: a sign-off is in no mark.
     let (after, found) = look(cfg, &task, &members)?;
     reasons.splice(0..0, found);
+    // Transcripts and terminals take a while to read, and not all that can come meanwhile is in the mark either.
+    if reasons.is_empty() && unclear.is_empty() {
+        for member in &members {
+            match on_record(&cfg.home, member).and_then(|()| turns_over(member)) {
+                Ok(()) => {}
+                Err(Stop::Needs(reason)) => reasons.push(reason),
+                Err(Stop::Unclear(reason)) => unclear.push(reason),
+            }
+        }
+    }
     if after != fingerprint {
         let Some(reason) = moved_on(&after) else { return Err("Task changed during the check".into()) };
         reasons.push(reason);
@@ -169,6 +179,8 @@ fn look(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(String, 
             mark.add(&id);
         }
         if unresolved { reasons.push(format!("{}: messages are pending or delivery is unconfirmed", member.name)); }
+        // Read where it counts (`on_record`), which takes a link that leads nowhere for no observation.
+        read_own(&cfg.home.join("supervision").join(format!("{}.json", member.name)))?;
         if let Some(wait) = &wait.current && let Some(data) = read_own(&cfg.home.join("snoozes").join(format!("{}.json", wait.id)))? {
             serde_json::from_slice::<crate::snooze::Snooze>(&data).map_err(|_| "Reminder state cannot be verified")?;
         }
@@ -179,6 +191,8 @@ fn look(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(String, 
     for (id, path) in records(&asks)? {
         let Some(data) = read_own(&path)? else { continue };
         let ask: crate::bridge::Ask = serde_json::from_slice(&data).map_err(|_| "Question state cannot be verified")?;
+        // Whether an answer counts is read for every question, whoever asked it (`ask_you::open_asks`), and waits on a pipe.
+        read_own(&asks.join(format!("{id}.delivery")))?;
         if ![&ask.asker, &ask.target].into_iter().flatten().any(|name| members.iter().any(|member| member.name == *name)) { continue; }
         mark.add(&id);
         for end in ["reply", "withdrawn"] {
@@ -200,6 +214,30 @@ fn look(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(String, 
 /// were counted, or whose turn was cut off) is not known to be finished.
 fn finished(home: &Path, record: &Agent, system: &dyn System) -> Result<(), Stop> {
     let needs = |reason: &str| Err(Stop::Needs(format!("{}: {reason}", record.name)));
+    on_record(home, record)?;
+    if let Some(reason) = system.approval(&record.name) { return needs(reason); }
+    // No hook has to tell of a question tool, and a transcript keeps its question after the conversation ended.
+    if record.kind == Kind::Codex {
+        match system.questions(record.session_id.as_deref().unwrap_or_default()) {
+            Ok(0) => {}
+            Ok(_) => return needs("an answer is pending"),
+            Err(_) => return Err(Stop::Unclear(format!("{}: unanswered questions cannot be verified", record.name))),
+        }
+    }
+    turns_over(record)
+}
+
+/// `finished`, its last word: the record says that the last turn finished and asked nothing.
+fn turns_over(record: &Agent) -> Result<(), Stop> {
+    if record.settled() { return Ok(()); }
+    // Every conversation is so after the update that began to count, until its next turn.
+    let none = if record.wait.begun == 0 { ": none has been counted yet" } else { "" };
+    Err(Stop::Unclear(format!("{}: the last turn is not confirmed finished{none}", record.name)))
+}
+
+/// `finished`, as far as Shifu's own files say what is positively open.
+fn on_record(home: &Path, record: &Agent) -> Result<(), Stop> {
+    let needs = |reason: &str| Err(Stop::Needs(format!("{}: {reason}", record.name)));
     let unclear = |reason: &str| Err(Stop::Unclear(format!("{}: {reason}", record.name)));
     if !resumable_later(record) { return unclear("original session identity is unavailable"); }
     if record.pending_work { return needs("background work or a scheduled wakeup is pending"); }
@@ -215,22 +253,10 @@ fn finished(home: &Path, record: &Agent, system: &dyn System) -> Result<(), Stop
     if crate::snooze::Snoozes::load(home).of(record, record.status, now_secs()).is_some() { return needs("a later reminder is pending"); }
     if crate::ask_you::unanswered(home, record).is_some() { return needs("an answer is pending"); }
     match inbox::undelivered(home, record) {
-        Ok(0) => {}
-        Ok(_) => return needs("messages are pending"),
-        Err(e) => return unclear(&e),
+        Ok(0) => Ok(()),
+        Ok(_) => needs("messages are pending"),
+        Err(e) => unclear(&e),
     }
-    if let Some(reason) = system.approval(&record.name) { return needs(reason); }
-    // No hook has to tell of a question tool, and a transcript keeps its question after the conversation ended.
-    if record.kind == Kind::Codex {
-        match system.questions(record.session_id.as_deref().unwrap_or_default()) {
-            Ok(0) => {}
-            Ok(_) => return needs("an answer is pending"),
-            Err(_) => return unclear("unanswered questions cannot be verified"),
-        }
-    }
-    if record.settled() { return Ok(()); }
-    // Every conversation is so after the update that began to count, until its next turn.
-    unclear(if record.wait.begun == 0 { "the last turn is not confirmed finished: none has been counted yet" } else { "the last turn is not confirmed finished" })
 }
 
 /// Whether `record` lets its task go to Past Tasks, or stay there (`kept`: with the mark it was moved with). Both take a

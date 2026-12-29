@@ -142,7 +142,7 @@ pub struct WaitRecord {
     /// can tell whether anything was started since (Past Tasks, `app_session::past`). 0 in records from before it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub begun: u64,
-    /// What `begun` was when the last turn finished, asking nothing and leaving nothing running (`Agent::settled`); 0
+    /// What `begun` was when the last turn finished with words that ask nothing, leaving nothing running (`Agent::settled`); 0
     /// while it has not.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub done: u64,

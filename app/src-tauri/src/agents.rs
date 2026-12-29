@@ -606,8 +606,9 @@ impl SignoffsWatch {
 
 /// Whose questions were asked, answered or withdrawn since the last look. Each adds a file to `asks/`, which moves the
 /// folder's stamp: only then is it listed, and only the questions with a new file are read. An answer can come to a
-/// conversation that has ended and takes no message, so neither its record nor its inbox tells of it (#636). The first
-/// look only takes note.
+/// conversation that has ended and takes no message, so neither its record nor its inbox tells of it (#636). A new
+/// question that cannot be read may be anyone's: that is told as well, and again once it can be read or is gone. The
+/// first look only takes note.
 #[derive(Default)]
 struct AsksWatch {
     stamp: Option<Option<FileStamp>>,
@@ -618,7 +619,12 @@ struct AsksWatch {
 }
 
 impl AsksWatch {
-    fn changed(&mut self, home: &Path) -> Vec<String> {
+    /// Whose they were, and whether some question began or ceased to be of nobody known.
+    fn changed(&mut self, home: &Path) -> (Vec<String>, bool) {
+        let unowned = |untold: &HashMap<String, Option<FileStamp>>| -> std::collections::BTreeSet<String> {
+            untold.keys().filter(|name| name.ends_with(".json")).cloned().collect()
+        };
+        let before = unowned(&self.untold);
         let dir = home.join("asks");
         let real = dir.symlink_metadata().is_ok_and(|m| m.is_dir());
         let stamp = if real { FileStamp::read(&dir).ok() } else { None };
@@ -626,12 +632,12 @@ impl AsksWatch {
         if !settled || self.stamp.as_ref() != Some(&stamp) {
             let listed = if stamp.is_some() { std::fs::read_dir(&dir).and_then(|all| all.collect::<Result<Vec<_>, _>>()) } else { Ok(vec![]) };
             // One that cannot be listed now is listed at the next look.
-            let Ok(listed) = listed else { return Vec::new() };
+            let Ok(listed) = listed else { return (Vec::new(), false) };
             let files = listed.into_iter().filter_map(|e| e.file_name().into_string().ok())
                 .filter(|name| [".json", ".reply", ".withdrawn"].iter().any(|end| name.ends_with(end))).collect();
-            let before = std::mem::replace(&mut self.files, files);
+            let had = std::mem::replace(&mut self.files, files);
             if self.stamp.replace(stamp).is_some() {
-                self.untold.extend(self.files.difference(&before).map(|name| (name.clone(), None)));
+                self.untold.extend(self.files.difference(&had).map(|name| (name.clone(), None)));
             }
         }
         let mut whose = Vec::new();
@@ -655,7 +661,7 @@ impl AsksWatch {
         }
         whose.sort();
         whose.dedup();
-        whose
+        (whose, before != unowned(&self.untold))
     }
 }
 
@@ -735,7 +741,9 @@ pub fn spawn_watcher(app: AppHandle) {
             // event names whose inbox or question it is, so that only their own task is looked at.
             let mut whose = differing(&pending_state, inbox.pending_state());
             if !whose.is_empty() { pending_state.clone_from(inbox.pending_state()); }
-            whose.extend(asks.changed(&agent::shifu_home()));
+            let (asked, unowned) = asks.changed(&agent::shifu_home());
+            whose.extend(asked);
+            if unowned { whose.extend(records.iter().map(|record| record.name.clone())); }
             if !whose.is_empty() {
                 if let Err(e) = app.emit("pasttasks-state-changed", whose) {
                     eprintln!("shifu-app: emit pasttasks-state-changed failed: {e}");
@@ -1766,44 +1774,49 @@ mod tests {
 
     #[test]
     fn the_watcher_names_whose_question_was_asked_answered_or_withdrawn() {
+        let names = |names: &[&str]| -> Vec<String> { names.iter().map(|name| name.to_string()).collect() };
+        let none = Vec::<String>::new;
         let home = own_temp_dir("past-asks-watch");
         let asks = home.join("asks");
         let mut watch = AsksWatch::default();
-        assert!(watch.changed(&home).is_empty(), "no folder yet");
+        assert_eq!(watch.changed(&home), (none(), false), "no folder yet");
         std::fs::create_dir(&asks).unwrap();
         std::fs::write(asks.join("ask-1.json"), r#"{"id":"ask-1","asker":"a","target":"b"}"#).unwrap();
-        assert_eq!(watch.changed(&home), ["a", "b"]);
-        assert!(watch.changed(&home).is_empty(), "named once, also while the stamp could hide a change");
+        assert_eq!(watch.changed(&home), (names(&["a", "b"]), false));
+        assert_eq!(watch.changed(&home), (none(), false), "named once, also while the stamp could hide a change");
         std::fs::write(asks.join("ask-you-2.json"), r#"{"id":"ask-you-2","asker":"c","target":null}"#).unwrap();
         std::fs::write(asks.join("ask-1.wait"), "").unwrap();
-        assert_eq!(watch.changed(&home), ["c"]);
+        assert_eq!(watch.changed(&home), (names(&["c"]), false));
         std::fs::write(asks.join("ask-1.reply"), "Yes").unwrap();
-        assert_eq!(watch.changed(&home), ["a", "b"]);
+        assert_eq!(watch.changed(&home), (names(&["a", "b"]), false));
         std::fs::write(asks.join("ask-you-2.withdrawn"), "{}").unwrap();
         std::fs::write(asks.join("ask-bad.json"), "{").unwrap();
-        assert_eq!(watch.changed(&home), ["c"]);
+        assert_eq!(watch.changed(&home), (names(&["c"]), true), "a question of nobody known");
         // One that could not be told is not lost: its question is read again when its record is another.
-        assert!(watch.changed(&home).is_empty());
+        assert_eq!(watch.changed(&home), (none(), false));
         std::fs::write(asks.join("ask-bad.json"), r#"{"id":"ask-bad","asker":"d"}"#).unwrap();
-        assert_eq!(watch.changed(&home), ["d"]);
-        assert!(watch.changed(&home).is_empty(), "once");
+        assert_eq!(watch.changed(&home), (names(&["d"]), true), "known now");
+        assert_eq!(watch.changed(&home), (none(), false), "once");
         // An answer whose question's record is away for a moment, though the folder has long been still.
         std::fs::rename(asks.join("ask-1.json"), home.join("away.json")).unwrap();
         std::fs::write(asks.join("ask-1.withdrawn"), "{}").unwrap();
-        assert!(watch.changed(&home).is_empty());
+        assert_eq!(watch.changed(&home), (none(), false));
         std::fs::rename(home.join("away.json"), asks.join("ask-1.json")).unwrap();
-        assert_eq!(watch.changed(&home), ["a", "b"]);
+        assert_eq!(watch.changed(&home), (names(&["a", "b"]), false));
         // Nothing but a file of its own is read: not what a link points to, not a pipe nobody writes to, not too much.
         std::os::unix::fs::symlink(asks.join("ask-1.json"), asks.join("ask-link.json")).unwrap();
         let pipe = std::ffi::CString::new(asks.join("ask-pipe.json").to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
         std::fs::write(asks.join("ask-long.json"), format!(r#"{{"asker":"e","question":"{}"}}"#, "x".repeat(4 << 20))).unwrap();
-        assert!(watch.changed(&home).is_empty());
+        assert_eq!(watch.changed(&home), (none(), true));
+        assert_eq!(watch.changed(&home), (none(), false), "told once");
         std::fs::remove_file(asks.join("ask-pipe.json")).unwrap();
         std::fs::write(asks.join("ask-pipe.json"), r#"{"asker":"f"}"#).unwrap();
-        assert_eq!(watch.changed(&home), ["f"]);
+        assert_eq!(watch.changed(&home), (names(&["f"]), true));
+        for gone in ["ask-link.json", "ask-long.json"] { std::fs::remove_file(asks.join(gone)).unwrap(); }
+        assert_eq!(watch.changed(&home), (none(), true), "gone, and the doubt with them");
         // What was there when the app opened is seen by the first look at each task.
-        assert!(AsksWatch::default().changed(&home).is_empty());
+        assert_eq!(AsksWatch::default().changed(&home), (none(), false));
         std::fs::remove_dir_all(home).unwrap();
     }
 

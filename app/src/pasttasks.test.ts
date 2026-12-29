@@ -261,7 +261,7 @@ describe("local Past Tasks", () => {
     const reached = new Map<string, number>();
     const note = (what: string) => reached.set(what, (reached.get(what) ?? 0) + 1);
     let steps = 0, checks = 0;
-    for (let round = 0; round < 300; round++) {
+    for (let round = 0; round < 400; round++) {
       const disk = storage();
       const broken = { writes: false };
       const kept = { getItem: disk.getItem, setItem: (key: string, value: string) => { if (broken.writes) throw Error("quota"); disk.setItem(key, value); } };
@@ -293,7 +293,7 @@ describe("local Past Tasks", () => {
         asked.length = 0;
         const what = ["slept", "slept", "ended", "woke", "lost panes", "restarted", "asked elsewhere", "went to work", "messaged", "messaged", "wants approval",
           "asks in words", "asks by tool", "asks in its transcript", "answered", "answered", "drafted", "sent", "typed", "moved a member", "damaged preference",
-          "unreadable", "readable", "moved", "moved", "moved", "moved", "returned", "showed all"][below(29)];
+          "unreadable", "unreadable", "readable", "moved", "moved", "moved", "moved", "returned", "showed all"][below(30)];
         const ended = agents.find(agent => agent.name === name)!.exited;
         // Now and then the preference cannot be written; what the person sees is the same.
         broken.writes = !below(10);
@@ -383,7 +383,7 @@ describe("local Past Tasks", () => {
         expect(choices.filter(id => !there.has(id) && !unread.has(id)), `${what}: a choice outlived its task's place`).toEqual([]);
       }
     }
-    expect(steps).toBe(18000);
+    expect(steps).toBe(24000);
     for (const what of ["slept", "ended", "woke", "lost panes", "restarted", "asked elsewhere", "went to work", "messaged", "wants approval", "asks in words", "asks by tool",
       "asks in its transcript", "answered", "drafted", "sent", "typed", "moved a member", "unreadable", "readable", "returned", "showed all"]) {
       expect(reached.get(`${what}: stays`) ?? 0, `${what}: stays`).toBeGreaterThan(5);
