@@ -1,0 +1,182 @@
+//! Exercise the real preflight in a private home. The only permitted tmux operation is listing panes.
+use super::*;
+use crate::test_dir::{self, TmuxServer};
+use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
+
+#[test]
+fn same_task_in_plain_and_compressed_history() {
+    const CHILD: &str = "SHIFU_PAST_HISTORY_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let name = format!("shifu-past-history-{}", std::process::id());
+        let server = TmuxServer::new(shifu::tmux::find_tmux_bin(), name.clone());
+        let home = test_dir::issue(&name, &server).unwrap();
+        let tmux = home.join("tmux");
+        fs::write(&tmux, "#!/bin/sh\necho \"$5\" >> \"$SHIFU_HOME/commands\"\n[ \"$5\" = list-panes ]\n").unwrap();
+        fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        let out = server.env(&mut command)
+            .args(["--exact", "pasttasks::history_tests::same_task_in_plain_and_compressed_history", "--nocapture"])
+            .env(CHILD, "1").env("HOME", home.path()).env("CODEX_HOME", home.join("codex"))
+            .env("SHIFU_HOME", home.path()).env("SHIFU_SOCKET", server.name()).env("SHIFU_TMUX", tmux)
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        print!("{stdout}");
+        assert!(out.status.success() && stdout.contains("1 passed"), "{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    // SAFETY: getppid has no preconditions.
+    let (socket, home) = test_dir::issued(unsafe { libc::getppid() }).unwrap();
+    assert_eq!(agent::shifu_home(), home);
+    let sessions = home.join("codex/sessions");
+    assert_eq!(crate::limits::codex_sessions_dir(), sessions);
+    let cfg = Config { home: home.clone(), socket, shifu_bin: "/fixture/no-launch".into(), user_statusline: None };
+    let day = sessions.join("2026/12/28");
+    fs::create_dir_all(&day).unwrap();
+    fs::create_dir(home.join("agents")).unwrap();
+    let names = ["lead", "author", "tester", "editor", "analyst"];
+    let task = json!({"id":"case","project":"/fixture","name":"Example","created_at":1,"agents":names});
+    fs::write(home.join("tasks.json"), json!({"tasks":[task]}).to_string()).unwrap();
+    let path = |id: &str| day.join(format!("rollout-2026-12-28T00-00-00-{id}.jsonl"));
+    let header = |id: &str| format!("{}\n", json!({"type":"session_meta","payload":{"id":id,"cwd":"/fixture"}}));
+    // Five members and two child transcripts. The selected member is last so a previous clear member cannot mask it.
+    for name in names {
+        let record = json!({"name":name,"kind":"codex","command":"codex","cwd":"/fixture","created_at":1,
+            "status":"exited","status_since":1,"window_id":null,"pane_id":null,"session_id":name,
+            "last_message":null,"turn_done":false,"asleep":true});
+        fs::write(home.join(format!("agents/{name}.json")), record.to_string()).unwrap();
+    }
+    for id in ["lead", "author", "tester", "editor", "child1", "child2"] {
+        fs::write(path(id), header(id)).unwrap();
+    }
+    let call = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async",
+        "call_id":"q","arguments":json!({"questions":[{"title":"Which day?"}]}).to_string()}});
+    let receipt = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":"{\"accepted\":true}"}});
+    let reply = json!([{"questionItemId":json!(["request_user_input_async", "q", 0]).to_string(),"answer":"Friday"}]);
+    let answer = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{
+        "type":"input_text","text":format!("<send_user_message_question_reply>{reply}</send_user_message_question_reply>")}] }});
+    let plain = path("analyst");
+    let packed = plain.with_extension("jsonl.zst");
+    let mut comparisons = Vec::new();
+    for (case, events, pending) in [
+        ("clear", String::new(), false),
+        ("pending", format!("{call}\n{receipt}\n"), true),
+        ("answered", format!("{call}\n{receipt}\n{answer}\n"), false),
+    ] {
+        let text = header("analyst") + &events;
+        let compressed = zstd::stream::encode_all(text.as_bytes(), 1).unwrap();
+        let expected = if pending { vec!["analyst: an answer is pending".to_string()] } else { vec![] };
+        for (file, contents) in [(&plain, text.as_bytes()), (&packed, &compressed[..])] {
+            fs::write(file, contents).unwrap();
+            let before = app_session::FileStamp::read(file).unwrap();
+            let start = std::time::Instant::now();
+            let first = check(&cfg, "case").unwrap();
+            for _ in 1..5 {
+                let again = check(&cfg, "case").unwrap();
+                assert_eq!(again.fingerprint, first.fingerprint);
+                assert_eq!(again.reasons, first.reasons);
+            }
+            println!("{case} {:?}: 5 checks in {:?}, {} bytes, {:?}", file.extension().unwrap(), start.elapsed(), contents.len(), first.reasons);
+            assert_eq!(fs::read(file).unwrap(), contents);
+            assert_eq!(app_session::FileStamp::read(file).unwrap(), before);
+            assert_eq!(fs::read_dir(&day).unwrap().count(), 7);
+            assert_eq!(plain.exists(), file == &plain);
+            assert_eq!(packed.exists(), file == &packed);
+            if file == &packed {
+                // Neither closing nor reply delivery may acquire the new read-only fallback.
+                assert!(crate::search::SearchCache::open_questions_now("analyst").is_err());
+                assert!(crate::search::SearchCache::reply_log("analyst").is_none());
+            }
+            fs::rename(file, home.join(format!("{case}-{}", file.file_name().unwrap().to_str().unwrap()))).unwrap();
+            comparisons.push((first.reasons, expected.clone()));
+        }
+    }
+    let commands = fs::read_to_string(home.join("commands")).unwrap();
+    assert!(!commands.is_empty() && commands.lines().all(|s| s == "list-panes"));
+    for (actual, expected) in comparisons { assert_eq!(actual, expected); }
+}
+
+const META: &str = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"original\"}}\n";
+
+fn pack(data: &str) -> Vec<u8> {
+    zstd::stream::encode_all(data.as_bytes(), 1).unwrap()
+}
+
+#[test]
+fn incomplete_or_misidentified_history_is_never_clear() {
+    let (_dir, cfg, _, members) = tests::fixture("unreadable-history");
+    let path = cfg.home.join("rollout-original.jsonl.zst");
+    let read = || Histories::find(&cfg.home, &members).unwrap().questions("original");
+    assert!(read().is_err());
+    let complete = pack(META);
+    let mut truncated = complete.clone();
+    truncated.pop();
+    let mut tail = complete.clone();
+    tail.extend_from_slice(b"junk");
+    for bytes in [
+        vec![], pack(""), pack("\n"), truncated, tail,
+        pack(&META.replace("original", "wrong")), pack(&format!("{META}{META}")),
+        pack(&format!("{META}{{broken}}\n")), pack(META.trim_end()),
+        pack(&format!("{META}{}\n", json!({"type":"response_item","payload":{
+            "type":"function_call", "name":"request_user_input", "call_id":"a", "arguments":"broken"}}))),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        assert!(read().is_err());
+    }
+    // A second frame may contain the only question, even without a receipt.
+    let event = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async",
+        "call_id":"a","arguments":json!({"questions":[{"title":"Continue?"}]}).to_string()}});
+    let mut frames = complete;
+    frames.extend(pack(&format!("{event}\n")));
+    fs::write(&path, &frames).unwrap();
+    assert_eq!(read().unwrap(), 1);
+    let unknown = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":"{\"error\":null}"}});
+    frames.extend(pack(&format!("{unknown}\n")));
+    fs::write(&path, &frames).unwrap();
+    assert!(read().is_err());
+    let mut unidentified = event.clone();
+    unidentified["payload"].as_object_mut().unwrap().remove("call_id");
+    let mut untitled = event.clone();
+    untitled["payload"]["arguments"] = json!({"questions":[{}]}).to_string().into();
+    let plain = path.with_extension("");
+    for bad in [unidentified, untitled] {
+        let data = format!("{META}{bad}\n");
+        fs::write(&path, pack(&data)).unwrap();
+        assert!(read().is_err(), "an unidentified question cannot count as answered");
+        fs::rename(&path, cfg.home.join("held")).unwrap();
+        fs::write(&plain, data).unwrap();
+        assert!(read().is_err(), "the same plain event must block too");
+        fs::rename(&plain, cfg.home.join("held-plain")).unwrap();
+    }
+}
+
+#[test]
+fn an_ambiguous_or_changing_source_keeps_the_task_visible() {
+    let (_dir, cfg, _, members) = tests::fixture("ambiguous-history");
+    let root = &cfg.home;
+    let plain = root.join("rollout-original.jsonl");
+    let packed = plain.with_extension("jsonl.zst");
+    let find = || Histories::find(root, &members).unwrap();
+    let read = || find().questions("original");
+    fs::write(&packed, pack(META)).unwrap();
+    let before = find();
+    assert_eq!(before.questions("original").unwrap(), 0);
+    fs::write(&plain, META).unwrap();
+    assert!(read().is_err(), "two representations");
+    assert!(find() != before, "a competing path appeared during preflight");
+    fs::rename(&plain, root.join("held")).unwrap();
+    fs::create_dir(&plain).unwrap();
+    assert!(read().is_err(), "a conflicting directory at the nominal path");
+    fs::rename(&plain, root.join("held-dir")).unwrap();
+    let other = root.join("other-original.jsonl.zst");
+    fs::write(&other, pack(META)).unwrap();
+    assert!(read().is_err(), "two compressed histories");
+    fs::rename(&other, &packed).unwrap();
+    assert!(before.questions("original").is_err(), "replaced after lookup");
+    assert!(find() != before, "same data in a different file");
+    fs::hard_link(&packed, root.join("alias")).unwrap();
+    assert!(read().is_err(), "hard link");
+    fs::rename(&packed, root.join("saved")).unwrap();
+    std::os::unix::fs::symlink(root.join("saved"), &packed).unwrap();
+    assert!(read().is_err(), "symlink");
+}

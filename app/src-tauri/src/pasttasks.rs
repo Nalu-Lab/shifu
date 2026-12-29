@@ -1,5 +1,7 @@
 //! Read-only eligibility for the local Past Tasks display preference.
-use crate::{config::Config, search::SearchCache};
+mod history;
+use crate::config::Config;
+use history::Histories;
 use serde::Serialize;
 use serde_json::Value;
 use shifu::{agent::{self, Agent, Res}, app_session, taskfile};
@@ -106,16 +108,26 @@ pub fn check(cfg: &Config, id: &str) -> Res<Check> {
         members.push(agent::load(name)?.ok_or_else(|| format!("{name}: conversation record is unavailable"))?);
     }
     let (fingerprint, mut reasons) = snapshot(cfg, task, &members)?;
+    let root = crate::limits::codex_sessions_dir();
+    let histories = std::cell::OnceCell::new();
+    let questions = |record: &Agent| -> Res<()> {
+        if record.kind != agent::Kind::Codex { return Ok(()); }
+        let id = record.session_id.as_deref().ok_or("Original session identity is unavailable")?;
+        let sources = histories.get_or_init(|| Histories::find(&root, &members).ok());
+        match sources.as_ref().and_then(|s| s.questions(id).ok()) {
+            Some(0) => Ok(()),
+            Some(_) => Err(format!("{}: an answer is pending", record.name)),
+            None => Err(format!("{}: unanswered questions cannot be verified", record.name)),
+        }
+    };
     for member in &members {
-        let questions = |record: &Agent| -> Res<()> {
-            if record.kind != agent::Kind::Codex { return Ok(()); }
-            match SearchCache::open_questions_now(record.session_id.as_deref().ok_or("Original session identity is unavailable")?) {
-                Ok(0) => Ok(()),
-                Ok(_) => Err(format!("{}: an answer is pending", record.name)),
-                Err(_) => Err(format!("{}: unanswered questions cannot be verified", record.name)),
-            }
-        };
         if let Err(reason) = app_session::past_task_ready(member, &questions) { reasons.push(reason); }
+    }
+    // Include changes to an earlier member and new competing files while later members were checked.
+    if reasons.is_empty() && let Some(Some(before)) = histories.get()
+        && Histories::find(&root, &members).ok().as_ref() != Some(before)
+    {
+        return Err("Task changed during the check".into());
     }
     let after = taskfile::read(cfg)?.ok_or("Task list is unavailable")?;
     let now = after.tasks.iter().find(|task| task.id == id).ok_or("Task no longer exists")?;
@@ -147,7 +159,7 @@ pub fn open_deliverable(written: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture(tag: &str) -> (crate::test_dir::TestDir, Config, taskfile::Task, Vec<Agent>) {
+    pub(super) fn fixture(tag: &str) -> (crate::test_dir::TestDir, Config, taskfile::Task, Vec<Agent>) {
         let dir = crate::test_dir::TestDir::create(crate::test_dir::root().join(format!("past-tasks-{tag}"))).unwrap();
         let cfg = Config { home: dir.path().to_path_buf(), socket: "past-tasks-private".into(), shifu_bin: "/fixture/shifu".into(), user_statusline: None };
         let task = serde_json::from_value(serde_json::json!({"id":"t-1", "project":"/fixture/project", "name":"Same name", "created_at":1, "agents":["data"]})).unwrap();
@@ -234,3 +246,6 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod history_tests;

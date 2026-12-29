@@ -404,8 +404,8 @@ fn in_subdir(root: &Path, file: &str) -> Option<PathBuf> {
 
 /// How far below Codex's sessions folder a transcript is looked for (Codex writes `<year>/<month>/<day>/<file>`),
 /// and how many files and folders one lookup looks at before it gives up.
-const CODEX_DEPTH: usize = 8;
-const CODEX_ENTRIES: usize = 200_000;
+pub(super) const CODEX_DEPTH: usize = 8;
+pub(super) const CODEX_ENTRIES: usize = 200_000;
 
 /// The Codex transcript whose name ends in `suffix`, somewhere under `dir`.
 fn find_codex(dir: &Path, suffix: &str) -> Option<PathBuf> {
@@ -471,7 +471,7 @@ fn transcript(kind: &str, sid: &str) -> Option<PathBuf> {
 /// UUIDs (Claude, Codex) or short names such as `session_1377-abc` (Kimi Code); the rule is what a path needs, not
 /// one CLI's alphabet: not empty, not `.` or `..`, no `/`, `\`, NUL or other control character, no space, and at
 /// most 200 bytes (a file name holds 255, and `.jsonl` or `rollout-<time>-` is added to it).
-fn session_id_is_a_file_name(sid: &str) -> bool {
+pub(super) fn session_id_is_a_file_name(sid: &str) -> bool {
     !sid.is_empty()
         && sid.len() <= 200
         && sid != "."

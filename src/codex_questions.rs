@@ -23,16 +23,18 @@ struct QuestionCall {
     accepted: bool,
 }
 
-/// Whether an async question's receipt says plainly what happened, for the close path: `accepted` true (shown) or
-/// false (declined), an `error` that is a non-empty string or object, or a `status` of "failed" or "error". Null,
-/// false, empty or anything else ambiguous does not, and the question stays unknown.
-fn async_receipt_settles(output: &Value) -> bool {
+/// A non-empty error or an explicit failed status settles a request without an answer.
+fn request_failed(output: &Value) -> bool {
     let failed = match &output["error"] {
         Value::String(s) => !s.trim().is_empty(),
         Value::Object(o) => !o.is_empty(),
         _ => false,
     };
-    output["accepted"].is_boolean() || failed || matches!(output["status"].as_str(), Some("failed" | "error"))
+    failed || matches!(output["status"].as_str(), Some("failed" | "error"))
+}
+
+fn question_title(q: &Value) -> Option<&str> {
+    q["title"].as_str().or_else(|| q["question"].as_str()).map(str::trim).filter(|s| !s.is_empty())
 }
 
 impl PendingQuestions {
@@ -44,33 +46,85 @@ impl PendingQuestions {
             || (mentions(b"function_call_output") && self.calls.iter().any(|c| mentions(c.id.as_bytes())))
     }
 
-    /// `observe` for the close path (#285): a line that could change the projection but cannot be read is an error,
-    /// where search just skips it. That is a line that is not JSON, a question call whose arguments are not, or a
-    /// result for a question call that does not parse or, for an async one, does not say plainly what happened
-    /// (`async_receipt_settles`).
-    fn observe_strict(&mut self, line: &[u8]) -> Result<(), String> {
-        if self.relevant(line) {
-            let record = serde_json::from_slice::<Value>(line).map_err(|e| format!("a question event cannot be read: {e}"))?;
-            let event = &record["payload"];
-            if event["type"] == "function_call" && event["name"].as_str().is_some_and(|n| n.contains("request_user_input")) {
-                let arguments = event["arguments"].as_str().and_then(|a| serde_json::from_str::<Value>(a).ok());
-                if !arguments.is_some_and(|a| a["questions"].is_array()) {
-                    return Err("a question call's arguments cannot be read".into());
-                }
+    /// Validate the envelope without retaining or decoding arbitrary tool output as a JSON tree.
+    /// Only project a full event when it can open a question or settle one we have seen.
+    fn history_event(&self, line: &[u8], expected: &str, first: bool) -> Result<bool, String> {
+        #[derive(serde::Deserialize)]
+        struct Record {
+            #[serde(rename = "type")]
+            kind: String,
+            payload: Payload,
+        }
+        #[derive(serde::Deserialize)]
+        struct Payload {
+            #[serde(rename = "type")]
+            kind: Option<String>,
+            id: Option<String>,
+            name: Option<String>,
+            call_id: Option<String>,
+            role: Option<String>,
+        }
+
+        let text = std::str::from_utf8(line).map_err(|e| e.to_string())?;
+        let Record { kind, payload } = serde_json::from_str(text).map_err(|e| format!("unreadable Codex event: {e}"))?;
+        if first || kind == "session_meta" {
+            if !first || kind != "session_meta" || payload.id.as_deref() != Some(expected) {
+                return Err("Codex session cannot be verified".into());
             }
-            if event["type"] == "function_call_output"
-                && let Some(call) = event["call_id"].as_str().and_then(|id| self.calls.iter().find(|c| c.id == id))
+            return Ok(false);
+        }
+        if kind != "response_item" { return Ok(false); }
+        match payload.kind.as_deref().ok_or("missing Codex item type")? {
+            "function_call" => {
+                let name = payload.name.as_deref().ok_or("missing tool name")?;
+                Ok(matches!(name.rsplit('.').next(), Some("request_user_input" | "request_user_input_async")))
+            }
+            "function_call_output" => Ok(self.calls.iter().any(|c| payload.call_id.as_deref() == Some(&c.id))),
+            "message" => Ok(!self.calls.is_empty() && payload.role.as_deref() == Some("user")),
+            _ => Ok(false),
+        }
+    }
+
+    /// Both strict paths reject unreadable arguments and ambiguous async receipts.
+    /// History also needs identifiable questions and an unambiguous synchronous result.
+    fn observe_strict(&mut self, record: &Value, history: bool) -> Result<(), String> {
+        let event = &record["payload"];
+        if event["type"] == "function_call" && event["name"].as_str().is_some_and(|n| n.contains("request_user_input")) {
+            let arguments = event["arguments"].as_str().and_then(|a| serde_json::from_str::<Value>(a).ok());
+            let items = arguments.as_ref().and_then(|a| a["questions"].as_array())
+                .ok_or("a question call's arguments cannot be read")?;
+            // The sidebar skips incomplete calls. A history may only be hidden when every
+            // question can be tracked through its own call ID and position in that call.
+            if history && (items.is_empty() || items.iter().any(|q| question_title(q).is_none())
+                || event["call_id"].as_str().is_none_or(|id| id.trim().is_empty() || self.calls.iter().any(|c| c.id == id)))
             {
-                let output = match &event["output"] {
-                    Value::String(raw) => serde_json::from_str::<Value>(raw).map_err(|e| format!("a question's result cannot be read: {e}"))?,
-                    value => value.clone(),
-                };
-                if call.tool == "request_user_input_async" && !async_receipt_settles(&output) {
-                    return Err("a question's result says neither accepted, declined nor failed".into());
-                }
+                return Err("a question cannot be identified".into());
             }
         }
-        self.observe(line);
+        if event["type"] == "function_call_output"
+            && let Some(call) = event["call_id"].as_str().and_then(|id| self.calls.iter().find(|c| c.id == id))
+        {
+            let output = match &event["output"] {
+                Value::String(raw) => serde_json::from_str::<Value>(raw).map_err(|e| format!("a question's result cannot be read: {e}"))?,
+                value => value.clone(),
+            };
+            if call.tool == "request_user_input_async" {
+                if !output["accepted"].is_boolean() && !request_failed(&output) {
+                    return Err("a question's result says neither accepted, declined nor failed".into());
+                }
+                if history && call.accepted && output["accepted"] != true {
+                    return Err("conflicting question receipts".into());
+                }
+            } else if history && !request_failed(&output)
+                && output["answers"].as_object().is_none_or(|answers| {
+                    answers.len() != call.questions.len() || answers.values().any(|item|
+                        item["answers"].as_array().is_none_or(|values| values.is_empty() || !values.iter().all(Value::is_string)))
+                })
+            {
+                return Err("a question's result is incomplete".into());
+            }
+        }
+        self.observe_record(record);
         Ok(())
     }
 
@@ -85,6 +139,10 @@ impl PendingQuestions {
             return;
         }
         let Ok(record) = serde_json::from_slice::<Value>(line) else { return };
+        self.observe_record(&record);
+    }
+
+    fn observe_record(&mut self, record: &Value) {
         if record["type"] != "response_item" { return }
         let event = &record["payload"];
         match event["type"].as_str() {
@@ -94,10 +152,7 @@ impl PendingQuestions {
                 let Some(id) = event["call_id"].as_str().filter(|id| !id.is_empty()) else { return };
                 let Some(arguments) = event["arguments"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) else { return };
                 let Some(items) = arguments["questions"].as_array() else { return };
-                let questions: Vec<_> = items.iter().map(|q| {
-                    q["title"].as_str().or_else(|| q["question"].as_str()).map(str::trim)
-                        .filter(|s| !s.is_empty()).map(str::to_string)
-                }).collect();
+                let questions: Vec<_> = items.iter().map(|q| question_title(q).map(str::to_string)).collect();
                 if questions.iter().all(Option::is_none) || self.calls.iter().any(|c| c.id == id) { return }
                 self.calls.push(QuestionCall { id: id.to_string(), tool: tool.to_string(), questions, accepted: tool == "request_user_input" });
             }
@@ -163,7 +218,6 @@ pub const MAX_LINE: u64 = 16 << 20;
 
 /// `strict_questions`, calling `after_line` with each line's number once it is parsed (tests change the file there).
 pub fn strict_questions_with(path: &Path, after_line: &mut dyn FnMut(usize)) -> Result<usize, String> {
-    use std::io::BufRead;
     use std::os::unix::fs::MetadataExt;
     let shown = path.display();
     let f = std::fs::File::open(path).map_err(|e| format!("{shown}: {e}"))?;
@@ -171,7 +225,25 @@ pub fn strict_questions_with(path: &Path, after_line: &mut dyn FnMut(usize)) -> 
     if !before.is_file() {
         return Err(format!("{shown} is not a file"));
     }
-    let mut reader = std::io::BufReader::with_capacity(256 * 1024, f);
+    let (count, read) = scan(f, &shown, None, after_line)?;
+    let after = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
+    let id = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    if id(&before) != id(&after) || read != before.len() {
+        return Err(format!("{shown} changed while it was read"));
+    }
+    Ok(count)
+}
+
+/// Past Tasks must establish which session it read, including when the on-disk name is compressed.
+/// The caller owns the file identity checks and the limit on the decoded stream.
+pub fn strict_session_questions(reader: impl std::io::Read, session_id: &str) -> Result<usize, String> {
+    scan(reader, "Codex history", Some(session_id), &mut |_| {}).map(|(count, _)| count)
+}
+
+fn scan(input: impl std::io::Read, shown: impl std::fmt::Display, session: Option<&str>,
+        after_line: &mut dyn FnMut(usize)) -> Result<(usize, u64), String> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, input);
     let mut questions = PendingQuestions::default();
     let (mut line, mut read, mut n) = (Vec::new(), 0u64, 0usize);
     loop {
@@ -189,15 +261,60 @@ pub fn strict_questions_with(path: &Path, after_line: &mut dyn FnMut(usize)) -> 
         }
         let text = &line[..line.len() - 1];
         if !text.is_empty() {
-            questions.observe_strict(text).map_err(|e| format!("{shown}: {e}"))?;
+            let relevant = match session {
+                Some(id) => questions.history_event(text, id, n == 0)?,
+                None => questions.relevant(text),
+            };
+            if relevant {
+                let record: Value = serde_json::from_slice(text).map_err(|e| format!("{shown}: a question event cannot be read: {e}"))?;
+                questions.observe_strict(&record, session.is_some()).map_err(|e| format!("{shown}: {e}"))?;
+            }
             after_line(n);
             n += 1;
         }
     }
-    let after = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
-    let id = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
-    if id(&before) != id(&after) || read != before.len() {
-        return Err(format!("{shown} changed while it was read"));
+    if session.is_some() && n == 0 { return Err("Empty Codex history".into()); }
+    Ok((questions.blocking(), read))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn read(events: &[Value]) -> Result<usize, String> {
+        let mut text = String::from("{\"type\":\"session_meta\",\"payload\":{\"id\":\"original\"}}\n");
+        for payload in events {
+            text.push_str(&format!("{}\n", json!({"type":"response_item","payload":payload})));
+        }
+        strict_session_questions(text.as_bytes(), "original")
     }
-    Ok(questions.blocking())
+
+    #[test]
+    fn a_partial_reply_leaves_the_other_question_open() {
+        let tool = "request_user_input_async";
+        let call = json!({"type":"function_call","name":format!("functions.{tool}"),"call_id":"q",
+            "arguments":json!({"questions":[{"title":"First?"},{"title":"Second?"}]}).to_string()});
+        let shown = json!({"type":"function_call_output","call_id":"q","output":{"accepted":true}});
+        let answer = |n| {
+            let body = json!([{"questionItemId":json!([tool,"q",n]).to_string(),"answer":"Yes"}]);
+            json!({"type":"message","role":"user","content":[{"type":"input_text",
+                "text":format!("<send_user_message_question_reply>{body}</send_user_message_question_reply>")}]})
+        };
+        assert_eq!(read(&[call.clone(), shown.clone(), answer(1)]), Ok(1));
+        assert_eq!(read(&[call, shown, answer(1), answer(0)]), Ok(0));
+    }
+
+    #[test]
+    fn missing_and_conflicting_receipts_do_not_settle_history() {
+        let mut call = json!({"type":"function_call","name":"request_user_input","call_id":"q",
+            "arguments":json!({"questions":[{"id":"date","question":"Which day?"}]}).to_string()});
+        let output = |value: Value| json!({"type":"function_call_output","call_id":"q","output":value});
+        assert_eq!(read(&[call.clone()]), Ok(1));
+        assert_eq!(read(&[call.clone(), output(json!({"answers":{"date":{"answers":["Monday"]}}}))]), Ok(0));
+        assert!(read(&[call.clone(), output(Value::Null)]).is_err());
+        call["name"] = json!("request_user_input_async");
+        assert_eq!(read(&[call.clone(), output(json!({"accepted":false}))]), Ok(0));
+        assert!(read(&[call, output(json!({"accepted":true})), output(json!({"accepted":false}))]).is_err());
+    }
 }
