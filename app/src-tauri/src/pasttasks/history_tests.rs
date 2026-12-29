@@ -12,7 +12,13 @@ fn same_task_in_plain_and_compressed_history() {
         let server = TmuxServer::new(shifu::tmux::find_tmux_bin(), name.clone());
         let home = test_dir::issue(&name, &server).unwrap();
         let tmux = home.join("tmux");
-        fs::write(&tmux, "#!/bin/sh\necho \"$5\" >> \"$SHIFU_HOME/commands\"\n[ \"$5\" = list-panes ]\n").unwrap();
+        fs::write(&tmux, r#"#!/bin/sh
+echo "$5" >> "$SHIFU_HOME/commands"
+[ "$5" = list-panes ] || exit 1
+if [ -f "$SHIFU_HOME/compete" ]; then
+    mv "$SHIFU_HOME/compete" "$CODEX_HOME/sessions/other-lead.jsonl"
+fi
+"#).unwrap();
         fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         let out = server.env(&mut command)
@@ -91,6 +97,13 @@ fn same_task_in_plain_and_compressed_history() {
             comparisons.push((first.reasons, expected.clone()));
         }
     }
+    // Simulate a concurrent writer when the first pane check runs, after lead's history was read.
+    fs::write(&packed, pack(&header("analyst"))).unwrap();
+    assert!(check(&cfg, "case").unwrap().reasons.is_empty());
+    fs::write(home.join("compete"), header("lead")).unwrap();
+    assert_eq!(check(&cfg, "case").err().as_deref(), Some("Task changed during the check"));
+    assert!(sessions.join("other-lead.jsonl").is_file());
+    assert!(!plain.exists());
     let commands = fs::read_to_string(home.join("commands")).unwrap();
     assert!(!commands.is_empty() && commands.lines().all(|s| s == "list-panes"));
     for (actual, expected) in comparisons { assert_eq!(actual, expected); }

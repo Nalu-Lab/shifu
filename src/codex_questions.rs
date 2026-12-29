@@ -43,7 +43,10 @@ impl History<'_> {
         if items.is_empty() || items.iter().any(|q| question_title(q).is_none()) || self.receipts.contains_key(id) {
             return Err("a question cannot be identified".into());
         }
-        let receipt = if event["name"].as_str().is_some_and(|name| name.ends_with("_async")) {
+        let receipt = if event["status"] == "failed" {
+            // A failed call already reports a terminal outcome, even though it never enters the open set.
+            Receipt::Received
+        } else if event["name"].as_str().is_some_and(|name| name.ends_with("_async")) {
             Receipt::Async
         } else {
             let ids: HashSet<_> = items.iter().filter_map(|q| q["id"].as_str())
@@ -368,6 +371,14 @@ mod tests {
         assert_eq!(read(&[call.clone(), declined.clone()]), Ok(0));
         assert!(read(&[call.clone(), shown.clone(), declined.clone()]).is_err());
         assert!(read(&[call, declined, shown]).is_err());
+    }
+
+    #[test]
+    fn a_failed_call_cannot_later_report_a_question_on_screen() {
+        let mut call = question("request_user_input_async");
+        call["status"] = json!("failed");
+        assert_eq!(read(std::slice::from_ref(&call)), Ok(0));
+        assert!(read(&[call, output(json!({"accepted":true}))]).is_err());
     }
 
     #[test]

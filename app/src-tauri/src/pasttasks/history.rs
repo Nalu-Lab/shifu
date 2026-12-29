@@ -73,15 +73,25 @@ impl<'a> Histories<'a> {
         if Source::at(source.path.clone(), &file.metadata()?).as_ref() != Some(source) {
             return Err(io::Error::other("history changed"));
         }
-        if source.path.extension().is_some_and(|ext| ext == "zst") {
-            // Read every frame to EOF. Stopping at the first one can miss a later question or a corrupt tail.
-            let mut decoder = zstd::stream::read::Decoder::new(file)?;
-            decoder.window_log_max(WINDOW_LOG_MAX)?;
-            count(decoder, id, MAX_BYTES)
-        } else {
-            count(file, id, MAX_BYTES)
-        }
+        let compressed = source.path.extension().is_some_and(|ext| ext == "zst");
+        read_source(file, source.length, compressed, id)
     }
+}
+
+fn read_source(input: impl Read, length: u64, compressed: bool, id: &str) -> io::Result<usize> {
+    // A growing stream can contain skippable frames that produce no decoded bytes.
+    // Allow one probe byte beyond the snapshot, then reject both short and long reads.
+    let mut raw = input.take(length + 1);
+    let questions = if compressed {
+        // Read every frame. Stopping at the first can miss a later question or a corrupt tail.
+        let mut decoder = zstd::stream::read::Decoder::new(&mut raw)?;
+        decoder.window_log_max(WINDOW_LOG_MAX)?;
+        count(decoder, id, MAX_BYTES)?
+    } else {
+        count(&mut raw, id, MAX_BYTES)?
+    };
+    if raw.limit() != 1 { return Err(io::Error::other("history length changed")); }
+    Ok(questions)
 }
 
 fn count(input: impl Read, id: &str, limit: u64) -> io::Result<usize> {
@@ -98,4 +108,17 @@ fn a_limit_at_an_event_boundary_is_not_eof() {
     let size = text.len() as u64;
     assert_eq!(count(text.as_bytes(), "s", size).unwrap(), 0);
     assert!(count(text.as_bytes(), "s", size - 1).is_err());
+}
+
+#[test]
+fn the_raw_limit_also_bounds_growth_that_decodes_to_nothing() {
+    let mut bytes = zstd::stream::encode_all(&b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\"}}\n"[..], 1).unwrap();
+    let size = bytes.len() as u64;
+    assert!(read_source(&bytes[..], size + 1, true, "s").is_err(), "short file");
+    // A valid empty Zstandard skippable frame appended after the file was measured.
+    bytes.extend_from_slice(&[0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);
+    assert_eq!(read_source(&bytes[..], size + 8, true, "s").unwrap(), 0);
+    let mut growing = &bytes[..];
+    assert!(read_source(&mut growing, size, true, "s").is_err());
+    assert_eq!(growing.len(), 7, "the decoder must not consume the growing tail");
 }
