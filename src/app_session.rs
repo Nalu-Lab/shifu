@@ -458,7 +458,7 @@ fn start_session_locked(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str, 
     if let Some(path) = path { cmd.env("PATH", path); }
     // The conversation's computer-use launch secret, handed to the agent alone: not through `new-session -e`, which
     // would put it in the session's environment for every later pane.
-    let (launch, token_file) = crate::computer::with_launch_token(shifu, launch, &record.name, record.label.as_deref());
+    let (launch, token_file) = crate::computer::with_launch_token(shifu, launch, record);
     cmd.args(new_session_args(&record.name, &record.cwd, &launch));
     let created = run_command(cmd).inspect_err(|_| { if let Some(file) = &token_file { let _ = std::fs::remove_file(file); } })?;
     let _ = tmux.run(["set-option", "-g", APP_MARK, "1"]);
@@ -829,7 +829,7 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
             let mut args: Vec<String> = ["respawn-pane"].iter().chain(kill).chain(&["-t", pane.as_str(), "-c", dir.as_str(), "-e", id.as_str()])
                 .map(|s| s.to_string()).collect();
             args.extend(path_env());
-            let (launch, token_file) = crate::computer::with_launch_token(&cfg.shifu_bin, &launch, name, restarted.label.as_deref());
+            let (launch, token_file) = crate::computer::with_launch_token(&cfg.shifu_bin, &launch, restarted);
             args.push(launch);
             let mut cmd = tmux.command();
             if let Some(path) = &path { cmd.env("PATH", path); }

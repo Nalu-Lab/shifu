@@ -37,6 +37,16 @@ For example, a CLI caller can check `shifu inbox <member> <message-id>`. A `Writ
 - Codex receipt checks follow the verified launch's provider directory. A background sender can have a different copy of the same session. That copy cannot confirm this message. If the launch directory cannot be verified, wait for a matching native hook.
 - The exact-member operation is a backend entry point. A caller must supply the task ID, member name, kind, working directory and session ID. The regular Retry action for an untouched conversation keeps its usual behavior. The idle interval, exclusions, transcript retention and application permissions are unchanged.
 
+## Codex on macOS
+
+When starting or resuming Codex, Shifu tries to raise the new process's soft limit for open files to 4,096, up to its hard limit. It keeps a higher soft limit. This happens inside the new pane, so it also works with a tmux server that started at 256. Running conversations, the server, other agents and system settings keep their limits.
+
+The new pane uses macOS's `/bin/sh` to set the limit, then replaces that process with the usual launcher. This keeps the companion CLI's arguments unchanged, including when `SHIFU_APP_SHIFU` selects a separate copy. The user's shell still resolves Codex, including functions that select a different Codex home.
+
+The extra room helps hooks and commands start when long sessions accumulate tool pipes. A low hard limit, a shell that resets the limit, an OS refusal or continued growth can still exhaust the available descriptors. Codex manages the lifetime of its own tool processes.
+
 ## Local verification
+
+On macOS, run `scripts/dev/isolated-test.sh cargo test --locked --test codex_nofile` for new and resumed panes, independent launches, pipe pressure and inherited limits.
 
 Run the private tmux and queue fixtures from the repository root with `scripts/dev/isolated-test.sh cargo test --locked --test memory --test resume_status --test inbox_delivery --test wake_late`. They cover a missing program, an immediate exit, a successful retry, a duplicate click concurrent with a message, stale callbacks, interrupted writes and unsent drafts. `wake_late` covers starts that outlast their caller, a Codex behind a launcher or without any proof, and kinds that need none, and a random walk checks the rule above after every step (`SHIFU_TEST_WALK=<first>-<last>` gives it other seeds). The fake program exercises the native hook contract. Validate every native provider and version separately before offering a new entry point for it.
