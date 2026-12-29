@@ -10,6 +10,7 @@ use crate::tmux::{Tmux, run_command};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub mod past;
 pub(crate) mod wake;
 
 #[derive(Clone, Debug)]
@@ -984,59 +985,6 @@ fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collec
     Ok(())
 }
 
-/// Read-only Past Tasks preflight. It neither sleeps nor marks a conversation read.
-/// A finished turn is insufficient: drafts, retained tool state and unknown probes keep it listed.
-pub fn past_task_ready(record: &Agent, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
-    let refuse = |reason: &str| Err(format!("{}: {reason}", record.name));
-    if !resumable_later(record) { return refuse("original session identity is unavailable"); }
-    if record.pending_work { return refuse("background work or a scheduled wakeup is pending"); }
-    if record.approval.is_some() || matches!(record.status, Status::NeedsApproval | Status::Running | Status::Starting) {
-        return refuse("work or approval is pending");
-    }
-    if !record.asleep && !record.turn_done { return refuse("the last turn is not confirmed finished"); }
-    if record.wait.current.as_ref().is_some_and(|wait| matches!(wait.kind, crate::status::WaitKind::Approval | crate::status::WaitKind::QuestionTool | crate::status::WaitKind::TurnQuestion)) {
-        return refuse("an answer or approval is pending");
-    }
-    check(record)?;
-    let home = agent::shifu_home();
-    // Unlike the sidebar's best-effort question list, a preflight cannot treat a damaged file as no question.
-    match std::fs::read_dir(home.join("asks")) {
-        Ok(entries) => for entry in entries {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            if path.extension().is_some_and(|ext| ext == "json") {
-                let data = read_bounded_record(&path, 4 << 20, "question record is too large").map_err(|e| e.to_string())?;
-                let _: crate::bridge::Ask = serde_json::from_slice(&data).map_err(|_| format!("{}: question state cannot be verified", record.name))?;
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-        Err(error) => return Err(error.to_string()),
-    }
-    if crate::supervision::read(&home, record)?.is_some_and(|progress| progress.phase == "observing" || progress.phase == "stalled") {
-        return refuse("an active observation is pending");
-    }
-    if crate::snooze::Snoozes::load(&home).of(record, record.status, now_secs()).is_some() {
-        return refuse("a later reminder is pending");
-    }
-    if crate::ask_you::unanswered(&home, record).is_some() { return refuse("an answer is pending"); }
-    if crate::inbox::undelivered(&home, record)? != 0 { return refuse("messages are pending"); }
-    if crate::computer::has_pending_request(&record.name) { return refuse("a computer-use approval is pending"); }
-    if crate::computer::holds_live_grant(&record.name) { return refuse("a computer-use approval is still live"); }
-    let tmux = Tmux::from_env();
-    let panes = tmux.known_panes()?;
-    if record.asleep && record.effective_status(&panes) == Status::Exited { return Ok(()); }
-    if record.effective_status(&panes) != Status::NeedsReply { return refuse("background state is not confirmed"); }
-    let pane = record.pane_id.as_deref().ok_or_else(|| format!("{}: pane identity is unavailable", record.name))?;
-    if !matches!(owns(&tmux, pane, record), Owner::Yes) { return refuse("pane ownership is not confirmed"); }
-    let target = pane_process(&tmux, pane).and_then(Target::of).ok_or_else(|| format!("{}: process identity is unavailable", record.name))?;
-    if !composer_blank(&tmux, pane, record.kind) { return refuse("the input box has a draft or cannot be read"); }
-    if serves(target.pid) != Some(false) { return refuse("a listening program exists or cannot be ruled out"); }
-    if stray_work(target.pid) != Some(false) { return refuse("background programs exist or cannot be ruled out"); }
-    if !target.current(&tmux, pane) || agent::load(&record.name)?.as_ref() != Some(record) {
-        return refuse("the conversation changed during the check");
-    }
-    Ok(())
-}
-
 /// The pane's input box is positively empty (`inbox::box_surely_empty`, stricter than the queue's check): a sleep
 /// would lose a draft, so anything that might be one keeps the conversation awake.
 pub(crate) fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
@@ -1354,13 +1302,20 @@ fn close_idle_now(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     // Asleep is what a message can wake (`bridge::woken`): Claude and Codex. Other kinds closed by hand show Exited.
     let wakeable = matches!(current.kind, agent::Kind::Claude | agent::Kind::Codex);
     if same && current.rev == seen.rev {
-        agent::save(&Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, asleep: wakeable, ..current })?;
+        agent::save(&closed(current, wakeable))?;
     } else if wakeable && same && current.status == Status::Exited && !current.asleep {
         // Its own SessionEnd hook, run as the signal ended it, wrote Exited first: still this conversation in this
         // pane, ended by this close, so it is marked asleep as well and a message can wake it (#361).
         agent::save(&Agent { asleep: true, ..current })?;
     }
     Ok(())
+}
+
+/// `record`, whose finished turn is all it had, as its close leaves it. The line it ended on stays, or an empty one, as its
+/// own end leaves it (`hook::apply_event`): a wake that fails forgets the wait, and with it that nothing was asked.
+fn closed(record: Agent, asleep: bool) -> Agent {
+    let waiting_for = Some(record.waiting_for.clone().unwrap_or_default());
+    Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, asleep, waiting_for, ..record }
 }
 
 /// How long `close_idle` and `restart_conversation` wait for an agent to end after each signal.
@@ -1557,32 +1512,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn past_task_preflight_rejects_work_and_unknown_identity_without_starting_or_writing() {
-        let base: Agent = serde_json::from_value(serde_json::json!({
-            "name":"data", "kind":"codex", "command":"codex", "cwd":"/fixture/project", "created_at":1,
-            "status":"needs_reply", "status_since":1, "window_id":null, "pane_id":null,
-            "session_id":"original", "last_message":null, "turn_done":true
-        })).unwrap();
-        let mut cases = Vec::new();
-        let mut record = base.clone(); record.pending_work = true; cases.push((record, "background work"));
-        let mut record = base.clone(); record.status = Status::Running; cases.push((record, "work or approval"));
-        let mut record = base.clone(); record.status = Status::NeedsApproval; cases.push((record, "work or approval"));
-        let mut record = base.clone(); record.turn_done = false; cases.push((record, "not confirmed finished"));
-        let mut record = base.clone(); record.session_id = None; cases.push((record, "identity is unavailable"));
-        for (record, reason) in cases {
-            let before = record.clone();
-            let error = past_task_ready(&record, &|_| panic!("early refusal should not reach transcript probes")).unwrap_err();
-            assert!(error.contains(reason), "{error}");
-            assert_eq!(record, before);
-        }
-        let mut asleep = base.clone(); asleep.asleep = true; asleep.turn_done = false; asleep.status = Status::Exited;
-        assert!(past_task_ready(&asleep, &|_| Err("sleep probe reached".into())).unwrap_err().contains("sleep probe reached"));
-        let before = base.clone();
-        assert!(past_task_ready(&base, &|_| Err("data: question unknown".into())).unwrap_err().contains("question unknown"));
-        assert_eq!(base, before);
-    }
 
     #[test]
     fn remembered_read_is_inline_with_the_hooks_and_statusline() {

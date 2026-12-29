@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PERSON_INPUT_MS, answerKind, picksOption, sentByPerson } from "./personinput";
+import { PERSON_INPUT_MS, answerKind, inputKind, picksOption, sentByPerson } from "./personinput";
 
 describe("sentByPerson (#393)", () => {
   it("counts keys, text, Enter and a click the program takes, right after the person's own input", () => {
@@ -42,6 +42,25 @@ describe("answerKind (#393)", () => {
   it("what the terminal sends by itself, or input with no key or click just before, answers nothing", () => {
     expect(answerKind("\x1b[?1;2c", 5)).toBe("none");
     expect(answerKind("yes\r", PERSON_INPUT_MS + 1)).toBe("none");
+  });
+});
+
+describe("inputKind (#636)", () => {
+  it("text: whatever writes characters, also from an input method, a paste or a dropped file", () => {
+    for (const data of ["y", "1", " ", "你好", "yes\r", "\x1b[200~one\rtwo\x1b[201~", "\x1b[200~\x1b[201~a", "'/tmp/a b.csv' ", "\x1b[Aa"]) {
+      expect(inputKind(data), JSON.stringify(data)).toBe("text");
+    }
+  });
+  it("other: a click, a key that moves, recalls, erases, sends or completes, and a paste with no text (an image)", () => {
+    for (const data of ["\x1b[<0;10;5M", "\x1b[<0;10;5m", "\x1b[<2;10;5M", "\x1b[A", "\x1bOA", "\x1b[B", "\x1b[1;5F", "\x1b[5~", "\x1b[3~", "\x10", "\x12", "\x16", "\r", "\n",
+      "\t", "\x7f", "\x1b", "\x1b\x7f", "\x1bb", "\x1b\x1b[A", "\x1b[Z", "\x1b[200~\x1b[201~", "\x1b[A\x1b[A"]) {
+      expect(inputKind(data), JSON.stringify(data)).toBe("other");
+    }
+  });
+  it("nothing: a focus report, what else the terminal answers by itself, a wheel turn, the pointer moving", () => {
+    for (const data of ["", "\x1b[I", "\x1b[O", "\x1b[?1;2c", "\x1b[12;40R", "\x1b]11;rgb:0000/0000/0000\x07", "\x1bP1+r544e\x1b\\", "\x1b[<64;10;5M", "\x1b[<65;10;5M", "\x1b[<35;10;5M", "\x1b[<32;10;5M"]) {
+      expect(inputKind(data), JSON.stringify(data)).toBe(null);
+    }
   });
 });
 
