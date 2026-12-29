@@ -57,21 +57,18 @@ pub fn with_launch_token(shifu: &str, launch: &str, agent: &crate::agent::Agent)
 #[cfg(target_os = "macos")]
 fn codex_pane_command(command: String, with_token: bool) -> String {
     use crate::launch::sh_quote;
-    const LIMIT: &str = r#"soft=$(ulimit -Sn)
-if [ "$soft" != unlimited ] && [ "$soft" -lt 4096 ]; then
-    target=$(ulimit -Hn)
-    if [ "$target" = unlimited ] || [ "$target" -gt 4096 ]; then target=4096; fi
-    ulimit -Sn "$target" 2>/dev/null || :
-fi"#;
+    // On one line: csh and tcsh refuse a line break in quotes, and the pane's command goes through the login shell.
+    const LIMIT: &str = concat!(
+        r#"soft=$(ulimit -Sn); if [ "$soft" != unlimited ] && [ "$soft" -lt 4096 ]; then target=$(ulimit -Hn); "#,
+        r#"if [ "$target" = unlimited ] || [ "$target" -gt 4096 ]; then target=4096; fi; "#,
+        r#"ulimit -Sn "$target" 2>/dev/null || :; fi; "#);
     let (run, args) = if with_token {
         (r#"exec "$@""#, command)
     } else {
         // No one-shot file. The user's shell still resolves Codex, including shell functions.
-        (r#"unset SHIFU_COMPUTER_TOKEN
-case "$SHELL" in /*) ;; *) SHELL=/bin/sh;; esac
-exec "$SHELL" -c "$1""#, sh_quote(&command))
+        (r#"unset SHIFU_COMPUTER_TOKEN; case "$SHELL" in /*) ;; *) SHELL=/bin/sh;; esac; exec "$SHELL" -c "$1""#, sh_quote(&command))
     };
-    let script = sh_quote(&format!("{LIMIT}\n{run}"));
+    let script = sh_quote(&format!("{LIMIT}{run}"));
     format!("/bin/sh -c {script} shifu-codex {args}")
 }
 
@@ -819,6 +816,19 @@ fn option(command: &str, flag: &str) -> Option<(&'static str, &'static str)> {
 
 #[cfg(test)]
 mod tests {
+    /// tmux gives a pane's command to the person's login shell, whichever that is.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_codex_pane_command_starts_under_every_login_shell() {
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/ksh", "/bin/dash", "/bin/csh", "/bin/tcsh"] {
+            for (command, with_token) in [("/bin/echo 'it runs'", true), ("echo 'it runs'", false)] {
+                let out = std::process::Command::new(shell).arg("-c").arg(codex_pane_command(command.into(), with_token))
+                    .env("SHELL", shell).env("HOME", "/var/empty").output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&out.stdout), "it runs\n", "{shell}, with a token: {with_token}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+        }
+    }
+
     #[test]
     fn a_launch_token_is_taken_only_from_its_own_private_file() {
         use std::os::unix::fs::PermissionsExt;
