@@ -123,6 +123,9 @@ fn a_limit_at_an_event_boundary_is_not_eof() {
     let size = text.len() as u64;
     assert_eq!(count(text.as_bytes(), "s", size).unwrap(), 0);
     assert!(count(text.as_bytes(), "s", size - 1).is_err());
+    let longer = format!("{text}{{\"type\":\"event_msg\",\"payload\":{{}}}}\n");
+    assert_eq!(count(longer.as_bytes(), "s", longer.len() as u64).unwrap(), 0);
+    assert!(count(longer.as_bytes(), "s", size).is_err(), "limit exactly after a complete event");
 }
 
 #[test]

@@ -41,14 +41,16 @@ fi
     fs::create_dir_all(&day).unwrap();
     fs::create_dir(home.join("agents")).unwrap();
     let names = ["lead", "author", "tester", "editor", "analyst"];
+    let selected = "0199a2b4-1111-7000-8000-000000000005";
     let task = json!({"id":"case","project":"/fixture","name":"Example","created_at":1,"agents":names});
     fs::write(home.join("tasks.json"), json!({"tasks":[task]}).to_string()).unwrap();
     let path = |id: &str| day.join(format!("rollout-2026-12-28T00-00-00-{id}.jsonl"));
     let header = |id: &str| format!("{}\n", json!({"type":"session_meta","payload":{"id":id,"cwd":"/fixture"}}));
     // Five members and two child transcripts. The selected member is last so a previous clear member cannot mask it.
     for name in names {
+        let session = if name == "analyst" { selected } else { name };
         let record = json!({"name":name,"kind":"codex","command":"codex","cwd":"/fixture","created_at":1,
-            "status":"exited","status_since":1,"window_id":null,"pane_id":null,"session_id":name,
+            "status":"exited","status_since":1,"window_id":null,"pane_id":null,"session_id":session,
             "last_message":null,"turn_done":false,"asleep":true});
         fs::write(home.join(format!("agents/{name}.json")), record.to_string()).unwrap();
     }
@@ -61,7 +63,11 @@ fi
     let reply = json!([{"questionItemId":json!(["request_user_input_async", "q", 0]).to_string(),"answer":"Friday"}]);
     let answer = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{
         "type":"input_text","text":format!("<send_user_message_question_reply>{reply}</send_user_message_question_reply>")}] }});
-    let plain = path("analyst");
+    // Put the decisive events after several decoder and reader buffers of unrelated output.
+    let padding = json!({"type":"response_item","payload":{"type":"function_call_output",
+        "call_id":"padding","output":"fixed".repeat(8192)}});
+    let prefix = header(selected) + &format!("{padding}\n").repeat(128);
+    let plain = path(selected);
     let packed = plain.with_extension("jsonl.zst");
     let mut comparisons = Vec::new();
     for (case, events, pending) in [
@@ -69,7 +75,7 @@ fi
         ("pending", format!("{call}\n{receipt}\n"), true),
         ("answered", format!("{call}\n{receipt}\n{answer}\n"), false),
     ] {
-        let text = header("analyst") + &events;
+        let text = prefix.clone() + &events;
         let compressed = zstd::stream::encode_all(text.as_bytes(), 1).unwrap();
         let expected = if pending { vec!["analyst: an answer is pending".to_string()] } else { vec![] };
         for (file, contents) in [(&plain, text.as_bytes()), (&packed, &compressed[..])] {
@@ -90,15 +96,15 @@ fi
             assert_eq!(packed.exists(), file == &packed);
             if file == &packed {
                 // Neither closing nor reply delivery may acquire the new read-only fallback.
-                assert!(crate::search::SearchCache::open_questions_now("analyst").is_err());
-                assert!(crate::search::SearchCache::reply_log("analyst").is_none());
+                assert!(crate::search::SearchCache::open_questions_now(selected).is_err());
+                assert!(crate::search::SearchCache::reply_log(selected).is_none());
             }
             fs::rename(file, home.join(format!("{case}-{}", file.file_name().unwrap().to_str().unwrap()))).unwrap();
             comparisons.push((first.reasons, expected.clone()));
         }
     }
     // Simulate a concurrent writer when the first pane check runs, after lead's history was read.
-    fs::write(&packed, pack(&header("analyst"))).unwrap();
+    fs::write(&packed, pack(&header(selected))).unwrap();
     assert!(check(&cfg, "case").unwrap().reasons.is_empty());
     fs::write(home.join("compete"), header("lead")).unwrap();
     assert_eq!(check(&cfg, "case").err().as_deref(), Some("Task changed during the check"));
@@ -171,17 +177,20 @@ fn another_tools_failure_cannot_clear_a_question_with_the_same_id() {
     let other = json!({"type":"response_item","payload":{"type":"function_call","name":"lookup","call_id":"q","arguments":"{}"}});
     let failed = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":{"error":"lookup failed"}}});
     let mut cleared = Vec::new();
-    for (first, second) in [(&question, &other), (&other, &question)] {
-        let text = format!("{META}{first}\n{second}\n{failed}\n");
+    for (case, text) in [
+        ("question first", format!("{META}{question}\n{other}\n{failed}\n")),
+        ("lookup first", format!("{META}{other}\n{question}\n{failed}\n")),
+        ("duplicate lookup failure", format!("{META}{other}\n{failed}\n{question}\n{failed}\n")),
+    ] {
         for (ext, bytes) in [("jsonl", text.as_bytes().to_vec()), ("jsonl.zst", pack(&text))] {
             let path = cfg.home.join(format!("rollout-original.{ext}"));
             fs::write(&path, bytes).unwrap();
             let result = Histories::find(&cfg.home, &members).unwrap().questions("original");
-            if matches!(result, Ok(0)) { cleared.push((first["payload"]["name"].clone(), ext)); }
+            if matches!(result, Ok(0)) { cleared.push((case, ext)); }
             fs::rename(path, cfg.home.join("held")).unwrap();
         }
     }
-    assert!(cleared.is_empty(), "unanswered question cleared (first call, format): {cleared:?}");
+    assert!(cleared.is_empty(), "unanswered question cleared (case, format): {cleared:?}");
 
     // An unrelated call and its own failure must not obscure a verifiably open question.
     let mut distinct = question;

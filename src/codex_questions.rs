@@ -3,6 +3,7 @@
 //! the app's `search.rs`, which reads the same lines for its search.
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::path::Path;
 
 /// A question keeps its identity when other questions in the same call are answered.
@@ -27,8 +28,6 @@ struct QuestionCall {
 /// Additional evidence for one Past Tasks scan. Keep IDs after a decline so a
 /// contradictory later receipt cannot be mistaken for an unrelated tool output.
 enum Receipt {
-    // Keep other calls only until their output arrives, so overlapping IDs are ambiguous in either order.
-    Other,
     Async,
     Sync(HashSet<String>),
     Received,
@@ -36,6 +35,7 @@ enum Receipt {
 
 struct History<'a> {
     session: &'a str,
+    seen_calls: HashSet<u64>,
     receipts: HashMap<String, Receipt>,
 }
 
@@ -130,24 +130,19 @@ impl PendingQuestions {
         match payload.kind.as_deref().ok_or("missing Codex item type")? {
             "function_call" => {
                 let name = payload.name.as_deref().ok_or("missing tool name")?;
-                let question = matches!(name.rsplit('.').next(), Some("request_user_input" | "request_user_input_async"));
-                if !question && let Some(id) = payload.call_id && history.receipts.insert(id, Receipt::Other).is_some() {
+                // A late output from a completed tool must never settle a new question. Keep a
+                // compact duplicate check for the whole scan. A hash collision only blocks the
+                // move. Actual receipts and replies always match the full question ID.
+                if let Some(id) = payload.call_id && !history.seen_calls.insert(history.receipts.hasher().hash_one(id)) {
                     return Err("conflicting tool call ID".into());
                 }
-                Ok(question)
+                Ok(matches!(name.rsplit('.').next(), Some("request_user_input" | "request_user_input_async")))
             }
-            "function_call_output" => {
-                let Some(id) = payload.call_id else { return Ok(false) };
-                match history.receipts.get(&id) {
-                    Some(Receipt::Other) => {
-                        history.receipts.remove(&id);
-                        Ok(false)
-                    }
-                    Some(Receipt::Received) => Err("duplicate question receipt".into()),
-                    Some(_) => Ok(true),
-                    None => Ok(false),
-                }
-            }
+            "function_call_output" => match payload.call_id.as_ref().and_then(|id| history.receipts.get(id)) {
+                Some(Receipt::Received) => Err("duplicate question receipt".into()),
+                Some(_) => Ok(true),
+                None => Ok(false),
+            },
             "message" => Ok(!self.calls.is_empty() && payload.role.as_deref() == Some("user")),
             _ => Ok(false),
         }
@@ -309,7 +304,7 @@ fn scan(input: impl std::io::Read, shown: impl std::fmt::Display, session: Optio
     use std::io::BufRead;
     let mut reader = std::io::BufReader::with_capacity(256 * 1024, input);
     let mut questions = PendingQuestions::default();
-    let mut history = session.map(|session| History { session, receipts: HashMap::new() });
+    let mut history = session.map(|session| History { session, seen_calls: HashSet::new(), receipts: HashMap::new() });
     let (mut line, mut read, mut n) = (Vec::new(), 0u64, 0usize);
     loop {
         line.clear();
