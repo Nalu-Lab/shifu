@@ -379,7 +379,7 @@ impl Wake {
                 let Some((_, attempt)) = self.current(cfg)? else { return Ok(Seen::Elsewhere) };
                 return if attempt.owner.is_some_and(|t| Target::of(t.pid) == Some(t)) { Ok(Seen::NotYet) } else { Err(unconfirmed()) };
             }
-            std::thread::sleep(delay);
+            std::thread::sleep(delay.min(until.saturating_duration_since(Instant::now())));
             delay = (delay * 2).min(Duration::from_millis(400));
         }
     }

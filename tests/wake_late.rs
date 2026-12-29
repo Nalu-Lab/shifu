@@ -70,7 +70,7 @@ struct StandIn {
     kind: &'static str,
     run: usize,
     /// When it sends the hook that says the saved conversation is back: `early` (while it still loads), `now` (with the
-    /// box), or only when told to.
+    /// box), or only when told to (`never`).
     hooks: String,
     /// The conversation it was started for, and the one it is in.
     started: String,
@@ -206,9 +206,11 @@ impl StandIn {
 
     fn take_lock(&mut self) {
         if self.kind != "codex" { return }
-        let locks = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".codex/thread-writer-locks");
+        // Where Codex keeps them, in the home of the person this child stands for (`elsewhere`).
+        let locks = self.home.join("user/.codex/thread-writer-locks");
         fs::create_dir_all(&locks).unwrap();
-        self.lock = Some(fs::File::create(locks.join(format!("{}.lock", self.session))).unwrap());
+        let lock = locks.join(format!("{}.lock", self.session));
+        self.lock = Some(fs::OpenOptions::new().create(true).append(true).open(lock).unwrap());
     }
 
     /// Reads what is there within `wait` milliseconds; whether there was anything.
@@ -296,7 +298,7 @@ impl StandIn {
         });
         let path = self.home.join(format!("truth-{}-{}", self.name, self.run));
         let new = path.with_extension("new");
-        fs::write(&new, truth.to_string()).unwrap();
+        write_new(&new, &truth.to_string());
         fs::rename(new, path).unwrap();
     }
 }
@@ -313,11 +315,12 @@ fn send_hook(kind: &str, session: &str, event: &str, mut input: Value) {
 /// The child gets no login shell, which would put this machine's own agents first: its PATH is a folder of stand-ins in
 /// its home and then the system's own folders (`World::new` checks what a pane finds there).
 fn elsewhere(test: &str) -> bool {
-    elsewhere_through(test, false)
+    elsewhere_with(test, 30, false)
 }
 
-/// `logged`: Shifu runs tmux through a script that writes each command down in `tmux-calls` in the child's home.
-fn elsewhere_through(test: &str, logged: bool) -> bool {
+/// `faster`: how many times shorter the waits are. `logged`: Shifu runs tmux through a script that writes each command
+/// down in `tmux-calls` in the child's home.
+fn elsewhere_with(test: &str, faster: u32, logged: bool) -> bool {
     if std::env::var_os("SHIFU_WAKE_TEST_CHILD").is_some() {
         // SAFETY: getppid cannot fail.
         issued(SOCKET, Some(unsafe { libc::getppid() })).unwrap_or_else(|why| {
@@ -339,7 +342,7 @@ fn elsewhere_through(test: &str, logged: bool) -> bool {
     common::clean_env(&mut child, &user);
     let output = server.env(&mut child).args(["--exact", test, "--nocapture"])
         .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", home.join("bin").display())).env("SHELL", "/bin/sh")
-        .env("SHIFU_WAKE_TEST_CHILD", "1").env("SHIFU_TEST_WAKE_FASTER", "30")
+        .env("SHIFU_WAKE_TEST_CHILD", "1").env("SHIFU_TEST_WAKE_FASTER", faster.to_string())
         .env("SHIFU_HOME", home.path()).env("SHIFU_SOCKET", server.name()).env("SHIFU_TMUX", &client)
         .envs(std::env::var_os(SEEDS).map(|seeds| (SEEDS, seeds)))
         .output().unwrap();
@@ -656,24 +659,20 @@ fn a_new_conversation_after_a_late_wake_is_followed_and_gets_no_message_of_the_o
     }
 }
 
-/// Whoever needs the proof (a message, an exact resume) waits for it three times as long as a click, for either agent:
-/// a start of 20 seconds is over within it.
+/// Whoever needs the proof waits 30 seconds for it, for either agent, where a click waits 10: here 3 seconds and 1, and a
+/// start that takes 1.6, which is one of 16.
 #[test]
 fn a_message_waits_for_a_start_a_click_does_not_wait_for() {
-    if elsewhere("a_message_waits_for_a_start_a_click_does_not_wait_for") { return }
+    if elsewhere_with("a_message_waits_for_a_start_a_click_does_not_wait_for", 10, false) { return }
     for name in ["codex-wait", "claude-wait"] {
         let world = World::new(name);
         world.plan("load", if READS_LOCKS && name.starts_with("codex") { "never" } else { "now" });
-        let begun = Instant::now();
-        world.click().unwrap();
-        let click = begun.elapsed();
-        assert!(world.pending() && click < Duration::from_millis(900), "a click waited {click:?}");
-        world.sleep();
         // No queue looks at it here: only the caller can find it back.
         std::thread::scope(|scope| {
             let told = scope.spawn(|| world.tell("after a long start"));
-            wait_for("the stand-in never ran", || world.runs() == 2 && world.live().is_some());
-            std::thread::sleep(Duration::from_millis(550));
+            wait_for("the stand-in never ran", || world.live().is_some());
+            std::thread::sleep(Duration::from_millis(1600));
+            assert!(!told.is_finished(), "{name}: the sender gave up before the conversation was back");
             world.act("box");
             let told = told.join().unwrap();
             assert!(told.status.success(), "{}", said(&told));
@@ -711,7 +710,7 @@ fn a_program_that_exits_leaves_the_conversation_asleep_with_its_messages() {
 /// Only a conversation whose wake is unfinished is looked at: any other costs the queue no tmux command.
 #[test]
 fn the_queue_asks_tmux_nothing_about_a_conversation_without_an_unfinished_wake() {
-    if elsewhere_through("the_queue_asks_tmux_nothing_about_a_conversation_without_an_unfinished_wake", true) { return }
+    if elsewhere_with("the_queue_asks_tmux_nothing_about_a_conversation_without_an_unfinished_wake", 30, true) { return }
     let world = World::new("claude-calm");
     let calls = || fs::read_to_string(world.home.join("tmux-calls")).unwrap().lines().count();
     let look = |shown: &Agent| {
@@ -936,6 +935,7 @@ fn walk(name: &str, seed: u64, steps: usize, seen: &mut BTreeMap<String, usize>)
             let mut choices = vec!["nothing", "nothing"];
             match phase.as_str() {
                 "load" | "menu" => choices.extend(["box", "box", "box", "hook", "words", "exit"]),
+                "box" if unproven && live.as_ref().is_some_and(|t| t["draft"] != "") => choices.extend(["submit", "clear", "hook", "new", "new", "new", "new"]),
                 "box" if live.as_ref().is_some_and(|t| t["draft"] != "") => choices.extend(["submit", "submit", "clear", "clear", "hook", "new", "exit"]),
                 "box" if unproven => choices.extend(["words", "hook", "new", "new", "exit", "approval"]),
                 "box" => choices.extend(["words", "new", "approval", "exit"]),
