@@ -1,6 +1,7 @@
 //! A pane can exist before the agent has even looked up its saved conversation. One small
 //! per-member guard covers that interval. On success the same file becomes proof for
-//! messages that were queued for this session before its pane changed.
+//! messages that were queued for this session before its pane changed. An attempt nobody confirmed while its caller
+//! waited stays, and the app's queue looks at it again (`recheck`) until it is settled one way or the other.
 use super::{Agent, Config, Kind, Path, PathBuf, Res, Status, Target, Tmux, agent, now_secs};
 use crate::sleep_log::{self, Event};
 use std::fs;
@@ -83,21 +84,24 @@ impl Attempt {
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
 
-    /// A new explicit selection can adopt the same live attempt in a different task.
+    /// A new explicit selection can adopt the same live attempt in a different task. A caller that names no task, such
+    /// as a message, wants the conversation wherever it is filed.
     pub(super) fn for_member(home: &Path, a: &Agent, task: Option<&str>) -> Res<Self> {
         let _lock = agent::lock()?;
         let mut attempt = Self::load(home, &a.name)?;
         if !attempt.matches(a) { return Err(super::original_changed()) }
-        if let Some(task) = task && attempt.task.as_deref() != Some(task) {
-            attempt.task = Some(task.to_owned());
-            attempt.save(home, &a.name)?;
-        }
+        let moved = task.is_some() && attempt.task.as_deref() != task;
+        attempt.task = task.map(str::to_owned);
+        if moved { attempt.save(home, &a.name)?; }
         Ok(attempt)
     }
 
     fn matches(&self, a: &Agent) -> bool {
+        self.same_member(a) && a.session_id.as_deref() == Some(&self.session)
+    }
+
+    fn same_member(&self, a: &Agent) -> bool {
         self.created == a.created_at && self.cwd == a.cwd && self.kind == a.kind
-            && a.session_id.as_deref() == Some(&self.session)
     }
 
     fn check_task(&self, cfg: &Config, a: &Agent) -> Res<()> {
@@ -125,7 +129,22 @@ pub(crate) fn check_hook(a: &Agent, kind: &str, event: &str, input: &crate::hook
     {
         return Ok(Hook::Ignore);
     }
+    // Only a turn the user started sends these, so one that names a conversation is in it, also when the hook that
+    // should have come first was lost.
+    let turn = crate::hook::TURN_EVENTS.contains(&event);
     if !input.from_sub_agent && input.session_id.as_ref().is_some_and(|s| s != &attempt.session) {
+        let said_new = event == "SessionStart" && matches!(input.source.as_deref(), Some("clear" | "new" | "fork"));
+        if (turn || said_new) && in_started_process(a, &attempt) {
+            // The person went on to another conversation in the program this wake started (/new, say). The attempt ends
+            // here and the record follows them, as it does without one (#637); a message queued for the old
+            // conversation is cancelled by its session id (`inbox`), never typed into this one.
+            clear(&home, &a.name)?;
+            if attempt.was_asleep {
+                sleep_log::record(Event::Woke, &a.name, crate::lang::tr("随后在里面换成了另一个对话", "then went on to another conversation there"));
+            }
+            return Ok(Hook::Apply);
+        }
+        // A program that names another conversation by itself, before anyone used it, proves nothing and moves nothing.
         if matches!(event, "SessionStart" | "UserPromptSubmit") {
             attempt.confirmed_pane = None;
             attempt.conflicting_session = true;
@@ -134,7 +153,7 @@ pub(crate) fn check_hook(a: &Agent, kind: &str, event: &str, input: &crate::hook
         return Ok(Hook::Ignore);
     }
     if input.from_sub_agent || input.session_id != a.session_id
-        || !(event == "UserPromptSubmit" || event == "SessionStart" && input.source.as_deref() == Some("resume"))
+        || !(turn || event == "SessionStart" && input.source.as_deref() == Some("resume"))
     {
         return Ok(Hook::Apply);
     }
@@ -148,6 +167,12 @@ pub(crate) fn check_hook(a: &Agent, kind: &str, event: &str, input: &crate::hook
     Ok(Hook::Confirmed)
 }
 
+/// Whether this hook runs in the member's own pane, under the process this attempt started there.
+fn in_started_process(a: &Agent, attempt: &Attempt) -> bool {
+    let Some(pane) = std::env::var("TMUX_PANE").ok().filter(|pane| a.pane_id.as_ref() == Some(pane)) else { return false };
+    process(&Tmux::from_env(), &pane).is_some_and(|now| attempt.owner.is_none_or(|first| first == now))
+}
+
 /// If the initiating caller timed out or was interrupted, a late matching hook may
 /// finish this one attempt. Never wait behind a launch from inside its own hook.
 pub(crate) fn finish_late(a: &Agent) -> Res<()> {
@@ -157,7 +182,24 @@ pub(crate) fn finish_late(a: &Agent) -> Res<()> {
     let attempt = Attempt::load(&cfg.home, &a.name)?;
     if std::env::var("SHIFU_WAKE_ID").as_deref() != Ok(attempt.nonce.as_str())
         || attempt.confirmed_pane != a.pane_id || !attempt.matches(a) { return Ok(()) }
-    Wake { before: a.clone(), attempt }.verify(&cfg, &Tmux::from_env())
+    Wake { before: a.clone(), attempt }.look(&cfg, &Tmux::from_env()).map(|_| ())
+}
+
+/// The app's queue looks again at a wake nobody confirmed in time (#637), with the proof its caller asked for: the same
+/// attempt, the same process, and what `look` wants to see. One look, which never waits for a launch in progress: that
+/// one settles the attempt itself. `true` once nothing is pending any more (it is back, or its program has ended and it
+/// is asleep again), and the record has changed.
+pub(crate) fn recheck(home: &Path, tmux: &Tmux, name: &str) -> bool {
+    let settle = || -> Res<()> {
+        let Some(_launch) = agent::Launch::try_begin(name)? else { return Ok(()) };
+        let Some(before) = agent::load(name)?.filter(|_| pending(home, name)) else { return Ok(()) };
+        // Whoever selected it in a task has had their answer. A message is for the conversation, wherever it is filed.
+        let attempt = Attempt { task: None, ..Attempt::load(home, name)? };
+        Wake { before, attempt }.look(&super::cli_config(), tmux).map(|_| ())
+    };
+    // Not proven, or not readable: it stays guarded, and is looked at again later.
+    let _ = settle();
+    !pending(home, name)
 }
 
 pub(super) fn forget_verified(home: &Path, name: &str) -> Res<()> {
@@ -181,7 +223,22 @@ pub(super) fn unconfirmed() -> String {
         "Resume is unconfirmed. Check the original conversation before sending again.").to_owned()
 }
 
+/// How long a caller waits for the conversation to be proven back. `proof`: a message, or an exact resume, which goes no
+/// further without it, and gets the 30 seconds `shifu tell` gave a sleeping conversation before (0.4.40). Opening one by
+/// a click delivers nothing: it only has to hear of a start that failed.
+pub(super) fn patience(proof: bool) -> Duration {
+    let wait = Duration::from_secs(if proof { 30 } else { 10 });
+    // Debug builds only (integration tests run the real binary, and must not wait this long): never honoured by a
+    // release build.
+    #[cfg(debug_assertions)]
+    if let Some(times) = std::env::var("SHIFU_TEST_WAKE_FASTER").ok().and_then(|n| n.parse::<u32>().ok()).filter(|n| *n > 0) {
+        return wait / times;
+    }
+    wait
+}
+
 /// The background caller can have a different copy of the very same session.
+/// The two paths are told apart by the tab between them, which `Tmux::probe` asks for whatever the caller's locale.
 fn codex_home(tmux: &Tmux, pane: &str) -> Option<PathBuf> {
     let paths = tmux.probe(&["display-message", "-p", "-t", pane, "#{CODEX_HOME}\t#{HOME}"]).ok()?;
     let (custom, user) = paths.split_once('\t')?;
@@ -204,6 +261,10 @@ pub(crate) fn receipt_home(home: &Path, a: &Agent) -> Res<Option<PathBuf>> {
 
 /// Codex can resume without a SessionStart hook. Accept only the expected local writer in
 /// the live pane and a rendered prompt. A prompt also appears *while* loading the session.
+///
+/// This relies on the pane's own process holding the writer lock, which is so for a Codex started with the
+/// `-c hooks…` flags Shifu passes (`launch`; seen with 0.180.0-alpha.5.1). Started without them, Codex leaves the lock
+/// to its background app-server daemon, and then only a hook can confirm the session.
 fn codex_ready(tmux: &Tmux, pane: &str, pid: i32, id: &str, home: &Path) -> bool {
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') { return false }
     let writer = home.join("thread-writer-locks").join(format!("{id}.lock"));
@@ -243,81 +304,106 @@ pub(super) struct Wake {
     pub attempt: Attempt,
 }
 
+/// What a look at a started program found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// The saved conversation is back in it, and the attempt is finished.
+    Back,
+    /// It runs, and nothing proves the conversation back yet: still loading, at a menu, or with words typed in its box.
+    NotYet,
+    /// The person went on to another conversation in it, which the record follows (`check_hook`).
+    Elsewhere,
+}
+
 impl Wake {
-    /// Only the launch lock for this member remains held. The socket, task file, record
-    /// and inbox are all available during this bounded wait.
-    pub(super) fn verify(self, cfg: &Config, tmux: &Tmux) -> Res<()> {
-        let a = &self.before;
-        let name = &a.name;
-        let current = agent::load(name)?.ok_or_else(unconfirmed)?;
-        let pane = current.pane_id.as_deref().ok_or_else(unconfirmed)?;
-        let until = Instant::now() + Duration::from_secs(10);
-        if !self.attempt.matches(&current) { return Err(super::original_changed()) }
+    /// Looks until the conversation is proven back, for at most `patience`. Only the launch lock for this member remains
+    /// held. The socket, task file, record and inbox are all available during this bounded wait.
+    pub(super) fn verify(&self, cfg: &Config, tmux: &Tmux, patience: Duration) -> Res<Seen> {
+        let until = Instant::now() + patience;
         let mut delay = Duration::from_millis(20);
         loop {
-            let panes = tmux.probe_panes()?;
-            let Some(info) = panes.get(pane).filter(|i| !i.dead) else {
-                return self.failed(cfg, pane);
-            };
-            if current.window_id.as_ref().is_some_and(|w| w != &info.window_id) { return Err(unconfirmed()) }
-            let mut pending = Attempt::load(&cfg.home, name)?;
-            if pending.nonce != self.attempt.nonce { return Err(unconfirmed()) }
-            if let Some(target) = process(tmux, pane) {
-                if pending.owner.is_none() {
-                    let _lock = agent::lock()?;
-                    pending = Attempt::load(&cfg.home, name)?;
-                    if pending.nonce != self.attempt.nonce { return Err(unconfirmed()) }
-                    if pending.owner.is_none() {
-                        pending.owner = Some(target);
-                        pending.save(&cfg.home, name)?;
-                    }
-                }
-                if pending.owner != Some(target) { return Err(unconfirmed()) }
-                let ack = pending.confirmed_pane.as_deref() == Some(pane);
-                let provider = (a.kind == Kind::Codex).then(|| codex_home(tmux, pane)).flatten();
-                if !pending.conflicting_session && (ack || provider.as_deref().is_some_and(|p| codex_ready(tmux, pane, target.pid, &pending.session, p)))
-                    && process(tmux, pane) == Some(target) {
-                    let _lock = agent::lock()?;
-                    let mut proof = Attempt::load(&cfg.home, name)?;
-                    if proof.nonce != pending.nonce || proof.owner != Some(target) || proof.conflicting_session
-                        || (ack && proof.confirmed_pane.as_deref() != Some(pane)) { return Err(unconfirmed()) }
-                    let now = agent::load(name)?.ok_or_else(unconfirmed)?;
-                    if !self.owns(&now, pane) || now.status == Status::Exited || Target::of(target.pid) != Some(target) { return Err(unconfirmed()) }
-                    proof.check_task(cfg, &now)?;
-                    if !ack || provider.is_some() {
-                        proof.confirmed_pane = Some(pane.to_owned());
-                        proof.codex_home = provider;
-                        proof.save(&cfg.home, name)?;
-                    }
-                    if now.status == Status::Starting && now.kind == Kind::Codex {
-                        agent::save(&Agent { status: Status::Idle, status_since: now_secs(), ..now })?;
-                    }
-                    fs::rename(path(&cfg.home, name), verified_path(&cfg.home, name)).map_err(|e| e.to_string())?;
-                    drop(_lock);
-                    if proof.was_asleep { sleep_log::record(Event::Woke, name, ""); }
-                    return Ok(());
-                }
+            let seen = self.look(cfg, tmux)?;
+            if seen != Seen::NotYet { return Ok(seen) }
+            if Instant::now() >= until {
+                // Left as it is, guarded, only while the very process that was started still runs.
+                let Some((_, attempt)) = self.current(cfg)? else { return Ok(Seen::Elsewhere) };
+                return if attempt.owner.is_some_and(|t| Target::of(t.pid) == Some(t)) { Ok(Seen::NotYet) } else { Err(unconfirmed()) };
             }
-            if Instant::now() >= until { return Err(unconfirmed()) }
             std::thread::sleep(delay);
             delay = (delay * 2).min(Duration::from_millis(400));
         }
     }
 
-    fn owns(&self, current: &Agent, pane: &str) -> bool {
-        self.attempt.matches(current) && current.kind == self.before.kind && current.cwd == self.before.cwd
-            && current.pane_id.as_deref() == Some(pane)
+    /// One look, which settles the attempt when it can: with the proof, or with the program's end (an error then). For
+    /// a caller that holds this member's launch lock.
+    fn look(&self, cfg: &Config, tmux: &Tmux) -> Res<Seen> {
+        let name = &self.before.name;
+        let Some((current, mut attempt)) = self.current(cfg)? else { return Ok(Seen::Elsewhere) };
+        // No launch is running (this caller holds the lock), so one that left no pane has died.
+        let Some(pane) = current.pane_id.as_deref() else { return self.failed(cfg, None) };
+        // A tmux that does not answer now says nothing about the program.
+        let Ok(panes) = tmux.probe_panes() else { return Ok(Seen::NotYet) };
+        let Some(info) = panes.get(pane).filter(|i| !i.dead) else { return self.failed(cfg, Some(pane)) };
+        if current.window_id.as_ref().is_some_and(|w| w != &info.window_id) { return Err(unconfirmed()) }
+        let Some(target) = process(tmux, pane) else { return Ok(Seen::NotYet) };
+        if attempt.owner.is_none() {
+            let _lock = agent::lock()?;
+            let Some((_, now)) = self.current(cfg)? else { return Ok(Seen::Elsewhere) };
+            attempt = now;
+            if attempt.owner.is_none() {
+                attempt.owner = Some(target);
+                attempt.save(&cfg.home, name)?;
+            }
+        }
+        if attempt.owner != Some(target) { return Err(unconfirmed()) }
+        let ack = attempt.confirmed_pane.as_deref() == Some(pane);
+        let provider = (current.kind == Kind::Codex).then(|| codex_home(tmux, pane)).flatten();
+        let proven = !attempt.conflicting_session
+            && (ack || provider.as_deref().is_some_and(|p| codex_ready(tmux, pane, target.pid, &attempt.session, p)));
+        if !proven || process(tmux, pane) != Some(target) { return Ok(Seen::NotYet) }
+
+        let _lock = agent::lock()?;
+        let Some((now, mut proof)) = self.current(cfg)? else { return Ok(Seen::Elsewhere) };
+        if now.pane_id.as_deref() != Some(pane) || proof.owner != Some(target) { return Err(unconfirmed()) }
+        // A hook, or the program's end, came in between: the next look sees what it left.
+        if proof.conflicting_session || (ack && proof.confirmed_pane.as_deref() != Some(pane))
+            || now.status == Status::Exited || Target::of(target.pid) != Some(target) { return Ok(Seen::NotYet) }
+        self.attempt.check_task(cfg, &now)?;
+        if !ack || provider.is_some() {
+            proof.confirmed_pane = Some(pane.to_owned());
+            proof.codex_home = provider;
+            proof.save(&cfg.home, name)?;
+        }
+        if now.status == Status::Starting && now.kind == Kind::Codex {
+            agent::save(&Agent { status: Status::Idle, status_since: now_secs(), ..now })?;
+        }
+        fs::rename(path(&cfg.home, name), verified_path(&cfg.home, name)).map_err(|e| e.to_string())?;
+        drop(_lock);
+        if proof.was_asleep { sleep_log::record(Event::Woke, name, ""); }
+        Ok(Seen::Back)
     }
 
-    fn failed(&self, cfg: &Config, pane: &str) -> Res<()> {
-        let a = &self.before;
+    /// The record and this attempt as they are now; `None` once the record follows another conversation. Read together:
+    /// the hook that follows it ends the attempt and writes the record in one hold of this lock.
+    fn current(&self, cfg: &Config) -> Res<Option<(Agent, Attempt)>> {
         let _lock = agent::lock()?;
-        let current = agent::load(&a.name)?.ok_or_else(unconfirmed)?;
-        if !self.owns(&current, pane) || Attempt::load(&cfg.home, &a.name)?.nonce != self.attempt.nonce { return Err(unconfirmed()) }
+        let now = agent::load(&self.before.name)?.ok_or_else(unconfirmed)?;
+        if !self.attempt.same_member(&now) { return Err(super::original_changed()) }
+        if !self.attempt.matches(&now) { return Ok(None) }
+        let attempt = Attempt::load(&cfg.home, &now.name)?;
+        if attempt.nonce == self.attempt.nonce { Ok(Some((now, attempt))) } else { Err(unconfirmed()) }
+    }
+
+    /// The program ended, or never came up in `pane`: the conversation is as it was before this attempt.
+    fn failed(&self, cfg: &Config, pane: Option<&str>) -> Res<Seen> {
+        let _lock = agent::lock()?;
+        let Some((now, _)) = self.current(cfg)? else { return Ok(Seen::Elsewhere) };
+        if now.pane_id.as_deref() != pane { return Err(unconfirmed()) }
+        let name = now.name.clone();
         let reason = crate::lang::tr("程序在接回原对话前已退出，可重试。", "The program exited before resuming the original conversation. You can retry.");
-        agent::save(&Agent { status: Status::Exited, status_since: now_secs(), asleep: self.attempt.was_asleep, ..current })?;
-        clear(&cfg.home, &a.name)?;
-        if self.attempt.was_asleep { sleep_log::record(Event::WakeFailed, &a.name, reason); }
+        agent::save(&Agent { status: Status::Exited, status_since: now_secs(), asleep: self.attempt.was_asleep, ..now })?;
+        clear(&cfg.home, &name)?;
+        if self.attempt.was_asleep { sleep_log::record(Event::WakeFailed, &name, reason); }
         Err(reason.to_owned())
     }
 }

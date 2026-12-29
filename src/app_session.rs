@@ -601,8 +601,11 @@ pub(crate) fn create_agent_in(
 }
 
 /// Restarts an exited agent: in place when its dead pane is still there, otherwise in a new session.
+///
+/// This is what a click asks for. It delivers nothing, so only a start that failed is an error: one whose program runs
+/// and has not shown the conversation yet goes on by itself (`wake::recheck`).
 pub fn resume_agent(cfg: &Config, name: &str) -> Res<()> {
-    restart_agent(cfg, name, false, None)
+    restart_agent(cfg, name, false, None).map(|_| ())
 }
 
 /// The member the user selected, as it appeared when they requested the original conversation.
@@ -633,11 +636,22 @@ pub(crate) fn original_changed() -> String {
 }
 
 pub fn resume_original(cfg: &Config, name: &str, expected: &Original<'_>) -> Res<()> {
-    restart_agent(cfg, name, false, Some(Exact::Member(expected)))
+    match restart_agent(cfg, name, false, Some(Exact::Member(expected)))? {
+        wake::Seen::Back => Ok(()),
+        // Its caller opens the member only once it is confirmed.
+        wake::Seen::NotYet => Err(wake::unconfirmed()),
+        wake::Seen::Elsewhere => Err(original_changed()),
+    }
 }
 
-pub(crate) fn wake_for_delivery(cfg: &Config, before: &Agent) -> Res<()> {
-    restart_agent(cfg, &before.name, false, Some(Exact::Recipient(before)))
+/// Wakes `before` for a message. `true` once its conversation is proven back; `false` when the program started for it
+/// still runs and has not shown it: a message may then be queued for it, and waits in the queue for that proof.
+pub(crate) fn wake_for_delivery(cfg: &Config, before: &Agent) -> Res<bool> {
+    match restart_agent(cfg, &before.name, false, Some(Exact::Recipient(before)))? {
+        wake::Seen::Back => Ok(true),
+        wake::Seen::NotYet => Ok(false),
+        wake::Seen::Elsewhere => Err(original_changed()),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -662,7 +676,7 @@ impl Exact<'_> {
 /// that never began starts fresh, and so does an older record with no session id, where "the latest conversation in
 /// this folder" (`--continue`) could be another one (#315).
 pub fn retry_agent(cfg: &Config, name: &str) -> Res<()> {
-    restart_agent(cfg, name, true, None)
+    restart_agent(cfg, name, true, None).map(|_| ())
 }
 
 /// The command a relaunch runs for `intent` (`Agent::launch_intent`); the app's and the workbench's relaunches share it.
@@ -675,7 +689,7 @@ pub fn launch_for(intent: &agent::LaunchIntent, record: &Agent, shifu: &str, set
     }
 }
 
-fn restart_agent(cfg: &Config, name: &str, retry: bool, original: Option<Exact<'_>>) -> Res<()> {
+fn restart_agent(cfg: &Config, name: &str, retry: bool, original: Option<Exact<'_>>) -> Res<wake::Seen> {
     agent::check_name(name)?;
     let initial = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     if let Some(want) = original { want.check(cfg, &initial)?; }
@@ -697,7 +711,10 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool, original: Option<Exact<'
     let pending = relaunch_locked(cfg, &tmux, name, retry, false, original)?;
     drop(starting);
     drop(membership);
-    if let Some(wake) = pending { wake.verify(cfg, &tmux)?; }
+    let seen = match pending {
+        Some(wake) => wake.verify(cfg, &tmux, wake::patience(original.is_some()))?,
+        None => wake::Seen::Back,
+    };
     if let Some(want) = original {
         let now = agent::load(name)?.ok_or_else(original_changed)?;
         want.check(cfg, &now)?;
@@ -705,7 +722,7 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool, original: Option<Exact<'
             return Err(original_changed());
         }
     }
-    Ok(())
+    Ok(seen)
 }
 
 /// `restart_agent` for a caller that holds the agent's `Launch` and the socket's `Tmux::start_lock`, as Restart does
@@ -1365,7 +1382,7 @@ pub fn restart_conversation(cfg: &Config, name: &str, confirmed: bool) -> Res<()
     }
     let pending = relaunch_locked(cfg, &tmux, name, false, true, None)?;
     drop(_starting);
-    if let Some(wake) = pending { wake.verify(cfg, &tmux)?; }
+    if let Some(wake) = pending { wake.verify(cfg, &tmux, wake::patience(false))?; }
     Ok(())
 }
 

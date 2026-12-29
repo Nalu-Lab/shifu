@@ -333,12 +333,15 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         return Err("queued input currently supports Codex and Claude conversations".into());
     }
     let answer = crate::ask_you::question_of(id, sent_as).is_some();
+    // Being woken for its saved conversation: the message is that conversation's, and held until it is proven back.
+    let waking = agent.status == Status::Starting && agent.named_session().is_some() && crate::app_session::wake::pending(home, &agent.name);
     if reply.is_none() && !matches!(
         agent.status,
         Status::Running | Status::Idle | Status::NeedsReply
     )
         // The answer to a question is taken here too, and held until the approval is over or the start is done.
         && !(answer && matches!(agent.status, Status::NeedsApproval | Status::Starting))
+        && !waking
     {
         return Err("conversation cannot receive queued input in its current state".into());
     }
@@ -1063,7 +1066,19 @@ pub struct InboxPump {
     /// One fingerprint per current member, derived from the history already read by delivery.
     /// None means that scan failed; message bodies and receipt ID lists are not retained.
     pending_state: HashMap<String, Option<u64>>,
+    /// Per conversation, the wake its record was last looked at for (`recheck_wake`).
+    wakes: HashMap<String, WakeLook>,
 }
+
+/// What a conversation's record of revision `rev` said about a wake: nobody has confirmed one yet, since when this pump
+/// knows of it, and when it last looked.
+struct WakeLook {
+    rev: u64,
+    unconfirmed: Option<(Instant, Instant)>,
+}
+
+/// The longest a wake nobody confirmed goes without another look, however long its program sits at a menu.
+const WAKE_RECHECK: Duration = Duration::from_secs(10);
 
 /// An inbox held because its conversation has ended (asleep included), as its last scan read it. Only a change to the
 /// folder or to the record (the status shown included), the held message's deadline or its stop file can end that
@@ -1113,6 +1128,7 @@ impl InboxPump {
         self.held.retain(|name, _| agents.iter().any(|a| &a.name == name));
         self.pending_state.retain(|name, _| agents.iter().any(|a| &a.name == name));
         self.parked.retain(|name, _| agents.iter().any(|a| &a.name == name));
+        self.wakes.retain(|name, _| agents.iter().any(|a| &a.name == name));
         let start = self.last_served.as_ref()
             .and_then(|name| agents.iter().position(|a| &a.name == name))
             .map_or(0, |index| index + 1);
@@ -1169,6 +1185,10 @@ impl InboxPump {
         tmux: &Tmux,
         serialize: &mut impl FnMut(&str, &mut dyn FnMut() -> Res<()>) -> Res<()>,
     ) -> Res<bool> {
+        if self.recheck_wake(home, agent, tmux) {
+            // Settled just now, which `agent` does not show yet: the next tick has the record as it is.
+            return Ok(false);
+        }
         if self.parked.get(&agent.name).is_some_and(|parked| parked.holds(agent)) {
             // Held as the last scan found it.
             return Ok(false);
@@ -1187,6 +1207,29 @@ impl InboxPump {
             self.parked.insert(agent.name.clone(), park);
         }
         result
+    }
+
+    /// A wake whose caller stopped waiting before the conversation was proven back is looked at again here, by the
+    /// tick that visits every conversation anyway, so that its messages go in and it stops showing as starting with
+    /// nobody doing anything (#637). `true` when that look settled it.
+    ///
+    /// A conversation with no such wake costs nothing: a wake is written down before the record that starts it, so its
+    /// file is looked for once per saved record. One that lasts is looked at less and less often, after an eighth of
+    /// the time it has lasted, so a message never waits much longer than the start itself took.
+    fn recheck_wake(&mut self, home: &Path, agent: &Agent, tmux: &Tmux) -> bool {
+        use crate::app_session::wake;
+        if self.wakes.get(&agent.name).is_none_or(|look| look.rev != agent.rev) {
+            let known = self.wakes.get(&agent.name).and_then(|look| look.unconfirmed);
+            let now = Instant::now();
+            let unconfirmed = wake::pending(home, &agent.name).then(|| known.unwrap_or((now, now)));
+            self.wakes.insert(agent.name.clone(), WakeLook { rev: agent.rev, unconfirmed });
+        }
+        let Some((since, last)) = self.wakes.get_mut(&agent.name).and_then(|look| look.unconfirmed.as_mut()) else { return false };
+        if last.elapsed() < (*last - *since).div_f32(8.0).min(WAKE_RECHECK) { return false; }
+        *last = Instant::now();
+        let settled = wake::recheck(home, tmux, &agent.name);
+        if settled { self.wakes.remove(&agent.name); }
+        settled
     }
 
     /// One conversation's inbox. `held` is set when its first queued message stays queued, and `park` when nothing
