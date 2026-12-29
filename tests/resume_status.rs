@@ -439,8 +439,16 @@ case " $* " in
     esac
     ;;
   *" new-session "*|*" respawn-pane "*)
-    # The agent's own command, as `shifu _with-token <file> <launch>` would run it (and the one-shot file it reads).
-    (eval "set -- $last"; if [ "$2" = _with-token ]; then rm -f "$SHIFU_HOME/launch-tokens/$3"; printf '%s' "$4"; else printf '%s' "$last"; fi) > "$SHIFU_HOME/launch.txt"
+    # Capture the agent command from `shifu _with-token [--codex] <id> <launch>`.
+    (eval "set -- $last"
+     if [ "$2" = _with-token ]; then
+       shift 2
+       if [ "$1" = --codex ]; then shift; fi
+       if [ "$1" != - ]; then rm -f "$SHIFU_HOME/launch-tokens/$1"; fi
+       printf '%s' "$2"
+     else
+       printf '%s' "$last"
+     fi) > "$SHIFU_HOME/launch.txt"
     case "$SHIFU_TEST_RESTORE" in
       # The agent's hook knows its name from the pane's own environment (-e SHIFU_ID=...), not from the server's.
       asleep-tell)
