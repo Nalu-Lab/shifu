@@ -1,0 +1,2 @@
+- 使用新窗格或保存新的 Markdown 文件时，师傅会释放旧窗格和文件已用完的锁。同一窗格的输入、同一文件的保存仍会分别使用原来的锁。（还没装）
+- As you use new panes or save new Markdown files, Shifu drops unused locks for earlier panes and files. Pending input and saves still share the same locks.

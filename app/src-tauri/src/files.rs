@@ -27,6 +27,9 @@ static SAVE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock:
 
 fn save_lock(target: &Path) -> Arc<Mutex<()>> {
     let mut locks = SAVE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = locks.get(target) { return lock.clone(); }
+    // Every writer and waiter owns a clone. A new path can forget locks only the map still owns.
+    locks.retain(|_, lock| Arc::get_mut(lock).is_none());
     locks.entry(target.to_path_buf()).or_default().clone()
 }
 
@@ -381,6 +384,28 @@ mod tests {
         std::fs::write(&path, b"This is not a Word document.").unwrap();
         assert!(docx_preview(path.to_str().unwrap()).unwrap_err().contains("默认程序"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unused_locks_do_not_build_up_across_markdown_paths() {
+        let dir = crate::test_dir::TestDir::new("markdown-locks");
+        let current = dir.join("open.md");
+        let saving = save_lock(&current);
+        let held = saving.lock().unwrap();
+        let retained = || SAVE_LOCKS.lock().unwrap().keys().filter(|path| path.starts_with(&*dir)).count();
+        for n in 0..10_000 {
+            // An unrelated concurrent save may sweep the new path as soon as we release it.
+            let recent = save_lock(&dir.join(format!("{n}.md")));
+            assert_eq!(retained(), 2, "only the two paths still in use should remain");
+            drop(recent);
+        }
+        let same = save_lock(&current);
+        assert!(Arc::ptr_eq(&saving, &same));
+        assert!(same.try_lock().is_err());
+        drop(held);
+        drop((saving, same));
+        let _last = save_lock(&dir.join("last.md"));
+        assert_eq!(retained(), 1, "only the last path should remain");
     }
 
     #[test]
