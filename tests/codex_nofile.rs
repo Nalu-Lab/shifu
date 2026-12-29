@@ -22,7 +22,7 @@ if "-c" in sys.argv:
     assert sum(arg.startswith("hooks.") and "hook codex" in arg for arg in sys.argv) == 7
     saved = "0199a2b4-1111-7000-8000-00000000000" + ("2" if os.getcwd().endswith("second") else "1")
     if sys.argv[1] == "resume": assert sys.argv[-1] == saved
-    print("resume" if sys.argv[1] == "resume" else "new", "token" if os.getenv("SHIFU_COMPUTER_TOKEN") else "no-token")
+    print("resume" if sys.argv[1] == "resume" else "new", "token" if os.getenv("SHIFU_COMPUTER_TOKEN") else "no-token", os.getenv("TEST_COMPANION", "own"))
     def run(argv):
         try:
             subprocess.run(argv, input=json.dumps({"session_id":saved}).encode(), capture_output=True, check=True)
@@ -59,6 +59,7 @@ impl Fixture {
         // A separately configured companion may only understand the original two arguments.
         common::write_script(&home.join("companion"), r#"#!/bin/sh
 if [ "$1" = _with-token ] && [ "$#" -ne 3 ]; then echo "unexpected launcher arguments"; exit 2; fi
+export TEST_COMPANION=companion
 exec "$TEST_SHIFU" "$@"
 "#);
         let fixture = Self { home, server, desktop };
@@ -138,8 +139,10 @@ fn hard_limit() -> u64 {
 fn a_low_limit_server_can_start_and_resume_independent_codex_panes() {
     let hard = hard_limit();
     if hard < 512 { return; } // Cannot exercise the post-256 workload on this host.
-    let expected = |phase: &str| format!("{} {hard}\n{phase} token\nhook ok\nexec ok", hard.min(4096));
     for desktop in [true, false] {
+        // The desktop's panes start through the separately configured copy, on every start.
+        let by = if desktop { "companion" } else { "own" };
+        let expected = |phase: &str| format!("{} {hard}\n{phase} token {by}\nhook ok\nexec ok", hard.min(4096));
         let f = Fixture::start(256, hard, desktop);
         for (project, id) in [("first", "0199a2b4-1111-7000-8000-000000000001"), ("second", "0199a2b4-1111-7000-8000-000000000002")] {
             assert_eq!(f.open("codex", project), expected("new"));
@@ -161,7 +164,7 @@ fn codex_preserves_higher_limits_and_respects_the_hard_cap() {
         if host < hard { continue; }
         let f = Fixture::start(soft, hard, false);
         let outcome = if expected == 256 { "EMFILE" } else { "ok" };
-        assert_eq!(f.open("codex", "first"), format!("{expected} {hard}\nnew token\nhook {outcome}\nexec {outcome}"));
+        assert_eq!(f.open("codex", "first"), format!("{expected} {hard}\nnew token own\nhook {outcome}\nexec {outcome}"));
         assert_eq!(f.open("other-agent", "sibling"), format!("{soft} {hard}"));
     }
 }
@@ -171,5 +174,5 @@ fn the_limit_still_applies_if_no_launch_token_can_be_written() {
     if hard_limit() < 512 { return; }
     let f = Fixture::start(256, 512, true);
     fs::write(f.home.join("launch-tokens"), "occupied").unwrap();
-    assert_eq!(f.open("codex", "first"), "512 512\nnew no-token\nhook ok\nexec ok");
+    assert_eq!(f.open("codex", "first"), "512 512\nnew no-token own\nhook ok\nexec ok");
 }

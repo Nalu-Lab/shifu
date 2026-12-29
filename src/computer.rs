@@ -58,10 +58,10 @@ pub fn with_launch_token(shifu: &str, launch: &str, agent: &crate::agent::Agent)
 fn codex_pane_command(command: String, with_token: bool) -> String {
     use crate::launch::sh_quote;
     // On one line: csh and tcsh refuse a line break in quotes, and the pane's command goes through the login shell.
+    // No variables: assigning one the person exports would change what Codex gets.
     const LIMIT: &str = concat!(
-        r#"soft=$(ulimit -Sn); if [ "$soft" != unlimited ] && [ "$soft" -lt 4096 ]; then target=$(ulimit -Hn); "#,
-        r#"if [ "$target" = unlimited ] || [ "$target" -gt 4096 ]; then target=4096; fi; "#,
-        r#"ulimit -Sn "$target" 2>/dev/null || :; fi; "#);
+        r#"[ "$(ulimit -Sn)" = unlimited ] || [ "$(ulimit -Sn)" -ge 4096 ] || ulimit -Sn 4096 2>/dev/null"#,
+        r#" || ulimit -Sn "$(ulimit -Hn)" 2>/dev/null; "#);
     let (run, args) = if with_token {
         (r#"exec "$@""#, command)
     } else {
@@ -816,15 +816,36 @@ fn option(command: &str, flag: &str) -> Option<(&'static str, &'static str)> {
 
 #[cfg(test)]
 mod tests {
-    /// tmux gives a pane's command to the person's login shell, whichever that is.
+    /// tmux gives a pane's command to the person's login shell, whichever that is. Codex gets the higher limit and the
+    /// person's variables as they were.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_codex_pane_command_starts_under_every_login_shell() {
-        for shell in ["/bin/zsh", "/bin/bash", "/bin/ksh", "/bin/dash", "/bin/csh", "/bin/tcsh"] {
-            for (command, with_token) in [("/bin/echo 'it runs'", true), ("echo 'it runs'", false)] {
-                let out = std::process::Command::new(shell).arg("-c").arg(codex_pane_command(command.into(), with_token))
-                    .env("SHELL", shell).env("HOME", "/var/empty").output().unwrap();
-                assert_eq!(String::from_utf8_lossy(&out.stdout), "it runs\n", "{shell}, with a token: {with_token}: {}", String::from_utf8_lossy(&out.stderr));
+        use std::os::unix::process::CommandExt;
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: getrlimit writes one rlimit into the storage given.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        let show = r#"/bin/sh -c 'echo "$soft $target"; ulimit -Sn'"#;
+        for hard in [limit.rlim_max, 512] {
+            if hard > limit.rlim_max || hard < 256 { continue; }
+            for shell in ["/bin/zsh", "/bin/bash", "/bin/ksh", "/bin/dash", "/bin/csh", "/bin/tcsh"] {
+                for with_token in [true, false] {
+                    let mut pane = std::process::Command::new(shell);
+                    pane.arg("-c").arg(codex_pane_command(show.into(), with_token))
+                        // No startup file of the person running the test.
+                        .env_clear().env("PATH", "/usr/bin:/bin").env("SHELL", shell).env("HOME", "/var/empty")
+                        .env("soft", "mine").env("target", "arm64");
+                    // SAFETY: only setrlimit, in the forked child.
+                    unsafe {
+                        pane.pre_exec(move || {
+                            let low = libc::rlimit { rlim_cur: 256, rlim_max: hard };
+                            if libc::setrlimit(libc::RLIMIT_NOFILE, &low) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+                        });
+                    }
+                    let out = pane.output().unwrap();
+                    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("mine arm64\n{}\n", hard.min(4096)),
+                        "{shell}, with a token: {with_token}: {}", String::from_utf8_lossy(&out.stderr));
+                }
             }
         }
     }
