@@ -382,7 +382,8 @@ fn codex_screen(tmux: &Tmux, pane: &str) -> Option<String> {
     tmux.probe(&["capture-pane", "-e", "-p", "-t", pane]).ok().filter(|screen| !screen.contains("Resuming session"))
 }
 
-/// What macOS's `lsof` lists for `pids`. Nothing on a system without it; `None` when it gave no whole answer in time.
+/// What macOS's `lsof` lists for `pids`. Nothing on a system without it; `None` when it did not run, or gave no whole answer
+/// in time.
 fn open_files(pids: &[i32], what: &[&std::ffi::OsStr]) -> Option<String> {
     let pids = pids.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
     let mut cmd = std::process::Command::new("/usr/sbin/lsof");
@@ -390,7 +391,7 @@ fn open_files(pids: &[i32], what: &[&std::ffi::OsStr]) -> Option<String> {
     let limits = crate::subprocess::Limits { timeout: Duration::from_secs(1), max_bytes: 4 << 20, own_group: true };
     match crate::subprocess::run(&mut cmd, &limits) {
         Ok(o) => (!o.timed_out() && !o.stdout_truncated).then(|| String::from_utf8_lossy(&o.stdout).into_owned()),
-        Err(_) => Some(String::new()),
+        Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then(String::new),
     }
 }
 
