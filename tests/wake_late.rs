@@ -1022,7 +1022,8 @@ fn a_pane_that_cannot_be_looked_for_is_not_taken_for_none() {
 /// ended since has not.
 #[test]
 fn a_start_that_was_proven_meanwhile_takes_a_message() {
-    if elsewhere("a_start_that_was_proven_meanwhile_takes_a_message") { return }
+    // One second for the click: beside the other tests, the first start of a program just built can take a third of one.
+    if elsewhere_with("a_start_that_was_proven_meanwhile_takes_a_message", 10, false) { return }
     let world = World::new("claude-meanwhile");
     world.plan("box", "now");
     world.click().unwrap();
