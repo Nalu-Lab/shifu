@@ -341,7 +341,7 @@ pub(crate) fn receipt_home(home: &Path, a: &Agent) -> Res<Option<PathBuf>> {
 /// Codex can resume without a SessionStart hook. Accept only the expected local writer in
 /// the live pane and a rendered prompt. A prompt also appears *while* loading the session.
 ///
-/// The writer is `pid`, the pane's process, or a program it started: npm's `codex.js` and a wrapper script stay as the
+/// The writer is `pid`, the pane's process, or a program below it: npm's `codex.js` and a wrapper script can stay as the
 /// parent of the real one (#643). That one holds the lock when it is started with the `-c hooks…` flags Shifu passes
 /// (`launch`; seen with 0.180.0-alpha.5.1). Started without them, Codex leaves the lock to its background app-server daemon,
 /// which proves nothing here.
@@ -436,7 +436,8 @@ impl Wake {
     }
 
     /// Looks until the conversation is proven back, or until `until`: once at least. Only the launch lock for this member
-    /// remains held. The socket, task file, record and inbox are all available during this bounded wait.
+    /// remains held. The socket, task file, record and inbox are all available during this bounded wait. A kind that needs no
+    /// proof is waited for until its start has worked, whatever `until` says.
     pub(super) fn verify(&self, cfg: &Config, tmux: &Tmux, until: Instant) -> Res<Seen> {
         let until = if needs_proof(self.before.kind) { until } else { Instant::now() + STARTED };
         let mut delay = Duration::from_millis(20);

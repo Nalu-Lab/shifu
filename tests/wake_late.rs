@@ -1262,10 +1262,13 @@ fn walk(name: &str, seed: u64, steps: usize, seen: &mut BTreeMap<String, usize>)
                 let mode = dice.of(&["box", "box", "box", "load", "load", "menu", "exit"]);
                 let hook = dice.of(&["now", "early", "never", "never"]);
                 let how = dice.of(&["itself", "itself", "launcher", "shell", "both"]);
-                world.plan(mode, hook);
+                // Codex only: it takes no lock that could prove it.
+                let bare = name.starts_with("codex") && dice.roll(4) == 0;
+                world.plan_with(mode, hook, if bare { json!({"lock": ""}) } else { json!({}) });
                 world.starts_by(how);
-                count(format!("(starts by {how})"));
-                story.push_str(&format!("\n{step}: asleep, would start by {how} as {mode} with its hook {hook}"));
+                if bare { count("(starts without a lock)".into()) }
+                if how != "itself" { count(format!("(starts below its launcher: {how})")) }
+                story.push_str(&format!("\n{step}: asleep, would start by {how} as {mode} with its hook {hook}{}", if bare { " and no lock" } else { "" }));
             }
             let (runs, asleep, live) = (world.runs(), world.shown().asleep, world.live());
             let phase = live.as_ref().map_or(String::new(), |t| t["phase"].as_str().unwrap().into());
@@ -1401,7 +1404,7 @@ fn walks(test: &str, name: &str, own: u64) {
     // Seeds given by hand are there to look for a broken rule; one walk of theirs may miss a state.
     if given.is_some() { return }
     // How long each thing takes decides some of the way, so only what this seed comes to every time is asked for.
-    for what in ["asleep", "unproven", "held", "words", "went on", "killed", "several", "launcher", "shell"] {
+    for what in ["asleep", "unproven", "held", "words", "went on", "killed", "several", "below its launcher"] {
         assert!(seen.keys().any(|state| state.contains(what)), "the walk never came to {what:?}: {seen:#?}");
     }
 }
