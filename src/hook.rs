@@ -9,7 +9,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
-const LAST_MESSAGE_CHARS: usize = 300;
+pub(crate) const LAST_MESSAGE_CHARS: usize = 300;
 /// An approval's words: a command keeps its beginning.
 const WAITING_FOR_CHARS: usize = 200;
 /// A closing line is kept whole: real ones stay below this. The rest of a longer one is its end.
@@ -224,7 +224,7 @@ fn without_bold(line: &str) -> String {
 
 /// The reply's last line that says something, without its Markdown marks: where an agent says what it wants next.
 /// Commands and output inside code fences are not it. A long line keeps its end, since that is where the question is.
-fn closing_line(message: &str) -> Option<String> {
+pub(crate) fn closing_line(message: &str) -> Option<String> {
     let mut fenced = false;
     let prose: Vec<&str> = message
         .lines()
@@ -346,7 +346,10 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     } else if wordless || (!input.from_sub_agent && matches!(event, "UserPromptSubmit" | "PreInvocation")) {
         next.silent = true;
     }
-    next.waiting_for = if !status.is_waiting() {
+    next.waiting_for = if event == "SessionEnd" && agent.asks_person() {
+        // An end answers nothing: one put to sleep on a question (`app_session::close_idle`) still has it.
+        agent.waiting_for.clone()
+    } else if !status.is_waiting() {
         None
     } else if asks_user(tool) && matches!(event, "PreToolUse" | "PermissionRequest") {
         // An explicit question tool can itself quote the question. Preserve its
@@ -391,22 +394,6 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
         next.pending_work = false;
     }
     next.wait = wait_after(agent, &next, event, input);
-    // A turn began, or something of one came after it had finished (a sub-agent's call, Esc). Not a session that starts
-    // or ends: those begin nothing.
-    if (status == Status::Running && agent.status != Status::Running) || (agent.turn_done && !next.turn_done && TURN_EVENTS.contains(&event)) {
-        next.wait.begun += 1;
-    }
-    // What finished in one session says nothing of another: `/clear`, or `/resume` of one that was left on a question.
-    if next.session_id != agent.session_id {
-        next.wait.done = 0;
-    }
-    // Only the last thing a turn reported can say that all of it finished, and only its own Stop says so, not a failure: a
-    // reply that takes a finished one's place and asks something opens it again. Nor does a Stop that gives
-    // no words (`last_assistant_message`; Antigravity's has none): what it may have asked is not known here.
-    if TURN_EVENTS.contains(&event) {
-        let finished = event == "Stop" && input.last_message.is_some() && next.turn_done && !next.pending_work && next.wait.current.as_ref().is_some_and(|wait| wait.kind == WaitKind::TurnDone);
-        next.wait.done = if finished { next.wait.begun } else { 0 };
-    }
     // The app knows by this time which reply the person has read: one that takes the place of another, with no work seen
     // in between, is not read yet.
     if status == Status::NeedsReply && next.wait.seq != agent.wait.seq {
@@ -1096,54 +1083,23 @@ mod tests {
         assert!(!step(&agent(Status::Running), "Stop", r#"{"session_id":"s","fullyIdle":false}"#).turn_done);
     }
 
-    /// `begun` counts what starts something here, `done` says up to where all of it finished: together they outlast the
-    /// ends, sleeps and wakes that clear `turn_done` (#636).
+    /// The person has answered nothing when a conversation ends: its question stays until a turn begins (#636).
     #[test]
-    fn turns_are_counted_as_they_begin_and_a_conversation_is_settled_once_the_last_one_finished() {
+    fn an_end_keeps_the_question_it_ended_on_and_nothing_else() {
         let step = |a: &Agent, event: &str, raw: &str| apply_event(a, event, &parse_input(raw), 200);
-        let done = r#"{"session_id":"s","last_assistant_message":"Done."}"#;
-        let fresh = Agent { prompted: Some(false), ..agent(Status::Starting) };
-        let idle = step(&fresh, "SessionStart", r#"{"session_id":"s","source":"startup"}"#);
-        assert_eq!((idle.wait.begun, idle.settled()), (0, false), "no turn, so none that finished");
-        let running = step(&idle, "UserPromptSubmit", r#"{"session_id":"s"}"#);
-        assert_eq!((running.wait.begun, running.settled()), (1, false));
-        let busy = step(&step(&running, "PreToolUse", r#"{"session_id":"s","tool_name":"Bash"}"#), "PostToolUse", r#"{"session_id":"s","tool_name":"Bash"}"#);
-        assert_eq!((busy.wait.begun, busy.settled()), (1, false), "the same turn");
-        let finished = step(&busy, "Stop", done);
-        assert_eq!((finished.wait.begun, finished.wait.done, finished.settled()), (1, 1, true));
-        // Its end, a sleep, a wake and a compaction begin nothing and leave nothing open.
-        let ended = step(&finished, "SessionEnd", r#"{"session_id":"s"}"#);
-        assert_eq!((ended.turn_done, &ended.wait.begun, ended.settled()), (false, &1, true));
-        let back = step(&ended.relaunching(Status::Starting, false), "SessionStart", r#"{"session_id":"s","source":"resume"}"#);
-        assert_eq!((back.status, back.wait.begun, back.settled()), (Status::Idle, 1, true));
-        assert_eq!(step(&finished, "SessionStart", r#"{"session_id":"s","source":"compact"}"#).wait, finished.wait);
-        // What leaves something open: another turn, a question, work still coming, Esc, a sub-agent still at it.
-        assert!(!step(&back, "UserPromptSubmit", r#"{"session_id":"s"}"#).settled());
-        assert!(!step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"Merge?"}"#).settled());
-        assert!(!step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"Done.","session_crons":[{"id":"1"}]}"#).settled());
-        for (event, raw) in [("Interrupt", r#"{"session_id":"s"}"#), ("PostToolUse", r#"{"session_id":"s","tool_name":"Bash","agent_id":"sub-1"}"#)] {
-            let open = step(&finished, event, raw);
-            assert_eq!((open.wait.begun, open.settled()), (2, false), "{event}");
-            assert!(step(&step(&open, "UserPromptSubmit", r#"{"session_id":"s"}"#), "Stop", done).settled());
+        let end = r#"{"session_id":"s"}"#;
+        let running = Agent { session_id: Some("s".into()), ..agent(Status::Running) };
+        let asked = step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"All green.\n\nMerge?"}"#);
+        let ended = step(&asked, "SessionEnd", end);
+        assert_eq!((ended.status, ended.waiting_for.as_deref(), ended.turn_done, ended.asks_person()), (Status::Exited, Some("Merge?"), false, true));
+        // Also when the end is reported after the sleep was recorded, and in a record from before waits had ids.
+        assert!(step(&Agent { asleep: true, ..ended.clone() }, "SessionEnd", end).asks_person());
+        assert!(step(&Agent { wait: Default::default(), ..asked }, "SessionEnd", end).asks_person());
+        assert_eq!(step(&ended, "SessionStart", r#"{"session_id":"s","source":"resume"}"#).waiting_for, None);
+        assert_eq!(step(&ended, "UserPromptSubmit", end).waiting_for, None);
+        for (event, raw) in [("Stop", r#"{"session_id":"s","last_assistant_message":"Done."}"#), ("PermissionRequest", r#"{"session_id":"s","tool_name":"Bash","tool_input":{"command":"ls"}}"#)] {
+            assert_eq!(step(&step(&running, event, raw), "SessionEnd", end).waiting_for, None, "{event}");
         }
-        // Another reply in the place of the finished one, with no work seen in between.
-        let asks = step(&finished, "Stop", r#"{"session_id":"s","last_assistant_message":"Merge?"}"#);
-        assert!(asks.turn_done && !asks.settled() && !step(&asks, "SessionEnd", r#"{"session_id":"s"}"#).settled());
-        // A session that is left on a question is left open, whatever finishes in another; back in the same one, all stays.
-        let (left, other) = (step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"Merge?"}"#), r#"{"session_id":"o","last_assistant_message":"Done."}"#);
-        let there = step(&step(&step(&left, "SessionStart", r#"{"session_id":"o","source":"clear"}"#), "UserPromptSubmit", r#"{"session_id":"o"}"#), "Stop", other);
-        assert!(there.settled());
-        assert!(!step(&step(&there, "SessionStart", r#"{"session_id":"s","source":"resume"}"#), "SessionEnd", r#"{"session_id":"s"}"#).settled());
-        assert!(step(&there, "SessionStart", r#"{"session_id":"o","source":"resume"}"#).settled());
-        // A turn that failed did not finish, also where it is known to have left nothing running (Kimi).
-        let failed = step(&Agent { kind: agent::Kind::Kimi, ..running.clone() }, "StopFailure", r#"{"session_id":"s"}"#);
-        assert!(failed.turn_done && !failed.settled());
-        let unheard = step(&running, "Stop", r#"{"session_id":"s"}"#);
-        assert!(unheard.turn_done && !unheard.settled(), "it may have asked something");
-        // A record from before the counts says nothing either way, and is saved as it was.
-        let old = agent(Status::Exited);
-        assert!(!old.settled());
-        assert!(!serde_json::to_string(&old).unwrap().contains("begun"));
     }
 
     /// What Claude Code 2.1.357 sent when the API answered 429, with a background shell of that turn still running

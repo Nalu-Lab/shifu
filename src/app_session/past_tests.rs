@@ -55,18 +55,25 @@ impl System for World {
 }
 
 const STOP: &str = r#"{"session_id":"$","last_assistant_message":"Done."}"#;
+/// The end of a turn that does not tell Shifu what the reply said, as Antigravity's and Kimi's.
+const WORDLESS: &str = r#"{"session_id":"$"}"#;
+/// Every kind that can be resumed by its session, and so be in Past Tasks.
+const KINDS: [&str; 9] = ["claude", "codex", "codebuddy", "kimi", "antigravity", "stepfun", "qwen", "opencode", "pi"];
+
+fn stop_of(kind: Kind) -> &'static str { if matches!(kind, Kind::Antigravity | Kind::Kimi) { WORDLESS } else { STOP } }
 
 impl World {
     /// `t-1` holds `a` (Claude) and `b` (Codex), `t-2` holds `c` and `d`, and `e` is in no task. Each has one finished
     /// turn behind it and waits at its input box.
-    fn new(tag: &str) -> World {
+    fn new(tag: &str) -> World { World::of(tag, ["claude", "codex", "claude", "codex", "claude"]) }
+
+    fn of(tag: &str, kinds: [&str; 5]) -> World {
         let dir = TestDir::create(root().join(format!("past-{tag}"))).unwrap();
         for folder in ["agents", "asks", "inbox", "signoffs", "supervision", "snoozes"] { fs::create_dir(dir.path().join(folder)).unwrap(); }
         let cfg = Config { home: dir.path().to_path_buf(), socket: "past-tasks-private".into(), shifu_bin: "/fixture/shifu".into(), user_statusline: None };
         let mut world = World { cfg, bodies: Default::default(), dark: Default::default(), now: 1000, made: 0, dir };
         world.write_tasks(&[("t-1", &["a", "b"]), ("t-2", &["c", "d"])]);
-        for name in ["a", "b", "c", "d", "e"] {
-            let kind = if matches!(name, "b" | "d") { "codex" } else { "claude" };
+        for (name, kind) in EVERYONE.into_iter().zip(kinds) {
             let record: Agent = serde_json::from_value(json!({
                 "name": name, "kind": kind, "command": kind, "cwd": "/fixture/project", "created_at": 1, "status": "starting",
                 "status_since": 1, "window_id": "@1", "pane_id": "%1", "session_id": format!("{name}.0"), "last_message": null, "prompted": false
@@ -95,7 +102,8 @@ impl World {
 
     fn remove(&self, file: &str) { fs::remove_file(self.dir.path().join(file)).unwrap(); }
 
-    fn load(&self, name: &str) -> Agent { record(&self.cfg, name).unwrap() }
+    fn load(&self, name: &str) -> Agent { self.load_any(name).unwrap() }
+    fn load_any(&self, name: &str) -> Res<Agent> { record(&self.cfg, name) }
 
     /// Saved with a new revision, as `agent::save` does; any status but Exited ends a sleep.
     fn save(&self, record: &Agent) {
@@ -115,16 +123,60 @@ impl World {
     /// The person writes a prompt there.
     fn prompt(&mut self, name: &str) {
         self.with(name, |body| body.draft = false);
+        if self.load(name).kind == Kind::Antigravity { return self.hook(name, "PreInvocation", WORDLESS); }
         self.hook(name, "UserPromptSubmit", r#"{"session_id":"$","prompt":"go on"}"#);
         let mut record = self.load(name);
         record.wait.person += 1;
         self.save(&record);
     }
 
-    fn turn(&mut self, name: &str) { self.prompt(name); self.hook(name, "Stop", STOP); }
+    fn turn(&mut self, name: &str) { self.prompt(name); self.finish(name); }
+
+    fn finish(&mut self, name: &str) { let kind = self.load(name).kind; self.hook(name, "Stop", stop_of(kind)); }
+
+    /// Its record as the version before left one that reported its own end: without the line it had ended on.
+    fn forget_the_line(&self, name: &str) { let record = self.load(name); self.save(&Agent { waiting_for: None, wait: record.wait.ended(), ..record }); }
+
+    /// Whether main's rule moves the task (`snapshot` and `past_task_ready` at b135fb1c), on the same stand-ins.
+    fn moves_on_main(&self, id: &str) -> bool {
+        let Ok((_, members)) = task_now(&self.cfg, id) else { return false };
+        let home = &self.cfg.home;
+        let asks = |path: PathBuf| fs::read(path).ok().and_then(|data| serde_json::from_slice::<crate::bridge::Ask>(&data).ok());
+        records(&home.join("asks")).unwrap().into_iter().all(|(_, path)| asks(path).is_some())
+            && matches!(crate::sign::task_state(home, id), Ok(None | Some(crate::sign::SignState::SignedOff)))
+            && members.iter().all(|record| {
+                let received = |path: PathBuf| fs::read(path).ok().and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+                    .is_some_and(|message| matches!(message["phase"].as_str(), Some("received" | "cancelled")));
+                records(&home.join("inbox").join(&record.name)).unwrap().into_iter().all(|(_, path)| received(path))
+                    && self.ready_on_main(record)
+            })
+    }
+
+    fn ready_on_main(&self, record: &Agent) -> bool {
+        let home = &self.cfg.home;
+        if !resumable_later(record) || record.pending_work { return false; }
+        if record.approval.is_some() || matches!(record.status, Status::NeedsApproval | Status::Running | Status::Starting) { return false; }
+        if !record.asleep && !record.turn_done { return false; }
+        if record.wait.current.as_ref().is_some_and(|wait| matches!(wait.kind, WaitKind::Approval | WaitKind::QuestionTool | WaitKind::TurnQuestion)) { return false; }
+        if record.kind == Kind::Codex && self.questions(record.session_id.as_deref().unwrap()) != Ok(0) { return false; }
+        match crate::supervision::read(home, record) {
+            Ok(progress) if !progress.as_ref().is_some_and(|progress| progress.phase == "observing" || progress.phase == "stalled") => {}
+            _ => return false,
+        }
+        if crate::snooze::Snoozes::load(home).of(record, record.status, now_secs()).is_some() { return false; }
+        if crate::ask_you::unanswered(home, record).is_some() || inbox::undelivered(home, record) != Ok(0) { return false; }
+        if System::approval(self, &record.name).is_some() { return false; }
+        match System::status(self, record) {
+            Ok(Status::Exited) => record.asleep,
+            Ok(Status::NeedsReply) => self.at_rest(record).is_ok(),
+            _ => false,
+        }
+    }
 
     /// Shifu's own sleep (`close_idle`): by the record alone, or after the agent's own SessionEnd.
     fn sleep(&mut self, name: &str, told: bool) {
+        let record = self.load(name);
+        assert!(record.turn_done && record.status == Status::NeedsReply && !record.pending_work, "`closable` leaves this one awake");
         if told { self.hook(name, "SessionEnd", r#"{"session_id":"$"}"#); }
         self.with(name, |body| { body.live = false; body.draft = false; });
         let (record, now) = (self.load(name), self.tick());
@@ -282,7 +334,7 @@ fn a_turn_that_never_finished_is_not_taken_for_a_sleep() {
     world.forget_lost_panes();
     assert_eq!(world.load("a").status, Status::Exited);
     assert_eq!(world.verdict("t-1", &kept), Verdict::Returns);
-    assert!(world.look("t-1", None).unwrap().unclear[0].contains("not confirmed finished"));
+    assert!(world.look("t-1", None).unwrap().unclear[0].contains("open it again"));
 }
 
 // Cause 3 of #636.
@@ -326,8 +378,9 @@ fn a_restart_that_finds_boxes_unreadable_leaves_a_past_task_where_it_is_and_an_u
     assert_eq!(world.verdict("t-1", &kept), Verdict::Stays);
     world.with("b", |body| body.unread = true);
     assert_eq!(world.verdict("t-1", &kept), Verdict::Shows);
-    world.sleep("b", false);
-    assert_eq!(world.verdict("t-1", &kept), Verdict::Shows, "asleep, it is known no better");
+    world.lose_panes();
+    world.forget_lost_panes();
+    assert_eq!(world.verdict("t-1", &kept), Verdict::Shows, "ended, it is known no better");
     world.with("b", |body| body.unread = false);
     assert_eq!(world.verdict("t-1", &kept), Verdict::Stays);
 }
@@ -352,26 +405,29 @@ fn an_open_question_is_open_however_its_conversation_ended() {
         for (asked, name, ask) in [
             ("in words", "a", (&|w: &mut World| { w.prompt("a"); w.hook("a", "Stop", ASKS); }) as &dyn Fn(&mut World)),
             ("in the place of a finished reply", "a", &|w| w.hook("a", "Stop", ASKS)),
-            ("in words its agent did not tell", "a", &|w| { w.prompt("a"); w.hook("a", "Stop", r#"{"session_id":"$"}"#); }),
+            ("at the end of a long reply", "a", &|w| { w.prompt("a"); w.hook("a", "Stop", &long()); }),
             ("by tool", "a", &|w| { w.prompt("a"); w.hook("a", "PreToolUse", MENU); }),
             ("in the transcript", "b", &|w| w.with("b", |body| body.questions = 1)),
         ] {
-            // As Shifu writes the record now, and as older ones did: with an id for the wait and no count of turns, or with
-            // the last line of the reply alone.
-            for written in ["now", "without counts", "with the line alone"] {
+            // As Shifu writes the record now, as one from before waits had ids has it, and as the version before left one that
+            // reported its own end.
+            for written in ["now", "with the line alone", "by the version before"] {
                 let mut world = World::new("asked");
                 ask(&mut world);
                 let record = world.load(name);
-                match written {
-                    "now" => {}
-                    "without counts" => world.save(&Agent { wait: crate::agent::WaitRecord { begun: 0, done: 0, ..record.wait.clone() }, ..record }),
-                    _ => world.save(&Agent { wait: Default::default(), ..record }),
-                }
+                // One in an open question tool has no finished turn, and is not put to sleep.
+                if asked == "by tool" && how.contains("sleep") { continue; }
+                if written == "with the line alone" { world.save(&Agent { wait: Default::default(), ..record }); }
                 leave(&mut world, name);
+                if written == "by the version before" && how.contains("its own end") {
+                    world.forget_the_line(name);
+                    // That record has only the start of the reply: nothing in it says that it asked, as on main.
+                    if asked == "at the end of a long reply" { assert!(world.look("t-1", None).unwrap().reasons.is_empty()); continue; }
+                }
                 let found = world.look("t-1", None).unwrap();
                 assert!(!found.reasons.is_empty() || !found.unclear.is_empty(), "{asked}, written {written}, {how}: {found:?}");
                 // While the record still has the question, that is the reason given, not a doubt.
-                if name == "a" && world.load("a").waiting_for.is_some_and(|line| line.ends_with('?')) {
+                if name == "a" && (world.load("a").asleep || world.load("a").waiting_for.is_some_and(|line| line.ends_with('?'))) && asked != "by tool" {
                     assert_eq!(found.reasons, ["a: an answer or approval is pending"], "{asked}, written {written}, {how}");
                 }
             }
@@ -386,53 +442,71 @@ fn an_open_question_is_open_however_its_conversation_ended() {
     }
 }
 
-/// A record that does not say its last turn finished says nothing: it is from before turns were counted.
+/// Every finished task that main lets the person move can be moved, whatever its agents are and whoever wrote its records.
 #[test]
-fn a_conversation_whose_turns_were_never_counted_is_not_known_to_be_finished_until_its_next_one_is() {
-    for (how, leave) in ways_out() {
-        let mut world = World::new("uncounted");
-        let record = world.load("a");
-        world.save(&Agent { wait: crate::agent::WaitRecord { begun: 0, done: 0, ..record.wait.clone() }, ..record });
-        leave(&mut world, "a");
-        assert_eq!(world.look("t-1", None).unwrap().unclear, ["a: the last turn is not confirmed finished: none has been counted yet"], "{how}");
-        world.wake("a");
-        world.wake("b");
-        world.turn("a");
-        world.turn("b");
-        world.moved("t-1");
+fn a_finished_conversation_of_any_kind_can_be_moved_as_on_main() {
+    for kind in KINDS {
+        for old in [false, true] {
+            let mut world = World::of("kinds", [kind, "codex", "claude", "codex", "claude"]);
+            let record = world.load("a");
+            if old { world.save(&Agent { wait: Default::default(), ..record }); }
+            assert!(world.moves_on_main("t-1"));
+            let kept = world.moved("t-1");
+            world.lose_panes();
+            world.forget_lost_panes();
+            assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "{kind}");
+            if !matches!(kind, "claude" | "codex") { continue; }
+            // Also where what its record has of a reply ends on a question, and the reply does not, or an answered one does.
+            let quotes = format!(r#"{{"session_id":"$","last_assistant_message":"{}Yes."}}"#, "Is it done?\\n".repeat(25));
+            for (told, asked_before, end) in [(false, false, STOP), (true, false, STOP), (true, false, quotes.as_str()), (true, true, WORDLESS)] {
+                let mut world = World::of("kinds-asleep", [kind, "codex", "claude", "codex", "claude"]);
+                if asked_before { world.prompt("a"); world.hook("a", "Stop", ASKS); }
+                world.prompt("a");
+                world.hook("a", "Stop", end);
+                let record = world.load("a");
+                if old { world.save(&Agent { wait: Default::default(), ..record }); }
+                world.sleep("a", told);
+                assert!(world.moves_on_main("t-1"));
+                world.moved("t-1");
+            }
+        }
     }
 }
 
+/// As on main, and with what to do about it.
 #[test]
-fn a_task_whose_conversations_ended_without_sleeping_can_be_moved() {
+fn a_conversation_that_ended_without_sleeping_is_refused_until_it_has_finished_a_turn_again() {
     let mut world = World::new("ended");
-    // After a Mac restart: the panes are gone, and at the next start their records say so. Neither one is asleep.
+    let ended = "it ended without going to sleep: open it again and let it finish a turn first";
     world.lose_panes();
-    world.moved("t-1");
+    assert_eq!(world.look("t-1", None).unwrap().unclear, [format!("a: {ended}"), format!("b: {ended}")]);
     world.forget_lost_panes();
-    assert!(!world.load("a").asleep);
-    let kept = world.moved("t-1");
-    assert_eq!(world.verdict("t-1", &kept), Verdict::Stays);
-    // One that closed itself, or came back and ended again: its record no longer says its last turn finished.
-    world.wake("a");
-    world.hook("a", "SessionEnd", r#"{"session_id":"$"}"#);
-    world.lose_panes();
-    assert!(!world.load("a").turn_done);
+    assert_eq!(world.look("t-1", None).unwrap().unclear, [format!("a: {ended}"), format!("b: {ended}")]);
+    for name in ["a", "b"] { world.wake(name); }
+    assert_eq!(world.look("t-1", None).unwrap().unclear, ["a: the last turn is not confirmed finished", "b: the last turn is not confirmed finished"]);
+    for name in ["a", "b"] { world.turn(name); }
     world.moved("t-1");
-    // Something unfinished in it still keeps it in the list.
-    let refused = |change: &dyn Fn(&mut World)| {
-        let mut world = World::new("ended-unfinished");
-        change(&mut world);
-        world.lose_panes();
-        world.forget_lost_panes();
-        let found = world.look("t-1", None).unwrap();
-        assert_eq!(found.reasons.len() + found.unclear.len(), 1, "{found:?}");
-    };
-    refused(&|world| world.prompt("a"));
-    refused(&|world| { world.prompt("a"); world.hook("a", "Interrupt", r#"{"session_id":"$"}"#); });
-    refused(&|world| { let new = world.load("a"); world.save(&Agent { prompted: Some(false), turn_done: false, wait: Default::default(), ..new }); });
-    refused(&|world| world.hook("a", "PostToolUse", r#"{"session_id":"$","tool_name":"Bash","agent_id":"sub-1"}"#));
-    refused(&|world| { world.prompt("a"); world.hook("a", "Stop", r#"{"session_id":"$","last_assistant_message":"Done.","background_tasks":[{"id":"1"}]}"#); });
+}
+
+/// Names are used again: what an earlier conversation of the same name asked, or was asked, is not this one's.
+#[test]
+fn a_question_from_before_a_member_was_made_is_not_its_own() {
+    let mut world = World::new("name-again");
+    let made = Agent { created_at: 500, ..world.load("a") };
+    world.save(&made);
+    let ask = |world: &World, id: &str, at: u64| world.write(&format!("asks/{id}.json"),
+        &json!({"id": id, "asker": "a", "asker_title": "A", "target": "c", "target_title": "C", "question": "Which?", "pid": 1, "at": at}).to_string());
+    ask(&world, "ask-1", 499);
+    let kept = world.moved("t-1");
+    world.write("asks/ask-1.reply", "Yes");
+    assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "a late answer to the one before");
+    ask(&world, "ask-2", 500);
+    assert_eq!(world.verdict("t-1", &kept), Verdict::Returns, "its own");
+    // One from before questions had a time may be its own.
+    let kept = world.moved("t-1");
+    ask(&world, "ask-3", 0);
+    assert_eq!(world.verdict("t-1", &kept), Verdict::Returns);
+    world.tick();
 }
 
 #[test]
@@ -595,12 +669,12 @@ fn what_comes_while_a_task_is_looked_at_counts_against_it() {
     // Neither of these is in the mark: an observation that starts, and a late word of a sub-agent.
     let observe = |w: &World| w.write("supervision/a.json", &json!({"run_id": "r", "agent": "a", "session_id": "a.0", "cwd": "/fixture/project", "deadline": "", "batch": null,
         "completed": 1, "target": 2, "last_progress_at": 1, "phase": "observing", "error": null}).to_string());
-    let reopen = |w: &World| { let record = w.load("a"); w.save(&Agent { wait: crate::agent::WaitRecord { done: 0, ..record.wait.clone() }, ..record }); };
+    let reopen = |w: &World| { let record = w.load("a"); w.save(&Agent { turn_done: false, ..record }); };
     for kept in [None, Some(kept.as_str())] {
         assert_eq!(check_with(&world.cfg, "t-1", kept, &Meanwhile(&world, &observe)).unwrap().reasons, ["a: an active observation is pending"]);
         world.remove("supervision/a.json");
         let before = world.load("a");
-        assert_eq!(check_with(&world.cfg, "t-1", kept, &Meanwhile(&world, &reopen)).unwrap().unclear, ["a: the last turn is not confirmed finished"]);
+        assert_eq!(check_with(&world.cfg, "t-1", kept, &Meanwhile(&world, &reopen)).unwrap().reasons, ["a: the last turn is not confirmed finished"]);
         world.save(&before);
     }
     let message = |w: &World| w.message("a", "m", "received");
@@ -643,9 +717,12 @@ struct Truth {
     question: Option<String>,
     /// Its last turn is not over, was cut off, or left work behind.
     open: bool,
-    /// Nothing says that its last turn finished, until one more does: its record is from before turns were counted, or its
-    /// agent did not tell what the reply said.
-    uncounted: bool,
+    /// Its last reply was a long one: its record has only the start of it.
+    long: bool,
+    /// It fell asleep on a question in words under the version before, which kept no trace of it but the reply's start.
+    lost_the_line: bool,
+    /// Its record is one an older Shifu wrote.
+    old: bool,
     /// It came back by itself, or to a session of before, and was given nothing since.
     woken: bool,
     /// Its messages that have not reached it.
@@ -674,12 +751,14 @@ struct Walk {
 
 const EVERYONE: [&str; 5] = ["a", "b", "c", "d", "e"];
 const ASKS: &str = r#"{"session_id":"$","last_assistant_message":"Shall I merge?"}"#;
+/// The same question, past what a record keeps of a reply.
+fn long() -> String { format!(r#"{{"session_id":"$","last_assistant_message":"{}\n\nShall I merge?"}}"#, "What I did. ".repeat(40)) }
 const MENU: &str = r#"{"session_id":"$","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which one?"}]}}"#;
 
 impl Walk {
-    fn new(reached: BTreeMap<String, usize>, wrong: BTreeMap<String, (usize, String)>) -> Walk {
+    fn new(kinds: [&str; 5], reached: BTreeMap<String, usize>, wrong: BTreeMap<String, (usize, String)>) -> Walk {
         Walk {
-            world: World::new("walk"), truth: EVERYONE.iter().map(|name| (*name, Truth { how: "awake", ..Default::default() })).collect(),
+            world: World::of("walk", kinds), truth: EVERYONE.iter().map(|name| (*name, Truth { how: "awake", ..Default::default() })).collect(),
             elsewhere: EVERYONE.iter().map(|name| (*name, (1, Truth::default(), 0))).collect(),
             tasks: [("t-1", vec!["a", "b"]), ("t-2", vec!["c", "d"])].into(), past: HashMap::new(), asks: vec![], damage: None, signed: false, reached, wrong,
         }
@@ -701,7 +780,33 @@ impl Walk {
     /// Whether anything about this task cannot be told now.
     fn doubt(&self, id: &str) -> bool {
         self.damage.as_ref().is_some_and(|(_, _, whose)| whose.is_none_or(|name| self.task_of(name) == Some(id)))
-            || self.tasks[id].iter().any(|name| self.world.body(name).draft || self.world.body(name).unread || self.truth[name].uncounted)
+            || self.tasks[id].iter().any(|name| self.world.body(name).draft || self.world.body(name).unread)
+    }
+
+    /// The person was asked something here and has not answered, as far as anything Shifu ever kept can say.
+    fn asks(&self, name: &str) -> bool {
+        let truth = &self.truth[name];
+        truth.question.is_some() || truth.asked.iter().any(|asked| !(*asked == Asked::InWords && truth.lost_the_line))
+    }
+
+    /// Which tasks may be moved, whether they are in Past Tasks or not: main's rule, less those with a question open.
+    fn compare(&mut self, step: &str) {
+        for id in ["t-1", "t-2"] {
+            let on_main = self.world.moves_on_main(id);
+            let asks = self.tasks[id].iter().any(|name| self.asks(name));
+            let found = self.world.look(id, None);
+            let here = found.as_ref().is_ok_and(|found| found.reasons.is_empty() && found.unclear.is_empty());
+            let left = self.left(id);
+            if here != (on_main && !asks) {
+                self.wrong(format!("on main {on_main}, here {here}, with {left:?}"), || format!("{step}: {id}: {found:?}"));
+            }
+            for name in self.tasks[id].clone() {
+                let (kind, truth) = (self.world.load_any(name).map_or("", |record| record.kind.as_str()), self.truth[name].clone());
+                let old = if truth.old { ", an older record" } else { "" };
+                if here { self.note(&format!("may move: {kind} {}{old}", truth.how)); }
+            }
+            if let (true, false, [one]) = (on_main, here, &left[..]) { self.note(&format!("only main moves: {one}")); }
+        }
     }
 
     fn finished_one(&self, name: &str) -> bool {
@@ -720,13 +825,14 @@ impl Walk {
             let truth = &self.truth[name];
             let mut what: Vec<String> = truth.asked.iter().map(|asked| format!("{asked:?}")).collect();
             for (left, said) in [(truth.question.is_some(), "asked-you"), (truth.open, "open"), (!truth.messages.is_empty(), "messages"),
-                (self.world.body(name).approval, "approval"), (truth.uncounted, "uncounted")] { if left { what.push(said.into()); } }
+                (self.world.body(name).approval, "approval")] { if left { what.push(said.into()); } }
             (!what.is_empty()).then(|| format!("{} {}", what.join("+"), truth.how))
         }).collect()
     }
 
     /// The rule, both ways, for every task in Past Tasks.
     fn check(&mut self, step: &str) {
+        self.compare(step);
         for id in ["t-1", "t-2"] {
             let Some((mark, cause)) = self.past.get(id).cloned() else { continue };
             let verdict = self.world.verdict(id, &mark);
@@ -749,22 +855,19 @@ impl Walk {
         }
     }
 
-    /// The person moves the task, which goes through exactly when everything in it is finished and at rest.
+    /// The person moves the task. `compare` says of every state whether that goes through as it should.
     fn try_move(&mut self, id: &'static str) {
-        let ready = self.finished(id) && !self.doubt(id)
-            && self.tasks[id].iter().all(|name| !(self.truth[name].woken && self.world.body(name).live));
-        let left = self.left(id);
         match self.world.look(id, None) {
             Ok(found) if found.reasons.is_empty() && found.unclear.is_empty() => {
-                if !ready { return self.wrong(format!("moved with {left:?}"), || format!("{id}: {found:?}")); }
                 let awake = self.tasks[id].iter().filter(|name| self.world.body(name).live).count();
-                self.note(if awake == 0 { "moved ended" } else { "moved awake" });
+                self.note(if awake == 0 { "moved asleep" } else { "moved awake" });
+                // A question no record of the version before can show is gone for Shifu, as on main.
+                for name in self.tasks[id].clone() { if self.truth[name].lost_the_line { self.truth(name).asked.remove(&Asked::InWords); } }
                 self.past.insert(id, (found.fingerprint, false));
             }
-            found => {
-                if ready { self.wrong("refused with nothing left".into(), || format!("{id}: {found:?}")); }
+            _ => {
                 self.note("move refused");
-                if let [one] = &left[..] { self.note(&format!("refused: {one}")); }
+                if let [one] = &self.left(id)[..] { self.note(&format!("refused: {one}")); }
             }
         }
     }
@@ -772,7 +875,10 @@ impl Walk {
     fn step(&mut self, random: &mut Random) -> String {
         let name = random.of(&EVERYONE);
         let (truth, body) = (self.truth[name].clone(), self.world.body(name));
-        let (live, codex) = (body.live, matches!(name, "b" | "d"));
+        let kind = self.world.load_any(name).map_or(Kind::Other, |record| record.kind);
+        let (live, codex) = (body.live, kind == Kind::Codex);
+        // Only these are put to sleep, and only these say in words that they ask something.
+        let (sleeps, speaks) = (matches!(kind, Kind::Claude | Kind::Codex), !matches!(kind, Kind::Antigravity | Kind::Kimi));
         // It stands at its input box, whatever its last reply asked.
         let over = live && !truth.open && !body.approval;
         // Shifu's record of this one cannot be read: nothing Shifu does reaches it until it can.
@@ -782,7 +888,7 @@ impl Walk {
         if lost && random.below(3) > 0 { return "waiting".into(); }
         match action {
             // Shifu's own sleep, or a close by hand: neither asks what the last reply said (`toSleep`, `closable`).
-            0..=2 | 42 if over && !truth.woken && truth.messages.is_empty() && !body.draft => {
+            0..=2 | 42 if sleeps && over && !truth.woken && truth.messages.is_empty() && !body.draft => {
                 let told = random.below(2) == 0;
                 if told {
                     self.world.hook(name, "SessionEnd", r#"{"session_id":"$"}"#);
@@ -792,6 +898,11 @@ impl Walk {
                     self.check("sleeping (its program gone)");
                     let ended = self.world.load(name);
                     self.world.save(&Agent { asleep: true, ..ended });
+                    // Under the version before, when it was not in Past Tasks yet.
+                    if random.below(3) == 0 && self.task_of(name).is_none_or(|id| !self.past.contains_key(id)) {
+                        self.world.forget_the_line(name);
+                        *self.truth(name) = Truth { old: true, lost_the_line: truth.long, ..self.truth[name].clone() };
+                    }
                 } else {
                     self.world.with(name, |body| body.live = false);
                     self.truth(name).how = "ended";
@@ -832,7 +943,7 @@ impl Walk {
                 self.world.hook(name, "SessionStart", &format!(r#"{{"session_id":"{name}.{number}","source":"{source}"}}"#));
                 self.world.with(name, |live| live.questions = questions);
                 self.elsewhere.insert(name, (1 - number, Truth { messages: vec![], ..truth.clone() }, body.questions));
-                *self.truth(name) = Truth { uncounted: true, woken: true, messages: truth.messages, how: "awake", ..then };
+                *self.truth(name) = Truth { woken: true, messages: truth.messages, how: "awake", ..then };
                 said("switched-session")
             }
             // It ends by itself or its pane closes, told of or not, at any time.
@@ -842,15 +953,12 @@ impl Walk {
                 self.truth(name).how = "ended";
                 said("ended")
             }
-            // Its record as an older Shifu wrote it: the last line of the reply at most, or an id for the wait and no
-            // count of turns. There was no Past Tasks then.
+            // Its record as one from before waits had ids: the last line of the reply at most. There was no Past Tasks then.
             37..=39 if self.task_of(name).is_none_or(|id| !self.past.contains_key(id)) => {
                 let record = self.world.load(name);
                 // The count of the person's prompts stays: the questions asked here with `--you` go by it.
-                let line = crate::agent::WaitRecord { person: record.wait.person, ..Default::default() };
-                let wait = if random.below(3) == 0 { crate::agent::WaitRecord { begun: 0, done: 0, ..record.wait.clone() } } else { line };
-                self.world.save(&Agent { wait, ..record });
-                self.truth(name).uncounted = true;
+                self.world.save(&Agent { wait: crate::agent::WaitRecord { person: record.wait.person, ..Default::default() }, ..record });
+                self.truth(name).old = true;
                 said("written-by-an-older-Shifu")
             }
             40 | 41 if codex => {
@@ -899,8 +1007,8 @@ impl Walk {
             12..=14 if !truth.messages.is_empty() && !body.draft && !(live && truth.asked.contains(&Asked::ByTool)) => {
                 if !live { self.world.wake(name); }
                 for id in &truth.messages { self.world.message(name, id, "received"); }
-                self.world.hook(name, "UserPromptSubmit", r#"{"session_id":"$","prompt":"m"}"#);
-                self.world.hook(name, "Stop", STOP);
+                self.world.hook(name, if kind == Kind::Antigravity { "PreInvocation" } else { "UserPromptSubmit" }, r#"{"session_id":"$","prompt":"m"}"#);
+                self.world.finish(name);
                 *self.truth(name) = Truth { asked: truth.asked.into_iter().filter(|asked| *asked == Asked::InTranscript).collect(), question: truth.question,
                     how: "awake", ..Default::default() };
                 said("delivered")
@@ -916,9 +1024,10 @@ impl Walk {
                 self.check("working");
                 match random.below(10) {
                     0 => { self.world.hook(name, "Interrupt", r#"{"session_id":"$"}"#); said("interrupted") }
-                    1..=3 => {
-                        self.world.hook(name, "Stop", ASKS);
-                        self.truth(name).open = false;
+                    1..=3 if speaks => {
+                        let long_one = random.below(2) == 0;
+                        self.world.hook(name, "Stop", if long_one { long() } else { ASKS.into() }.as_str());
+                        *self.truth(name) = Truth { open: false, long: long_one, ..self.truth[name].clone() };
                         self.truth(name).asked.insert(Asked::InWords);
                         said("ended-on-a-question")
                     }
@@ -931,12 +1040,12 @@ impl Walk {
                         said("wants-approval")
                     }
                     7 => {
-                        self.world.hook(name, "Stop", r#"{"session_id":"$"}"#);
-                        *self.truth(name) = Truth { open: false, uncounted: true, ..self.truth[name].clone() };
+                        self.world.hook(name, "Stop", WORDLESS);
+                        self.truth(name).open = false;
                         said("ended-without-its-words")
                     }
                     6 => { self.world.hook(name, "PreToolUse", MENU); self.truth(name).asked.insert(Asked::ByTool); said("asks-by-tool") }
-                    _ => { self.world.hook(name, "Stop", STOP); self.truth(name).open = false; said("finished-a-turn") }
+                    _ => { self.world.finish(name); self.truth(name).open = false; said("finished-a-turn") }
                 }
             }
             17 if live => {
@@ -1004,14 +1113,15 @@ impl Walk {
             }
             // The person clears what they had typed there.
             33 | 34 if live && body.draft => { self.world.with(name, |body| body.draft = false); said("undrafted") }
-            32 if over && !truth.woken => {
+            32 if speaks && over && !truth.woken => {
                 self.world.hook(name, "Stop", ASKS);
+                self.truth(name).long = false;
                 self.truth(name).asked.insert(Asked::InWords);
                 self.cause(name);
                 said("asks-after-all")
             }
             // The person sees to everything that waits there, and it finishes its turn.
-            27..=31 if !self.finished_one(name) || body.draft || truth.uncounted => {
+            27..=31 if !self.finished_one(name) || body.draft || !sleeps && !live => {
                 self.cause(name);
                 if !live { self.world.wake(name); }
                 for id in truth.messages { self.world.message(name, &id, "received"); }
@@ -1035,8 +1145,10 @@ fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one(
     let mut random = Random(0x636);
     let (mut reached, mut wrong) = (BTreeMap::new(), BTreeMap::new());
     let (rounds, steps) = (300, 80);
-    for _ in 0..rounds {
-        let mut walk = Walk::new(std::mem::take(&mut reached), std::mem::take(&mut wrong));
+    for round in 0..rounds {
+        // Every kind has its turn in every place.
+        let kinds = [KINDS[round % 9], "codex", KINDS[(round / 9) % 9], if round % 2 == 0 { "codex" } else { "claude" }, KINDS[(round + 4) % 9]];
+        let mut walk = Walk::new(kinds, std::mem::take(&mut reached), std::mem::take(&mut wrong));
         for _ in 0..steps {
             let did = walk.step(&mut random);
             walk.check(&did);
@@ -1050,8 +1162,13 @@ fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one(
     println!("Past Tasks walk: {} steps, {} kinds of state\n{}", rounds * steps, reached.len(), seen.join("\n"));
     let broken: Vec<_> = wrong.iter().map(|(what, (times, first))| format!("{times} times {what}\n    {first}")).collect();
     assert!(broken.is_empty(), "the rule was broken in {} ways:\n{}", broken.len(), broken.join("\n"));
-    for what in [
-        "moved ended", "moved awake", "move refused",
+    let mut floors: Vec<String> = KINDS.iter().map(|kind| format!("may move: {kind} awake")).collect();
+    floors.extend([
+        "moved asleep", "moved awake", "move refused",
+        "may move: claude asleep", "may move: codex asleep", "may move: claude awake, an older record", "may move: claude asleep, an older record",
+        "may move: codex awake, an older record", "may move: codex asleep, an older record", "may move: kimi awake, an older record", "may move: antigravity awake, an older record",
+        // What main moved with a question open: the two ways it had to lose one.
+        "only main moves: InWords awake", "only main moves: InWords asleep",
         // Without a cause.
         "Stays after slept", "Stays after sleeping", "Stays after woke", "Stays after restarted", "Stays after forgot-the-panes", "Stays after ended",
         "Stays after asked", "Stays after replied", "Stays after asked-you", "Stays after answered-you", "Stays after messaged", "Stays after delivered",
@@ -1069,10 +1186,9 @@ fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one(
         "refused: ByTool+open awake", "refused: ByTool+open ended", "refused: ByTool+open lost",
         "refused: InTranscript awake", "refused: InTranscript asleep", "refused: InTranscript ended", "refused: InTranscript lost",
         "refused: asked-you awake", "refused: asked-you asleep", "refused: asked-you ended", "refused: asked-you lost",
-        "refused: InWords+uncounted awake", "refused: InWords+uncounted asleep", "refused: InWords+uncounted ended", "refused: InWords+uncounted lost",
-        "refused: uncounted awake", "refused: uncounted asleep", "refused: uncounted ended", "refused: uncounted lost",
         "in Past Tasks: InTranscript awake", "in Past Tasks: InTranscript asleep", "in Past Tasks: InTranscript ended", "in Past Tasks: InTranscript lost",
-    ] {
+    ].map(String::from));
+    for what in &floors {
         assert!(reached.get(what).is_some_and(|times| *times >= 3), "the walk hardly reached {what:?}:\n{}", seen.join("\n"));
     }
 }

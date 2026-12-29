@@ -1065,11 +1065,6 @@ fn a_past_task_stays_through_a_real_sleep_and_a_lost_server() {
     let (empty, alone) = ("SHIFU_TEST_COMPOSER=", "SHIFU_TEST_ALONE=1");
     let (first, first_pid) = conversation_env(&socket, &home, "claude-first", Status::NeedsReply, Some("saved-1"), &[empty, alone]);
     let (second, second_pid) = conversation_env(&socket, &home, "claude-second", Status::NeedsReply, Some("saved-2"), &[empty, alone]);
-    // Each has one turn behind it, which its hooks counted.
-    let [first, second] = [first, second].map(|record| {
-        agent::save(&Agent { wait: agent::WaitRecord { begun: 1, done: 1, ..record.wait.clone() }, ..record.clone() }).unwrap();
-        agent::load(&record.name).unwrap().unwrap()
-    });
     write_new(&home.join("tasks.json"), &format!(r#"{{"current":"t-1","tasks":[{{"id":"t-1","project":"{0}","name":"Task","created_at":1,"agents":["claude-first","claude-second"]}}]}}"#, home.display()));
     let look = |kept: Option<&str>| app_session::past::check(&cfg, "t-1", kept, &|_| panic!("no Codex here")).unwrap();
     let moved = look(None);
@@ -1100,8 +1095,8 @@ fn a_past_task_stays_through_a_real_sleep_and_a_lost_server() {
     assert_eq!((after.status, after.asleep, after.pane_id.is_none()), (Status::Exited, false, true), "{launch:?}");
     assert_ne!(after.rev, second.rev);
     stays("their records written again");
-    // Neither asleep nor running, with nothing unfinished: such a task can be moved too.
-    assert!(look(None).unclear.is_empty());
+    // One that is not in Past Tasks is not moved so: only the first one is asleep.
+    assert_eq!(look(None).unclear, ["claude-second: it ended without going to sleep: open it again and let it finish a turn first"]);
 }
 
 /// Shifu's own sleep leaves running a conversation whose present launch holds a live computer-use grant (#511): waking

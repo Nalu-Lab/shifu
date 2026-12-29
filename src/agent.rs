@@ -137,19 +137,6 @@ pub struct WaitRecord {
     /// whoever sees that a turn began sees whose it is.
     #[serde(default)]
     pub person: u64,
-    /// How many times a turn began here, or something of one was reported while it stood finished. Unlike the status it
-    /// is not touched by the conversation ending, sleeping, waking or losing its pane, so whoever holds an older copy
-    /// can tell whether anything was started since (Past Tasks, `app_session::past`). 0 in records from before it.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub begun: u64,
-    /// What `begun` was when the last turn finished with words that ask nothing, leaving nothing running (`Agent::settled`); 0
-    /// while it has not.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub done: u64,
-}
-
-fn is_zero(count: &u64) -> bool {
-    *count == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,7 +156,7 @@ pub struct Wait {
 
 impl WaitRecord {
     pub fn is_empty(&self) -> bool {
-        *self == WaitRecord::default()
+        self.epoch.is_empty() && self.seq == 0 && self.current.is_none() && self.person == 0
     }
 
     /// A new wait, with the next id.
@@ -177,7 +164,7 @@ impl WaitRecord {
         let epoch = if self.epoch.is_empty() { new_epoch() } else { self.epoch.clone() };
         let seq = self.seq + 1;
         let id = format!("w-{epoch}-{seq}");
-        WaitRecord { epoch, seq, current: Some(Wait { id, kind, event: event.to_string(), key, call }), ..self.clone() }
+        WaitRecord { epoch, seq, current: Some(Wait { id, kind, event: event.to_string(), key, call }), person: self.person }
     }
 
     /// No wait on now; the epoch and the counts stay.
@@ -267,13 +254,6 @@ impl Agent {
             Some(wait) => matches!(wait.kind, crate::status::WaitKind::QuestionTool | crate::status::WaitKind::TurnQuestion),
             None => self.waiting_for.as_deref().is_some_and(crate::status::ends_on_question),
         }
-    }
-
-    /// Nothing is unfinished in it as far as its turns say: the last one that began also finished, asking nothing. Holds
-    /// after it ended, which `turn_done` does not survive (a sleep, a wake, its own SessionEnd). False for one never given
-    /// a turn, and when a record from before `WaitRecord::begun` cannot say.
-    pub fn settled(&self) -> bool {
-        self.wait.begun > 0 && self.wait.done == self.wait.begun
     }
 
     /// This record as a resume writes it before relaunching: `status` from now, and no finished turn on record

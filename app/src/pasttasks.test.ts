@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { deliverableLinks, PastTasks, PAST_TASKS_KEY, taskView, type PastCheck } from "./pasttasks";
+import { pastTaskError, deliverableLinks, PastTasks, PAST_TASKS_KEY, taskView, type PastCheck } from "./pasttasks";
 import type { AgentView } from "./format";
 import type { Task } from "./tasks";
 import type { Draft } from "./store";
@@ -435,6 +435,12 @@ describe("B5 Resume Original Conversation", () => {
 });
 
 import { originalResumeOffered, ORIGINAL_RESUME_KINDS_KEY } from "./pasttasks";
+it("says what to do about a conversation that ended without sleeping, in the words of the native check", () => {
+  const ended = "it ended without going to sleep: open it again and let it finish a turn first";
+  const other = pastTaskError("data: something new");
+  expect(pastTaskError(`data: ${ended}`)).not.toContain(other.slice(0, other.indexOf(": data")));
+  expect(pastTaskError(`data: ${ended}`)).toMatch(/^data: /);
+});
 it("keeps Resume Original Conversation off until that local kind is explicitly opted in", () => {
   const disk = storage();
   expect(originalResumeOffered("codex", disk)).toBe(false);

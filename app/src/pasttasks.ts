@@ -234,6 +234,7 @@ export function pastTaskError(error: unknown): string {
     ["original session identity is unavailable", tr("没有可核对的原会话身份", "original session identity is unavailable")],
     ["background work or a scheduled wakeup is pending", tr("仍有后台工作或计划唤醒", "background work or a scheduled wakeup is pending")],
     ["work or approval is pending", tr("仍在工作或等待审批", "work or approval is pending")],
+    ["it ended without going to sleep: open it again and let it finish a turn first", tr("它没有休眠就结束了：先重新打开它，让它答完一轮", "it ended without going to sleep: open it again and let it finish a turn first")],
     ["the last turn is not confirmed finished", tr("尚未确认上一轮回复结束", "the last turn is not confirmed finished")],
     ["an answer or approval is pending", tr("仍在等待回答或审批", "an answer or approval is pending")],
     ["an answer is pending", tr("仍在等待回答", "an answer is pending")],
