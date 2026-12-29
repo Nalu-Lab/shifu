@@ -10,8 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 struct Body {
     /// Its pane is there, with its program in it.
     live: bool,
-    /// Text typed into its input box and not sent.
-    draft: bool,
+    input: Input,
     /// Unanswered question tools in its transcript that no hook reported.
     questions: usize,
     /// Its transcript cannot be read now.
@@ -20,8 +19,42 @@ struct Body {
     approval: bool,
 }
 
+/// What its terminal shows of its input box.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Input {
+    #[default]
+    Empty,
+    /// One of `DRAFTS`, typed and not sent.
+    Draft(usize),
+    /// Not drawn yet, or drawn over: an agent that starts shows its history first.
+    Undrawn,
+}
+
+/// The first is short, the second reads like Codex's footer, and the others end in a prompt mark, under words or nothing
+/// (the fixtures of `inbox::box_surely_empty`).
+const DRAFTS: [&str; 4] = ["half a reply", "\n  GPT-5 migration plan\n  Preserve the customer notes.", "Explain this output\n  ❯", "\n  ❯"];
+
+/// The end of a conversation's terminal as `tmux capture-pane -e` gives it. Codex draws its box between two rules, or
+/// (older ones, `framed` false) with none.
+fn screen(kind: Kind, input: Input, framed: bool) -> String {
+    let codex = kind == Kind::Codex;
+    let said = if codex { "› an earlier prompt\n\n• Its answer\n" } else { "❯ an earlier prompt\n\n⏺ Its answer\n" };
+    let typed = match input {
+        Input::Undrawn => return said.into(),
+        Input::Draft(which) => DRAFTS[which],
+        Input::Empty if codex => "\x1b[2mAsk Codex to do anything\x1b[0m",
+        Input::Empty => "",
+    };
+    let rule = "─".repeat(40);
+    match (codex, framed) {
+        (true, true) => format!("{said}{rule}\n\x1b[1m›\x1b[0m {typed}\n{rule}\n  ? for shortcuts"),
+        (true, false) => format!("{said}\x1b[1m»\x1b[0m {typed}\n\n  \x1b[2mGPT-6.2-Sol xhigh · Main\x1b[0m\n  \x1b[2m← for agents · ? for shortcuts\x1b[0m"),
+        _ => format!("{said}{rule}\n❯ {typed}\n{rule}\n  ⏵⏵ bypass permissions on"),
+    }
+}
+
 /// Two tasks and a conversation in neither, as real records in a home of its own. Panes, transcripts and computer use
-/// are stood in for (`Body`).
+/// are stood in for (`Body`); what a terminal shows is read as the app reads it.
 struct World {
     cfg: Config,
     bodies: RefCell<HashMap<String, Body>>,
@@ -49,9 +82,13 @@ impl System for World {
         })
     }
     fn at_rest(&self, record: &Agent) -> Result<(), Stop> {
-        if self.body(&record.name).draft { Err(Stop::Unclear("the input box has a draft or cannot be read".into())) } else { Ok(()) }
+        if self.blank(record) { Ok(()) } else { Err(Stop::Unclear(format!("{}: the input box has a draft or cannot be read", record.name))) }
     }
-    fn drafted(&self, record: &Agent) -> bool { self.body(&record.name).draft && !self.dark.get() }
+    fn blank(&self, record: &Agent) -> bool {
+        let body = self.body(&record.name);
+        // `b` is the older Codex, `d` the newer.
+        body.live && !self.dark.get() && inbox::box_surely_empty(record.kind, &screen(record.kind, body.input, record.name != "b"))
+    }
 }
 
 const STOP: &str = r#"{"session_id":"$","last_assistant_message":"Done."}"#;
@@ -59,6 +96,9 @@ const STOP: &str = r#"{"session_id":"$","last_assistant_message":"Done."}"#;
 const WORDLESS: &str = r#"{"session_id":"$"}"#;
 /// Every kind that can be resumed by its session, and so be in Past Tasks.
 const KINDS: [&str; 9] = ["claude", "codex", "codebuddy", "kimi", "antigravity", "stepfun", "qwen", "opencode", "pi"];
+
+/// Those whose input box Shifu can read, and which it puts to sleep.
+const BOXES: [&str; 2] = ["claude", "codex"];
 
 fn stop_of(kind: Kind) -> &'static str { if matches!(kind, Kind::Antigravity | Kind::Kimi) { WORDLESS } else { STOP } }
 
@@ -122,7 +162,7 @@ impl World {
 
     /// The person writes a prompt there.
     fn prompt(&mut self, name: &str) {
-        self.with(name, |body| body.draft = false);
+        self.with(name, |body| body.input = Input::Empty);
         if self.load(name).kind == Kind::Antigravity { return self.hook(name, "PreInvocation", WORDLESS); }
         self.hook(name, "UserPromptSubmit", r#"{"session_id":"$","prompt":"go on"}"#);
         let mut record = self.load(name);
@@ -178,7 +218,7 @@ impl World {
         let record = self.load(name);
         assert!(record.turn_done && record.status == Status::NeedsReply && !record.pending_work, "`closable` leaves this one awake");
         if told { self.hook(name, "SessionEnd", r#"{"session_id":"$"}"#); }
-        self.with(name, |body| { body.live = false; body.draft = false; });
+        self.with(name, |body| { body.live = false; body.input = Input::Empty; });
         let (record, now) = (self.load(name), self.tick());
         if told { self.save(&Agent { asleep: true, ..record }); }
         else { self.save(&Agent { status: Status::Exited, status_since: now, turn_done: false, asleep: true, ..record }); }
@@ -194,7 +234,7 @@ impl World {
 
     /// The tmux server is gone, and every pane and unsent word with it.
     fn lose_panes(&self) {
-        for body in self.bodies.borrow_mut().values_mut() { body.live = false; body.draft = false; }
+        for body in self.bodies.borrow_mut().values_mut() { body.live = false; body.input = Input::Empty; }
     }
 
     /// What `Tmux::forget_lost_panes` then writes, at the next start of any conversation.
@@ -224,6 +264,22 @@ impl World {
         self.write(&format!("asks/{id}.json"), &json!({"id": id, "asker": name, "asker_title": "A", "target_title": "you", "question": "Which?", "pid": 1,
             "you": true, "session": record.session_id, "person": record.wait.person, "at": self.now}).to_string());
         id
+    }
+
+    /// `shifu ask --you` within a turn, whose reply then ends on the same words, or says nothing.
+    fn end_on_a_question(&mut self, name: &str, in_words: bool) -> String {
+        let (id, record) = (self.ask_you(name), self.load(name));
+        let mut input = parse_input(&if in_words { WHICH } else { WORDLESS }.replace('$', record.session_id.as_deref().unwrap()));
+        input.asked_you = (!in_words).then(|| "Which?".to_string());
+        let now = self.tick();
+        self.save(&apply_event(&record, "Stop", &input, now));
+        id
+    }
+
+    /// `shifu ask withdraw` outside a turn, as `ask_you::cmd_withdraw` writes it.
+    fn withdraw(&self, name: &str, id: &str) {
+        self.write(&format!("asks/{id}.withdrawn"), r#"{"at":1}"#);
+        if let Some(settled) = crate::ask_you::asks_nothing(&self.load(name), "Which?") { self.save(&settled); }
     }
 
     fn message(&self, to: &str, id: &str, phase: &str) {
@@ -351,30 +407,55 @@ fn a_state_that_cannot_be_read_shows_the_task_and_keeps_its_choice() {
         match good { Some(good) => world.write(file, good), None => world.remove(file) }
         assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "{file} can be read again");
     }
-    // A draft typed past Shifu's window is seen only in the box itself, asleep or not when the task was moved.
-    world.with("a", |body| body.draft = true);
-    assert_eq!(world.verdict("t-1", &kept), Verdict::Shows);
-    world.with("a", |body| body.draft = false);
-    world.sleep("a", false);
-    world.wake("a");
-    world.with("a", |body| body.draft = true);
-    assert_eq!(world.verdict("t-1", &kept), Verdict::Shows);
-    world.with("a", |body| body.draft = false);
-    assert_eq!(world.verdict("t-1", &kept), Verdict::Stays);
 }
 
-/// As the window opens its terminals are drawn again and a busy tmux answers late: a conversation that was found at rest,
-/// with nothing begun since, is at rest still. A move does ask for certainty. A transcript is another matter: only it
-/// can tell of a question no hook reported.
+/// A draft typed past Shifu's window is seen only in the box itself, asleep or not when the task was moved. The box is read
+/// as strictly as for a move: main's fixtures of a draft that looks like an empty box, in each layout.
 #[test]
-fn a_restart_that_finds_boxes_unreadable_leaves_a_past_task_where_it_is_and_an_unreadable_transcript_shows_it() {
+fn a_draft_in_a_members_box_shows_its_task_and_keeps_its_choice() {
+    for (task, name, kind) in [("t-1", "a", Kind::Claude), ("t-1", "b", Kind::Codex), ("t-2", "d", Kind::Codex)] {
+        let mut world = World::new("drafts");
+        assert_eq!(world.load(name).kind, kind);
+        let kept = world.moved(task);
+        for woken in [false, true] {
+            if woken { world.sleep(name, false); world.wake(name); }
+            for which in 0..DRAFTS.len() {
+                world.with(name, |body| body.input = Input::Draft(which));
+                assert_eq!(world.verdict(task, &kept), Verdict::Shows, "{name}, woken {woken}: {:?}", DRAFTS[which]);
+                assert_eq!(world.look(task, Some(&kept)).unwrap().unclear, [format!("{name}: the input box has a draft or cannot be read")]);
+                world.with(name, |body| body.input = Input::Empty);
+                assert_eq!(world.verdict(task, &kept), Verdict::Stays, "{name}, woken {woken}: cleared");
+            }
+        }
+    }
+}
+
+/// An agent that starts has not drawn its box yet: the task shows for as long as that is so, and its choice is never gone.
+#[test]
+fn a_wake_whose_box_is_not_drawn_yet_does_not_cost_a_past_task_its_choice() {
+    for (name, told) in [("a", false), ("a", true), ("b", false), ("b", true)] {
+        let mut world = World::new("starting");
+        let kept = world.moved("t-1");
+        world.sleep(name, told);
+        world.with(name, |body| { body.live = true; body.input = Input::Undrawn; });
+        world.save(&world.load(name).relaunching(Status::Starting, false));
+        assert_eq!(world.verdict("t-1", &kept), Verdict::Shows, "{name} starts");
+        world.hook(name, "SessionStart", r#"{"session_id":"$","source":"resume"}"#);
+        assert_eq!(world.verdict("t-1", &kept), Verdict::Shows, "{name} loads its conversation");
+        world.with(name, |body| body.input = Input::Empty);
+        assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "{name} is awake, given nothing");
+    }
+}
+
+/// A tmux that does not answer cannot say what stands in a box, nor a transcript that cannot be read whether it asks.
+#[test]
+fn a_tmux_or_a_transcript_that_cannot_be_read_shows_a_past_task_and_keeps_its_choice() {
     let mut world = World::new("dark");
     let kept = world.moved("t-1");
     world.dark.set(true);
-    assert_eq!(world.verdict("t-1", &kept), Verdict::Stays);
+    assert_eq!(world.verdict("t-1", &kept), Verdict::Shows);
     assert_eq!(world.look("t-1", None).unwrap().unclear.len(), 2);
-    world.sleep("b", false);
-    world.wake("b");
+    world.dark.set(false);
     assert_eq!(world.verdict("t-1", &kept), Verdict::Stays);
     world.with("b", |body| body.unread = true);
     assert_eq!(world.verdict("t-1", &kept), Verdict::Shows);
@@ -442,20 +523,26 @@ fn an_open_question_is_open_however_its_conversation_ended() {
     }
 }
 
-/// Every finished task that main lets the person move can be moved, whatever its agents are and whoever wrote its records.
+/// Every finished task that main lets the person move can be moved, whoever wrote its records: one of Claude and Codex
+/// conversations. Shifu cannot read the input box of any other kind of agent, so their tasks are refused, as on main.
 #[test]
-fn a_finished_conversation_of_any_kind_can_be_moved_as_on_main() {
+fn a_finished_claude_or_codex_conversation_can_be_moved_and_any_other_is_refused_as_on_main() {
     for kind in KINDS {
         for old in [false, true] {
             let mut world = World::of("kinds", [kind, "codex", "claude", "codex", "claude"]);
             let record = world.load("a");
             if old { world.save(&Agent { wait: Default::default(), ..record }); }
+            if !BOXES.contains(&kind) {
+                assert!(!world.moves_on_main("t-1"));
+                let found = world.look("t-1", None).unwrap();
+                assert_eq!((found.reasons.len(), found.unclear), (0, vec!["a: the input box has a draft or cannot be read".to_string()]), "{kind}");
+                continue;
+            }
             assert!(world.moves_on_main("t-1"));
             let kept = world.moved("t-1");
             world.lose_panes();
             world.forget_lost_panes();
             assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "{kind}");
-            if !matches!(kind, "claude" | "codex") { continue; }
             // Also where what its record has of a reply ends on a question, and the reply does not, or an answered one does.
             let quotes = format!(r#"{{"session_id":"$","last_assistant_message":"{}Yes."}}"#, "Is it done?\\n".repeat(25));
             for (told, asked_before, end) in [(false, false, STOP), (true, false, STOP), (true, false, quotes.as_str()), (true, true, WORDLESS)] {
@@ -486,6 +573,31 @@ fn a_conversation_that_ended_without_sleeping_is_refused_until_it_has_finished_a
     assert_eq!(world.look("t-1", None).unwrap().unclear, ["a: the last turn is not confirmed finished", "b: the last turn is not confirmed finished"]);
     for name in ["a", "b"] { world.turn(name); }
     world.moved("t-1");
+}
+
+/// A question the conversation took back is open no more, though the end of its reply still says it: neither awake nor
+/// once it is asleep, however it fell asleep (the third review of #639).
+#[test]
+fn a_question_taken_back_does_not_bring_its_task_back_when_its_conversation_falls_asleep() {
+    for (told, in_words) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut world = World::new("taken-back");
+        world.prompt("a");
+        let id = world.end_on_a_question("a", in_words);
+        assert!(world.look("t-1", None).unwrap().reasons[0].contains("an answer"));
+        world.withdraw("a", &id);
+        let kept = world.moved("t-1");
+        world.sleep("a", told);
+        assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "told {told}, in words {in_words}");
+        assert_eq!(world.moved("t-1"), kept);
+        assert!(world.moves_on_main("t-1"));
+        // Its end may be told of twice, and a wake that failed leaves it asleep.
+        world.hook("a", "SessionEnd", r#"{"session_id":"$"}"#);
+        world.save(&Agent { asleep: true, ..world.load("a") });
+        assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "told again, told {told}, in words {in_words}");
+        // One that fell asleep under the version before has only its reply to go by, which says it still.
+        world.forget_the_line("a");
+        assert_eq!(world.look("t-1", None).unwrap().reasons.is_empty(), !in_words);
+    }
 }
 
 /// Names are used again: what an earlier conversation of the same name asked, or was asked, is not this one's.
@@ -631,21 +743,6 @@ fn a_mark_is_the_same_in_every_version() {
     assert_ne!(of(&["ab", "c"]), of(&["a", "bc"]));
 }
 
-#[test]
-fn text_is_seen_only_in_a_box_that_is_drawn() {
-    let rule = "─".repeat(40);
-    let claude = |text: &str| format!("❯ an earlier prompt\n\nIts answer\n{rule}\n❯ {text}\n{rule}\n  ⏵⏵ bypass permissions on");
-    assert!(holds_text(Kind::Claude, &claude("half a reply"), None));
-    assert!(holds_text(Kind::Claude, &format!("\x1b[1mTitle\x1b[0m\n\x1b[2m{rule}\x1b[0m\n❯ half\n  a reply\n\x1b[2m{rule}\x1b[0m\n"), None));
-    assert!(!holds_text(Kind::Claude, &claude(""), None));
-    assert!(!holds_text(Kind::Claude, &claude("\x1b[2mTry this next\x1b[0m"), None), "Claude's own suggestion");
-    assert!(!holds_text(Kind::Claude, "❯ an earlier prompt\n\nIts answer", None), "its history, before its box is drawn");
-    let codex = |text: &str| format!("{rule}\n\x1b[1m›\x1b[0m {text}\n{rule}\n  ? for shortcuts");
-    assert!(holds_text(Kind::Codex, &codex("half a reply"), None));
-    assert!(!holds_text(Kind::Codex, &codex("\x1b[2mAsk Codex to do anything\x1b[0m"), None));
-    assert!(!holds_text(Kind::Kimi, &codex("half a reply"), None), "a box Shifu cannot read");
-}
-
 /// `World`, where something happens while the check is at its members.
 struct Meanwhile<'a>(&'a World, &'a dyn Fn(&World));
 
@@ -654,7 +751,7 @@ impl System for Meanwhile<'_> {
     fn approval(&self, name: &str) -> Option<&'static str> { (self.1)(self.0); self.0.approval(name) }
     fn status(&self, record: &Agent) -> Res<Status> { self.0.status(record) }
     fn at_rest(&self, record: &Agent) -> Result<(), Stop> { self.0.at_rest(record) }
-    fn drafted(&self, record: &Agent) -> bool { self.0.drafted(record) }
+    fn blank(&self, record: &Agent) -> bool { self.0.blank(record) }
 }
 
 #[test]
@@ -727,8 +824,10 @@ struct Truth {
     question: Option<String>,
     /// Its last turn is not over, was cut off, or left work behind.
     open: bool,
-    /// Its last reply was a long one: its record has only the start of it.
+    /// Its record has not got the end of its last reply: a long one, or one without words.
     long: bool,
+    /// Its last reply ended on the words of its own `shifu ask --you`, which it may have taken back since.
+    quoted: bool,
     /// It fell asleep on a question in words under the version before, which kept no trace of it but the reply's start.
     lost_the_line: bool,
     /// Its record is one an older Shifu wrote.
@@ -763,6 +862,8 @@ const EVERYONE: [&str; 5] = ["a", "b", "c", "d", "e"];
 const ASKS: &str = r#"{"session_id":"$","last_assistant_message":"Shall I merge?"}"#;
 /// The same question, past what a record keeps of a reply.
 fn long() -> String { format!(r#"{{"session_id":"$","last_assistant_message":"{}\n\nShall I merge?"}}"#, "What I did. ".repeat(40)) }
+/// The words of `World::ask_you`'s question.
+const WHICH: &str = r#"{"session_id":"$","last_assistant_message":"Which?"}"#;
 const MENU: &str = r#"{"session_id":"$","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which one?"}]}}"#;
 
 impl Walk {
@@ -790,7 +891,7 @@ impl Walk {
     /// Whether anything about this task cannot be told now.
     fn doubt(&self, id: &str) -> bool {
         self.damage.as_ref().is_some_and(|(_, _, whose)| whose.is_none_or(|name| self.task_of(name) == Some(id)))
-            || self.tasks[id].iter().any(|name| self.world.body(name).draft || self.world.body(name).unread)
+            || self.tasks[id].iter().any(|name| self.world.body(name).input != Input::Empty || self.world.body(name).unread)
     }
 
     /// The person was asked something here and has not answered, as far as anything Shifu ever kept can say.
@@ -814,6 +915,9 @@ impl Walk {
                 let (kind, truth) = (self.world.load_any(name).map_or("", |record| record.kind.as_str()), self.truth[name].clone());
                 let old = if truth.old { ", an older record" } else { "" };
                 if here { self.note(&format!("may move: {kind} {}{old}", truth.how)); }
+                if here && truth.quoted { self.note(&format!("may move: its question taken back, {}{old}", truth.how)); }
+                let reading = format!("{name}: the input box has a draft or cannot be read");
+                if self.finished(id) && found.as_ref().is_ok_and(|found| found.unclear.contains(&reading)) { self.note(&format!("box not read: {kind}")); }
             }
             if let (true, false, [one]) = (on_main, here, &left[..]) { self.note(&format!("only main moves: {one}")); }
         }
@@ -883,7 +987,17 @@ impl Walk {
     }
 
     fn step(&mut self, random: &mut Random) -> String {
-        let name = random.of(&EVERYONE);
+        // By chance alone the walk hardly ever gets to two things: a question that ended a reply is taken back and its
+        // conversation then put to sleep, and the transcript of a past member that is not awake asks.
+        let next = EVERYONE.into_iter().filter(|_| random.below(4) == 0).find_map(|name| {
+            let truth = &self.truth[name];
+            let ready = truth.quoted && !truth.woken && !truth.open && self.world.body(name).live;
+            ready.then_some((name, if truth.question.is_some() { 48 } else { 0 }))
+        }).or_else(|| EVERYONE.into_iter().filter(|_| random.below(20) == 0).find_map(|name| {
+            let past = self.task_of(name).is_some_and(|id| self.past.contains_key(id));
+            (past && !self.world.body(name).live && self.world.load_any(name).is_ok_and(|record| record.kind == Kind::Codex)).then_some((name, 24))
+        }));
+        let name = next.map_or_else(|| random.of(&EVERYONE), |(name, _)| name);
         let (truth, body) = (self.truth[name].clone(), self.world.body(name));
         let kind = self.world.load_any(name).map_or(Kind::Other, |record| record.kind);
         let (live, codex) = (body.live, kind == Kind::Codex);
@@ -893,12 +1007,12 @@ impl Walk {
         let over = live && !truth.open && !body.approval;
         // Shifu's record of this one cannot be read: nothing Shifu does reaches it until it can.
         let lost = self.damage.as_ref().is_some_and(|(file, ..)| file.starts_with("agents/"));
-        let action = if lost { 20 } else { random.below(48) };
+        let action = if lost { 20 } else { next.map_or_else(|| random.below(50), |(_, action)| action) };
         let said = |what: &str| format!("{what} {name}");
         if lost && random.below(3) > 0 { return "waiting".into(); }
         match action {
             // Shifu's own sleep, or a close by hand: neither asks what the last reply said (`toSleep`, `closable`).
-            0..=2 | 42 if sleeps && over && !truth.woken && truth.messages.is_empty() && !body.draft => {
+            0..=2 | 42 if sleeps && over && !truth.woken && truth.messages.is_empty() && body.input == Input::Empty => {
                 let told = random.below(2) == 0;
                 if told {
                     self.world.hook(name, "SessionEnd", r#"{"session_id":"$"}"#);
@@ -912,6 +1026,8 @@ impl Walk {
                     if random.below(3) == 0 && self.task_of(name).is_none_or(|id| !self.past.contains_key(id)) {
                         self.world.forget_the_line(name);
                         *self.truth(name) = Truth { old: true, lost_the_line: truth.long, ..self.truth[name].clone() };
+                        // That version left no word of a question taken back: the reply is all there is, and it still asks.
+                        if truth.quoted && !truth.long { self.truth(name).asked.insert(Asked::InWords); }
                     }
                 } else {
                     self.world.with(name, |body| body.live = false);
@@ -923,8 +1039,11 @@ impl Walk {
                 said("slept")
             }
             3..=5 if !live => {
+                self.world.with(name, |body| body.input = Input::Undrawn);
                 self.world.wake(name);
                 *self.truth(name) = Truth { woken: true, how: "awake", ..truth };
+                self.check("waking (its box not drawn)");
+                self.world.with(name, |body| body.input = Input::Empty);
                 said("woke")
             }
             6 if random.below(3) == 0 => {
@@ -959,7 +1078,7 @@ impl Walk {
             // It ends by itself or its pane closes, told of or not, at any time.
             35 | 36 if live => {
                 if random.below(2) == 0 { self.world.hook(name, "SessionEnd", r#"{"session_id":"$"}"#); }
-                self.world.with(name, |body| *body = Body { live: false, draft: false, approval: false, ..*body });
+                self.world.with(name, |body| *body = Body { live: false, input: Input::Empty, approval: false, ..*body });
                 self.truth(name).how = "ended";
                 said("ended")
             }
@@ -967,8 +1086,13 @@ impl Walk {
             37..=39 if self.task_of(name).is_none_or(|id| !self.past.contains_key(id)) => {
                 let record = self.world.load(name);
                 // The count of the person's prompts stays: the questions asked here with `--you` go by it.
-                self.world.save(&Agent { wait: crate::agent::WaitRecord { person: record.wait.person, ..Default::default() }, ..record });
+                // Nor did that version clear the line of a question taken back, or write an empty one: it still asks, by that
+                // line, or asleep by its reply.
+                let stood = truth.quoted && live && !truth.woken;
+                let line = if stood { Some("Which?".into()) } else { record.waiting_for.clone().filter(|line| !line.is_empty()) };
+                self.world.save(&Agent { wait: crate::agent::WaitRecord { person: record.wait.person, ..Default::default() }, waiting_for: line, ..record });
                 self.truth(name).old = true;
+                if stood || truth.quoted && !live && !truth.long { self.truth(name).asked.insert(Asked::InWords); }
                 said("written-by-an-older-Shifu")
             }
             40 | 41 if codex => {
@@ -1004,6 +1128,15 @@ impl Walk {
                 self.cause(name);
                 said("answered-you")
             }
+            // It takes its question back, outside a turn.
+            48 | 49 if over && !truth.woken && truth.question.is_some() => {
+                self.world.withdraw(name, &truth.question.unwrap());
+                self.truth(name).question = None;
+                // The words of its reply were that question, unless an older Shifu's record cannot tell.
+                if truth.quoted && !truth.old { self.truth(name).asked.remove(&Asked::InWords); }
+                self.cause(name);
+                said("withdrew")
+            }
             11 => {
                 let id = self.world.id("m");
                 self.world.message(name, &id, "queued");
@@ -1014,7 +1147,7 @@ impl Walk {
             // Another conversation's message arrives (never into an open menu): it wakes one that sleeps, and starts a
             // turn. A question in words stands until its conversation's next reply, as everywhere in Shifu; the person
             // has answered nothing.
-            12..=14 if !truth.messages.is_empty() && !body.draft && !(live && truth.asked.contains(&Asked::ByTool)) => {
+            12..=14 if !truth.messages.is_empty() && body.input == Input::Empty && !(live && truth.asked.contains(&Asked::ByTool)) => {
                 if !live { self.world.wake(name); }
                 for id in &truth.messages { self.world.message(name, id, "received"); }
                 self.world.hook(name, if kind == Kind::Antigravity { "PreInvocation" } else { "UserPromptSubmit" }, r#"{"session_id":"$","prompt":"m"}"#);
@@ -1032,7 +1165,7 @@ impl Walk {
                 self.elsewhere.get_mut(name).unwrap().1.question = None;
                 self.world.with(name, |body| { body.questions = 0; body.approval = false; });
                 self.check("working");
-                match random.below(10) {
+                match random.below(12) {
                     0 => { self.world.hook(name, "Interrupt", r#"{"session_id":"$"}"#); said("interrupted") }
                     1..=3 if speaks => {
                         let long_one = random.below(2) == 0;
@@ -1049,6 +1182,13 @@ impl Walk {
                         self.world.hook(name, "PermissionRequest", r#"{"session_id":"$","tool_name":"Bash","tool_input":{"command":"git push"}}"#);
                         said("wants-approval")
                     }
+                    10 | 11 if speaks => {
+                        let in_words = random.below(3) > 0;
+                        let id = self.world.end_on_a_question(name, in_words);
+                        *self.truth(name) = Truth { open: false, quoted: true, long: !in_words, question: Some(id), ..self.truth[name].clone() };
+                        self.truth(name).asked.insert(Asked::InWords);
+                        said("ended-on-its-own-question")
+                    }
                     7 => {
                         self.world.hook(name, "Stop", WORDLESS);
                         self.truth(name).open = false;
@@ -1059,8 +1199,9 @@ impl Walk {
                 }
             }
             17 if live => {
-                self.world.with(name, |body| body.draft = !body.draft);
-                said(if body.draft { "undrafted" } else { "drafted" })
+                let input = if body.input == Input::Empty { Input::Draft(random.below(DRAFTS.len())) } else { Input::Empty };
+                self.world.with(name, |body| body.input = input);
+                said(if input == Input::Empty { "undrafted" } else { "drafted" })
             }
             18 if over && !truth.woken => {
                 self.world.hook(name, "PostToolUse", r#"{"session_id":"$","tool_name":"Bash","agent_id":"sub-1"}"#);
@@ -1122,16 +1263,16 @@ impl Walk {
                 "reordered".into()
             }
             // The person clears what they had typed there.
-            33 | 34 if live && body.draft => { self.world.with(name, |body| body.draft = false); said("undrafted") }
+            33 | 34 if live && body.input != Input::Empty => { self.world.with(name, |body| body.input = Input::Empty); said("undrafted") }
             32 if speaks && over && !truth.woken => {
                 self.world.hook(name, "Stop", ASKS);
-                self.truth(name).long = false;
+                *self.truth(name) = Truth { long: false, quoted: false, ..self.truth[name].clone() };
                 self.truth(name).asked.insert(Asked::InWords);
                 self.cause(name);
                 said("asks-after-all")
             }
             // The person sees to everything that waits there, and it finishes its turn.
-            27..=31 if !self.finished_one(name) || body.draft || !sleeps && !live => {
+            27..=31 if !self.finished_one(name) || body.input != Input::Empty || !sleeps && !live => {
                 self.cause(name);
                 if !live { self.world.wake(name); }
                 for id in truth.messages { self.world.message(name, &id, "received"); }
@@ -1156,8 +1297,9 @@ fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one(
     let (mut reached, mut wrong) = (BTreeMap::new(), BTreeMap::new());
     let (rounds, steps) = (300, 80);
     for round in 0..rounds {
-        // Every kind has its turn in every place.
-        let kinds = [KINDS[round % 9], "codex", KINDS[(round / 9) % 9], if round % 2 == 0 { "codex" } else { "claude" }, KINDS[(round + 4) % 9]];
+        // A task with any other kind of agent in it cannot be moved: one round in three has one, and another outside.
+        let (box_of, other) = (|place: usize| BOXES[round / place % 2], KINDS[round / 3 % 9]);
+        let kinds = [if round % 3 == 0 { other } else { box_of(1) }, "codex", box_of(2), box_of(4), if round % 3 == 1 { other } else { box_of(8) }];
         let mut walk = Walk::new(kinds, std::mem::take(&mut reached), std::mem::take(&mut wrong));
         for _ in 0..steps {
             let did = walk.step(&mut random);
@@ -1172,21 +1314,22 @@ fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one(
     println!("Past Tasks walk: {} steps, {} kinds of state\n{}", rounds * steps, reached.len(), seen.join("\n"));
     let broken: Vec<_> = wrong.iter().map(|(what, (times, first))| format!("{times} times {what}\n    {first}")).collect();
     assert!(broken.is_empty(), "the rule was broken in {} ways:\n{}", broken.len(), broken.join("\n"));
-    let mut floors: Vec<String> = KINDS.iter().map(|kind| format!("may move: {kind} awake")).collect();
+    let mut floors: Vec<String> = KINDS.iter().map(|kind| format!("box not read: {kind}")).collect();
     floors.extend([
         "moved asleep", "moved awake", "move refused",
         "may move: claude asleep", "may move: codex asleep", "may move: claude awake, an older record", "may move: claude asleep, an older record",
-        "may move: codex awake, an older record", "may move: codex asleep, an older record", "may move: kimi awake, an older record", "may move: antigravity awake, an older record",
+        "may move: codex awake, an older record", "may move: codex asleep, an older record",
+        "may move: its question taken back, awake", "may move: its question taken back, asleep",
         // What main moved with a question open: the two ways it had to lose one.
         "only main moves: InWords awake", "only main moves: InWords asleep",
         // Without a cause.
-        "Stays after slept", "Stays after sleeping", "Stays after woke", "Stays after restarted", "Stays after forgot-the-panes", "Stays after ended",
+        "Stays after slept", "Stays after sleeping", "Stays after woke", "Stays after withdrew", "Stays after ended-on-its-own-question", "Stays after restarted", "Stays after forgot-the-panes", "Stays after ended",
         "Stays after asked", "Stays after replied", "Stays after asked-you", "Stays after answered-you", "Stays after messaged", "Stays after delivered",
         "Stays after working", "Stays after finished-a-turn", "Stays after ended-on-a-question", "Stays after ended-without-its-words", "Stays after asks-by-tool", "Stays after wants-approval",
         "Stays after asks-in-its-transcript", "Stays after member", "Stays after signed", "Stays after switched-session", "Stays after compacted", "Stays after reordered",
         "Stays after repaired", "Stays after undrafted", "Stays after transcript-back",
         // In doubt.
-        "Shows after damaged", "Shows after drafted", "Shows after transcript-away",
+        "Shows after damaged", "Shows after drafted", "Shows after transcript-away", "Shows after waking",
         // With one.
         "Returns after asked", "Returns after replied", "Returns after asked-you", "Returns after messaged", "Returns after working",
         "Returns after asks-after-all", "Returns after asks-in-its-transcript", "Returns after wants-computer-use", "Returns after sub-agent-of",

@@ -346,9 +346,16 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     } else if wordless || (!input.from_sub_agent && matches!(event, "UserPromptSubmit" | "PreInvocation")) {
         next.silent = true;
     }
-    next.waiting_for = if event == "SessionEnd" && agent.asks_person() {
+    // Its last turn is over and asked nothing. A sleep can be written before the end is told of, and leaves only the wait.
+    let asked_nothing = agent.turn_done || agent.waiting_for.as_deref() == Some("")
+        || agent.wait.current.as_ref().is_some_and(|wait| wait.kind == WaitKind::TurnDone);
+    let ended = event == "SessionEnd" && !input.from_sub_agent;
+    next.waiting_for = if ended && agent.asks_person() {
         // An end answers nothing: one put to sleep on a question (`app_session::close_idle`) still has it.
         agent.waiting_for.clone()
+    } else if ended && asked_nothing {
+        // Said too, for a question it took back is still in its reply (`past::asks`). Older versions leave nothing here.
+        Some(String::new())
     } else if !status.is_waiting() {
         None
     } else if asks_user(tool) && matches!(event, "PreToolUse" | "PermissionRequest") {
@@ -1097,9 +1104,15 @@ mod tests {
         assert!(step(&Agent { wait: Default::default(), ..asked }, "SessionEnd", end).asks_person());
         assert_eq!(step(&ended, "SessionStart", r#"{"session_id":"s","source":"resume"}"#).waiting_for, None);
         assert_eq!(step(&ended, "UserPromptSubmit", end).waiting_for, None);
-        for (event, raw) in [("Stop", r#"{"session_id":"s","last_assistant_message":"Done."}"#), ("PermissionRequest", r#"{"session_id":"s","tool_name":"Bash","tool_input":{"command":"ls"}}"#)] {
-            assert_eq!(step(&step(&running, event, raw), "SessionEnd", end).waiting_for, None, "{event}");
-        }
+        // A turn that finished and asked nothing says so, also when its end is told of twice; one cut off says nothing.
+        let done = step(&step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"Done."}"#), "SessionEnd", end);
+        let slept = Agent { status: Status::Exited, turn_done: false, asleep: true, ..step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"Done."}"#) };
+        for ended in [&done, &step(&done, "SessionEnd", end), &step(&slept, "SessionEnd", end)] { assert_eq!((ended.waiting_for.as_deref(), ended.asks_person()), (Some(""), false)); }
+        assert_eq!(step(&done, "SessionStart", r#"{"session_id":"s","source":"resume"}"#).waiting_for, None);
+        let waits = step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"Done."}"#);
+        assert_eq!(step(&waits, "SessionEnd", r#"{"agent_id":"sub-1"}"#).waiting_for.as_deref(), Some("Done."), "a sub-agent's end");
+        assert_eq!(step(&running, "SessionEnd", end).waiting_for, None);
+        assert_eq!(step(&step(&running, "PermissionRequest", r#"{"session_id":"s","tool_name":"Bash","tool_input":{"command":"ls"}}"#), "SessionEnd", end).waiting_for, None);
     }
 
     /// What Claude Code 2.1.357 sent when the API answered 429, with a background shell of that turn still running

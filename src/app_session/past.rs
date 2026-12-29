@@ -6,7 +6,7 @@
 //! the turns its members were given, their waits, their messages and the questions they asked or were asked. Another
 //! task's events are not in it, and neither is what sleeping, waking, a lost pane or a restart changes in a record. So
 //! while the mark is the one the task was moved with, nothing has begun in it, and a conversation found at rest then does
-//! not have to be found at rest again.
+//! not have to be found at rest again. Only what stands in its input box is in no record, and is read each time.
 use super::{Agent, Config, Owner, Path, PathBuf, Res, Status, Target, Tmux};
 use super::{composer_blank, owns, pane_process, read_bounded_record, resumable_later, serves, stray_work};
 use crate::agent::{self, Kind, now_secs};
@@ -45,8 +45,8 @@ trait System {
     fn status(&self, record: &Agent) -> Res<Status>;
     /// Its live pane is its own, its input box is empty and nothing it started still runs.
     fn at_rest(&self, record: &Agent) -> Result<(), Stop>;
-    /// Its input box plainly holds text.
-    fn drafted(&self, record: &Agent) -> bool;
+    /// Its input box is surely empty (`composer_blank`).
+    fn blank(&self, record: &Agent) -> bool;
 }
 
 /// Looks at task `id`. `kept`: the mark it was moved to Past Tasks with, to ask whether it stays; none to ask whether
@@ -214,7 +214,8 @@ fn look(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(String, 
 }
 
 /// Whether its last turn asked the person something that they have not answered. One put to sleep by an earlier version may
-/// have lost that line at its own end (`hook::apply_event`): then its reply tells, when the record has all of it.
+/// have lost that line at its own end: then its reply tells, when the record has all of it. An end this version was told of
+/// left the line, or an empty one for a turn that asked nothing (`hook::apply_event`), whatever its reply says.
 fn asks(record: &Agent) -> bool {
     let lost = record.asleep && !record.silent && record.wait.current.is_none() && record.waiting_for.is_none();
     let whole = record.last_message.as_deref().filter(|said| lost && said.chars().count() < crate::hook::LAST_MESSAGE_CHARS);
@@ -250,8 +251,8 @@ fn open(home: &Path, record: &Agent) -> Result<(), Stop> {
 
 /// Whether `record` lets its task go to Past Tasks, or stay there (`kept`: with the mark it was moved with). Nothing may be
 /// open for either. One that is moved is also asleep, or at rest after a turn that finished. One that is kept was, and
-/// nothing has begun in it since, so whether that can be confirmed again now says nothing about its work; only a draft
-/// seen in its box counts.
+/// nothing has begun in it since, so whether that can be confirmed again now says nothing about its work; but while it has
+/// a pane its box must surely be empty, as for a move, since nothing else tells of a draft.
 fn standing(home: &Path, record: &Agent, kept: bool, system: &dyn System) -> Result<(), Stop> {
     let needs = |reason: &str| Err(Stop::Needs(format!("{}: {reason}", record.name)));
     let unclear = |reason: &str| Err(Stop::Unclear(format!("{}: {reason}", record.name)));
@@ -265,11 +266,16 @@ fn standing(home: &Path, record: &Agent, kept: bool, system: &dyn System) -> Res
             Err(_) => return unclear("unanswered questions cannot be verified"),
         }
     }
+    let status = system.status(record);
     if kept {
-        let typed = record.status != Status::Exited && system.drafted(record);
-        return if typed { unclear("the input box has a draft or cannot be read") } else { Ok(()) };
+        return match status {
+            Ok(Status::Exited) => Ok(()),
+            Ok(_) if system.blank(record) => Ok(()),
+            Ok(_) => unclear("the input box has a draft or cannot be read"),
+            Err(e) => unclear(&e),
+        };
     }
-    match system.status(record) {
+    match status {
         Ok(Status::Exited) if record.asleep => Ok(()),
         // Its record no longer says whether its last turn finished.
         Ok(Status::Exited) => unclear("it ended without going to sleep: open it again and let it finish a turn first"),
@@ -314,38 +320,9 @@ impl System for Mac<'_> {
         Ok(())
     }
 
-    fn drafted(&self, record: &Agent) -> bool {
-        let tmux = Tmux::from_env();
-        let Some(pane) = record.pane_id.as_deref() else { return false };
-        tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| holds_text(record.kind, &screen, inbox::cursor(&tmux, pane)))
+    fn blank(&self, record: &Agent) -> bool {
+        record.pane_id.as_deref().is_some_and(|pane| composer_blank(&Tmux::from_env(), pane, record.kind))
     }
-}
-
-/// Whether the agent's input box is on `screen` with text typed into it. False while no box is seen: a conversation
-/// that just woke draws its history first, whose prompts start with the same mark.
-fn holds_text(kind: Kind, screen: &str, cursor: Option<(usize, usize)>) -> bool {
-    let marks: &[char] = match kind {
-        Kind::Claude => &['❯'],
-        Kind::Codex => &['›', '»'],
-        _ => return false,
-    };
-    let lines: Vec<String> = screen.lines().map(uncoloured).collect();
-    let rule = |line: &String| { let line = line.trim_end(); line.chars().count() > 2 && line.chars().all(|c| c == '─') };
-    let Some(at) = lines.iter().rposition(|line| line.starts_with(marks)) else { return false };
-    // Both agents draw the box between two rules; the upper one can carry a label.
-    let boxed = at > 0 && lines[at - 1].starts_with('─') && lines[at + 1..].iter().any(rule);
-    boxed && !inbox::composer_empty_at(kind, screen, cursor)
-}
-
-/// A captured line without its colour sequences.
-fn uncoloured(line: &str) -> String {
-    let mut text = String::new();
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c != '\x1b' { text.push(c); continue; }
-        if chars.next() == Some('[') { chars.by_ref().find(|c| ('@'..='~').contains(c)); }
-    }
-    text
 }
 
 #[cfg(test)]
