@@ -214,8 +214,8 @@ fn look(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(String, 
 }
 
 /// Whether its last turn asked the person something that they have not answered. One put to sleep by an earlier version may
-/// have lost that line at its own end: then its reply tells, when the record has all of it. An end this version was told of
-/// left the line, or an empty one for a turn that asked nothing (`hook::apply_event`), whatever its reply says.
+/// have lost that line at its own end: then its reply tells, when the record has all of it. This version leaves the line, or an
+/// empty one for a turn that asked nothing (`hook::apply_event`, `closed`), whatever the reply says.
 fn asks(record: &Agent) -> bool {
     let lost = record.asleep && !record.silent && record.wait.current.is_none() && record.waiting_for.is_none();
     let whole = record.last_message.as_deref().filter(|said| lost && said.chars().count() < crate::hook::LAST_MESSAGE_CHARS);

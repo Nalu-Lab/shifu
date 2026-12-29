@@ -1273,13 +1273,20 @@ fn close_idle_now(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     // Asleep is what a message can wake (`bridge::woken`): Claude and Codex. Other kinds closed by hand show Exited.
     let wakeable = matches!(current.kind, agent::Kind::Claude | agent::Kind::Codex);
     if same && current.rev == seen.rev {
-        agent::save(&Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, asleep: wakeable, ..current })?;
+        agent::save(&closed(current, wakeable))?;
     } else if wakeable && same && current.status == Status::Exited && !current.asleep {
         // Its own SessionEnd hook, run as the signal ended it, wrote Exited first: still this conversation in this
         // pane, ended by this close, so it is marked asleep as well and a message can wake it (#361).
         agent::save(&Agent { asleep: true, ..current })?;
     }
     Ok(())
+}
+
+/// `record`, whose finished turn is all it had, as its close leaves it. The line it ended on stays, or an empty one, as its
+/// own end leaves it (`hook::apply_event`): a wake that fails forgets the wait, and with it that nothing was asked.
+fn closed(record: Agent, asleep: bool) -> Agent {
+    let waiting_for = Some(record.waiting_for.clone().unwrap_or_default());
+    Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, asleep, waiting_for, ..record }
 }
 
 /// How long `close_idle` and `restart_conversation` wait for an agent to end after each signal.

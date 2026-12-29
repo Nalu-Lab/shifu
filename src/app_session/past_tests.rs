@@ -221,7 +221,7 @@ impl World {
         self.with(name, |body| { body.live = false; body.input = Input::Empty; });
         let (record, now) = (self.load(name), self.tick());
         if told { self.save(&Agent { asleep: true, ..record }); }
-        else { self.save(&Agent { status: Status::Exited, status_since: now, turn_done: false, asleep: true, ..record }); }
+        else { self.save(&Agent { status_since: now, ..crate::app_session::closed(record, true) }); }
     }
 
     /// It comes back by itself, as one shown when the app opens does: the record first, then its own start.
@@ -230,6 +230,13 @@ impl World {
         self.with(name, |body| body.live = true);
         self.save(&Agent { pane_id: Some("%9".into()), window_id: Some("@9".into()), ..record });
         self.hook(name, "SessionStart", r#"{"session_id":"$","source":"resume"}"#);
+    }
+
+    /// Its program ended before it was back (`wake::Wake::failed`).
+    fn fail_to_wake(&mut self, name: &str) {
+        self.save(&self.load(name).relaunching(Status::Starting, false));
+        let (record, now) = (self.load(name), self.tick());
+        self.save(&Agent { status: Status::Exited, status_since: now, asleep: true, ..record });
     }
 
     /// The tmux server is gone, and every pane and unsent word with it.
@@ -590,10 +597,13 @@ fn a_question_taken_back_does_not_bring_its_task_back_when_its_conversation_fall
         assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "told {told}, in words {in_words}");
         assert_eq!(world.moved("t-1"), kept);
         assert!(world.moves_on_main("t-1"));
-        // Its end may be told of twice, and a wake that failed leaves it asleep.
-        world.hook("a", "SessionEnd", r#"{"session_id":"$"}"#);
-        world.save(&Agent { asleep: true, ..world.load("a") });
-        assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "told again, told {told}, in words {in_words}");
+        // Nor with what is told of it afterwards, or with a wake that fails before the conversation is back.
+        for (event, input) in [("SessionEnd", r#"{"session_id":"$"}"#), ("PostToolUse", r#"{"session_id":"$","tool_name":"Bash","agent_id":"sub-1"}"#)] {
+            world.hook("a", event, input);
+            assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "{event} later, told {told}, in words {in_words}");
+        }
+        world.fail_to_wake("a");
+        assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "a failed wake, told {told}, in words {in_words}");
         // One that fell asleep under the version before has only its reply to go by, which says it still.
         world.forget_the_line("a");
         assert_eq!(world.look("t-1", None).unwrap().reasons.is_empty(), !in_words);
@@ -840,6 +850,16 @@ struct Truth {
     how: &'static str,
 }
 
+/// A task in Past Tasks as the walk knows it.
+#[derive(Clone)]
+struct Past {
+    /// The mark and the members it was moved with.
+    mark: String,
+    members: BTreeSet<&'static str>,
+    /// Those to whom something has come since, whichever task they were in then.
+    came: BTreeSet<String>,
+}
+
 /// One walk's state beside its `World`.
 struct Walk {
     world: World,
@@ -847,8 +867,7 @@ struct Walk {
     /// The other session of each: its number, how it was left, and what its transcript asks.
     elsewhere: HashMap<&'static str, (usize, Truth, usize)>,
     tasks: BTreeMap<&'static str, Vec<&'static str>>,
-    /// The mark each task was moved with, and whether something has since come to it or changed who is in it.
-    past: HashMap<&'static str, (String, bool)>,
+    past: HashMap<&'static str, Past>,
     asks: Vec<(String, Vec<&'static str>)>,
     /// Records that cannot be read now, and what to do to them so that they can: the file, its text, whose it is.
     damage: Option<(String, Option<String>, Option<&'static str>)>,
@@ -883,7 +902,14 @@ impl Walk {
 
     /// Something happened to this conversation that its task is to come back for.
     fn cause(&mut self, name: &str) {
-        if let Some(id) = self.task_of(name) && let Some((_, cause)) = self.past.get_mut(id) { *cause = true; }
+        for past in self.past.values_mut() { past.came.insert(name.into()); }
+    }
+
+    /// Something has come to this task since it was moved, or other people are in it now. One who joined and left again while
+    /// the task showed for another reason has changed nothing.
+    fn caused(&self, id: &str) -> bool {
+        let (past, members) = (&self.past[id], &self.tasks[id]);
+        members.iter().any(|name| past.came.contains(*name)) || members.iter().copied().collect::<BTreeSet<_>>() != past.members
     }
 
     fn truth(&mut self, name: &str) -> &mut Truth { self.truth.get_mut(name).unwrap() }
@@ -948,7 +974,8 @@ impl Walk {
     fn check(&mut self, step: &str) {
         self.compare(step);
         for id in ["t-1", "t-2"] {
-            let Some((mark, cause)) = self.past.get(id).cloned() else { continue };
+            let Some(Past { mark, .. }) = self.past.get(id).cloned() else { continue };
+            let cause = self.caused(id);
             let verdict = self.world.verdict(id, &mark);
             // What waits for the person counts for as long as it does; what came to the task counts for good.
             let expected: &[Verdict] = match (cause || !self.finished(id), self.doubt(id)) {
@@ -977,7 +1004,7 @@ impl Walk {
                 self.note(if awake == 0 { "moved asleep" } else { "moved awake" });
                 // A question no record of the version before can show is gone for Shifu, as on main.
                 for name in self.tasks[id].clone() { if self.truth[name].lost_the_line { self.truth(name).asked.remove(&Asked::InWords); } }
-                self.past.insert(id, (found.fingerprint, false));
+                self.past.insert(id, Past { mark: found.fingerprint, members: self.tasks[id].iter().copied().collect(), came: BTreeSet::new() });
             }
             _ => {
                 self.note("move refused");
@@ -987,8 +1014,9 @@ impl Walk {
     }
 
     fn step(&mut self, random: &mut Random) -> String {
-        // By chance alone the walk hardly ever gets to two things: a question that ended a reply is taken back and its
-        // conversation then put to sleep, and the transcript of a past member that is not awake asks.
+        // By chance alone the walk hardly ever gets to three things: a question that ended a reply is taken back and its
+        // conversation then put to sleep; the transcript of a past member that is not awake asks; and the records of lost
+        // panes are written again while no conversation is awake.
         let next = EVERYONE.into_iter().filter(|_| random.below(4) == 0).find_map(|name| {
             let truth = &self.truth[name];
             let ready = truth.quoted && !truth.woken && !truth.open && self.world.body(name).live;
@@ -996,7 +1024,7 @@ impl Walk {
         }).or_else(|| EVERYONE.into_iter().filter(|_| random.below(20) == 0).find_map(|name| {
             let past = self.task_of(name).is_some_and(|id| self.past.contains_key(id));
             (past && !self.world.body(name).live && self.world.load_any(name).is_ok_and(|record| record.kind == Kind::Codex)).then_some((name, 24))
-        }));
+        })).or_else(|| (random.below(10) == 0 && EVERYONE.iter().all(|one| !self.world.body(one).live)).then_some(("a", 43)));
         let name = next.map_or_else(|| random.of(&EVERYONE), |(name, _)| name);
         let (truth, body) = (self.truth[name].clone(), self.world.body(name));
         let kind = self.world.load_any(name).map_or(Kind::Other, |record| record.kind);
@@ -1037,6 +1065,12 @@ impl Walk {
                 }
                 self.truth(name).how = "asleep";
                 said("slept")
+            }
+            // Its program ends before it is back, or a sub-agent's last tool is told of late.
+            4 | 5 if truth.how == "asleep" && random.below(3) > 0 => {
+                if random.below(2) == 0 { self.world.fail_to_wake(name); return said("failed-to-wake"); }
+                self.world.hook(name, "PostToolUse", r#"{"session_id":"$","tool_name":"Bash","agent_id":"sub-1"}"#);
+                said("told-late-of")
             }
             3..=5 if !live => {
                 self.world.with(name, |body| body.input = Input::Undrawn);
@@ -1229,10 +1263,8 @@ impl Walk {
                 let from = self.task_of(name);
                 let to = if from.is_some() && random.below(2) == 0 { None } else { Some(["t-1", "t-2"][random.below(2)]) };
                 if from == to || matches!(&self.damage, Some((file, ..)) if file.starts_with("signoffs")) { return "waiting".into(); }
-                self.cause(name);
                 for members in self.tasks.values_mut() { members.retain(|one| *one != name); }
                 if let Some(to) = to { self.tasks.get_mut(to).unwrap().push(name); }
-                self.cause(name);
                 let tasks: Vec<_> = self.tasks.iter().map(|(id, members)| (*id, members.as_slice())).collect();
                 self.world.write_tasks(&tasks);
                 format!("member {name} {from:?} {to:?}")
@@ -1295,7 +1327,7 @@ impl Walk {
 fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one() {
     let mut random = Random(0x636);
     let (mut reached, mut wrong) = (BTreeMap::new(), BTreeMap::new());
-    let (rounds, steps) = (300, 80);
+    let (rounds, steps) = (400, 80);
     for round in 0..rounds {
         // A task with any other kind of agent in it cannot be moved: one round in three has one, and another outside.
         let (box_of, other) = (|place: usize| BOXES[round / place % 2], KINDS[round / 3 % 9]);
@@ -1323,7 +1355,7 @@ fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one(
         // What main moved with a question open: the two ways it had to lose one.
         "only main moves: InWords awake", "only main moves: InWords asleep",
         // Without a cause.
-        "Stays after slept", "Stays after sleeping", "Stays after woke", "Stays after withdrew", "Stays after ended-on-its-own-question", "Stays after restarted", "Stays after forgot-the-panes", "Stays after ended",
+        "Stays after slept", "Stays after sleeping", "Stays after woke", "Stays after failed-to-wake", "Stays after told-late-of", "Stays after withdrew", "Stays after ended-on-its-own-question", "Stays after restarted", "Stays after forgot-the-panes", "Stays after ended",
         "Stays after asked", "Stays after replied", "Stays after asked-you", "Stays after answered-you", "Stays after messaged", "Stays after delivered",
         "Stays after working", "Stays after finished-a-turn", "Stays after ended-on-a-question", "Stays after ended-without-its-words", "Stays after asks-by-tool", "Stays after wants-approval",
         "Stays after asks-in-its-transcript", "Stays after member", "Stays after signed", "Stays after switched-session", "Stays after compacted", "Stays after reordered",

@@ -346,15 +346,14 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     } else if wordless || (!input.from_sub_agent && matches!(event, "UserPromptSubmit" | "PreInvocation")) {
         next.silent = true;
     }
-    // Its last turn is over and asked nothing. A sleep can be written before the end is told of, and leaves only the wait.
-    let asked_nothing = agent.turn_done || agent.waiting_for.as_deref() == Some("")
-        || agent.wait.current.as_ref().is_some_and(|wait| wait.kind == WaitKind::TurnDone);
-    let ended = event == "SessionEnd" && !input.from_sub_agent;
-    next.waiting_for = if ended && agent.asks_person() {
-        // An end answers nothing: one put to sleep on a question (`app_session::close_idle`) still has it.
+    let ended = status == Status::Exited;
+    next.waiting_for = if ended && (agent.status == Status::Exited || agent.asks_person()) {
+        // An end answers nothing: one put to sleep on a question (`app_session::close_idle`) still has it, whatever is told
+        // of it afterwards (its end again, a sub-agent's last tool).
         agent.waiting_for.clone()
-    } else if ended && asked_nothing {
-        // Said too, for a question it took back is still in its reply (`past::asks`). Older versions leave nothing here.
+    } else if ended && agent.turn_done {
+        // Asked nothing. Said too, for a question it took back is still in its reply (`past::asks`); older versions leave
+        // nothing here.
         Some(String::new())
     } else if !status.is_waiting() {
         None
@@ -1104,13 +1103,16 @@ mod tests {
         assert!(step(&Agent { wait: Default::default(), ..asked }, "SessionEnd", end).asks_person());
         assert_eq!(step(&ended, "SessionStart", r#"{"session_id":"s","source":"resume"}"#).waiting_for, None);
         assert_eq!(step(&ended, "UserPromptSubmit", end).waiting_for, None);
-        // A turn that finished and asked nothing says so, also when its end is told of twice; one cut off says nothing.
-        let done = step(&step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"Done."}"#), "SessionEnd", end);
-        let slept = Agent { status: Status::Exited, turn_done: false, asleep: true, ..step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"Done."}"#) };
-        for ended in [&done, &step(&done, "SessionEnd", end), &step(&slept, "SessionEnd", end)] { assert_eq!((ended.waiting_for.as_deref(), ended.asks_person()), (Some(""), false)); }
-        assert_eq!(step(&done, "SessionStart", r#"{"session_id":"s","source":"resume"}"#).waiting_for, None);
+        // A turn that finished and asked nothing says so; one cut off says nothing.
         let waits = step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"Done."}"#);
-        assert_eq!(step(&waits, "SessionEnd", r#"{"agent_id":"sub-1"}"#).waiting_for.as_deref(), Some("Done."), "a sub-agent's end");
+        let done = step(&waits, "SessionEnd", end);
+        assert_eq!((done.waiting_for.as_deref(), done.asks_person()), (Some(""), false));
+        assert_eq!(step(&done, "SessionStart", r#"{"session_id":"s","source":"resume"}"#).waiting_for, None);
+        // Neither line goes with what is told of it afterwards. A sub-agent's end is not the conversation's.
+        for (event, raw) in [("SessionEnd", end), ("PostToolUse", r#"{"session_id":"s","tool_name":"Bash","agent_id":"sub-1"}"#)] {
+            assert_eq!((step(&done, event, raw).waiting_for.as_deref(), step(&ended, event, raw).waiting_for.as_deref()), (Some(""), Some("Merge?")), "{event}");
+        }
+        assert_eq!(step(&waits, "SessionEnd", r#"{"agent_id":"sub-1"}"#).waiting_for.as_deref(), Some("Done."));
         assert_eq!(step(&running, "SessionEnd", end).waiting_for, None);
         assert_eq!(step(&step(&running, "PermissionRequest", r#"{"session_id":"s","tool_name":"Bash","tool_input":{"command":"ls"}}"#), "SessionEnd", end).waiting_for, None);
     }
