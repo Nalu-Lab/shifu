@@ -699,6 +699,18 @@ fn permission_words(spec: &AgentSpec, perms: Permissions) -> impl Iterator<Item 
     args.iter().map(|a| sh_word(a))
 }
 
+pub const EXEC_CODEX: &str = "_exec-codex";
+
+/// tmux forks from its existing server. Run the macOS limit adjustment in the new
+/// pane, after shell startup, with the same arguments for fresh and resumed Codex.
+fn program(kind: Kind, command: &str, shifu: &str) -> String {
+    if cfg!(target_os = "macos") && kind == Kind::Codex && command == "codex" {
+        format!("{} {EXEC_CODEX}", sh_quote(shifu))
+    } else {
+        sh_quote(command)
+    }
+}
+
 /// 交给 tmux（再交给 shell）的完整启动命令。各家的参数来自 `agents_spec::AGENTS`；Codex 自己拼（见 `codex_flags`）。
 /// `claude_settings` is the file `write_claude_hooks` wrote for this kind: Claude's settings, the Pi extension,
 /// the opencode plugin (Kimi and Antigravity take none on the command line).
@@ -760,7 +772,7 @@ pub fn agent_command_with(
         // The launcher (`shifu stepfun`, `shifu qwen`) sets up the runtime and its hooks.
         Launch::Shifu => words.extend([sh_quote(shifu), spec.id.to_string()]),
         Launch::Direct | Launch::Bespoke => {
-            words.push(sh_quote(spec.commands[0]));
+            words.push(program(kind, spec.commands[0], shifu));
             words.extend(hook_words(spec, shifu, claude_settings, perms));
         }
     }
@@ -802,7 +814,7 @@ pub fn resume_command(
         return agent_command(kind, command, shifu, claude_settings, &[], perms);
     };
     if kind == Kind::Codex {
-        let mut words = vec![sh_quote(command), sh_quote("resume")];
+        let mut words = vec![program(kind, command, shifu), sh_quote("resume")];
         words.extend(codex_flags(shifu, perms));
         words.extend(pick.iter().map(|w| sh_quote(w)));
         words.push(sh_quote(session_id.unwrap_or("--last")));
@@ -1416,7 +1428,8 @@ mod tests {
     #[test]
     fn codex_command_has_seven_c_flags_in_order() {
         let c = agent_command(Kind::Codex, "codex", "/opt/shifu", "", &[], Permissions::Own);
-        assert!(c.starts_with("'codex' -c 'hooks.SessionStart="));
+        let start = if cfg!(target_os = "macos") { "'/opt/shifu' _exec-codex" } else { "'codex'" };
+        assert!(c.starts_with(&format!("{start} -c 'hooks.SessionStart=")));
         assert_eq!(c.matches(" -c ").count(), 7);
         assert!(c.ends_with("hook codex SessionEnd\"}]}]'"), "{c}");
         // Own: Codex's own settings decide, and its hook review stays.
@@ -1457,7 +1470,8 @@ mod tests {
         // Resume carries the same overrides in the documented place: `resume <overrides> <bypass> <model> <id>`.
         let fresh = agent_command(Kind::Codex, "codex", "/opt/shifu", "", &[], Permissions::Bypass);
         let resumed = resume_command(Kind::Codex, "codex", "/opt/shifu", "", Some("019a"), &["-m".into(), "gpt-6".into()], Permissions::Bypass);
-        assert_eq!(resumed, format!("'codex' 'resume' {} '-m' 'gpt-6' '019a'", fresh.strip_prefix("'codex' ").unwrap()));
+        let start = program(Kind::Codex, "codex", "/opt/shifu");
+        assert_eq!(resumed, format!("{start} 'resume'{} '-m' 'gpt-6' '019a'", fresh.strip_prefix(&start).unwrap()));
     }
 
     #[test]
@@ -1619,11 +1633,12 @@ model = "k3"
     #[test]
     fn codex_resume_keeps_the_seven_overrides_in_order() {
         let fresh = agent_command(Kind::Codex, "codex", "/opt/shifu", "", &[], Permissions::Bypass);
-        let overrides = fresh.strip_prefix("'codex' ").unwrap();
+        let start = program(Kind::Codex, "codex", "/opt/shifu");
+        let overrides = fresh.strip_prefix(&start).unwrap();
         let with = resume_command(Kind::Codex, "codex", "/opt/shifu", "", Some("019a-xyz"), &[], Permissions::Bypass);
-        assert_eq!(with, format!("'codex' 'resume' {overrides} '019a-xyz'"));
+        assert_eq!(with, format!("{start} 'resume'{overrides} '019a-xyz'"));
         let without = resume_command(Kind::Codex, "codex", "/opt/shifu", "", None, &[], Permissions::Bypass);
-        assert_eq!(without, format!("'codex' 'resume' {overrides} '--last'"));
+        assert_eq!(without, format!("{start} 'resume'{overrides} '--last'"));
         assert!(with.ends_with("' --dangerously-bypass-approvals-and-sandbox '019a-xyz'"), "{with}");
     }
 
