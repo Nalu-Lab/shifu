@@ -27,6 +27,8 @@ struct QuestionCall {
 /// Additional evidence for one Past Tasks scan. Keep IDs after a decline so a
 /// contradictory later receipt cannot be mistaken for an unrelated tool output.
 enum Receipt {
+    // Keep other calls only until their output arrives, so overlapping IDs are ambiguous in either order.
+    Other,
     Async,
     Sync(HashSet<String>),
     Received,
@@ -99,7 +101,7 @@ impl PendingQuestions {
 
     /// Validate the envelope without retaining or decoding arbitrary tool output as a JSON tree.
     /// Only project a full event when it can open a question or settle one we have seen.
-    fn history_event(&self, line: &[u8], history: &History<'_>, first: bool) -> Result<bool, String> {
+    fn history_event(&self, line: &[u8], history: &mut History<'_>, first: bool) -> Result<bool, String> {
         #[derive(serde::Deserialize)]
         struct Record {
             #[serde(rename = "type")]
@@ -128,13 +130,24 @@ impl PendingQuestions {
         match payload.kind.as_deref().ok_or("missing Codex item type")? {
             "function_call" => {
                 let name = payload.name.as_deref().ok_or("missing tool name")?;
-                Ok(matches!(name.rsplit('.').next(), Some("request_user_input" | "request_user_input_async")))
+                let question = matches!(name.rsplit('.').next(), Some("request_user_input" | "request_user_input_async"));
+                if !question && let Some(id) = payload.call_id && history.receipts.insert(id, Receipt::Other).is_some() {
+                    return Err("conflicting tool call ID".into());
+                }
+                Ok(question)
             }
-            "function_call_output" => match payload.call_id.as_ref().and_then(|id| history.receipts.get(id)) {
-                Some(Receipt::Received) => Err("duplicate question receipt".into()),
-                Some(_) => Ok(true),
-                None => Ok(false),
-            },
+            "function_call_output" => {
+                let Some(id) = payload.call_id else { return Ok(false) };
+                match history.receipts.get(&id) {
+                    Some(Receipt::Other) => {
+                        history.receipts.remove(&id);
+                        Ok(false)
+                    }
+                    Some(Receipt::Received) => Err("duplicate question receipt".into()),
+                    Some(_) => Ok(true),
+                    None => Ok(false),
+                }
+            }
             "message" => Ok(!self.calls.is_empty() && payload.role.as_deref() == Some("user")),
             _ => Ok(false),
         }
@@ -313,7 +326,7 @@ fn scan(input: impl std::io::Read, shown: impl std::fmt::Display, session: Optio
         }
         let text = &line[..line.len() - 1];
         if !text.is_empty() {
-            let relevant = match &history {
+            let relevant = match &mut history {
                 Some(h) => questions.history_event(text, h, n == 0)?,
                 None => questions.relevant(text),
             };

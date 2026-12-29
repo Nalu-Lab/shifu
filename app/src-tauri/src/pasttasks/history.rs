@@ -13,6 +13,14 @@ use std::path::{Path, PathBuf};
 const MAX_BYTES: u64 = 256 << 20;
 const WINDOW_LOG_MAX: u32 = 23; // An 8 MiB Zstandard window, independent of the decoded length.
 
+// Listing a File Provider directory can trigger a download just like opening a transcript.
+fn offloaded(m: &Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    { m.st_flags() & 0x4000_0000 != 0 } // UF_DATALESS
+    #[cfg(not(target_os = "macos"))]
+    { let _ = m; false }
+}
+
 #[derive(PartialEq, Eq)]
 struct Source {
     path: PathBuf,
@@ -24,10 +32,7 @@ struct Source {
 
 impl Source {
     fn at(path: PathBuf, m: &Metadata) -> Option<Self> {
-        if !m.is_file() || m.nlink() != 1 || m.len() > MAX_BYTES { return None; }
-        // Do not open a File Provider placeholder and trigger a download during reconciliation.
-        #[cfg(target_os = "macos")]
-        if m.st_flags() & 0x4000_0000 != 0 { return None; } // UF_DATALESS
+        if !m.is_file() || m.nlink() != 1 || m.len() > MAX_BYTES || offloaded(m) { return None; }
         Some(Self {
             path, identity: (m.dev(), m.ino()), length: m.len(),
             modified: (m.mtime(), m.mtime_nsec()), changed: (m.ctime(), m.ctime_nsec()),
@@ -50,7 +55,8 @@ impl<'a> Histories<'a> {
         let mut dirs = vec![(root.to_path_buf(), CODEX_DEPTH)];
         let mut left = CODEX_ENTRIES;
         while let Some((dir, depth)) = dirs.pop() {
-            if !dir.symlink_metadata()?.is_dir() { return Err(io::Error::other("invalid sessions folder")); }
+            let metadata = dir.symlink_metadata()?;
+            if !metadata.is_dir() || offloaded(&metadata) { return Err(io::Error::other("invalid sessions folder")); }
             for entry in fs::read_dir(dir)? {
                 left = left.checked_sub(1).ok_or_else(|| io::Error::other("too many session entries"))?;
                 let entry = entry?;

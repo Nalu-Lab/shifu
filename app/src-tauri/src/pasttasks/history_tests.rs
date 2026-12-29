@@ -164,6 +164,34 @@ fn incomplete_or_misidentified_history_is_never_clear() {
 }
 
 #[test]
+fn another_tools_failure_cannot_clear_a_question_with_the_same_id() {
+    let (_dir, cfg, _, members) = tests::fixture("conflicting-question-id");
+    let question = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async",
+        "call_id":"q","arguments":json!({"questions":[{"title":"Continue?"}]}).to_string()}});
+    let other = json!({"type":"response_item","payload":{"type":"function_call","name":"lookup","call_id":"q","arguments":"{}"}});
+    let failed = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":{"error":"lookup failed"}}});
+    let mut cleared = Vec::new();
+    for (first, second) in [(&question, &other), (&other, &question)] {
+        let text = format!("{META}{first}\n{second}\n{failed}\n");
+        for (ext, bytes) in [("jsonl", text.as_bytes().to_vec()), ("jsonl.zst", pack(&text))] {
+            let path = cfg.home.join(format!("rollout-original.{ext}"));
+            fs::write(&path, bytes).unwrap();
+            let result = Histories::find(&cfg.home, &members).unwrap().questions("original");
+            if matches!(result, Ok(0)) { cleared.push((first["payload"]["name"].clone(), ext)); }
+            fs::rename(path, cfg.home.join("held")).unwrap();
+        }
+    }
+    assert!(cleared.is_empty(), "unanswered question cleared (first call, format): {cleared:?}");
+
+    // An unrelated call and its own failure must not obscure a verifiably open question.
+    let mut distinct = question;
+    distinct["payload"]["call_id"] = json!("different");
+    let text = format!("{META}{other}\n{distinct}\n{failed}\n");
+    fs::write(cfg.home.join("rollout-original.jsonl.zst"), pack(&text)).unwrap();
+    assert_eq!(Histories::find(&cfg.home, &members).unwrap().questions("original").unwrap(), 1);
+}
+
+#[test]
 fn an_ambiguous_or_changing_source_keeps_the_task_visible() {
     let (_dir, cfg, _, members) = tests::fixture("ambiguous-history");
     let root = &cfg.home;
