@@ -313,8 +313,9 @@ export class FilePanel implements IContentRenderer {
       loading.setAttribute("role", "status");
       this.body.append(loading);
       try {
-        const article = this.renderDocx(await docxPreview(path));
+        const html = await docxPreview(path);
         if (turn !== this.loads) return;
+        const article = this.renderDocx(html);
         if (article.textContent?.replace(/[\s\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufffc]/g, "")) {
           this.body.replaceChildren(article);
         } else {
@@ -328,7 +329,9 @@ export class FilePanel implements IContentRenderer {
     const htmlSource = this.htmlSource;
     let bytes: Uint8Array;
     try {
-      bytes = new Uint8Array(await fileRead(path));
+      // One extra byte distinguishes truncated text from a complete, editable Markdown file.
+      const limit = IMAGE[ext] || ext === "pdf" ? null : MAX_TEXT + 1;
+      bytes = new Uint8Array(await fileRead(path, limit));
     } catch (e) {
       if (turn === this.loads && htmlSource === this.htmlSource) this.body.append(note(String(e)));
       return;
@@ -452,6 +455,8 @@ export class FilePanel implements IContentRenderer {
   }
 
   dispose(): void {
+    // A read completing after close must not create a blob URL that nobody will revoke.
+    this.loads++;
     this.urls.forEach((u) => URL.revokeObjectURL(u));
     this.grants.close();
   }

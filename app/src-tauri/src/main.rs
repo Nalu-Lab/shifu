@@ -849,8 +849,8 @@ async fn path_open_with(window: tauri::WebviewWindow, path: String) -> Result<()
 
 /// Raw bytes, so a screenshot is not inflated into a JSON number array. Up to 30 MB: off the main thread.
 #[tauri::command]
-async fn file_read(path: String) -> Result<tauri::ipc::Response, String> {
-    off_main(move || files::read(&path).map(tauri::ipc::Response::new)).await?
+async fn file_read(path: String, limit: Option<u64>) -> Result<tauri::ipc::Response, String> {
+    off_main(move || files::read(&path, limit).map(tauri::ipc::Response::new)).await?
 }
 
 #[tauri::command]

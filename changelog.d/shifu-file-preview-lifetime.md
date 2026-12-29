@@ -1,0 +1,2 @@
+- 关闭文件标签后，刚读完的图片和 PDF 不会再留在预览里。长文本只传要显示的开头，没显示完整的 Markdown 仍不能编辑。
+- Closing a file tab discards late image and PDF reads. Long text previews fetch only the displayed prefix and truncated Markdown stays read-only.
