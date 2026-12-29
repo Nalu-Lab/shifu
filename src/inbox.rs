@@ -333,8 +333,13 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         return Err("queued input currently supports Codex and Claude conversations".into());
     }
     let answer = crate::ask_you::question_of(id, sent_as).is_some();
-    // Being woken for its saved conversation: the message is that conversation's, and held until it is proven back.
-    let waking = agent.status == Status::Starting && agent.named_session().is_some() && crate::app_session::wake::pending(home, &agent.name);
+    // Being woken for its saved conversation: the message is that conversation's, and held until it is proven back. The
+    // proof may also have come since `agent` was read; the record says so before the wake is over.
+    let waking = agent.status == Status::Starting && agent.named_session().is_some()
+        && (crate::app_session::wake::pending(home, &agent.name) || current_conversation(home, &agent.name).is_ok_and(|now| {
+            now.created_at == agent.created_at && now.session_id == agent.session_id
+                && matches!(now.status, Status::Running | Status::Idle | Status::NeedsReply)
+        }));
     if reply.is_none() && !matches!(
         agent.status,
         Status::Running | Status::Idle | Status::NeedsReply
@@ -974,7 +979,7 @@ fn current_target(input: &Input, tmux: &Tmux) -> Res<bool> {
         return Ok(agent.kind == Kind::Codex && matches!(status, Status::Starting | Status::Idle)
             && pane_pid(tmux, &input.pane)? == pid);
     }
-    Ok(takes_typing(input, &agent, status))
+    Ok(takes_typing(input, &agent, status) && !crate::app_session::wake::moved_on(&crate::agent::shifu_home(), &agent))
 }
 
 fn fifo_key(input: &Input) -> (u64, &str) {

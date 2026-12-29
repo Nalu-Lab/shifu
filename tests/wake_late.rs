@@ -31,6 +31,8 @@ const SHIFU: &str = env!("CARGO_BIN_EXE_shifu");
 const READS_LOCKS: bool = cfg!(target_os = "macos");
 /// The session the conversation is in to begin with.
 const FIRST: &str = "0a1b2c3d-0000-4000-8000-000000000000";
+/// Another one the person goes on to.
+const SECOND: &str = "0a1b2c3d-0000-4000-8000-000000000001";
 
 /// Control-underscore, which means nothing to the stand-in: read, everything sent before it has been read.
 const MARK: u8 = 0x1f;
@@ -59,7 +61,7 @@ fn stand_in() {
     let mut it = StandIn {
         home, name, kind, run, hooks: plan["hook"].as_str().unwrap().into(), started: session.clone(), session, lock: None,
         phase: plan["mode"].as_str().unwrap().into(), draft: String::new(), unread: Vec::new(), told: false, told_new: false,
-        ready: false, astray: false, done: 0, prompts: 0, marks: 0, turn: None,
+        ready: false, astray: false, done: 0, used: false, prompts: 0, marks: 0, turn: None,
     };
     it.live();
 }
@@ -87,6 +89,8 @@ struct StandIn {
     ready: bool,
     /// Something was pasted while no input box was there to take it.
     astray: bool,
+    /// Something happened in it since it started that its hooks tell: a prompt, an approval.
+    used: bool,
     done: usize,
     prompts: usize,
     /// How many times it has read `MARK`.
@@ -146,21 +150,24 @@ impl StandIn {
             ["box"] if matches!(self.phase.as_str(), "load" | "menu") => self.show_box(),
             ["hook"] if self.session == self.started && !self.told => self.resumed(),
             ["new", id, how] if self.phase == "box" => {
-                self.session = id.into();
+                let left = std::mem::replace(&mut self.session, id.into());
+                self.told_new = false;
                 self.draft.clear();
-                self.take_lock();
+                // `lazy`: the new conversation's lock is taken only with the first prompt there.
+                self.lock = None;
+                if how != "lazy" { self.take_lock() }
                 self.draw();
-                // Codex says that it went on only with the first prompt there. Before that nobody can know it of a
-                // conversation that is back, woken or not, so here one says it at once: a look that began before the
-                // old conversation's lock was let go has ended by then.
-                std::thread::sleep(Duration::from_millis(if how == "quiet" { 500 } else { 0 }));
-                if how == "loud" || !self.home.join("agents").join(format!(".wake-{}", self.name)).exists() {
+                // Codex says that it went on only with the first prompt there. Here it says so at once where nothing
+                // else could tell; a look that began before the old lock was let go has ended by then.
+                std::thread::sleep(Duration::from_millis(if how == "loud" { 0 } else { 500 }));
+                if how == "loud" || !self.can_be_known(&left, how) {
                     self.hook("SessionStart", json!({"source": "clear"}));
                     self.told_new = true;
                 }
             }
             ["approval"] if self.phase == "box" && self.draft.is_empty() => {
                 self.phase = "approval".into();
+                self.used = true;
                 self.draw();
                 self.hook("PermissionRequest", json!({"tool_name": "Bash", "tool_input": {"command": "make"}}));
                 self.said();
@@ -174,6 +181,17 @@ impl StandIn {
             ["exit"] => self.exit(),
             _ => {}
         }
+    }
+
+    /// Whether Shifu can know without a hook that this has left conversation `left`: from an unfinished wake, which proves
+    /// nothing any more, or, when `left` is the one that was woken, from the writer locks it holds. Holding none says
+    /// something only when the old one was seen at the proof, and nothing has happened in the conversation since.
+    fn can_be_known(&self, left: &str, how: &str) -> bool {
+        let agents = self.home.join("agents");
+        if agents.join(format!(".wake-{}", self.name)).exists() { return true }
+        let Ok(proof) = fs::read(agents.join(format!(".resumed-{}", self.name))) else { return false };
+        let proof: Value = serde_json::from_slice(&proof).unwrap();
+        READS_LOCKS && proof["session"] == left && (how == "quiet" || proof["held_lock"] == true && !self.used)
     }
 
     fn exit(&mut self) -> ! {
@@ -264,6 +282,8 @@ impl StandIn {
         if self.draft.is_empty() { return }
         let text = std::mem::take(&mut self.draft);
         self.prompts += 1;
+        self.used = true;
+        if self.lock.is_none() { self.take_lock() }
         let got = json!({"session": self.session, "text": text}).to_string();
         write_new(&self.home.join(format!("got-{}-{}-{}", self.name, self.run, self.prompts)), &got);
         self.draw();
@@ -326,7 +346,7 @@ fn elsewhere(test: &str) -> bool {
 }
 
 /// `faster`: how many times shorter the waits are. `logged`: Shifu runs tmux through a script that writes each command
-/// down in `tmux-calls` in the child's home.
+/// down in `tmux-calls` in the child's home, and fails to say what panes were started with while `tmux-deaf` is there.
 fn elsewhere_with(test: &str, faster: u32, logged: bool) -> bool {
     if std::env::var_os("SHIFU_WAKE_TEST_CHILD").is_some() {
         // SAFETY: getppid cannot fail.
@@ -342,8 +362,9 @@ fn elsewhere_with(test: &str, faster: u32, logged: bool) -> bool {
     let mut client = tmux.clone();
     if logged {
         client = home.join("tmux-logged");
-        let (calls, tmux) = (home.join("tmux-calls").display().to_string(), tmux.display().to_string());
-        common::write_script(&client, format!("#!/bin/sh\necho \"$*\" >> {}\nexec {} \"$@\"\n", shifu::launch::sh_quote(&calls), shifu::launch::sh_quote(&tmux)));
+        let [calls, deaf, tmux] = [home.join("tmux-calls"), home.join("tmux-deaf"), tmux.clone()].map(|p| shifu::launch::sh_quote(p.to_str().unwrap()));
+        common::write_script(&client, format!("#!/bin/sh\necho \"$*\" >> {calls}\n\
+            case \"$*\" in *pane_start_command*) if [ -e {deaf} ]; then exit 1; fi;; esac\nexec {tmux} \"$@\"\n"));
     }
     let mut child = Command::new(std::env::current_exe().unwrap());
     common::clean_env(&mut child, &user);
@@ -391,7 +412,8 @@ impl World {
             common::write_script(&bin.join(program), format!("#!/bin/sh\nfor id do :; done\nexport SHIFU_TEST_STAND_IN=\"$SHIFU_ID\" SHIFU_TEST_SESSION=\"$id\"\nexec {runner} --exact stand_in --nocapture\n"));
             // Before anything is started by that name: a pane of this server, opened as a wake opens one, finds this file.
             let found = home.join(format!("found-{program}-{name}"));
-            assert!(tmux(&["new-session", "-d", &format!("command -v {program} > {}.new; mv {0}.new {0}", found.display())]));
+            let quoted = shifu::launch::sh_quote(found.to_str().unwrap());
+            assert!(tmux(&["new-session", "-d", &format!("command -v {program} > {quoted}.new; mv {quoted}.new {quoted}")]));
             wait_for("a pane did not say what it would start", || found.exists());
             assert_eq!(fs::read_to_string(&found).unwrap().trim(), bin.join(program).to_str().unwrap());
         }
@@ -642,7 +664,6 @@ fn a_new_conversation_after_a_late_wake_is_followed_and_gets_no_message_of_the_o
     if elsewhere("a_new_conversation_after_a_late_wake_is_followed_and_gets_no_message_of_the_old_one") { return }
     // Said by the start of the new conversation, or only by the first prompt in it.
     for (name, how) in [("codex-new", "loud"), ("claude-new", "loud"), ("codex-quiet", "quiet"), ("claude-quiet", "quiet")] {
-        let other = "0a1b2c3d-0000-4000-8000-000000000001";
         let world = World::new(name);
         world.plan("load", "never");
         assert!(world.tell("for the old one").status.success());
@@ -650,18 +671,18 @@ fn a_new_conversation_after_a_late_wake_is_followed_and_gets_no_message_of_the_o
         world.person("typed");
         world.act("box");
         world.person("clear");
-        world.act(&format!("new {other} {how}"));
+        world.act(&format!("new {SECOND} {how}"));
         if how == "quiet" {
             for _ in 0..3 { world.tick() }
             world.person("typed there");
             world.person("submit");
         }
-        wait_for("the record did not follow the person", || { world.tick(); world.record().session_id.as_deref() == Some(other) });
+        wait_for("the record did not follow the person", || { world.tick(); world.record().session_id.as_deref() == Some(SECOND) });
         assert!(!world.pending());
         assert!(world.tell("for the new one").status.success());
         wait_for("the message for the new one did not go in", || { world.tick(); world.phase("for the new one") == Some(Phase::Received) });
         assert_eq!(world.phase("for the old one"), Some(Phase::Cancelled));
-        assert!(world.got().iter().all(|(session, text)| session == other && !text.contains("the old one")), "{:?}", world.got());
+        assert!(world.got().iter().all(|(session, text)| session == SECOND && !text.contains("the old one")), "{:?}", world.got());
         assert_eq!((world.runs(), world.events(Event::Woke)), (1, 1));
     }
 }
@@ -714,6 +735,31 @@ fn a_program_that_exits_leaves_the_conversation_asleep_with_its_messages() {
     }
 }
 
+/// A caller killed after it wrote its attempt down and before it started anything leaves the conversation as it was:
+/// asleep, and woken by the next message.
+#[test]
+fn an_attempt_that_never_started_anything_is_in_nobodys_way() {
+    if elsewhere("an_attempt_that_never_started_anything_is_in_nobodys_way") { return }
+    for name in ["codex-never", "claude-never"] {
+        let world = World::new(name);
+        world.plan("load", "never");
+        world.click().unwrap();
+        let attempt = world.home.join("agents").join(format!(".wake-{name}"));
+        let written = fs::read_to_string(&attempt).unwrap();
+        world.act("exit");
+        wait_for("the queue did not notice the end", || { world.tick(); world.shown().asleep });
+        for _ in 0..3 { world.tick() }
+        write_new(&attempt, &written);
+        for _ in 0..3 { world.tick() }
+        assert!(world.shown().asleep && world.shown().status == Status::Exited);
+        world.plan("box", "now");
+        let told = world.tell("wakes it");
+        assert!(told.status.success(), "{}", said(&told));
+        wait_for("the message did not go in", || { world.tick(); world.phase("wakes it") == Some(Phase::Received) });
+        assert!(!world.pending() && world.runs() == 2);
+    }
+}
+
 /// Only a conversation whose wake is unfinished is looked at: any other costs the queue no tmux command.
 #[test]
 fn the_queue_asks_tmux_nothing_about_a_conversation_without_an_unfinished_wake() {
@@ -736,18 +782,122 @@ fn the_queue_asks_tmux_nothing_about_a_conversation_without_an_unfinished_wake()
     assert_eq!([look(&shown), look(&shown), look(&shown)], [0, 0, 0], "back");
 }
 
+/// A Codex that was proven back, and in which the person then goes on to another conversation, says so only with their first
+/// prompt there. What was sent to the old conversation is held until then, and goes into neither.
+#[test]
+fn a_new_conversation_codex_has_not_said_gets_no_message_of_the_old_one() {
+    // Only the writer locks can tell, and Shifu reads them on macOS only.
+    if !READS_LOCKS || elsewhere("a_new_conversation_codex_has_not_said_gets_no_message_of_the_old_one") { return }
+    for how in ["quiet", "lazy"] { for hook in ["never", "now"] {
+        let world = World::new(&format!("codex-{how}-{hook}"));
+        world.plan("box", hook);
+        world.click().unwrap();
+        assert!(!world.pending());
+        world.act(&format!("new {SECOND} {how}"));
+        assert_eq!(world.truth().unwrap()["told_new"], false, "{how} {hook}: it said so");
+        assert!(world.tell("for the old one").status.success());
+        for _ in 0..4 { world.tick() }
+        assert_eq!((world.phase("for the old one"), world.got()), (Some(Phase::Queued), vec![]), "{how} {hook}");
+        world.person("mine");
+        world.person("submit");
+        wait_for("the record did not follow", || world.record().session_id.as_deref() == Some(SECOND));
+        wait_for("the message was not given up", || { world.tick(); world.phase("for the old one") == Some(Phase::Cancelled) });
+        assert_eq!(world.got(), [(SECOND.into(), "mine".into())], "{how} {hook}");
+    } }
+}
+
+/// A wake that ends because the person went on elsewhere leaves no moment in which the old conversation looks open.
+#[test]
+fn a_wake_is_over_only_once_the_record_has_moved_on() {
+    if elsewhere("a_wake_is_over_only_once_the_record_has_moved_on") { return }
+    for name in ["codex-moving", "claude-moving"] {
+        let world = World::new(name);
+        world.plan("load", "never");
+        world.click().unwrap();
+        world.act("box");
+        assert!(name.starts_with("claude") || !READS_LOCKS || world.pending());
+        // Whatever the hook that ends the wake has to wait for: here the log it writes to.
+        let log = fs::OpenOptions::new().create(true).truncate(false).write(true).open(world.home.join(".sleep.log.lock")).unwrap();
+        log.lock().unwrap();
+        std::thread::scope(|scope| {
+            let moved = scope.spawn(|| world.act(&format!("new {SECOND} loud")));
+            wait_for("the wake did not end", || !world.pending() || world.record().session_id.as_deref() == Some(SECOND));
+            assert_eq!(world.record().session_id.as_deref(), Some(SECOND), "{name}: the wake was over before the record moved");
+            log.unlock().unwrap();
+            moved.join().unwrap();
+        });
+        assert!(!world.pending());
+    }
+}
+
+/// tmux not saying which pane is whose is no sign that none is open: nothing else is started, and nothing is given up.
+#[test]
+fn a_pane_that_cannot_be_looked_for_is_not_taken_for_none() {
+    if elsewhere_with("a_pane_that_cannot_be_looked_for_is_not_taken_for_none", 30, true) { return }
+    let world = World::new("claude-deaf");
+    world.plan("load", "now");
+    world.click().unwrap();
+    let pane = world.record().pane_id.unwrap();
+    agent::save(&Agent { pane_id: None, window_id: None, ..world.record() }).unwrap();
+    let deaf = world.home.join("tmux-deaf");
+    write_new(&deaf, "");
+    let told = world.tell("too early");
+    assert!(!told.status.success() && said(&told).contains(shifu::lang::tr("尚未确认接回原对话", "Resume is unconfirmed")), "{}", said(&told));
+    assert!(world.pending() && world.runs() == 1 && world.messages("too early").is_empty());
+    fs::remove_file(deaf).unwrap();
+    assert!(world.tell("in time").status.success());
+    assert_eq!((world.record().pane_id, world.runs()), (Some(pane), 1));
+}
+
+/// A sender that read the record a moment before the proof came still has its message taken; one of a conversation that has
+/// ended since has not.
+#[test]
+fn a_start_that_was_proven_meanwhile_takes_a_message() {
+    if elsewhere("a_start_that_was_proven_meanwhile_takes_a_message") { return }
+    let world = World::new("claude-meanwhile");
+    world.plan("box", "now");
+    world.click().unwrap();
+    let read_before = Agent { status: Status::Starting, ..world.record() };
+    assert!(!world.pending() && world.record().status != Status::Starting);
+    shifu::inbox::enqueue(&world.home, &read_before, "meanwhile", "in the meantime", None, None).unwrap();
+    wait_for("the message did not go in", || { world.tick(); world.phase("in the meantime") == Some(Phase::Received) });
+    world.sleep();
+    assert!(shifu::inbox::enqueue(&world.home, &read_before, "ended", "too late", None, None).is_err());
+}
+
+/// Two senders at one slow start wait for it together, not one after the other.
+#[test]
+fn two_senders_wait_for_a_slow_start_at_the_same_time() {
+    if elsewhere_with("two_senders_wait_for_a_slow_start_at_the_same_time", 10, false) { return }
+    let world = World::new("claude-two");
+    world.plan("load", "never");
+    let begun = Instant::now();
+    std::thread::scope(|scope| {
+        let quiet = world.keys.lock().unwrap();
+        let senders: Vec<_> = ["one", "two"].map(|n| world.shifu(&["tell", &world.name, "--queue", n]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()).into();
+        drop(quiet);
+        for mut sender in senders { scope.spawn(move || assert!(sender.wait().unwrap().success())); }
+    });
+    // Three seconds each here.
+    let took = begun.elapsed();
+    assert!((Duration::from_secs(3)..Duration::from_millis(4800)).contains(&took), "they waited {took:?}");
+    assert_eq!((world.runs(), world.phase("one"), world.phase("two")), (1, Some(Phase::Queued), Some(Phase::Queued)));
+}
+
 /// Whoever wakes it can be killed right after its pane was opened and before that is written down. The program in it is the
 /// one that is waited for, by the queue and by the next to write to it: no second one is started.
 #[test]
 fn a_start_whose_caller_was_killed_goes_on_in_the_pane_it_opened() {
     if elsewhere("a_start_whose_caller_was_killed_goes_on_in_the_pane_it_opened") { return }
     for name in ["codex-killed", "claude-killed"] {
-        for next in ["the queue", "a message"] {
-            let world = World::new(&format!("{name}-{}", next.replace(' ', "-")));
+        for (next, status) in [("the queue", Status::Starting), ("a message", Status::Starting), ("a message", Status::Idle)] {
+            // `Idle`: the record still names the pane it had before, and a hook came before the new one was written down.
+            let world = World::new(&format!("{name}-{}-{}", next.replace(' ', "-"), if status == Status::Idle { "idle" } else { "starting" }));
             world.plan("load", "now");
             world.click().unwrap();
             let pane = world.record().pane_id.unwrap();
-            agent::save(&Agent { pane_id: None, window_id: None, ..world.record() }).unwrap();
+            let named = (status == Status::Idle).then(|| "%99999".to_owned());
+            agent::save(&Agent { status, pane_id: named, window_id: None, ..world.record() }).unwrap();
             if next == "the queue" { world.tick() } else { assert!(world.tell("to the same one").status.success()) }
             assert_eq!(world.record().pane_id, Some(pane), "{next} did not find the pane");
             world.act("box");
@@ -797,7 +947,9 @@ fn settled(world: &World, sent: &[Sent], story: &str) -> Result<String, String> 
     if world.runs() > 0 && truth.is_none() { return Err("the stand-in is starting".into()) }
     if !is("alive") {
         if shown.status != Status::Exited { return Err(format!("its program ended and it shows as {:?}", shown.status)) }
-        if pending { return Err("its program ended and the wake is still open".into()) }
+        // One whose caller was killed before it started anything: the record still says asleep, as before, and the next
+        // wake replaces the attempt (`an_attempt_that_never_started_anything_is_in_nobodys_way`).
+        if pending && !record.asleep { return Err("its program ended and the wake is still open".into()) }
         // One that had come back and then ended by itself has ended; any other is asleep as before.
         if !shown.asleep && !is("told") && !is("told_new") && !is("ready") { return Err("a start that failed did not leave it asleep".into()) }
     } else {
@@ -967,7 +1119,7 @@ fn walk(name: &str, seed: u64, steps: usize, seen: &mut BTreeMap<String, usize>)
                         "new" => {
                             sessions += 1;
                             // Claude says at once that it went on; Codex, for /new, only with the first prompt.
-                            let how = if name.starts_with("codex") && dice.roll(3) > 0 { "quiet" } else { "loud" };
+                            let how = if name.starts_with("codex") { dice.of(&["loud", "quiet", "quiet", "lazy", "lazy"]) } else { "loud" };
                             world.act(&format!("new 0a1b2c3d-0000-4000-8000-{sessions:012x} {how}"));
                         }
                         "sleep" => world.sleep(),

@@ -690,6 +690,7 @@ pub fn launch_for(intent: &agent::LaunchIntent, record: &Agent, shifu: &str, set
 }
 
 fn restart_agent(cfg: &Config, name: &str, retry: bool, original: Option<Exact<'_>>) -> Res<wake::Seen> {
+    let called = std::time::Instant::now();
     agent::check_name(name)?;
     let initial = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     if let Some(want) = original { want.check(cfg, &initial)?; }
@@ -705,6 +706,7 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool, original: Option<Exact<'
             drop(agent::Launch::begin(name)?);
         }
     } else { (None, agent::Launch::begin(name)?) };
+    let locked = std::time::Instant::now();
     write_conf(cfg)?;
     let tmux = Tmux::from_env();
     let starting = tmux.start_lock()?;
@@ -712,7 +714,11 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool, original: Option<Exact<'
     drop(starting);
     drop(membership);
     let seen = match pending {
-        Some(wake) => wake.verify(cfg, &tmux, wake::patience(original.is_some()))?,
+        Some(wake) => {
+            // Someone else's start was waited for at the lock already: callers wait for it together, not one after the other.
+            let from = if wake.began_before(locked) { called } else { std::time::Instant::now() };
+            wake.verify(cfg, &tmux, from + wake::patience(original.is_some()))?
+        }
         None => wake::Seen::Back,
     };
     if let Some(want) = original {
@@ -734,7 +740,7 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
     // An unanswered query is not an exited agent: restarting a live one would collide with its session.
     let mut panes = tmux.known_panes()?;
     let pending = wake::pending(&cfg.home, name);
-    if pending && record.status == Status::Starting && !record.pane_id.as_ref().is_some_and(|p| panes.get(p).is_some_and(|i| !i.dead))
+    if pending && !record.pane_id.as_ref().is_some_and(|p| panes.get(p).is_some_and(|i| !i.dead))
         && wake::reclaim(cfg, tmux, &record)?
     {
         record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
@@ -1388,7 +1394,7 @@ pub fn restart_conversation(cfg: &Config, name: &str, confirmed: bool) -> Res<()
     }
     let pending = relaunch_locked(cfg, &tmux, name, false, true, None)?;
     drop(_starting);
-    if let Some(wake) = pending { wake.verify(cfg, &tmux, wake::patience(false))?; }
+    if let Some(wake) = pending { wake.verify(cfg, &tmux, std::time::Instant::now() + wake::patience(false))?; }
     Ok(())
 }
 

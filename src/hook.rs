@@ -566,6 +566,7 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     if updated != agent {
         agent::save(&updated)?;
     }
+    if matches!(signal, wake::Hook::WentOn) { wake::went_on(&name)?; }
     drop(lock);
     if matches!(signal, wake::Hook::Confirmed) && let Err(e) = wake::finish_late(&updated) {
         log_error(event, &e);
