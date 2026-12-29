@@ -153,7 +153,7 @@ pub(crate) fn record(home: &Path, asker: &Agent, asker_title: &str, options: Vec
         you: true, options, turns: inbox::turns_ended(home, &asker.name, session.as_deref()), started,
         // Only where the hooks report the prompts that begin a turn: elsewhere nothing the person writes would close it.
         person: started.filter(|&n| proven && n > 0).map(|_| asker.wait.person),
-        session, created: None, at: now_secs(),
+        session, created: None, pane_pid: None, at: now_secs(),
     };
     crate::app_session::write_atomic(&dir.join(format!("{id}.json")), &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
     Ok(id)

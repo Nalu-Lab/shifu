@@ -34,8 +34,10 @@ impl Home {
         fs::create_dir_all(root.join("agents")).unwrap();
         fs::create_dir_all(root.join("asks")).unwrap();
         fs::write(root.join("system-language"), "en-US").unwrap();
-        // Pane %3 is for `peer`. What would type into a pane is written to `tmux.log`, one line per argument.
-        common::write_script(&root.join("tmux"), "#!/bin/sh\ncase \" $* \" in\n  *\" list-panes \"*) printf '%%1 0 @1 0\\tAsker\\n%%2 0 @2 0\\tTarget\\n%%3 0 @3 0\\tPeer\\n' ;;\n  *\" set-buffer \"*|*\" paste-buffer \"*|*\" send-keys \"*) printf '%s\\n' \"$@\" >> \"$(dirname \"$0\")/tmux.log\" ;;\nesac\n");
+        // Pane %3 is for `peer`, and `pid-3` names its process. What would type into a pane is written to `tmux.log`, one
+        // line per argument.
+        common::write_script(&root.join("tmux"), "#!/bin/sh\ncase \" $* \" in\n  *\" list-panes \"*) printf '%%1 0 @1 0 9000001\\tAsker\\n%%2 0 @2 0 9000002\\tTarget\\n%%3 0 @3 0 %s\\tPeer\\n' \"$(cat \"$(dirname \"$0\")/pid-3\")\" ;;\n  *\" set-buffer \"*|*\" paste-buffer \"*|*\" send-keys \"*) printf '%s\\n' \"$@\" >> \"$(dirname \"$0\")/tmux.log\" ;;\nesac\n");
+        fs::write(root.join("pid-3"), "9000003").unwrap();
         for (name, pane, window) in [("claude-asker", "%1", "@1"), ("claude-target", "%2", "@2")] {
             let record = json!({"name": name, "kind": "claude", "command": "claude", "cwd": "/test/work",
                 "created_at": 100, "status": "running", "status_since": 100, "window_id": window, "pane_id": pane,
@@ -82,7 +84,8 @@ impl Home {
         // The peer never reports a session; the others have the one `new` gives them.
         let session = asker.filter(|name| *name != "antigravity-peer").map(|name| format!("session-{name}"));
         let ask = json!({"id": id, "asker": asker, "asker_title": "Asker", "target_title": "Target",
-            "question": "Which file?", "pid": pid, "session": session, "created": asker.map(|_| 100)});
+            "question": "Which file?", "pid": pid, "session": session, "created": asker.map(|_| 100),
+            "pane_pid": asker.map(|name| if name == "antigravity-peer" { 9000003 } else { 9000001 })});
         fs::write(self.root.join(format!("asks/{id}.json")), ask.to_string()).unwrap();
     }
 
@@ -286,7 +289,8 @@ fn an_asker_that_cannot_print_the_answer_still_gets_it_once_in_its_conversation(
 fn a_late_answer_stays_saved_unless_the_asker_is_proven_to_be_the_conversation_that_asked() {
     let other = || json!("session-other");
     let (claude, peer) = ("claude-asker", "antigravity-peer");
-    // Who asked, what an older `shifu` left out of the question's record, and what has changed in the asker's record since.
+    // Who asked, what an older `shifu` left out of the question's record, and what has changed since: in the asker's
+    // record, or its pane's process (`pid-3`).
     let cases: Vec<(&str, &[&str], Option<(&str, serde_json::Value)>)> = vec![
         // Another conversation is open there, or another member took the name.
         (claude, &[], Some(("session_id", other()))),
@@ -294,6 +298,11 @@ fn a_late_answer_stays_saved_unless_the_asker_is_proven_to_be_the_conversation_t
         (claude, &[], Some(("created_at", json!(200)))),
         (peer, &[], Some(("session_id", other()))),
         (peer, &[], Some(("created_at", json!(200)))),
+        // It reports no session, and its program was started again, or tmux does not say which one runs there.
+        (peer, &[], Some(("pid-3", json!("9000004")))),
+        (peer, &[], Some(("pid-3", json!("")))),
+        (peer, &["pane_pid"], None),
+        (peer, &["pane_pid"], Some(("pid-3", json!("")))),
         // A record without the fields proves nothing, whoever is there now.
         (claude, &["session", "created"], Some(("session_id", other()))),
         (claude, &["session", "created"], Some(("created_at", json!(200)))),
@@ -313,7 +322,11 @@ fn a_late_answer_stays_saved_unless_the_asker_is_proven_to_be_the_conversation_t
         let mut ask: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         for field in left_out { ask.as_object_mut().unwrap().remove(*field).unwrap(); }
         fs::write(&path, ask.to_string()).unwrap();
-        if let Some((field, value)) = change { home.change(asker, field, value) }
+        match change {
+            Some(("pid-3", pid)) => fs::write(home.root.join("pid-3"), pid.as_str().unwrap()).unwrap(),
+            Some((field, value)) => home.change(asker, field, value),
+            None => {}
+        }
         let reply = finish_within(home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap(), 10);
         assert_eq!((home.queued_texts(asker).len(), home.typed()), (0, String::new()), "{what}");
         let reply = reply.unwrap_or_else(|| panic!("{what}: reply hung"));

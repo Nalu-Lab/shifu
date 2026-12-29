@@ -441,6 +441,11 @@ impl World {
         }
     }
 
+    /// What its pane shows, and showed before.
+    fn screen(&self) -> String {
+        self.record().pane_id.and_then(|pane| self.tmux.run(["capture-pane", "-p", "-S", "-", "-t", &pane]).ok()).unwrap_or_default()
+    }
+
     fn pending(&self) -> bool {
         self.home.join("agents").join(format!(".wake-{}", self.name)).exists()
     }
@@ -878,6 +883,73 @@ fn a_late_answer_goes_only_into_the_codex_conversation_that_asked() {
     a_late_answer("codex-asks-2", "on");
     a_late_answer("codex-asks-3", "on, and that one is being woken");
     a_late_answer("codex-asks-4", "on once the answer waits for it");
+}
+
+/// An asker whose program never says which conversation it is in. Started again, it is a new conversation under the same
+/// name and creation time; only its pane's process tells the two launches apart.
+fn a_late_answer_without_a_session(name: &str, kind: Kind) {
+    let (asker, target) = (World::new(name), World::new(&format!("claude-knows-{name}")));
+    target.click().unwrap();
+    // A start runs `codex` by that name, which `World::new` has shown to be this file, and the other by its whole path. What
+    // is typed into it shows.
+    let program = asker.home.join("bin").join(if kind == Kind::Codex { "codex" } else { "silent" });
+    common::write_script(&program, "#!/bin/sh\nprintf '>_ OpenAI Codex (test)\\n\\n› Ask Codex to do anything\\n\\n  ? for shortcuts\\n'\nexec /bin/cat\n");
+    let save = |status: Status| {
+        let _lock = agent::lock().unwrap();
+        agent::save(&Agent { kind, command: program.display().to_string(), session_id: None, prompted: Some(false), asleep: false, status, ..asker.record() }).unwrap();
+    };
+    save(Status::Exited);
+    let start = || {
+        asker.click().unwrap();
+        // A Codex shows that it is ready by its welcome; the other has no hook to say so either, so it is said for it.
+        if kind != Kind::Codex { save(Status::Idle) }
+        wait_for("the program did not come up", || asker.screen().contains("? for shortcuts"));
+        (asker.record(), asker.tmux.run(["display-message", "-p", "-t", asker.record().pane_id.as_deref().unwrap(), "#{pane_pid}"]).unwrap())
+    };
+    let ask = |question: &str| {
+        let mut ask = asker.shifu(&["ask", &target.name, "--wait", "0", question]);
+        let asked = ask.env("SHIFU_ID", name).output().unwrap();
+        assert!(asked.status.success(), "{}", said(&asked));
+        fs::read_dir(asker.home.join("asks")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .map(|e| serde_json::from_slice::<Value>(&fs::read(e.path()).unwrap()).unwrap())
+            .find(|ask| ask["question"] == question).unwrap()["id"].as_str().unwrap().to_owned()
+    };
+    let stays_saved = |id: &str, answer: &str| {
+        let replied = target.shifu(&["reply", id, answer]).output().unwrap();
+        for _ in 0..4 { asker.tick() }
+        assert!(asker.messages(answer).is_empty() && !asker.screen().contains(answer), "{answer}: {:?}\n{}", asker.messages(answer), asker.screen());
+        let saved = asker.home.join("asks").join(format!("{id}.reply"));
+        assert!(replied.status.success() && said(&replied).contains(saved.to_str().unwrap()) && said(&replied).contains(&format!("shifu tell {name}")), "{}", said(&replied));
+        assert_eq!(fs::read_to_string(saved).unwrap(), answer);
+    };
+    let (before, first) = start();
+    let (one, two) = (ask("question one"), ask("question two"));
+    if kind == Kind::Codex {
+        // Codex names every conversation it says anything about, so a missing name proves nothing, whatever runs there.
+        stays_saved(&one, "answer one");
+    } else {
+        let replied = target.shifu(&["reply", &one, "answer one"]).output().unwrap();
+        assert!(replied.status.success(), "{}", said(&replied));
+        wait_for("the answer did not go in", || asker.screen().contains("answer one"));
+    }
+    asker.tmux.run(["send-keys", "-t", before.pane_id.as_deref().unwrap(), "C-d"]).unwrap();
+    wait_for("the program did not end", || asker.shown().status == Status::Exited);
+    let (after, second) = start();
+    assert_eq!((after.created_at, after.session_id), (before.created_at, None));
+    assert_ne!(first, second);
+    stays_saved(&two, "answer two");
+}
+
+#[test]
+fn a_late_answer_does_not_go_into_a_codex_that_was_started_again_without_a_session() {
+    if elsewhere("a_late_answer_does_not_go_into_a_codex_that_was_started_again_without_a_session") { return }
+    a_late_answer_without_a_session("codex-bare", Kind::Codex);
+}
+
+#[test]
+fn a_late_answer_reaches_a_program_without_sessions_only_while_it_runs_on() {
+    if elsewhere("a_late_answer_reaches_a_program_without_sessions_only_while_it_runs_on") { return }
+    a_late_answer_without_a_session("other-bare", Kind::Other);
 }
 
 /// tmux not saying which pane is whose is no sign that none is open: nothing else is started, and nothing is given up.
