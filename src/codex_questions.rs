@@ -141,7 +141,11 @@ impl PendingQuestions {
             "function_call_output" => match payload.call_id.as_ref().and_then(|id| history.receipts.get(id)) {
                 Some(Receipt::Received) => Err("duplicate question receipt".into()),
                 Some(_) => Ok(true),
-                None => Ok(false),
+                None => {
+                    // A receipt before its call also makes that ID unsafe to use for a new question.
+                    if let Some(id) = payload.call_id { history.seen_calls.insert(history.receipts.hasher().hash_one(id)); }
+                    Ok(false)
+                }
             },
             "message" => Ok(!self.calls.is_empty() && payload.role.as_deref() == Some("user")),
             _ => Ok(false),
@@ -390,6 +394,8 @@ mod tests {
         let declined = output(json!({"accepted":false}));
         assert_eq!(read(&[call.clone(), declined.clone()]), Ok(0));
         assert!(read(&[call.clone(), shown.clone(), declined.clone()]).is_err());
+        assert!(read(&[shown.clone(), call.clone(), declined.clone()]).is_err());
+        assert!(read(&[declined.clone(), call.clone(), shown.clone()]).is_err());
         assert!(read(&[call, declined, shown]).is_err());
     }
 
