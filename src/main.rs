@@ -263,36 +263,8 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn exec_codex(args: &[String]) -> ExitCode {
-    use std::os::unix::process::CommandExt;
-
-    // Long-lived Codex panes can retain enough tool pipes to exhaust macOS's
-    // usual 256 descriptors. Only this process and its children inherit the raise.
-    const TARGET: libc::rlim_t = 4096;
-    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // SAFETY: both calls use a valid rlimit and the hard limit is left intact.
-    // If the OS declines the change, Codex can still start at the inherited limit.
-    unsafe {
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
-            let target = TARGET.min(limit.rlim_max);
-            if limit.rlim_cur < target {
-                limit.rlim_cur = target;
-                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
-            }
-        }
-    }
-    let err = std::process::Command::new("codex").args(args).exec();
-    eprintln!("shifu: codex: {err}");
-    ExitCode::from(if err.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 })
-}
-
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    #[cfg(target_os = "macos")]
-    if args.first().map(String::as_str) == Some(shifu::launch::EXEC_CODEX) {
-        return exec_codex(&args[1..]);
-    }
     // hook 必须永远 exit 0 且不输出，单独走，不进统一的错误打印
     if args.first().map(String::as_str) == Some("hook") {
         hook::run(args.get(1).map(String::as_str).unwrap_or(""), args.get(2).map(String::as_str).unwrap_or(""));

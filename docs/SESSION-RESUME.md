@@ -41,7 +41,7 @@ For example, a CLI caller can check `shifu inbox <member> <message-id>`. A `Writ
 
 When starting or resuming Codex, Shifu tries to raise the new process's soft limit for open files to 4,096, up to its hard limit. It keeps a higher soft limit. This happens inside the new pane, so it also works with a tmux server that started at 256. Running conversations, the server, other agents and system settings keep their limits.
 
-The extra room helps hooks and commands start when long sessions accumulate tool pipes. A low hard limit, an OS refusal or continued growth can still exhaust the available descriptors. Codex manages the lifetime of its own tool processes.
+The usual shell still resolves Codex, including functions that select a different Codex home. The extra room helps hooks and commands start when long sessions accumulate tool pipes. A low hard limit, a shell that resets the limit, an OS refusal or continued growth can still exhaust the available descriptors. Codex manages the lifetime of its own tool processes.
 
 ## Local verification
 

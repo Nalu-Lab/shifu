@@ -21,8 +21,11 @@ pub(crate) mod foreground;
 /// The environment variable that holds a conversation's computer-use launch secret.
 pub const LAUNCH_TOKEN_ENV: &str = "SHIFU_COMPUTER_TOKEN";
 
-/// The internal subcommand that starts an agent with its launch secret: `shifu _with-token <id> <launch>`.
+/// Starts an agent in its pane: `shifu _with-token [--codex] <id> <launch>`.
 pub const WITH_TOKEN: &str = "_with-token";
+const CODEX_LAUNCH: &str = "--codex";
+// A Codex pane still needs its soft limit if a one-shot file could not be created.
+const NO_LAUNCH_TOKEN: &str = "-";
 
 /// Where the one-shot launch secrets wait for their agent: `<home>/launch-tokens`, 0700.
 fn launch_token_dir(home: &std::path::Path) -> std::path::PathBuf { home.join("launch-tokens") }
@@ -32,18 +35,18 @@ fn launch_token_dir(home: &std::path::Path) -> std::path::PathBuf { home.join("l
 /// runs `launch` with `SHIFU_COMPUTER_TOKEN` set. It never passes through tmux (not its session or global
 /// environment, not an argument: the command names only the file's generated ID), so only the agent and what it
 /// starts have it, not other panes. Returns the command and the file, which the caller deletes if the launch fails;
-/// when no secret could be made, `launch` as it is (that conversation simply cannot ask for a grant).
+/// when no secret could be made, start without one (that conversation cannot ask for a grant).
 ///
-/// The secret's hash is registered as the launch of `conversation` (titled `title`) in this Shifu home
+/// The secret's hash is registered as the launch of `agent` in this Shifu home
 /// (`grants::register_launch`): who the token is, and which task it asks and is checked in, come from that record.
-pub fn with_launch_token(shifu: &str, launch: &str, conversation: &str, title: Option<&str>) -> (String, Option<std::path::PathBuf>) {
+pub fn with_launch_token(shifu: &str, launch: &str, agent: &crate::agent::Agent) -> (String, Option<std::path::PathBuf>) {
     let home = crate::agent::shifu_home();
     let home = std::path::absolute(&home).unwrap_or(home);
     #[cfg(target_os = "macos")]
     let fixed = launch_registry(&home);
     #[cfg(not(target_os = "macos"))]
     let fixed: Option<std::path::PathBuf> = None;
-    with_launch_token_in(&home, fixed.as_deref(), shifu, launch, conversation, title)
+    with_launch_token_in(&home, fixed.as_deref(), shifu, launch, &agent.name, agent.label.as_deref(), agent.kind)
 }
 
 /// Where launches of agents of Shifu home `home` are registered, and what they ask for is kept: the computer folder
@@ -100,14 +103,21 @@ pub fn holds_live_grant(name: &str) -> bool {
 
 /// `with_launch_token` for an agent of Shifu home `home`, its launch registered in computer-use folder `fixed`.
 fn with_launch_token_in(home: &std::path::Path, fixed: Option<&std::path::Path>, shifu: &str, launch: &str, conversation: &str,
-    title: Option<&str>) -> (String, Option<std::path::PathBuf>) {
-    let Some((id, file, token)) = write_launch_token(home) else { return (launch.to_string(), None) };
+    title: Option<&str>, kind: crate::agent::Kind) -> (String, Option<std::path::PathBuf>) {
+    let codex = cfg!(target_os = "macos") && kind == crate::agent::Kind::Codex;
+    let wrap = |id: &str| {
+        let runner = if codex { format!("{WITH_TOKEN} {CODEX_LAUNCH}") } else { WITH_TOKEN.to_owned() };
+        format!("{} {runner} {id} {}", crate::launch::sh_quote(shifu), crate::launch::sh_quote(launch))
+    };
+    let Some((id, file, token)) = write_launch_token(home) else {
+        return (if codex { wrap(NO_LAUNCH_TOKEN) } else { launch.to_string() }, None);
+    };
     // Without the record the token stands for no one: the agent's requests are refused, nothing else changes.
     #[cfg(target_os = "macos")]
     if let Some(fixed) = fixed { let _ = grants::register_launch(fixed, &token, home, conversation, title, std::time::SystemTime::now()); }
     #[cfg(not(target_os = "macos"))]
     let _ = (fixed, conversation, title, &token);
-    (format!("{} {WITH_TOKEN} {id} {}", crate::launch::sh_quote(shifu), crate::launch::sh_quote(launch)), Some(file))
+    (wrap(&id), Some(file))
 }
 
 /// A launch secret file's ID: 16 lowercase hex digits, as `write_launch_token` makes them.
@@ -168,13 +178,38 @@ fn take_launch_token(home: &std::path::Path, id: &str) -> Result<Option<String>,
     Ok(Some(token))
 }
 
-/// `shifu _with-token <id> <launch>`: takes the launch secret `id` (`take_launch_token`), then replaces this process
+/// tmux forks from its existing server, which may still be at 256 descriptors.
+/// Raise only this new pane's soft limit before running Codex through the usual shell.
+#[cfg(target_os = "macos")]
+fn raise_codex_file_limit() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: both calls use a valid rlimit and leave the hard limit intact.
+    // If the OS declines the change, continue at the inherited limit.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+            let target = 4096.min(limit.rlim_max);
+            if limit.rlim_cur < target {
+                limit.rlim_cur = target;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            }
+        }
+    }
+}
+
+/// Takes the launch secret `id` (`take_launch_token`), then replaces this process
 /// with the person's shell running `launch`, the secret in its environment. A secret that is not there (another Shifu
 /// home) starts the agent without one; anything that is not a launch secret of this user's refuses to start.
 pub fn run_with_token(args: &[String]) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
-    let [id, launch] = args else { return Err(format!("usage: shifu {WITH_TOKEN} <id> <command>")) };
-    let token = take_launch_token(&crate::agent::shifu_home(), id)?;
+    let (id, launch, codex) = match args {
+        [id, launch] => (id, launch, false),
+        #[cfg(target_os = "macos")]
+        [flag, id, launch] if flag == CODEX_LAUNCH => (id, launch, true),
+        _ => return Err(format!("usage: shifu {WITH_TOKEN} [--codex] <id> <command>")),
+    };
+    let token = if codex && id == NO_LAUNCH_TOKEN { None } else { take_launch_token(&crate::agent::shifu_home(), id)? };
+    #[cfg(target_os = "macos")]
+    if codex { raise_codex_file_limit(); }
     let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/sh".into());
     let mut command = std::process::Command::new(shell);
     command.arg("-c").arg(launch);
@@ -801,7 +836,7 @@ mod tests {
         std::fs::write(&victim, "keep me").unwrap();
         let (id, file, _) = write_launch_token(&home).unwrap();
         assert!(launch_token_id(&id));
-        let wrapped = with_launch_token_in(&home, None, "/bin/shifu", "codex", "claude-a", None);
+        let wrapped = with_launch_token_in(&home, None, "/bin/shifu", "codex", "claude-a", None, crate::agent::Kind::Claude);
         assert!(!wrapped.0.contains("launch-tokens"), "the command names an ID, not a path: {}", wrapped.0);
         assert!(wrapped.0.starts_with("'/bin/shifu' _with-token "), "{}", wrapped.0);
         let _ = std::fs::remove_file(wrapped.1.expect("a secret"));
