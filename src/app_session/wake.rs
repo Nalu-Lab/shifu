@@ -115,11 +115,16 @@ impl Attempt {
         format!("SHIFU_WAKE_ID={} {launch}", self.nonce)
     }
 
+    /// Whether `pane` runs what this attempt started: something else can have taken the pane just before.
+    fn started_in(&self, tmux: &Tmux, pane: &str) -> bool {
+        tmux.probe(&["display-message", "-p", "-t", pane, "#{pane_start_command}"]).is_ok_and(|command| command.contains(&self.command("")))
+    }
+
     /// The pane this attempt started its program in, found by its command: whoever started it can have been killed before
     /// writing the pane down, and even before tmux had opened it.
     fn opened(&self, tmux: &Tmux) -> Opened {
         let Ok(panes) = tmux.probe_panes() else { return Opened::Unknown };
-        let command = format!("SHIFU_WAKE_ID={} ", self.nonce);
+        let command = self.command("");
         let listed = if panes.is_empty() { String::new() } else {
             let Ok(listed) = tmux.probe(&["list-panes", "-a", "-F", "#{pane_dead} #{pane_id} #{window_id} #{pane_start_command}"]) else { return Opened::Unknown };
             listed
@@ -306,6 +311,16 @@ pub(super) fn patience(proof: bool) -> Duration {
     wait
 }
 
+/// Only a kind that takes messages through the queue has to be proven back: nothing else asks for the proof, and most of the
+/// others can send none.
+fn needs_proof(kind: Kind) -> bool {
+    crate::bridge::queue_takes(kind.as_str())
+}
+
+/// How long the program of any other kind runs before its start has worked. One that is missing, or refuses its arguments,
+/// has ended by then.
+const STARTED: Duration = Duration::from_millis(500);
+
 /// The background caller can have a different copy of the very same session.
 /// The two paths are told apart by the tab between them, which `Tmux::probe` asks for whatever the caller's locale.
 fn codex_home(tmux: &Tmux, pane: &str) -> Option<PathBuf> {
@@ -331,23 +346,53 @@ pub(crate) fn receipt_home(home: &Path, a: &Agent) -> Res<Option<PathBuf>> {
 /// Codex can resume without a SessionStart hook. Accept only the expected local writer in
 /// the live pane and a rendered prompt. A prompt also appears *while* loading the session.
 ///
-/// This relies on the pane's own process holding the writer lock, which is so for a Codex started with the
-/// `-c hooks…` flags Shifu passes (`launch`; seen with 0.180.0-alpha.5.1). Started without them, Codex leaves the lock
-/// to its background app-server daemon, and then only a hook can confirm the session.
+/// The writer is `pid`, the pane's process, or a program below it: npm's `codex.js` and a wrapper script can stay as the
+/// parent of the real one (#643). That one holds the lock when it is started with the `-c hooks…` flags Shifu passes
+/// (`launch`; seen with 0.180.0-alpha.5.1). Started without them, Codex leaves the lock to its background app-server daemon,
+/// which proves nothing here.
 ///
 /// Known limit: after `/new` that process holds the new conversation's lock and still this one's, and Codex sends no hook
 /// before the first prompt there. Until then nothing here can tell that the person has gone on.
 fn codex_ready(tmux: &Tmux, pane: &str, pid: i32, id: &str, home: &Path) -> bool {
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') { return false }
     let writer = home.join("thread-writer-locks").join(format!("{id}.lock"));
-    if !writer.is_file() { return false }
-    let Ok(screen) = tmux.probe(&["capture-pane", "-e", "-p", "-t", pane]) else { return false };
-    if screen.contains("Resuming session") || !crate::inbox::box_surely_empty(Kind::Codex, &screen) { return false }
+    if !writer.is_file() || !codex_screen(tmux, pane).is_some_and(|s| crate::inbox::box_surely_empty(Kind::Codex, &s)) { return false }
+    let tree = crate::memory::tree_now(pid);
+    // It says that it failed when one of them has ended meanwhile, and names the writer all the same.
+    open_files(&tree, &["-t".as_ref(), "--".as_ref(), writer.as_os_str()])
+        .is_some_and(|pids| pids.lines().any(|p| p.parse().is_ok_and(|p| tree.contains(&p))))
+}
+
+/// A Codex that can prove nothing: its lock cannot be read or is held elsewhere (`codex_ready`), and no hook came. Once a
+/// message has waited its whole time for this very start, it is taken for the conversation it was started for if its empty
+/// box waits for input, and its programs are not seen in another conversation: they hold no writer lock, or this one's
+/// among them. `home` becomes the Codex home that lock is in, which a launcher can have chosen.
+fn codex_unproven(tmux: &Tmux, pane: &str, pid: i32, attempt: &Attempt, home: &mut Option<PathBuf>) -> bool {
+    if attempt.age() < patience(true).as_nanos() || !attempt.started_in(tmux, pane)
+        || !codex_screen(tmux, pane).is_some_and(|s| crate::inbox::codex_box_waits(&s)) { return false }
+    let Some(files) = open_files(&crate::memory::tree_now(pid), &["-Fn".as_ref()]) else { return false };
+    let locks: Vec<&Path> = files.lines().filter_map(|f| f.strip_prefix('n')).filter(|f| f.contains("/thread-writer-locks/")).map(Path::new).collect();
+    let own = locks.iter().find(|lock| lock.ends_with(format!("{}.lock", attempt.session)));
+    if let Some(found) = own.and_then(|lock| lock.parent()?.parent()) { *home = Some(found.to_owned()) }
+    own.is_some() || locks.is_empty()
+}
+
+/// What is on Codex's screen once it no longer says that it loads the session.
+fn codex_screen(tmux: &Tmux, pane: &str) -> Option<String> {
+    tmux.probe(&["capture-pane", "-e", "-p", "-t", pane]).ok().filter(|screen| !screen.contains("Resuming session"))
+}
+
+/// What macOS's `lsof` lists for `pids`. Nothing on a system without it; `None` when it did not run, or gave no whole answer
+/// in time.
+fn open_files(pids: &[i32], what: &[&std::ffi::OsStr]) -> Option<String> {
+    let pids = pids.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
     let mut cmd = std::process::Command::new("/usr/sbin/lsof");
-    cmd.args(["-nP", "-a", "-p", &pid.to_string(), "-t", "--"]).arg(&writer);
-    let limits = crate::subprocess::Limits { timeout: Duration::from_secs(1), max_bytes: 256, own_group: true };
-    crate::subprocess::run(&mut cmd, &limits).is_ok_and(|o| !o.timed_out() && o.status.is_some_and(|s| s.success())
-        && String::from_utf8_lossy(&o.stdout).trim() == pid.to_string())
+    cmd.args(["-nP", "-a", "-p", &pids]).args(what);
+    let limits = crate::subprocess::Limits { timeout: Duration::from_secs(1), max_bytes: 4 << 20, own_group: true };
+    match crate::subprocess::run(&mut cmd, &limits) {
+        Ok(o) => (!o.timed_out() && !o.stdout_truncated).then(|| String::from_utf8_lossy(&o.stdout).into_owned()),
+        Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then(String::new),
+    }
 }
 
 /// The current member's last successful wake is the only proof retained. Replace it
@@ -364,8 +409,12 @@ pub(crate) fn verified(home: &Path, tmux: &Tmux, a: &Agent) -> Res<bool> {
     Ok(Some(owner) == attempt.owner && !pending(home, &a.name))
 }
 
+/// Whether `pane` holds this member in its saved conversation. The receipt of its wake names the very process. Without one,
+/// that process must carry the member's name, which macOS does not show for a shell that stays as the agent's parent.
 pub(super) fn live_member(home: &Path, tmux: &Tmux, pane: &str, a: &Agent) -> bool {
-    if a.kind != Kind::Codex || verified(home, tmux, a) == Ok(true) { return true }
+    if verified(home, tmux, a) == Ok(true) { return true }
+    if !matches!(super::owns(tmux, pane, a), super::Owner::Yes) { return false }
+    if a.kind != Kind::Codex { return true }
     let Some(owner) = process(tmux, pane) else { return false };
     a.session_id.as_ref().zip(codex_home(tmux, pane)).is_some_and(|(id, home)| codex_ready(tmux, pane, owner.pid, id, &home))
         && process(tmux, pane) == Some(owner)
@@ -381,7 +430,7 @@ pub(super) struct Wake {
 pub(crate) enum Seen {
     /// The saved conversation is back in it, and the attempt is finished.
     Back,
-    /// It runs, and nothing proves the conversation back yet: still loading, at a menu, or with words typed in its box.
+    /// It runs, and nothing shows the conversation back yet: still loading, at a menu, or with words typed in its box.
     NotYet,
     /// The person went on to another conversation in it, which the record follows (`check_hook`).
     Elsewhere,
@@ -396,6 +445,8 @@ impl Wake {
     /// Looks until the conversation is proven back, or until `until`: once at least. Only the launch lock for this member
     /// remains held. The socket, task file, record and inbox are all available during this bounded wait.
     pub(super) fn verify(&self, cfg: &Config, tmux: &Tmux, until: Instant) -> Res<Seen> {
+        // Its program was started just now, however long tmux took for that.
+        if !needs_proof(self.before.kind) { std::thread::sleep(STARTED) }
         let mut delay = Duration::from_millis(20);
         loop {
             let seen = self.look(cfg, tmux)?;
@@ -439,16 +490,21 @@ impl Wake {
         }
         if attempt.owner != Some(target) { return Err(unconfirmed()) }
         let ack = attempt.confirmed_pane.as_deref() == Some(pane);
-        let provider = (current.kind == Kind::Codex).then(|| codex_home(tmux, pane)).flatten();
-        let proven = !attempt.conflicting_session
-            && (ack || provider.as_deref().is_some_and(|p| codex_ready(tmux, pane, target.pid, &attempt.session, p)));
+        let mut provider = (current.kind == Kind::Codex).then(|| codex_home(tmux, pane)).flatten();
+        let proven = if needs_proof(current.kind) {
+            !attempt.conflicting_session
+                && (ack || provider.as_deref().is_some_and(|p| codex_ready(tmux, pane, target.pid, &attempt.session, p))
+                    || current.kind == Kind::Codex && codex_unproven(tmux, pane, target.pid, &attempt, &mut provider))
+        } else {
+            attempt.age() >= STARTED.as_nanos() && attempt.started_in(tmux, pane)
+        };
         if !proven || process(tmux, pane) != Some(target) { return Ok(Seen::NotYet) }
 
         let _lock = agent::lock()?;
         let Some((now, mut proof)) = self.current(cfg)? else { return Ok(Seen::Elsewhere) };
         if now.pane_id.as_deref() != Some(pane) || proof.owner != Some(target) { return Err(unconfirmed()) }
         // A hook, or the program's end, came in between: the next look sees what it left.
-        if proof.conflicting_session || (ack && proof.confirmed_pane.as_deref() != Some(pane))
+        if proof.conflicting_session && needs_proof(now.kind) || (ack && proof.confirmed_pane.as_deref() != Some(pane))
             || now.status == Status::Exited || Target::of(target.pid) != Some(target) { return Ok(Seen::NotYet) }
         self.attempt.check_task(cfg, &now)?;
         if !ack || provider.is_some() {
