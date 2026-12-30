@@ -1083,14 +1083,23 @@ scene("a row that slides under the pointer gets nothing from a press aimed at th
   expect((await replyCalls(page))[0]).toMatchObject({ name: "claude-s", waitId: "wait-S", text: "Yes, go ahead" });
 });
 
-/** A teammate that asks in the text of its turn, or for an approval, with nobody else asking. */
-const drawerAsks = (approval) => {
+/** A teammate that asks in the text of its turn, in a question tool's picker, or for an approval, with nobody else asking. */
+const drawerAsks = (asks) => {
   const asking = state();
-  asking.agents = asking.agents.map((a) => a.name === "codex-r" ? { ...a, mark: "new", wait_id: "w-1", ...(approval
+  asking.agents = asking.agents.map((a) => a.name === "codex-r" ? { ...a, mark: "new", wait_id: "w-1", ...(asks === "an approval"
     ? { status: "needs_approval", wait_kind: "approval", approval: "Bash: ls" }
+    : asks === "a picker" ? { status: "needs_reply", wait_kind: "question_tool", waiting_for: null, last_message: "Which branch?" }
     : { status: "needs_reply", wait_kind: "turn_done", turn_done: true, waiting_for: null, last_message: "Shall I merge?" }) }
     : a.name === "kimi-r" ? { ...a, mark: "parked" } : a);
   return asking;
+};
+/** A click that the program in the drawer takes (tmux turns mouse reports on). */
+const clickInDrawer = async (page) => {
+  const writes = () => page.evaluate("(window.__calls.pty_write ?? []).filter((w) => w.id === 2).map((w) => w.data).join('')");
+  await page.evaluate(`import("/tests/pty-output.mjs").then((output) => { void output.send(2, "\\x1b[?1000h\\x1b[?1006h"); })`);
+  await page.waitForTimeout(100);
+  await page.locator(".agent-drawer .xterm-screen").click({ position: { x: 40, y: 40 } });
+  await expect.poll(writes).toMatch(/\x1b\[<0;/);
 };
 const openDrawer = async (page) => {
   await chip(page, "Smoke tests").waitFor();
@@ -1140,12 +1149,14 @@ scene("a question tool's picker answered with a number or Space closes the Answe
 // What answers it, and what is typed next: before the conversation is seen to go back to work, or after.
 for (const [asks, answer, next, before] of [
   ["a question in text", "Enter", "and then", false], ["a question in text", "Enter", "654", false], ["a question in text", "Enter", "and then", true],
-  ["an approval", "Enter", "继续", true], ["an approval", "y", "and then", true], ["an approval", "2", "654", false],
+  ["an approval", "Enter", "继续", true], ["an approval", "y", "and then", true], ["an approval", "2", "654", false], ["an approval", "click", "/", true],
+  ["a picker", "Enter", "v2", true], ["a picker", "Enter", "654", true], ["a picker", "1", "654", false], ["a picker", "1", "release 2", true],
 ]) scene(`the Answer drawer stays while “${next}” is typed ${before ? "right" : "some time"} after ${answer} answered ${asks}, and closes once that is sent (#654)`, async (open) => {
-  const page = await open(drawerAsks(asks === "an approval"));
+  const page = await open(drawerAsks(asks));
   await openDrawer(page);
-  if (asks !== "an approval") await typeInDrawer(page, "yes");
-  await page.keyboard.press(answer);
+  if (asks === "a question in text") await typeInDrawer(page, "yes");
+  if (answer === "click") await clickInDrawer(page);
+  else await page.keyboard.press(answer);
   await page.waitForTimeout(200);
   if (!before) await emitAgents(page, working);
   // One key at a time, or whole as an input method commits it.
@@ -1153,7 +1164,7 @@ for (const [asks, answer, next, before] of [
   else await page.keyboard.type(next, { delay: 20 });
   if (before) { await page.waitForTimeout(300); await emitAgents(page, working); }
   // Well past the moment it closes after an answer (drawer.ts ANSWERED_CLOSE_MS).
-  await page.waitForTimeout(2500);
+  await page.waitForTimeout(3000);
   expect(await drawerShows(page)).toBe("Review release PR");
   await page.keyboard.type("k");
   await expect.poll(() => lastKeyTo(page)).toBe(2);
@@ -1162,12 +1173,50 @@ for (const [asks, answer, next, before] of [
   await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
 });
 
-for (const key of ["y", "2", "Enter", "Escape"]) scene(`the Answer drawer closes after ${key} answered an approval (#654)`, async (open) => {
-  const page = await open(drawerAsks(true));
+for (const keys of [["y"], ["2"], ["Enter"], ["Escape"], ["Tab", "y"], ["ArrowDown", "Enter"]]) scene(`the Answer drawer closes after ${keys.join(", ")} answered an approval (#654)`, async (open) => {
+  const page = await open(drawerAsks("an approval"));
   await openDrawer(page);
-  await page.keyboard.press(key);
+  for (const key of keys) await page.keyboard.press(key);
   await page.waitForTimeout(200);
   await emitAgents(page, working);
+  await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
+});
+
+scene("the Answer drawer closes after each of several approvals was answered with one key, and not over a message begun before the last (#654)", async (open) => {
+  for (const draft of ["", "and"]) {
+    const page = await open(drawerAsks("an approval"));
+    await openDrawer(page);
+    await page.keyboard.press("y");
+    await page.waitForTimeout(200);
+    await emitAgents(page, working);
+    if (draft) await page.keyboard.type(draft, { delay: 20 });
+    await page.waitForTimeout(200);
+    await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "needs_approval", wait_kind: "approval", approval: "Bash: pwd", wait_id: "w-2" } : a`);
+    await page.waitForTimeout(200);
+    await page.keyboard.press("y");
+    await page.waitForTimeout(200);
+    await emitAgents(page, working);
+    if (draft) {
+      await page.waitForTimeout(3000);
+      expect(await drawerShows(page)).toBe("Review release PR");
+    } else await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
+    await page.close();
+  }
+});
+
+scene("the Answer drawer stays while an input method is composing, and closes once that is cancelled (#654)", async (open) => {
+  const page = await open(drawerAsks("an approval"));
+  await openDrawer(page);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(200);
+  await emitAgents(page, working);
+  const compose = (type, data) => page.evaluate(([type, data]) => document.activeElement.dispatchEvent(new CompositionEvent(type, { data, bubbles: true })), [type, data]);
+  await compose("compositionstart", "");
+  await compose("compositionupdate", "ji");
+  await page.waitForTimeout(3000);
+  expect(await drawerShows(page)).toBe("Review release PR");
+  await compose("compositionupdate", "");
+  await compose("compositionend", "");
   await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
 });
 

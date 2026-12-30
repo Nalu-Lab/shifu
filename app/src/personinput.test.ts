@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { answersApproval, PERSON_INPUT_MS, answerKind, inputKind, picksOption, sentByPerson } from "./personinput";
+import { PERSON_INPUT_MS, answerKind, inputKind, picksOption, sentByPerson } from "./personinput";
 
 describe("sentByPerson (#393)", () => {
   it("counts keys, text, Enter and a click the program takes, right after the person's own input", () => {
@@ -72,12 +72,5 @@ describe("picksOption (#457)", () => {
     for (const data of ["\x1b[A", "\x1b[B", "0", "a", "12", "\x7f", "\x1b", "main", "1 ", ""]) {
       expect(picksOption(data), JSON.stringify(data)).toBe(false);
     }
-  });
-});
-
-describe("answersApproval", () => {
-  it("takes one key as an approval's answer, not a message, a composed character or a click", () => {
-    for (const key of ["y", "2", " ", "\r", "\x1b"]) expect(answersApproval(key), JSON.stringify(key)).toBe(true);
-    for (const text of ["yes", "继", "继续", "\x1b[200~y\x1b[201~", "\x1b[<0;10;5M", "\x1b[I", ""]) expect(answersApproval(text), JSON.stringify(text)).toBe(false);
   });
 });

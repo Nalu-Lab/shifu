@@ -2,13 +2,13 @@
  *  window, not in a tab of its own. It holds the conversation's real terminal (the same panel a tab holds, so an
  *  approval or a question is answered on the agent's own screen), with "Open as tab" and "Close". One at a time.
  *  Opened to answer something, it closes by itself once the person's answer from here sends that conversation back
- *  to work, unless text not sent is left above the terminal or in it; a message Shifu delivers to it meanwhile (a report, a
+ *  to work, unless text not sent is left above the terminal, or may be in it; a message Shifu delivers to it meanwhile (a report, a
  *  `shifu tell`) moves nothing (#393). */
 import type { GroupPanelPartInitParameters } from "dockview";
 import { type AgentView, agentLabel, displayKey, needsYou, statusLine } from "./format";
 import { tr } from "./i18n";
 import { setText } from "./settext";
-import { TerminalPanel, onTerminalPersonInput } from "./terminal";
+import { TerminalPanel } from "./terminal";
 import { buttonAnswerAt } from "./answered";
 
 export interface DrawerHooks {
@@ -99,10 +99,6 @@ export class AgentDrawer {
     });
     // The text not sent is there, or gone: whether it closes by itself is looked at again.
     this.top.addEventListener("input", () => this.render());
-    // So does a key in its terminal, on the next tick: until then it counts as still on its way there.
-    onTerminalPersonInput((name) => {
-      if (this.answering && name === this.agent) window.setTimeout(() => { if (name === this.agent) this.render(); });
-    });
     this.head.append(this.dot, this.name, this.state, asTab, close);
     this.element.append(this.head, this.top, this.body);
   }
@@ -127,7 +123,7 @@ export class AgentDrawer {
         this.answeringFrom = this.hooks.find(name)?.status ?? null;
         this.askedAt = Date.now();
         this.panel?.forgetDraft();
-        this.panel?.askedAnew();
+        this.panel?.askedAnew(this.oneKeyAnswers());
       }
       this.answering ||= answer;
       this.panel?.focus();
@@ -144,7 +140,6 @@ export class AgentDrawer {
     this.resumedByPerson = null;
     const panel = TerminalPanel.create(name);
     this.panel = panel;
-    panel.askedAnew();
     this.body.append(panel.element);
     this.element.hidden = false;
     const noop = () => ({ dispose: () => {} });
@@ -192,7 +187,7 @@ export class AgentDrawer {
       if (agent.status !== this.answeringFrom || key !== this.askedKey) {
         this.askedAt = Date.now();
         this.panel?.forgetDraft();
-        this.panel?.askedAnew();
+        this.panel?.askedAnew(this.oneKeyAnswers());
       }
       this.answeringFrom = agent.status;
       this.askedKey = key;
@@ -201,26 +196,24 @@ export class AgentDrawer {
       this.resumedByPerson = null;
     } else if (this.answering && this.resumedByPerson === null) {
       this.resumedByPerson = this.sentSinceAsked();
-      if (this.resumedByPerson) {
-        this.panel?.answeredBy(this.resumedByPerson === "button" ? "button" : this.answeringFrom !== "needs_reply" ? "approval"
-          : this.askedKind === "question_tool" ? "choice" : "message");
-      }
     }
     // A button answer can still turn out not to have gone in (cancelled as stale): looked at again until it closes.
     const byPerson = () => this.resumedByPerson === "terminal"
       || (this.resumedByPerson === "button" && this.buttonAnswered());
-    // Not while the next message is being typed, in Other… or in its terminal: the rest of it would go to the
-    // conversation under the drawer (#654). Once it is sent, the drawer closes.
-    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && byPerson() && !this.hooks.hasDraft() && !this.panel?.typing;
+    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && byPerson() && !this.hooks.hasDraft();
     if (this.answering && answered(agent) && this.closeTimer === undefined) {
-      this.closeTimer = window.setTimeout(() => {
-        // A tick later: xterm.js types a composed text only on the tick after its composition ended.
+      const soon = () => {
         this.closeTimer = window.setTimeout(() => {
           this.closeTimer = undefined;
           const still = this.agent && this.hooks.find(this.agent);
-          if (this.agent === name && this.answering && still && answered(still)) this.close();
-        });
-      }, ANSWERED_CLOSE_MS);
+          if (this.agent !== name || !this.answering || !still || !answered(still)) return;
+          // Not while a next message may be under way in its terminal: the rest of it would go to the conversation under
+          // the drawer (#654). Looked at again, so that it closes once that is sent.
+          if (this.panel?.mayHoldText(this.oneKeyAnswers(), ANSWERED_CLOSE_MS)) soon();
+          else this.close();
+        }, ANSWERED_CLOSE_MS);
+      };
+      soon();
     } else if (this.answering && !answered(agent) && this.closeTimer !== undefined) {
       // It asks again (the next approval, or a reply), or something is typed in Other…: stay.
       window.clearTimeout(this.closeTimer);
@@ -237,6 +230,11 @@ export class AgentDrawer {
     if ((at ?? -Infinity) >= this.askedAt) return "terminal";
     // Or with a button for that same wait: an ask's option or Other above the drawer, a one-tap reply elsewhere.
     return this.buttonAnswered() ? "button" : false;
+  }
+
+  /** What it last asked takes one key as the answer: an approval, or a question tool's picker. */
+  private oneKeyAnswers(): boolean {
+    return this.answeringFrom === "needs_approval" || this.askedKind === "question_tool";
   }
 
   /** A button answer to the wait it last asked, given since, and not taken back. */

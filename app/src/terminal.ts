@@ -10,7 +10,7 @@ import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
 import { wrapComposition } from "./composition";
 import { inPlaceText, saveDroppedFiles } from "./drops";
-import { answerKind, answersApproval, automaticReport, inputKind, picksOption } from "./personinput";
+import { answerKind, automaticReport, inputKind, picksOption } from "./personinput";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
 import { type Cell, type FileChoice, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, titleLinksAt, underlinedFileLinks } from "./links";
@@ -209,16 +209,10 @@ export class TerminalPanel implements IContentRenderer {
   /** Since when the person has been typing a draft here (other keys than a choice), until Enter sends it or a new
    *  question is asked (`forgetDraft`): a number or a space in it ("release 2") is text, not a choice. */
   private draftSince: number | null = null;
-  /** The person's inputs here in the order they reached the program, counted: the last that wrote text, the last Enter,
-   *  the last choice in a picker, and the first key since the last question (`askedAnew`) that can answer an approval. */
-  private inputs = 0;
-  private typedNo = 0;
-  private submittedNo = 0;
-  private pickedNo = 0;
-  private askedNo = 0;
-  private approvalNo: number | null = null;
-  /** The input that answered what was asked last (`answeredBy`). */
-  private answeredNo = 0;
+  /** Characters the person wrote here since the last Enter; a word, a paste or a composed character counts as two. And
+   *  whether an Enter, Esc or click came since the last question (`askedAnew`). Both for `mayHoldText`. */
+  private written = 0;
+  private acted = false;
   /** When the person last pressed a key, clicked, pasted or committed input-method text in this terminal. */
   private domInputAt = -Infinity;
   /** The person's last input was no text, and nothing was drawn since (`tellInput`). */
@@ -912,11 +906,10 @@ export class TerminalPanel implements IContentRenderer {
     // Counted once it reached the program: a key dropped with an attachment that went away answered nothing.
     const send = () => this.send(data).then((wrote) => {
       if (!wrote) return;
-      const no = ++this.inputs;
-      if (input === "text") this.typedNo = no;
-      if (kind === "submit") this.submittedNo = no;
-      if (kind === "submit" || (kind === "act" && picksOption(data))) this.pickedNo = no;
-      if (kind !== "none" && answersApproval(data)) this.approvalNo ??= no;
+      if (input === "text") this.written += /^[ -~]$/.test(data) ? 1 : 2;
+      // Alt+Enter starts a new line in the message.
+      if (kind === "submit" && !data.endsWith("\x1b\r")) this.written = 0;
+      if (kind === "submit" || (kind === "act" && input === "other" && !/^[\t\b\x7f]$/.test(data))) this.acted = true;
       if (input) this.tellInput(input);
       if (kind === "none") return;
       this.personSentAt = Date.now();
@@ -1108,23 +1101,19 @@ export class TerminalPanel implements IContentRenderer {
     this.draftSince = null;
   }
 
-  /** A question is asked here from now on: what answers it comes after this. */
-  askedAnew(): void {
-    this.askedNo = this.inputs;
-    this.approvalNo = null;
+  /** Something new is asked here. Text that may stand unsent from before (`mayHoldText`) stays counted. */
+  askedAnew(oneKeyAnswered: boolean): void {
+    if (this.mayHoldText(oneKeyAnswered)) return;
+    this.written = 0;
+    this.acted = false;
   }
 
-  /** What was asked is answered: by an approval's key, a choice in a picker, a message, or a button outside the terminal.
-   *  Text written after that is a next message (`typing`). */
-  answeredBy(how: "approval" | "choice" | "message" | "button"): void {
-    this.answeredNo = how === "approval" ? this.approvalNo ?? this.askedNo : how === "choice" ? this.pickedNo
-      : how === "message" ? this.submittedNo : this.askedNo;
-  }
-
-  /** The person is in the middle of a next message: text written since the answer and not sent, a key still on its way,
-   *  or text that an input method is composing. Text erased again counts: this does not read the input box. */
-  get typing(): boolean {
-    return this.typedNo > Math.max(this.answeredNo, this.submittedNo) || this.outbox.busy
+  /** Whether the person may be in the middle of a message here: something written since the last Enter, a key still on its
+   *  way, a text being composed, or any input within `quietMs`. `oneKeyAnswers`: what was asked takes one key as its answer
+   *  (an approval, a picker), so that one alone is no message, unless an Enter, Esc or click came before it and may have
+   *  been the answer. This does not read the input box: text erased again counts too. */
+  mayHoldText(oneKeyAnswers: boolean, quietMs = 0): boolean {
+    return this.written > (oneKeyAnswers && !this.acted ? 1 : 0) || this.outbox.busy || Date.now() - this.domInputAt < quietMs
       || !!this.term.element?.querySelector(".composition-view.active");
   }
 

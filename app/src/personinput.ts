@@ -35,12 +35,6 @@ export function picksOption(data: string): boolean {
   return /^[1-9 ]$/.test(data);
 }
 
-/** A key that an approval can take as its answer: one character ("y", "2") or a key that writes nothing (Enter, Esc). A
- *  click is told apart from it, and a word or a composed character is a message, not an answer. */
-export function answersApproval(data: string): boolean {
-  return !mouseReport(data) && (inputKind(data) === "text" ? /^[ -~]$/.test(data) : inputKind(data) === "other");
-}
-
 /** What the terminal sends on its own (`AUTOMATIC`), such as a focus report (mode 1004, which Codex turns on). */
 export function automaticReport(data: string): boolean {
   return AUTOMATIC.test(data);
