@@ -1,0 +1,2 @@
+- 终端里文件夹链接的「在 Finder 中打开」遇到应用程序、工作流这类包时，只在 Finder 中显示它，不会启动它。
+- **Open in Finder** on a folder link in a terminal only shows an app, a workflow or another package in Finder. It never starts it.

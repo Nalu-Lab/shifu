@@ -61,12 +61,10 @@ pub fn open(target: &str) -> Result<(), String> {
     if !web && !(target.starts_with('/') && Path::new(target).exists()) {
         return Err(crate::trf!("打不开：{target}", "Cannot open: {target}"));
     }
-    let mut cmd = Command::new("open");
-    cmd.arg(target);
-    let Err(first) = run_command(cmd).map(|_| ()) else { return Ok(()) };
+    let path = Path::new(target);
+    let Err(first) = run_command(opening(target)).map(|_| ()) else { return Ok(()) };
     // No app claims this file type (e.g. a .csr, .pem or .log): open text in the default text editor, and show
     // anything else in Finder, rather than leaving the click with LaunchServices' error.
-    let path = Path::new(target);
     if web || path.is_dir() {
         return Err(first);
     }
@@ -74,6 +72,27 @@ pub fn open(target: &str) -> Result<(), String> {
     fallback.arg(if looks_like_text(path) { "-t" } else { "-R" }).arg(target);
     run_command(fallback).map(|_| ()).map_err(|_| first)
 }
+
+/// The command that opens `target`. The menu says "Open in Finder" for every folder, but `open` starts one that is an
+/// app, so a package is only shown in Finder.
+fn opening(target: &str) -> Command {
+    let mut cmd = Command::new("open");
+    if is_package(Path::new(target)) {
+        cmd.arg("-R");
+    }
+    cmd.arg(target);
+    cmd
+}
+
+/// A folder macOS shows as one item and opens as, or with, an app: an application, a workflow, an Xcode project.
+#[cfg(target_os = "macos")]
+fn is_package(path: &Path) -> bool {
+    path.is_dir() && objc2::rc::autoreleasepool(|_| objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .isFilePackageAtPath(&objc2_foundation::NSString::from_str(&path.to_string_lossy())))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_package(_path: &Path) -> bool { false }
 
 pub fn open_with(target: &Path, app: &Path) -> Result<(), String> {
     if !app.is_absolute() || !app.is_dir() || app.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("app")) {
@@ -265,6 +284,24 @@ pub fn save_drop(dir: &Path, name: &str, bytes: &[u8], stamp: u64) -> Result<Str
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_that_is_an_app_is_shown_in_finder_and_never_started() {
+        let dir = crate::test_dir::TestDir::new("open-package");
+        let args = |name: &str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            opening(path.to_str().unwrap()).get_args().map(|a| a.to_string_lossy().replace(&*dir.to_string_lossy(), "")).collect::<Vec<_>>()
+        };
+        for name in ["Tool.app", "Job.workflow", "Pane.prefPane", "Script.scptd", "Shell.APP"] {
+            assert_eq!(args(name), ["-R".to_string(), format!("/{name}")]);
+        }
+        for name in ["plain", "v1.2", "app"] {
+            assert_eq!(args(name), [format!("/{name}")]);
+        }
+        assert_eq!(opening("https://example.com/Tool.app").get_args().collect::<Vec<_>>(), ["https://example.com/Tool.app"]);
+    }
+
     #[test]
     fn text_preview_reads_one_truncation_byte_and_full_previews_keep_their_limit() {
         let dir = crate::test_dir::TestDir::new("preview-prefix");
