@@ -194,11 +194,15 @@ export class AgentDrawer {
       this.resumedByPerson = null;
     } else if (this.answering && this.resumedByPerson === null) {
       this.resumedByPerson = this.sentSinceAsked();
+      // The key that answered an approval or chose an option is no draft of a next message.
+      if (this.resumedByPerson && this.answeringFrom !== "needs_reply") this.panel?.forgetDraft();
     }
     // A button answer can still turn out not to have gone in (cancelled as stale): looked at again until it closes.
     const byPerson = () => this.resumedByPerson === "terminal"
       || (this.resumedByPerson === "button" && this.buttonAnswered());
-    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && byPerson() && !this.hooks.hasDraft();
+    // Not while the next message is being typed, in Other… or in its terminal: the rest of it would go to the
+    // conversation under the drawer (#654). Once it is sent, the next change of the conversation closes the drawer.
+    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && byPerson() && !this.hooks.hasDraft() && !this.panel?.typing;
     if (this.answering && answered(agent) && this.closeTimer === undefined) {
       this.closeTimer = window.setTimeout(() => {
         this.closeTimer = undefined;

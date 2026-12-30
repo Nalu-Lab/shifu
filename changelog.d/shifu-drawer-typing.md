@@ -1,0 +1,2 @@
+- 在回答抽屉里答完后接着打下一条消息时，抽屉不再自己关上，后面打的字也不会跑到它下面的对话里。发出去以后抽屉照常关上。
+- The Answer drawer no longer closes by itself while you type a next message in it, which sent the rest of your typing to the conversation under it. It closes once that message is sent.

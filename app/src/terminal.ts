@@ -1093,6 +1093,12 @@ export class TerminalPanel implements IContentRenderer {
     this.draftSince = null;
   }
 
+  /** The person is in the middle of a message here: typed and not sent, a key still on its way, or text that an input
+   *  method is composing. */
+  get typing(): boolean {
+    return this.draftSince !== null || this.outbox.busy || !!this.term.element?.querySelector(".composition-view.active");
+  }
+
   focus(): void {
     this.term.focus();
   }
