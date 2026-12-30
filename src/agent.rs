@@ -65,7 +65,8 @@ pub struct Agent {
     pub session_id: Option<String>,
     pub last_message: Option<String>,
     /// One line on what it waits for while it needs the user: the question it asked, the command it wants approved,
-    /// or the closing line of its reply. `None` while it works, and in records written before this field existed.
+    /// or the closing line of its reply. `None` while it works, and in records written before this field existed. One that
+    /// ended keeps a question, or has an empty line when its last turn finished and asked nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
     /// Which tool call the pending approval is for (`hook::approval_key`: who asked, the tool, what it touches), so a
@@ -247,6 +248,15 @@ impl Agent {
         self.prompted == Some(false)
     }
 
+    /// Its record waits on the person's answer to a question. One from before waits had ids has only the line its turn
+    /// ended on.
+    pub fn asks_person(&self) -> bool {
+        match &self.wait.current {
+            Some(wait) => matches!(wait.kind, crate::status::WaitKind::QuestionTool | crate::status::WaitKind::TurnQuestion),
+            None => self.waiting_for.as_deref().is_some_and(crate::status::ends_on_question),
+        }
+    }
+
     /// This record as a resume writes it before relaunching: `status` from now, and no finished turn on record
     /// (`turn_done`) until the relaunched agent reports one. Both resumes (the app's and the workbench's) use it.
     /// A record from before `prompted` whose only sign of earlier work is that finished turn would lose it here, and
@@ -290,7 +300,8 @@ impl Agent {
                 Some(_) if self.status == Status::Exited => return Status::Running,
                 // Old resumes already in memory/on disk can still say Starting. Apply the saved-session
                 // idle state when reading them too, without restarting the pane or rewriting its record.
-                Some(_) if self.kind == Kind::Codex && self.status == Status::Starting && self.session_id.is_some() => return Status::Idle,
+                Some(_) if self.kind == Kind::Codex && self.status == Status::Starting && self.session_id.is_some()
+                    && !crate::app_session::wake::pending(&shifu_home(), &self.name) => return Status::Idle,
                 Some(_) => {}
             }
         }
@@ -535,7 +546,7 @@ impl Launch {
     }
 
     /// `None` when another launch of this agent is in progress.
-    fn try_begin(name: &str) -> Res<Option<Launch>> {
+    pub(crate) fn try_begin(name: &str) -> Res<Option<Launch>> {
         let (path, file) = Self::open(name)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Launch { _file: file })),
@@ -618,7 +629,7 @@ pub fn remove(name: &str) -> Res<()> {
     let (path, lock) = Launch::open(name)?;
     lock.set_modified(SystemTime::now()).map_err(|e| crate::trf!("更新 {} 失败: {e}", "Updating {} failed: {e}", path.display()))?;
     match fs::remove_file(agent_path(name)?) {
-        Ok(()) => { crate::computer::forget_launch(name); Ok(()) }
+        Ok(()) => { crate::computer::forget_launch(name); crate::app_session::wake::clear(&shifu_home(), name) }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(crate::trf!("删 {name} 失败: {e}", "Deleting {name} failed: {e}")),
     }

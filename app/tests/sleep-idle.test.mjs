@@ -214,6 +214,10 @@ scene("a wake that fails is not repeated by itself for the same waiting message"
   const page = await open(s);
   const resumes = () => page.evaluate("(window.__calls.agent_resume ?? []).length");
   await expect.poll(resumes).toBe(1);
+  // The pane can briefly exist while the agent is still loading its saved conversation.
+  await page.evaluate(`(() => { const agents = structuredClone(window.__state.agents);
+    Object.assign(agents.find((a) => a.name === "claude-z"), { status: "starting", exited: false, asleep: false });
+    return import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: ${now}, agents })); })()`);
   // The failed launch writes the record again (a new status_since); the page hears of it twice.
   for (const since of [now + 1, now + 2]) {
     await page.evaluate(`(() => { const z = window.__state.agents.find((a) => a.name === "claude-z"); z.status_since = ${since};

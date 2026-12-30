@@ -35,6 +35,7 @@ mod lid;
 mod pty;
 mod read_grants;
 mod resources;
+mod storage;
 mod remote;
 mod remotecontrol;
 mod search;
@@ -44,6 +45,7 @@ mod setup;
 mod stale;
 mod statusline;
 mod tasks;
+mod pasttasks;
 mod taskgoals;
 mod teamdaily;
 mod update;
@@ -223,6 +225,25 @@ fn search_sessions(agents: &[shifu::agent::Agent]) -> Vec<search::Session<'_>> {
 async fn resources_get() -> Result<resources::Resources, String> {
     off_main(resources::collect).await
 }
+
+/// Explicit, cancellable metadata inspection. No agent or transcript reader is started.
+#[tauri::command]
+async fn storage_inspect(app: AppHandle, id: String, session_ids: Vec<String>) -> Result<storage::Reading, String> {
+    let stop = app.state::<storage::Scans>().start(&id)?;
+    let home = app.state::<Config>().home.clone();
+    let codex = limits::codex_sessions_dir().parent().ok_or("missing Codex home")?.to_path_buf();
+    let screenshots = std::env::var_os("SHIFU_COMPUTER_HOME").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".shifu/computer")).join("screenshots");
+    let worker_app = app.clone();
+    off_main(move || {
+        let result = storage::collect(&codex, &home, &screenshots, session_ids, &stop);
+        worker_app.state::<storage::Scans>().finish(&id);
+        result
+    }).await?
+}
+
+#[tauri::command]
+fn storage_cancel(scans: State<'_, storage::Scans>, id: String) { scans.cancel(&id); }
 
 /// The conversations on screen in the window, sent by the page on every tab, split and focus change; a close in
 /// flight stops for one of them (`app_session::set_on_screen`). Cheap: no I/O.
@@ -749,6 +770,16 @@ async fn agent_peek(name: String, lines: u32) -> Result<Option<String>, String> 
 
 /// The task record (#359): what the task's conversations told, asked, answered and signed, the last 200.
 #[tauri::command]
+async fn pasttasks_open_deliverable(path: String) -> Result<(), String> {
+    off_main(move || pasttasks::open_deliverable(&path)).await?
+}
+
+#[tauri::command]
+async fn pasttasks_check(app: AppHandle, task_id: String, kept: Option<String>) -> Result<pasttasks::Check, String> {
+    off_main(move || pasttasks::check(&app.state::<Config>(), &task_id, kept.as_deref())).await?
+}
+
+#[tauri::command]
 async fn task_record(cfg: State<'_, Config>, id: String) -> Result<Vec<shifu::record::Event>, String> {
     let home = cfg.home.clone();
     off_main(move || shifu::record::task_events(&home, &id, 200)).await?
@@ -818,8 +849,8 @@ async fn path_open_with(window: tauri::WebviewWindow, path: String) -> Result<()
 
 /// Raw bytes, so a screenshot is not inflated into a JSON number array. Up to 30 MB: off the main thread.
 #[tauri::command]
-async fn file_read(path: String) -> Result<tauri::ipc::Response, String> {
-    off_main(move || files::read(&path).map(tauri::ipc::Response::new)).await?
+async fn file_read(path: String, limit: Option<u64>) -> Result<tauri::ipc::Response, String> {
+    off_main(move || files::read(&path, limit).map(tauri::ipc::Response::new)).await?
 }
 
 #[tauri::command]
@@ -889,6 +920,14 @@ fn app_name() -> &'static str {
 async fn agent_resume(app: AppHandle, name: String) -> Result<(), String> {
     shifu::agent::check_name(&name)?;
     off_main(move || session::resume_agent(&app.state::<Config>(), &name)).await?
+}
+
+#[tauri::command]
+async fn agent_resume_original(app: AppHandle, task_id: String, name: String, session_id: String, cwd: String, kind: String) -> Result<(), String> {
+    off_main(move || {
+        let original = session::Original { task_id: &task_id, session_id: &session_id, cwd: &cwd, kind: &kind };
+        session::resume_original(&app.state::<Config>(), &name, &original)
+    }).await?
 }
 
 #[tauri::command]
@@ -1165,6 +1204,7 @@ fn main() {
         .manage(bots::Bots::default())
         .manage(limits::SlowLimits::default())
         .manage(search::SearchCache::default())
+        .manage(storage::Scans::default())
         .manage(power)
         .manage(remotecontrol::RemoteMacs::default())
         .manage(preview::Grants::default())
@@ -1209,25 +1249,21 @@ fn main() {
             computerwatch::register_hotkey(app);
             // After a restart of the Mac nothing is reopened here: a conversation comes back when it is opened
             // (Eddie 11-22), so starting up does not relaunch every agent at once.
-            // Read the open conversations once now, so the first search does not wait (about a second for 150 MB).
+            // Publish pending questions before reading the rest of the history for search.
+            // Keep both off the UI and inbox pump threads.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                let agents = shifu::agent::list().0;
-                handle.state::<search::SearchCache>().warm(&search_sessions(&agents));
-                // Async question tools can be answered without changing the agent's running status.
-                // Keep this transcript work off the UI and the inbox pump's polling thread.
+                let mut records = shifu::agent::Records::default();
+                let pending = handle.state::<PendingQuestions>();
+                let cache = handle.state::<search::SearchCache>();
+                {
+                    let mut rest = pending.poll(&mut records, &cache);
+                    rest.retain(|a| !PendingQuestions::watches(a));
+                    cache.warm(&search_sessions(&rest));
+                }
+                // Check again immediately. A reply could have arrived during the warm-up.
                 loop {
-                    let agents = shifu::agent::list().0;
-                    // A conversation that was removed, or started over under a new id, gives its messages back.
-                    handle.state::<search::SearchCache>().keep_only(&search_sessions(&agents));
-                    let sessions: Vec<_> = agents.iter().filter_map(|agent| {
-                        if agent.kind != shifu::agent::Kind::Codex || agent.status == shifu::status::Status::Exited {
-                            return None;
-                        }
-                        Some(search::Session { agent: &agent.name, kind: "codex", session_id: agent.session_id.as_deref()? })
-                    }).collect();
-                    let pending = handle.state::<search::SearchCache>().pending_questions(&sessions);
-                    handle.state::<PendingQuestions>().replace(&agents, pending);
+                    pending.poll(&mut records, &cache);
                     // Not slowed while the window is hidden: it feeds the needs-you state notifications come from.
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }
@@ -1283,6 +1319,8 @@ fn main() {
             bots_dir,
             role_refresh,
             resources_get,
+            storage_inspect,
+            storage_cancel,
             agent_close_idle,
             on_screen_set,
             hidden::window_hidden_set,
@@ -1338,6 +1376,8 @@ fn main() {
             project_reorder,
             task_reorder,
             agent_reorder,
+            pasttasks_check,
+            pasttasks_open_deliverable,
             task_record,
             task_record_new,
             task_record_unread,
@@ -1362,6 +1402,7 @@ fn main() {
             drop_paths,
             app_name,
             agent_resume,
+            agent_resume_original,
             agent_retry,
             agent_restart,
             agent_launch_failure,

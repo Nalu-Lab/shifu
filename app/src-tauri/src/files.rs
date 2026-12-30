@@ -27,6 +27,9 @@ static SAVE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock:
 
 fn save_lock(target: &Path) -> Arc<Mutex<()>> {
     let mut locks = SAVE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = locks.get(target) { return lock.clone(); }
+    // Every writer and waiter owns a clone. A new path can forget locks only the map still owns.
+    locks.retain(|_, lock| Arc::get_mut(lock).is_none());
     locks.entry(target.to_path_buf()).or_default().clone()
 }
 
@@ -94,15 +97,24 @@ fn looks_like_text(path: &Path) -> bool {
     }
 }
 
-pub fn read(path: &str) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| crate::trf!("读不了 {path}：{e}", "Cannot read {path}: {e}"))?;
+/// A text preview needs only its displayed prefix and the byte that marks truncation.
+/// Images and PDFs need the whole file. The size limit applies to both kinds.
+pub fn read(path: &str, limit: Option<u64>) -> Result<Vec<u8>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let failed = |e: std::io::Error| crate::trf!("读不了 {path}：{e}", "Cannot read {path}: {e}");
+    let meta = std::fs::metadata(path).map_err(failed)?;
     if !meta.is_file() {
         return Err(crate::trf!("{path} 不是文件", "{path} is not a file"));
     }
-    if meta.len() > MAX_READ {
-        return Err(crate::trf!("文件有 {} MB，太大，请用默认程序打开", "The file is {} MB, too large; open it with the default app", meta.len() / 1024 / 1024));
-    }
-    std::fs::read(path).map_err(|e| crate::trf!("读不了 {path}：{e}", "Cannot read {path}: {e}"))
+    let too_large = |size: u64| crate::trf!("文件有 {} MB，太大，请用默认程序打开", "The file is {} MB, too large; open it with the default app", size / 1024 / 1024);
+    if meta.len() > MAX_READ { return Err(too_large(meta.len())); }
+    // A file can grow after the size check. Bound the read itself as well.
+    let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path).map_err(failed)?;
+    let take = limit.unwrap_or(MAX_READ + 1).min(MAX_READ + 1);
+    let mut bytes = Vec::with_capacity(meta.len().min(take) as usize);
+    file.take(take).read_to_end(&mut bytes).map_err(failed)?;
+    if bytes.len() as u64 > MAX_READ { return Err(too_large(bytes.len() as u64)); }
+    Ok(bytes)
 }
 
 /// The `textutil -format` name for a word-processor file, by extension (`.rtfd` is a folder, so it is left out).
@@ -254,6 +266,29 @@ pub fn save_drop(dir: &Path, name: &str, bytes: &[u8], stamp: u64) -> Result<Str
 #[cfg(test)]
 mod tests {
     #[test]
+    fn text_preview_reads_one_truncation_byte_and_full_previews_keep_their_limit() {
+        let dir = crate::test_dir::TestDir::new("preview-prefix");
+        let path = dir.join("large.log");
+        let name = path.to_str().unwrap();
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(b"start").unwrap();
+        let prefix = MAX_EDIT as u64 + 1;
+        file.set_len(MAX_READ).unwrap();
+        let sample = read(name, Some(prefix)).unwrap();
+        assert_eq!(sample.len() as u64, prefix);
+        assert!(sample.starts_with(b"start"));
+        file.set_len(prefix + 7).unwrap();
+        assert_eq!(read(name, None).unwrap().len() as u64, prefix + 7);
+        file.set_len(prefix - 1).unwrap();
+        assert_eq!(read(name, Some(prefix)).unwrap().len(), MAX_EDIT);
+        file.set_len(MAX_READ + 1).unwrap();
+        for limit in [None, Some(prefix), Some(u64::MAX)] {
+            assert!(read(name, limit).is_err());
+        }
+        assert!(read(dir.to_str().unwrap(), Some(prefix)).is_err());
+    }
+
+    #[test]
     fn text_files_are_told_from_binary_ones_for_the_open_fallback() {
         let dir = crate::test_dir::root().join(format!("shifu-files-text-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -349,6 +384,28 @@ mod tests {
         std::fs::write(&path, b"This is not a Word document.").unwrap();
         assert!(docx_preview(path.to_str().unwrap()).unwrap_err().contains("默认程序"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unused_locks_do_not_build_up_across_markdown_paths() {
+        let dir = crate::test_dir::TestDir::new("markdown-locks");
+        let current = dir.join("open.md");
+        let saving = save_lock(&current);
+        let held = saving.lock().unwrap();
+        let retained = || SAVE_LOCKS.lock().unwrap().keys().filter(|path| path.starts_with(&*dir)).count();
+        for n in 0..10_000 {
+            // An unrelated concurrent save may sweep the new path as soon as we release it.
+            let recent = save_lock(&dir.join(format!("{n}.md")));
+            assert_eq!(retained(), 2, "only the two paths still in use should remain");
+            drop(recent);
+        }
+        let same = save_lock(&current);
+        assert!(Arc::ptr_eq(&saving, &same));
+        assert!(same.try_lock().is_err());
+        drop(held);
+        drop((saving, same));
+        let _last = save_lock(&dir.join("last.md"));
+        assert_eq!(retained(), 1, "only the last path should remain");
     }
 
     #[test]

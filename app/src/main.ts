@@ -1,3 +1,7 @@
+import { onTerminalPersonInput } from "./terminal";
+import { PastTasks, originalResumeOffered, resumeOriginal, pastTaskOrder, pastTaskError } from "./pasttasks";
+import { toRequests, type WatchSnapshot } from "./computerfeed";
+import { agentResumeOriginal, pastTasksCheck } from "./api";
 import { listen } from "@tauri-apps/api/event";
 import { open as openPanel } from "@tauri-apps/plugin-dialog";
 import { pickedPaths } from "./filekind";
@@ -15,6 +19,7 @@ import { applyStoredTheme } from "./theme";
 import { ProgressPage } from "./progress";
 import { progressReader } from "./progressrefresh";
 import { EndNotices } from "./endnotices";
+import { storageMenu } from "./storage";
 import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, setClis, specOf, usableKind } from "./models";
 import {
   agentKill,
@@ -116,6 +121,7 @@ import {
   getAgentOrder,
   getPendingCliTabs,
   addDraftSource,
+  drafts,
   getWaitingList,
   dismissWaitingFor,
   dropPickedFolder,
@@ -130,6 +136,8 @@ import {
   getCurrentId,
   getCurrentTask,
   getProjectOrder,
+  getTaskOrder,
+  getPinnedTasks,
   getTasks,
   findAgent,
   initSeen,
@@ -146,7 +154,7 @@ import {
   subscribe,
   windowRestored,
 } from "./store";
-import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
+import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, projectsOf, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -161,6 +169,7 @@ function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
   }
 }
 import { type Place, Workspace } from "./workspace";
+import { TerminalPanel } from "./terminal";
 import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
@@ -357,7 +366,8 @@ async function main() {
   const woken = new Set<string>();
   subscribe(() => {
     for (const agent of getAgents()) {
-      if (!agent.exited) woken.delete(agent.name);
+      // A failed wake may be visible as Starting before its process exits.
+      if (!agent.exited && agent.status !== "starting" && !relaunching.has(agent.name)) woken.delete(agent.name);
       if (!agent.exited || !agent.asleep || !agent.held || woken.has(agent.name)) continue;
       woken.add(agent.name);
       resumeExited(agent.name);
@@ -386,7 +396,7 @@ async function main() {
     if (opened) openedByUser(opened);
   };
   /** A click on a conversation (a request of its own), or the end of a flow that holds `nav`. */
-  const focusAgent = async (taskId: string, name: string, nav = beginNav()) => {
+  const focusAgent = async (taskId: string, name: string, nav = beginNav(), originalReady = false) => {
     hideProgress();
     await selectTask(taskId);
     // Its tab opens only in its own task: when another task was picked meanwhile, that one is left alone (#317).
@@ -402,14 +412,18 @@ async function main() {
     // over the lead's window instead of a tab of its own.
     const task = getCurrentTask();
     if (latest && task && inDrawer(task, name)) {
-      drawer.show(name);
+      drawer.show(name, false, !originalReady);
+      if (originalReady) dismissWaitingFor(name);
       return;
     }
     // A tab chosen in front: the drawer over it goes, and the keyboard goes to the tab.
     if (latest) drawer.close(false);
     workspace.open(name, undefined, !latest);
     if (latest) focusSoon(name);
-    if (latest && workspace.activeAgent() === name) openedByUser(name);
+    if (latest && workspace.activeAgent() === name) {
+      if (originalReady) dismissWaitingFor(name);
+      else openedByUser(name);
+    }
   };
   /** The end of a launch that request `nav` asked for: `agent` (if one started) now runs in task `taskId`.
    *
@@ -692,7 +706,35 @@ async function main() {
     });
   };
 
+  const pastTasks = new PastTasks(localStorage, pastTasksCheck, () => sidebar.refreshPastTasks());
+  const pastState = () => ({ tasks: getTasks(), agents: getAgents(), drafts: drafts() });
   const sidebar = new Sidebar({
+    isPastTask: id => pastTasks.has(id),
+    movePastTask: id => {
+      const task = getTasks().find(task => task.id === id);
+      if (task) void pastTasks.move(task, getAgents(), drafts(), pastState).catch(error => reportError(pastTaskError(error)));
+    },
+    returnPastTask: id => { try { pastTasks.returnToList(id); } catch (error) { reportError(error); } },
+    showAllTasks: () => pastTasks.setEnabled(false),
+    resumePastMember: async (task, agent) => {
+      if (!originalResumeOffered(agent.kind, localStorage)) throw new Error(tr("此环境尚未启用接回原对话。", "Resume Original Conversation is not enabled for this environment."));
+      if (relaunching.has(agent.name)) return;
+      const nav = beginNav();
+      relaunching.add(agent.name);
+      showRelaunchBusy();
+      try {
+        await resumeOriginal(task, agent, {
+          returnToList: id => pastTasks.returnToList(id),
+          resume: agentResumeOriginal,
+          refresh: syncAgents,
+          current: pastState,
+          open: async (id, name) => {
+            // Only a confirmed exact resume may open this member; no name-only relaunch after success.
+            if (isLatestNav(nav)) await focusAgent(id, name, nav, true);
+          },
+        });
+      } finally { relaunching.delete(agent.name); showRelaunchBusy(); }
+    },
     selectTask: (id) => {
       hideProgress();
       void openSidebarTask(id).catch(reportError);
@@ -725,7 +767,10 @@ async function main() {
       workspace.open(shown);
     }).catch(reportError),
     reorderProject: (paths) => void projectReorder(paths).then(syncTasks).catch(reportError),
-    reorderTask: (project, ids) => void taskReorder(project, ids).then(syncTasks).catch(reportError),
+    reorderTask: (project, ids) => {
+      const full = projectsOf(getTasks(), getProjectOrder(), getTaskOrder(), getPinnedTasks()).find(item => item.path === project)?.tasks.map(task => task.id) ?? ids;
+      void taskReorder(project, pastTaskOrder(full, ids)).then(syncTasks).catch(reportError);
+    },
     reorderAgents: (task, names) => void agentReorder(task, names).then(syncTasks).catch(reportError),
     renameTask: (id, name) => void taskRename(id, name).then(syncTasks).catch(reportError),
     revealPath: (path) => void pathReveal(path).catch(reportError),
@@ -848,6 +893,7 @@ async function main() {
   /** The saved task is back on screen after startup (see `ready` below). */
   let startupShown = false;
   const memoryBar = new MemoryBar({
+    trimTerminals: TerminalPanel.trimParked,
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
     openAgent: (name) => { hideProgress(); workspace.open(name); },
     notify: (title, body) => void notifySend(MEMORY_NOTICE, title, body).catch(reportError),
@@ -871,6 +917,29 @@ async function main() {
   const refreshTaskGoals = progressReader(taskGoalsGet, (goals) => progress.setTaskGoals(goals), reportError);
   const refreshProjectGoals = progressReader(goalsGet, (goals) => progress.setGoals(goals), reportError);
   dock.append(progress.element);
+  const reconcilePast = () => void pastTasks.reconcile(getTasks(), getAgents(), drafts()).catch(reportError);
+  /** An event that names whose it is: only the tasks of those conversations are looked at again. */
+  const recheckPast = (names: readonly string[]) => {
+    const owners = names.flatMap(name => taskOfAgent(getTasks(), name)?.id ?? []);
+    void pastTasks.recheck(owners).catch(reportError);
+  };
+  subscribe(reconcilePast);
+  document.addEventListener("input", () => pastTasks.drafted(getTasks(), drafts()));
+  // Text written there makes the task the person's again. What anything else did, its member's input box tells.
+  onTerminalPersonInput((name, input) => {
+    if (input === "other") return recheckPast([name]);
+    const task = taskOfAgent(getTasks(), name);
+    if (!task) return;
+    try { pastTasks.typed(task.id); } catch (error) { reportError(error); }
+  });
+  // Asked for before the first look at each past task, so that nothing which comes after that look is missed.
+  void Promise.all([
+    listen<string[]>("pasttasks-state-changed", ({ payload }) => recheckPast(payload ?? [])),
+    listen<string[]>("signoffs-changed", ({ payload }) => void pastTasks.recheck(payload ?? []).catch(reportError)),
+    listen<WatchSnapshot>("computer", ({ payload }) =>
+      recheckPast(toRequests(payload?.requests).filter(request => !request.home).map(request => request.conversation))),
+  ]).catch(reportError);
+  reconcilePast();
   subscribe(() => progress.setAgents(getAgents()));
   let progressTimer: number | undefined;
   const refreshGoals = () => {
@@ -901,7 +970,7 @@ async function main() {
   }
 
   // Progress, a remote Mac and a guide lie over the conversation in front.
-  const covers = new MutationObserver(() => setCovered(!progress.element.hidden || body.inert || !!document.querySelector("body > .guide:not([hidden])")));
+  const covers = new MutationObserver(() => setCovered(!progress.element.hidden || body.inert || !!document.querySelector("body > .guide:not([hidden]), .storage-dialog[open]")));
   covers.observe(progress.element, { attributeFilter: ["hidden"] });
   covers.observe(body, { attributeFilter: ["inert"] });
   covers.observe(document.body, { childList: true });
@@ -1427,6 +1496,7 @@ async function main() {
   }, reportError);
   await listen<string>("menu", ({ payload }) => routeMenu(payload, { app: languageMenu, remote: handleRemoteControlMenu, leaveRemote: leaveRemoteController, workspace: workspaceMenu }));
   function workspaceMenu(payload: string): void {
+    if (storageMenu(payload)) return;
     closeMenu();
     if (payload === "new-task") requestNewTask(sidebar.newButton);
     else if (payload === "new")

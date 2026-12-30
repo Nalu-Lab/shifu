@@ -252,7 +252,11 @@ impl Ptys {
     }
 
     fn input_lock(&self, pane: &str) -> Arc<PaneGate> {
-        self.inputs.lock().unwrap().entry(pane.to_string()).or_default().clone()
+        let mut inputs = self.inputs.lock().unwrap();
+        if let Some(gate) = inputs.get(pane) { return gate.clone(); }
+        // Sessions, waiters and outstanding writes each keep a clone, even after a detach.
+        inputs.retain(|_, gate| Arc::get_mut(gate).is_none());
+        inputs.entry(pane.to_string()).or_default().clone()
     }
 
     /// Types `data` into the PTY. The caller waits at most `INPUT_WAIT`; a terminal that stopped reading its input
@@ -612,6 +616,24 @@ impl Utf8Chunker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unused_locks_do_not_build_up_across_panes() {
+        let ptys = Ptys::default();
+        let session = ptys.input_lock("%0");
+        // An outstanding write can be the last user of a pane after its client disconnects.
+        let write = ptys.input_lock("%1").acquire(Duration::ZERO).unwrap();
+        for n in 2..10_002 {
+            assert_eq!(ptys.try_serialize_input(&format!("%{n}"), || n), Some(n));
+        }
+        assert_eq!(ptys.inputs.lock().unwrap().len(), 3, "only a session, a write and the last pane should remain");
+        assert!(Arc::ptr_eq(&session, &ptys.input_lock("%0")));
+        assert!(ptys.try_serialize_input("%1", || ()).is_none());
+        drop((session, write));
+        assert_eq!(ptys.try_serialize_input("%1", || 1), Some(1));
+        let _last = ptys.input_lock("%10002");
+        assert_eq!(ptys.inputs.lock().unwrap().len(), 1, "only the last pane should remain");
+    }
 
     #[test]
     fn pane_gate_blocks_same_pane_but_not_other_panes_or_registry() {

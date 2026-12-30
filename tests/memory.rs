@@ -89,6 +89,12 @@ fn sleeper() {
         print!("\n{rule}\n\x1b[1m›\x1b[0m {text}\n{rule}\n  ? for shortcuts");
         std::io::stdout().flush().unwrap();
     }
+    // Any other screen, word for word.
+    if let Ok(screen) = std::env::var("SHIFU_TEST_SCREEN") {
+        use std::io::Write;
+        print!("\n{screen}");
+        std::io::stdout().flush().unwrap();
+    }
     write_new(&ready, "");
     std::thread::sleep(Duration::from_secs(600));
 }
@@ -455,6 +461,241 @@ fn server(socket: &str) {
     tmux(socket, &["set", "-g", "remain-on-exit", "on"]);
 }
 
+/// A background caller can have only the system PATH. Test both kinds of pane, including a
+/// successful tmux command followed by a failed agent, then retry the same saved conversation.
+#[test]
+fn waking_a_saved_conversation_checks_the_program_in_both_pane_paths() {
+    let test = "waking_a_saved_conversation_checks_the_program_in_both_pane_paths";
+    if std::env::var_os("SHIFU_MEMORY_TEST_CHILD").is_none() {
+        let output = run_in_private_tmux(test, &[("PATH", OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")), ("SHELL", OsStr::new("/bin/sh"))], |_| {});
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let _ending = in_private_tmux(test).unwrap();
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    let cfg = app_session::Config { home: home.clone(), socket: socket.clone(), shifu_bin: env!("CARGO_BIN_EXE_shifu").into(), user_statusline: None };
+    let bin = home.join("tools with spaces");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir_all(home.join("agents")).unwrap();
+    let command = "shifu-fixture-resume-codex";
+    assert!(shifu::clis::find_program(&std::env::var("PATH").unwrap(), &[command]).is_none());
+    fs::write(home.join("shell-path"), format!("{}:/usr/bin:/bin\n", bin.display())).unwrap();
+    common::write_script(&bin.join(command), format!(r#"#!/bin/sh
+set -Ce
+for id do :; done
+test "$1" = resume && test "$id" = "saved-$SHIFU_ID" || exit 2
+if test ! -e "$SHIFU_HOME/failed-$SHIFU_ID"; then
+    : > "$SHIFU_HOME/failed-$SHIFU_ID"
+    exit 127
+fi
+printf '%s' "$id" > "$SHIFU_HOME/ready-$SHIFU_ID"
+printf '{{"session_id":"%s","source":"resume"}}' "$id" | {} hook codex SessionStart
+printf '\n› \033[2mAsk a question\033[0m\n\n'
+exec /bin/sleep 30
+"#, shifu::launch::sh_quote(&cfg.shifu_bin)));
+    server(&socket);
+    for old in [false, true] {
+        let name = if old { "codex-dead" } else { "codex-missing" };
+        let pane = old.then(|| {
+            let session = app_session::session_name(name);
+            let id = tmux(&socket, &["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", &session, "exit 0"]);
+            wait_for("the existing pane never exited", || tmux(&socket, &["display-message", "-p", "-t", &id, "#{pane_dead}"]) == "1");
+            id
+        });
+        let record = Agent {
+            name: name.into(), kind: Kind::Codex, command: command.into(), cwd: home.to_string_lossy().into(), created_at: 1,
+            status: Status::Exited, status_since: 1, window_id: None, pane_id: pane, session_id: Some(format!("saved-{name}")),
+            last_message: Some("Done".into()), waiting_for: None, approval: None, model: None, effort: None, label: None,
+            turn_done: false, silent: false, prompted: Some(true), asleep: true, pending_work: false, rev: 0, wait: Default::default(),
+        };
+        // An input parked for this session should survive both failures even if the
+        // old server is gone and a failed attempt gets a different pane number.
+        let sending = Agent { pane_id: Some(record.pane_id.clone().unwrap_or("%lost".into())), status: Status::Idle, asleep: false, ..record.clone() };
+        for id in ["first", "second", "cancelled"] {
+            shifu::inbox::enqueue(&home, &sending, id, "identical text", None, None).unwrap();
+        }
+        shifu::inbox::cancel(&home, name, "cancelled").unwrap();
+        agent::save(&Agent { command: "shifu-fixture-program-that-is-missing".into(), ..record.clone() }).unwrap();
+        assert!(app_session::resume_agent(&cfg, name).is_err());
+        let missing = agent::load(name).unwrap().unwrap();
+        assert_eq!((missing.status, missing.asleep, &missing.session_id), (Status::Exited, true, &record.session_id));
+        assert!(!home.join(format!("failed-{name}")).exists());
+        agent::save(&Agent { command: command.into(), ..missing }).unwrap();
+        let first = app_session::resume_agent(&cfg, name);
+        assert!(first.is_err(), "the program did not start, despite a pane: {first:?}");
+        assert!(home.join(format!("failed-{name}")).is_file(), "the program on the saved PATH did not run");
+        let failed = agent::load(name).unwrap().unwrap();
+        assert_eq!((failed.status, failed.asleep, &failed.session_id), (Status::Exited, true, &record.session_id));
+        assert_eq!(failed.last_message, record.last_message);
+        let receipt = |id| shifu::inbox::receipt(&home, name, id).unwrap();
+        let stale = Agent { status: Status::Starting, asleep: false, ..failed.clone() };
+        shifu::inbox::pump_one(&home, &[stale], &Tmux::from_env()).unwrap();
+        let mut pump = shifu::inbox::InboxPump::default();
+        pump.tick(&home, std::slice::from_ref(&failed), &Tmux::from_env(), |_, send| send()).unwrap();
+        assert_eq!(pump.held().get(name).unwrap().count, 2);
+        assert_eq!(receipt("first").phase, shifu::inbox::Phase::Queued);
+        assert_eq!(receipt("second").phase, shifu::inbox::Phase::Queued);
+        app_session::resume_agent(&cfg, name).unwrap();
+        let resumed = agent::load(name).unwrap().unwrap();
+        // Only the head is rebound, during the normal queue scan, and a pending
+        // approval continues to protect the input box.
+        let waiting = Agent { status: Status::NeedsApproval, ..resumed.clone() };
+        shifu::inbox::pump_one(&home, &[waiting], &Tmux::from_env()).unwrap();
+        assert!(!resumed.asleep);
+        assert_eq!(resumed.session_id, record.session_id);
+        assert_eq!(fs::read_to_string(home.join(format!("ready-{name}"))).unwrap(), format!("saved-{name}"));
+        let events = shifu::sleep_log::entries(&home).into_iter().filter(|e| e.name == name).map(|e| e.event).collect::<Vec<_>>();
+        assert_eq!(events, [shifu::sleep_log::Event::WakeFailed, shifu::sleep_log::Event::WakeFailed, shifu::sleep_log::Event::Woke]);
+        for id in ["first", "second"] {
+            let item = receipt(id);
+            assert_eq!(item.phase, shifu::inbox::Phase::Queued);
+            if id == "first" { assert_eq!(Some(item.pane), resumed.pane_id); }
+        }
+        assert_eq!(receipt("cancelled").phase, shifu::inbox::Phase::Cancelled);
+        assert!(!home.join("agents").join(format!(".wake-{name}")).exists());
+    }
+}
+
+#[test]
+fn only_the_selected_member_and_current_launch_can_confirm_a_resume() {
+    let Some(_ending) = in_private_tmux("only_the_selected_member_and_current_launch_can_confirm_a_resume") else { return };
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    let cfg = app_session::Config { home: home.clone(), socket: socket.clone(), shifu_bin: env!("CARGO_BIN_EXE_shifu").into(), user_statusline: None };
+    server(&socket);
+    let name = "codex-analyst";
+    let program = home.join("check-resume");
+    // The background caller has its own copy with the same ID. Only the launched
+    // session's file can acknowledge anything this wake submits.
+    let provider = home.join("tmux provider");
+    let transcript = |dir: &Path| {
+        let dir = dir.join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("rollout-saved-id.jsonl");
+        fs::write(&log, "{}\n").unwrap();
+        log
+    };
+    let actual = transcript(&provider);
+    transcript(&PathBuf::from(std::env::var_os("HOME").unwrap()).join(".codex"));
+    tmux(&socket, &["set-environment", "-g", "CODEX_HOME", provider.to_str().unwrap()]);
+    let cwd = home.to_str().unwrap();
+    let members = ["lead", "records", name, "review", "finance"];
+    let task = serde_json::json!({"id":"t","project":cwd,"name":"Five","created_at":1,"agents":members});
+    let tasks = home.join("tasks.json");
+    let one = serde_json::json!({"tasks":[task]});
+    fs::write(&tasks, one.to_string()).unwrap();
+    let record = Agent {
+        name: name.into(), kind: Kind::Codex, command: program.display().to_string(), cwd: cwd.into(), created_at: 100,
+        status: Status::Exited, status_since: 100, window_id: None, pane_id: None, session_id: Some("saved-id".into()),
+        last_message: Some("Done".into()), waiting_for: None, approval: None, model: None, effort: None, label: None,
+        turn_done: false, silent: false, prompted: Some(true), asleep: true, pending_work: false, rev: 0, wait: Default::default(),
+    };
+    for member in members {
+        agent::save(&Agent { name: member.into(), ..record.clone() }).unwrap();
+    }
+    let others = || members.into_iter().filter(|m| *m != name).map(|m| agent::load(m).unwrap().unwrap()).collect::<Vec<_>>();
+    let before = others();
+    let original = app_session::Original { task_id: "t", session_id: "saved-id", cwd, kind: "codex" };
+    let launch = |want| app_session::resume_original(&cfg, name, want);
+    for wrong in [
+        app_session::Original { task_id: "different", ..original },
+        app_session::Original { session_id: "another", ..original },
+        app_session::Original { kind: "claude", ..original },
+        app_session::Original { cwd: "/", ..original },
+    ] { assert!(app_session::resume_original(&cfg, name, &wrong).is_err()); }
+    fs::write(&tasks, serde_json::json!({"tasks":[task,task]}).to_string()).unwrap();
+    assert!(launch(&original).is_err());
+    fs::write(&tasks, one.to_string()).unwrap();
+    for invalid in [Agent { prompted: Some(false), ..record.clone() }, Agent { session_id: None, ..record.clone() }] {
+        agent::save(&invalid).unwrap();
+        assert!(launch(&original).is_err());
+        assert_eq!(agent::load(name).unwrap().unwrap().status, Status::Exited);
+    }
+    assert!(shifu::sleep_log::entries(&home).is_empty());
+    agent::save(&record).unwrap();
+    let shifu = shifu::launch::sh_quote(&cfg.shifu_bin);
+    let runner = shifu::launch::sh_quote(std::env::current_exe().unwrap().to_str().unwrap());
+    common::write_script(&program, format!(r#"#!/bin/sh
+set -eu
+echo run >> "$SHIFU_HOME/launch-count"
+for id do :; done
+test "$1" = resume && test "$id" = saved-id
+printf '{{"session_id":"saved-id","source":"resume"}}' | SHIFU_WAKE_ID=stale {shifu} hook codex SessionStart
+printf '{{"session_id":"unrelated","source":"resume"}}' | {shifu} hook codex SessionStart
+printf '› \033[2mAsk Codex to do anything\033[0m\n\n'
+: > "$SHIFU_HOME/wrong-signal"
+while [ ! -e "$SHIFU_HOME/allow-signal" ]; do sleep 0.05; done
+printf '{{"session_id":"saved-id","source":"resume"}}' | {shifu} hook codex SessionStart
+export SHIFU_TEST_ALONE=1 SHIFU_TEST_SLEEPER="$SHIFU_ID"
+exec {runner} --exact sleeper --nocapture
+"#));
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| launch(&original));
+        wait_for("the program never ran", || home.join("wrong-signal").exists());
+        let second = scope.spawn(|| launch(&original));
+        let replying = scope.spawn(|| Command::new(env!("CARGO_BIN_EXE_shifu"))
+            .args(["tell", name, "--queue", "--id", "fixed", "only once"]).output().unwrap());
+        std::thread::sleep(Duration::from_millis(240));
+        assert!(!first.is_finished(), "a previous launch or another conversation was accepted");
+        assert!(shifu::sleep_log::entries(&home).is_empty());
+        assert_eq!(agent::load(name).unwrap().unwrap().session_id, record.session_id);
+        assert!(!shifu::inbox::has_receipt(&home, name, "fixed"));
+        fs::write(home.join("allow-signal"), "").unwrap();
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        let out = replying.join().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    });
+    launch(&original).unwrap();
+    let current = agent::load(name).unwrap().unwrap();
+    assert_eq!(current.session_id, record.session_id);
+    assert_eq!(fs::read_to_string(home.join("launch-count")).unwrap(), "run\n");
+    assert_eq!(others(), before);
+    assert_eq!(shifu::inbox::queued(&home, &current, None).unwrap().unwrap().count, 1);
+    assert_eq!(shifu::inbox::receipt(&home, name, "fixed").unwrap().session_id, record.session_id);
+    assert_eq!(shifu::inbox::receipt(&home, name, "fixed").unwrap().transcript, Some(actual));
+    assert_eq!(shifu::sleep_log::entries(&home).len(), 1);
+
+    // Recreate the instant after a hook confirmed the session but before verification
+    // committed. The program switches sessions and the member moves to another task.
+    let verified = home.join("agents").join(format!(".resumed-{name}"));
+    let pending = home.join("agents").join(format!(".wake-{name}"));
+    let mut attempt: serde_json::Value = serde_json::from_slice(&fs::read(&verified).unwrap()).unwrap();
+    attempt["was_asleep"] = false.into();
+    fs::remove_file(&verified).unwrap();
+    fs::write(&pending, attempt.to_string()).unwrap();
+    let hook = |id| {
+        use std::io::Write;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_shifu"))
+            .args(["hook", "codex", "SessionStart"]).env("SHIFU_ID", name)
+            .env("SHIFU_WAKE_ID", attempt["nonce"].as_str().unwrap()).env("TMUX_PANE", current.pane_id.as_ref().unwrap())
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", serde_json::json!({"session_id":id,"source":"resume"})).unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+    hook("wrong-id");
+    let changed: serde_json::Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+    assert_eq!(changed["conflicting_session"], true);
+    assert!(changed["confirmed_pane"].is_null());
+    assert_eq!(agent::load(name).unwrap().unwrap().session_id, record.session_id);
+    let mut moved = one;
+    moved["tasks"][0]["id"] = "new".into();
+    fs::write(&tasks, moved.to_string()).unwrap();
+    hook("saved-id");
+    assert!(pending.exists() && !verified.exists());
+    assert!(launch(&original).is_err());
+    let here = app_session::Original { task_id: "new", ..original };
+    let malformed = home.join("inbox").join(name).join("bad.json");
+    fs::write(&malformed, "interrupted").unwrap();
+    app_session::resume_original(&cfg, name, &here).unwrap();
+    assert!(!pending.exists() && verified.exists());
+    assert_eq!(fs::read_to_string(home.join("launch-count")).unwrap(), "run\n");
+    // Without proof this live process is just the fixture sleeper. Idle alone cannot confirm it.
+    fs::remove_file(verified).unwrap();
+    assert!(app_session::resume_original(&cfg, name, &here).is_err());
+}
+
 #[test]
 fn conversations_are_measured_and_idle_ones_close_resumably() {
     let Some(_ending) = in_private_tmux("conversations_are_measured_and_idle_ones_close_resumably") else { return };
@@ -654,9 +895,18 @@ fn codex_bordered_box_sleeps_only_when_empty_and_alone() {
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     server(&socket);
     let hint = "\x1b[2mAsk Codex to do anything\x1b[0m";
+    let clear = home.join("clear.jsonl");
+    let open = home.join("open.jsonl");
+    let line = format!("{{\"type\":\"tool_result\",\"output\":\"{}\"}}\n", "x".repeat(32768));
+    write_new(&clear, &line.repeat(32));
+    let call = r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":"{\"questions\":[{\"title\":\"Ready?\"}]}"}}"#;
+    write_new(&open, &format!("{call}\n"));
     for (name, text, alone) in [
         ("codex-draft", "Ask Codex to do anything", true),
         ("codex-busy", hint, false),
+        ("codex-question", hint, true),
+        ("codex-later", hint, true),
+        ("codex-exit", hint, true),
         ("codex-empty", hint, true),
     ] {
         let screen = format!("SHIFU_TEST_CODEX_COMPOSER={text}");
@@ -665,7 +915,34 @@ fn codex_bordered_box_sleeps_only_when_empty_and_alone() {
         let (agent, pid) = conversation_env(&socket, &home, name, Status::NeedsReply, Some("saved-codex"), &env);
         agent::save(&Agent { kind: Kind::Codex, command: "codex".into(), ..agent }).unwrap();
         let before = agent::load(name).unwrap().unwrap();
-        let result = app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&before) }, &|_| Ok(()));
+        let scans = std::cell::Cell::new(0);
+        let result = app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&before) }, &|_| {
+            scans.set(scans.get() + 1);
+            if name == "codex-exit" && scans.get() == 1 {
+                // An independent exit during the initial read. This private test server owns the pane.
+                tmux(&socket, &["kill-pane", "-t", before.pane_id.as_deref().unwrap()]);
+                wait_for("the agent did not exit", || !alive(pid));
+            }
+            let asked = name == "codex-question" || (name == "codex-later" && scans.get() == 2);
+            match shifu::codex_questions::strict_questions(if asked { &open } else { &clear })? {
+                0 => Ok(()),
+                _ => Err("unanswered question".into()),
+            }
+        });
+        match name {
+            "codex-busy" => assert_eq!(scans.get(), 0, "a running job already ruled sleep out"),
+            "codex-exit" => {
+                assert!(result.is_err(), "Shifu did not put this conversation to sleep");
+                assert_eq!(scans.get(), 1);
+                assert_eq!(agent::load(name).unwrap().unwrap(), before);
+                continue;
+            }
+            "codex-question" | "codex-later" => {
+                assert_eq!(result.as_ref().unwrap_err(), "unanswered question");
+                assert_eq!(scans.get(), if name == "codex-later" { 2 } else { 1 });
+            }
+            _ => assert!(scans.get() >= 2, "{name} needs a fresh check before the signal"),
+        }
         if name == "codex-empty" {
             result.unwrap();
             wait_for("the empty agent did not sleep", || !alive(pid));
@@ -763,7 +1040,8 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     // Its own dev server would end with it: not put to sleep (where lsof can tell; elsewhere it is refused too).
     let (serving, serving_pid) = conversation_env(&socket, &home, "claude-serving", Status::NeedsReply, Some("saved-s"), &["SHIFU_TEST_LISTEN=1", empty, alone]);
     wait_for("the listener did not start", || home.join("listening-claude-serving").exists());
-    let refused = sleep(&serving).unwrap_err();
+    let refused = app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&serving) },
+        &|_| panic!("an open port already ruled sleep out")).unwrap_err();
     assert!(refused.contains("port") || refused.contains("端口"), "{refused}");
     assert!(alive(serving_pid));
     assert_eq!(agent::load(&serving.name).unwrap().unwrap(), serving, "not even rewritten");
@@ -819,6 +1097,66 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     unsafe { libc::kill(drafting_pid, libc::SIGKILL); libc::kill(unread_pid, libc::SIGKILL) };
 }
 
+/// A task in Past Tasks stays there through what this Mac really does to its conversations (#636): Shifu's own sleep, the
+/// loss of every pane (a Mac restart), and the records written again at the next start of another conversation.
+#[test]
+fn a_past_task_stays_through_a_real_sleep_and_a_lost_server() {
+    let Some(_ending) = in_private_tmux("a_past_task_stays_through_a_real_sleep_and_a_lost_server") else { return };
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    server(&socket);
+    let cfg = app_session::Config { home: home.clone(), socket: socket.clone(), shifu_bin: "/usr/bin/false".into(), user_statusline: None };
+    let (empty, alone) = ("SHIFU_TEST_COMPOSER=", "SHIFU_TEST_ALONE=1");
+    let (first, first_pid) = conversation_env(&socket, &home, "claude-first", Status::NeedsReply, Some("saved-1"), &[empty, alone]);
+    let (second, second_pid) = conversation_env(&socket, &home, "claude-second", Status::NeedsReply, Some("saved-2"), &[empty, alone]);
+    // An older Codex, whose box has no rules around it.
+    let codex = |typed: &str| format!("SHIFU_TEST_SCREEN=\x1b[1m»\x1b[0m {typed}\n\n  \x1b[2mGPT-6.2-Sol xhigh · Main\x1b[0m\n  \x1b[2m← for agents · ? for shortcuts\x1b[0m");
+    let (third, third_pid) = conversation_env(&socket, &home, "codex-third", Status::NeedsReply, Some("saved-3"), &[&codex("\x1b[2mAsk Codex to do anything\x1b[0m"), alone]);
+    agent::save(&Agent { kind: Kind::Codex, command: "codex".into(), ..third }).unwrap();
+    let third = agent::load("codex-third").unwrap().unwrap();
+    write_new(&home.join("tasks.json"), &format!(r#"{{"current":"t-1","tasks":[{{"id":"t-1","project":"{0}","name":"Task","created_at":1,"agents":["claude-first","claude-second","codex-third"]}}]}}"#, home.display()));
+    let look = |kept: Option<&str>| app_session::past::check(&cfg, "t-1", kept, &|_| Ok(0)).unwrap();
+    let moved = look(None);
+    assert!(moved.reasons.is_empty() && moved.unclear.is_empty(), "{moved:?}");
+    let stays = |when: &str| {
+        let found = look(Some(&moved.fingerprint));
+        assert!(found.fingerprint == moved.fingerprint && found.reasons.is_empty() && found.unclear.is_empty(), "{when}: {found:?}");
+    };
+    stays("awake");
+    // Words typed there past Shifu's window are seen in the box alone, and a box that is not drawn yet may hold some. The task
+    // shows and its choice is kept.
+    let (mut others, mut missed) = (vec![], vec![]);
+    for (which, (member, shown)) in [(&second, "SHIFU_TEST_COMPOSER=half a reply".to_string()), (&second, "SHIFU_TEST_SCREEN=❯ an earlier prompt".into()),
+        (&second, "SHIFU_TEST_COMPOSER=\n  GPT-5 migration plan\n  Preserve the customer notes.".into()), (&third, codex("half a reply"))].into_iter().enumerate() {
+        let (other, pid) = conversation_env(&socket, &home, &format!("typing-{which}"), Status::NeedsReply, Some("saved-4"), &[&shown, alone]);
+        others.push(pid);
+        agent::save(&Agent { pane_id: other.pane_id, ..member.clone() }).unwrap();
+        let found = look(Some(&moved.fingerprint));
+        assert!(found.fingerprint == moved.fingerprint && found.reasons.is_empty(), "{shown}: {found:?}");
+        if found.unclear != [format!("{}: the input box has a draft or cannot be read", member.name)] { missed.push(shown); }
+        agent::save(member).unwrap();
+    }
+    assert!(missed.is_empty(), "not seen: {missed:#?}");
+    stays("its own box is empty");
+    app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&first) }, &|_| Ok(())).unwrap();
+    wait_for("the agent did not end", || !alive(first_pid));
+    assert!(agent::load("claude-first").unwrap().unwrap().asleep);
+    stays("one asleep, one awake");
+
+    tmux(&socket, &["kill-server"]);
+    wait_for("the panes did not close", || !alive(second_pid) && !alive(third_pid) && !others.iter().any(|pid| alive(*pid)));
+    wait_for("the server did not end", || Tmux::from_env().known_panes().is_ok_and(|panes| panes.is_empty()));
+    stays("every pane lost");
+    let launch = Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "/usr/bin/true"]).arg(&home).output().unwrap();
+    let after = agent::load("claude-second").unwrap().unwrap();
+    assert_eq!((after.status, after.asleep, after.pane_id.is_none()), (Status::Exited, false, true), "{launch:?}");
+    assert_ne!(after.rev, second.rev);
+    stays("their records written again");
+    // One that is not in Past Tasks is not moved so: only the first one is asleep.
+    let ended = "it ended without going to sleep: open it again and let it finish a turn first";
+    assert_eq!(look(None).unclear, [format!("claude-second: {ended}"), format!("codex-third: {ended}")]);
+}
+
 /// Shifu's own sleep leaves running a conversation whose present launch holds a live computer-use grant (#511): waking
 /// it would be a new launch, and the approval would end with this one. Once the grant is taken back, it sleeps; a
 /// close by hand is the person's word and goes ahead either way. Debug builds only: a release build's computer-use
@@ -855,7 +1193,8 @@ fn sleep_spares_a_conversation_holding_a_computer_use_grant() {
     let (granted, granted_pid) = conversation_env(&socket, &home, "claude-granted", Status::NeedsReply, Some("saved-g"), &quiet);
     let token = launch("claude-granted");
     approved("claude-granted", &token);
-    let refused = sleep(&granted).unwrap_err();
+    let refused = app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(&granted) },
+        &|_| panic!("a live approval already ruled sleep out")).unwrap_err();
     assert!(refused.contains("computer-use") || refused.contains("电脑操作"), "{refused}");
     assert!(alive(granted_pid));
     assert_eq!(agent::load(&granted.name).unwrap().unwrap(), granted, "not even rewritten");

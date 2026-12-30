@@ -256,6 +256,11 @@ fn read(home: &Path, id: &str) -> Res<Vec<SignOff>> {
         .collect()
 }
 
+/// Validated latest sign-off state for read-only task-list eligibility.
+pub fn task_state(home: &Path, id: &str) -> Res<Option<SignState>> {
+    Ok(read(home, id)?.last().map(SignState::of))
+}
+
 fn append(home: &Path, rec: &SignOff, expected: Option<&[SignOff]>) -> Res<()> {
     rec.validate(&rec.task_id)?;
     let dir = home.join("signoffs");

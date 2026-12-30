@@ -550,7 +550,8 @@ body.side-hidden .under-lights .dv-tabs-and-actions-container {
   padding-left: calc(82px - var(--tool-rail-width));
 }
 
-/* The team bar (#364), when there is one, is the top row: it leaves the traffic lights' corner free too. */
+/* Without a team bar, the activity strip can be the first row under the window controls. */
+body.side-hidden:not(.fullscreen) .team-bar[hidden] ~ .since-looked,
 body.side-hidden .team-bar {
   padding-left: calc(82px - var(--tool-rail-width));
 }
@@ -5328,3 +5329,13 @@ body.fullscreen.side-hidden .team-bar {
 .signoff-command { font-family: ui-monospace, Menlo, monospace; font-size: 10.5px; }
 .signoff-command > .signoff-flag { white-space: nowrap; }
 .signoff-more { display: block; margin: 0 0 0 26px; padding: 2px 0; border: none; background: transparent; color: var(--blue); font: inherit; font-size: 11px; }
+
+/* Past Tasks stays inside its original project; no task/layout copy is made. */
+.past-tasks { margin: 6px 0 6px 16px; font-size: 12px; }
+.past-tasks[hidden], .project.collapsed > .past-tasks { display: none; }
+.past-tasks-title, .past-task > summary { cursor: pointer; padding: 5px 4px; overflow-wrap: anywhere; }
+.past-task-detail { padding: 4px 8px 8px; }
+.past-task-detail p { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.past-task-detail button, .past-show-all { font: inherit; cursor: pointer; margin: 3px 4px 3px 0; }
+.past-task-members > div, .past-task-detail > div > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 6px 0; }
+.past-task-record { max-height: 180px; overflow: auto; }

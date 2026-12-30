@@ -4,6 +4,7 @@ import { type AgentView, agentLabel } from "./format";
 import { findAgent, getTasks, reportError } from "./store";
 import { whileShown } from "./visibility";
 import { isSnoozed } from "./snooze";
+import { storageButton } from "./storage";
 
 /** One live conversation's process tree (the agent plus what it started). */
 export interface AgentMem {
@@ -283,6 +284,8 @@ export class ResourceFeed {
 }
 
 export interface MemoryActions {
+  /** Give back cold terminal views when macOS reports memory pressure. */
+  trimTerminals(critical: boolean): void;
   focusAgent(taskId: string, name: string): void;
   openAgent(name: string): void;
   /** Sends the low-memory notification. */
@@ -347,6 +350,7 @@ export class MemoryBar {
     this.feed = new ResourceFeed(resourcesGet, (r) => {
       this.last = r;
       latest = r;
+      if (r.pressure >= 2) this.actions.trimTerminals(r.pressure >= 4);
       this.render(true);
       void this.sleepIdle(r);
     }, (title, body) => this.actions.notify(title, body), findAgent);
@@ -608,6 +612,6 @@ export class MemoryBar {
       row(tr("页面", "Pages"), s.web, 0, tr("WebKit 替 Shifu 跑页面、图形和网络的几个进程", "WebKit processes running Shifu's pages, graphics and networking"), "membar-sub"),
       row("tmux", s.tmux, 0, tr("托管所有对话终端的 tmux 服务", "The tmux server hosting all conversation terminals"), "membar-sub"),
     ];
-    this.list.replaceChildren(head, ...agents, ...strays, ...shifu, ...this.offer(r), this.sleepSetting());
+    this.list.replaceChildren(head, ...agents, ...strays, ...shifu, ...this.offer(r), this.sleepSetting(), storageButton());
   }
 }

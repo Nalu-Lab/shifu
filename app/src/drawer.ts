@@ -115,7 +115,7 @@ export class AgentDrawer {
   }
 
   /** Shows `name` in the drawer, replacing whatever was there. `answer`: opened to answer what it waits for. */
-  show(name: string, answer = false): void {
+  show(name: string, answer = false, notifyOpened = true): void {
     if (this.agent === name) {
       // Chosen again: a close already on its way after an answer stays on its way. What it asked since counts as opened,
       // as a click on the row of the tab in front does.
@@ -127,7 +127,7 @@ export class AgentDrawer {
       this.answering ||= answer;
       this.panel?.focus();
       this.render();
-      this.hooks.opened(name);
+      if (notifyOpened) this.hooks.opened(name);
       return;
     }
     this.close(false);
@@ -148,7 +148,7 @@ export class AgentDrawer {
       api: { id: name, group: undefined, isVisible: true, isActive: true, onDidGroupChange: noop, onDidActiveChange: noop, onDidVisibilityChange: noop },
     } as unknown as GroupPanelPartInitParameters);
     this.render();
-    this.hooks.opened(name);
+    if (notifyOpened) this.hooks.opened(name);
     this.hooks.changed();
     const from = document.activeElement;
     requestAnimationFrame(() => {

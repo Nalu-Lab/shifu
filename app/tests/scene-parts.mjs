@@ -23,6 +23,7 @@ export const parts = [
     "tests/waiting-later.test.mjs": 204,
     "tests/bell.test.mjs": 39,
     "tests/task-lead.test.mjs": 18,
+    "tests/past-tasks.test.mjs": 4,
   },
   {
     "tests/waiting-answers.test.mjs": 198,
@@ -32,6 +33,7 @@ export const parts = [
   {
     "tests/codex-title-real-bytes.test.mjs": 147,
     "tests/computer-watch.test.mjs": 119,
+    "tests/inspect-storage.test.mjs": 1,
   },
   {
     "tests/sidebar-resize.test.mjs": 141,

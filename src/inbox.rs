@@ -333,12 +333,21 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         return Err("queued input currently supports Codex and Claude conversations".into());
     }
     let answer = crate::ask_you::question_of(id, sent_as).is_some();
+    // Being woken for its saved conversation: what `tell` and `ask` send is that conversation's, and held until it is proven
+    // back. The proof may also have come since `agent` was read; the record says so before the wake is over. Nothing else
+    // waits like this: a late answer finds the asker by its name only (#642).
+    let waking = matches!(sent_as, Some(SentAs::Tell | SentAs::Ask)) && agent.status == Status::Starting && agent.named_session().is_some()
+        && (crate::app_session::wake::pending(home, &agent.name) || current_conversation(home, &agent.name).is_ok_and(|now| {
+            now.created_at == agent.created_at && now.session_id == agent.session_id
+                && matches!(now.status, Status::Running | Status::Idle | Status::NeedsReply)
+        }));
     if reply.is_none() && !matches!(
         agent.status,
         Status::Running | Status::Idle | Status::NeedsReply
     )
         // The answer to a question is taken here too, and held until the approval is over or the start is done.
         && !(answer && matches!(agent.status, Status::NeedsApproval | Status::Starting))
+        && !waking
     {
         return Err("conversation cannot receive queued input in its current state".into());
     }
@@ -439,7 +448,7 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
     let wait_id = reply.as_ref().map(|target| target.wait_id.to_owned());
     let (transcript, checked_log) = match reply.and_then(|target| target.codex_log) {
         Some((path, stamp)) => (Some(path), Some(stamp)),
-        None => (session_id.as_deref().and_then(|id| transcript_path(agent.kind, id)), None),
+        None => (session_id.as_deref().and_then(|id| delivery_transcript(home, agent, id)), None),
     };
     let transcript_offset = transcript
         .as_ref()
@@ -514,6 +523,13 @@ fn same_agent(input: &Input, agent: &Agent) -> bool {
 // Agent deletion preserves inbox history. Resume preserves the native session but can change pane.
 fn same_conversation(input: &Input, agent: &Agent) -> bool {
     same_agent(input, agent) && input.session_id == agent.session_id
+}
+
+/// An untouched message belongs to its saved session, even when waking it needs a new
+/// pane. A reply bound to a wait or a welcome prompt remains tied to the original pane.
+fn follows_wake(input: &Input, agent: &Agent) -> bool {
+    input.phase == Phase::Queued && input.session_id.is_some() && input.wait_id.is_none()
+        && input.startup_pane_pid.is_none() && same_conversation(input, agent)
 }
 
 fn visible_receipt(input: &Input, agent: &Agent) -> bool {
@@ -608,6 +624,28 @@ pub fn has_receipt(home: &Path, agent: &str, id: &str) -> bool {
 
 pub fn receipt(home: &Path, agent: &str, id: &str) -> Res<Input> {
     read(&path(home, agent, id)?)
+}
+
+/// Called only when a wake failed before this request enqueued anything. A previous
+/// attempt with a fixed id may still be waiting or may already have been written.
+pub(crate) fn submission_status(home: &Path, agent: &str, id: &str) -> String {
+    let existing = path(home, agent, id).and_then(|p| match p.try_exists() {
+        Ok(false) => Ok(None),
+        Ok(true) => read(&p).map(Some),
+        Err(e) => Err(e.to_string()),
+    });
+    let input = match existing {
+        Ok(None) => return crate::lang::tr("本次消息未入队。", "Not queued.").to_owned(),
+        Ok(Some(input)) if input.agent == agent && input.id == id => input,
+        _ => return crate::lang::tr("无法核对原消息编号，请先查看收件记录。", "Could not verify the previous message. Check its receipt first.").to_owned(),
+    };
+    let status = match input.phase {
+        Phase::Queued => crate::lang::tr("已排队", "Queued"),
+        Phase::Delivering | Phase::Written | Phase::Unknown => crate::lang::tr("送达未确认", "Delivery unconfirmed"),
+        Phase::Received => crate::lang::tr("已收到", "Received"),
+        Phase::Cancelled => crate::lang::tr("已取消", "Cancelled"),
+    };
+    crate::trf!("原消息编号 {id} 的状态为「{status}」。请先查看 shifu inbox {agent} {id}。", "Previous message {id} is marked “{status}”. Check shifu inbox {agent} {id} first.")
 }
 
 /// A deleted conversation leaves receipts behind, but the pump will never visit it again.
@@ -727,6 +765,16 @@ fn composer_line(kind: Kind, lines: &[&str]) -> Option<(usize, char)> {
 
 pub fn composer_empty(kind: Kind, screen: &str) -> bool {
     composer_empty_at(kind, screen, None)
+}
+
+/// `composer_empty`, for a Codex that nothing else shows to be back (`app_session::wake`): its box shows the words Codex
+/// writes in an empty one, whichever its version has, since a lone mark can be the last line of a draft; and nothing below
+/// the box waits for an answer.
+pub(crate) fn codex_box_waits(screen: &str) -> bool {
+    let plain: Vec<String> = screen.lines().map(|line| styled(line).iter().map(|(c, _)| c).collect()).collect();
+    let lines: Vec<&str> = plain.iter().map(String::as_str).collect();
+    composer_empty(Kind::Codex, screen) && composer_line(Kind::Codex, &lines).is_some_and(|(at, marker)|
+        lines[at].trim() != marker.to_string() && !crate::bridge::codex_asks(&lines[at..].join("\n")))
 }
 
 /// Stricter than `composer_empty` for closing a conversation (#361). Only a positively empty box is safe.
@@ -946,6 +994,7 @@ fn cancel_stale(dest: &Path, input: &mut Input) -> Res<()> {
 }
 
 fn current_target(input: &Input, tmux: &Tmux) -> Res<bool> {
+    if crate::app_session::wake::pending(&crate::agent::shifu_home(), &input.agent) { return Ok(false) }
     let Some(agent) = crate::agent::load(&input.agent)? else {
         return Ok(false);
     };
@@ -1046,6 +1095,25 @@ pub struct InboxPump {
     parked: HashMap<String, Parked>,
     /// How many inboxes have been scanned (read in full) so far.
     scans: u64,
+    /// One fingerprint per current member, derived from the history already read by delivery.
+    /// None means that scan failed; message bodies and receipt ID lists are not retained.
+    pending_state: HashMap<String, Option<u64>>,
+    /// Per conversation, the wake its record was last looked at for (`recheck_wake`).
+    wakes: HashMap<String, WakeLook>,
+}
+
+/// What a conversation's record of revision `rev` said about a wake: nobody has confirmed one yet, since when this pump
+/// knows of it, and when it last looked.
+struct WakeLook {
+    rev: u64,
+    unconfirmed: Option<(Instant, Instant)>,
+}
+
+/// How long a wake nobody confirmed goes without another look, once it has lasted for `lasted`: an eighth of that, so a
+/// message never waits much longer than the start itself took, and ten seconds at most, however long its program sits
+/// at a menu. For the first four seconds that is less than the time between two ticks.
+fn wake_gap(lasted: Duration) -> Duration {
+    (lasted / 8).min(Duration::from_secs(10))
 }
 
 /// An inbox held because its conversation has ended (asleep included), as its last scan read it. Only a change to the
@@ -1076,7 +1144,8 @@ impl Parked {
 /// queued at a welcome prompt counts only for the process now in the pane (`startup_pid`), as in the scan.
 fn held_from(history: &[(PathBuf, Input)], first: usize, agent: &Agent, startup_pid: Option<u32>, reason: QueueWait) -> Queued {
     let waiting = history[first..].iter().map(|(_, row)| row).filter(|row| {
-        row.phase == Phase::Queued && matches(row, agent)
+        row.phase == Phase::Queued && (matches(row, agent)
+            || matches!(reason, QueueWait::Starting | QueueWait::Exited) && follows_wake(row, agent))
             && (row.session_id.is_some() || (row.startup_pane_pid.is_some() && row.startup_pane_pid == startup_pid))
     });
     let (count, oldest) = waiting.fold((0, history[first].1.created_at), |(count, oldest), row| (count + 1, oldest.min(row.created_at)));
@@ -1093,7 +1162,9 @@ impl InboxPump {
     ) -> Res<()> {
         self.quiet.retain(|_, (_, checked)| checked.elapsed() < QUIET_RECHECK);
         self.held.retain(|name, _| agents.iter().any(|a| &a.name == name));
+        self.pending_state.retain(|name, _| agents.iter().any(|a| &a.name == name));
         self.parked.retain(|name, _| agents.iter().any(|a| &a.name == name));
+        self.wakes.retain(|name, _| agents.iter().any(|a| &a.name == name));
         let start = self.last_served.as_ref()
             .and_then(|name| agents.iter().position(|a| &a.name == name))
             .map_or(0, |index| index + 1);
@@ -1119,6 +1190,25 @@ impl InboxPump {
         &self.held
     }
 
+    /// Pending-state observations from existing scans only, including delivery-unconfirmed phases.
+    pub fn pending_state(&self) -> &HashMap<String, Option<u64>> {
+        &self.pending_state
+    }
+
+    fn observe_pending(&mut self, name: &str, history: &[(PathBuf, Input)]) {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for (_, row) in history {
+            if !matches!(row.phase, Phase::Received | Phase::Cancelled) {
+                row.id.hash(&mut hash);
+                row.agent.hash(&mut hash);
+                row.session_id.hash(&mut hash);
+                std::mem::discriminant(&row.phase).hash(&mut hash);
+            }
+        }
+        self.pending_state.insert(name.to_string(), Some(hash.finish()));
+    }
+
     /// How many inboxes this pump has scanned (read in full) so far; a settled or parked one it only looks at.
     pub fn scans(&self) -> u64 {
         self.scans
@@ -1131,6 +1221,10 @@ impl InboxPump {
         tmux: &Tmux,
         serialize: &mut impl FnMut(&str, &mut dyn FnMut() -> Res<()>) -> Res<()>,
     ) -> Res<bool> {
+        if self.recheck_wake(home, agent, tmux) {
+            // Settled just now, which `agent` does not show yet: the next tick has the record as it is.
+            return Ok(false);
+        }
         if self.parked.get(&agent.name).is_some_and(|parked| parked.holds(agent)) {
             // Held as the last scan found it.
             return Ok(false);
@@ -1138,6 +1232,7 @@ impl InboxPump {
         self.parked.remove(&agent.name);
         let (mut held, mut park) = (None, None);
         let result = self.scan(home, agent, tmux, serialize, &mut held, &mut park);
+        if result.is_err() { self.pending_state.insert(agent.name.clone(), None); }
         match held {
             Some(held) => { self.held.insert(agent.name.clone(), held); }
             // A scan that failed before it reached the queue says nothing about it.
@@ -1148,6 +1243,28 @@ impl InboxPump {
             self.parked.insert(agent.name.clone(), park);
         }
         result
+    }
+
+    /// A wake whose caller stopped waiting before the conversation was proven back is looked at again here, by the
+    /// tick that visits every conversation anyway, so that its messages go in and it stops showing as starting with
+    /// nobody doing anything (#637). `true` when that look settled it.
+    ///
+    /// A conversation with no such wake costs nothing: a wake is written down before the record that starts it, so its
+    /// file is looked for once per saved record.
+    fn recheck_wake(&mut self, home: &Path, agent: &Agent, tmux: &Tmux) -> bool {
+        use crate::app_session::wake;
+        if self.wakes.get(&agent.name).is_none_or(|look| look.rev != agent.rev) {
+            let known = self.wakes.get(&agent.name).and_then(|look| look.unconfirmed);
+            let now = Instant::now();
+            let unconfirmed = wake::pending(home, &agent.name).then(|| known.unwrap_or((now, now)));
+            self.wakes.insert(agent.name.clone(), WakeLook { rev: agent.rev, unconfirmed });
+        }
+        let Some((since, last)) = self.wakes.get_mut(&agent.name).and_then(|look| look.unconfirmed.as_mut()) else { return false };
+        if last.elapsed() < wake_gap(*last - *since) { return false; }
+        *last = Instant::now();
+        let settled = wake::recheck(home, tmux, &agent.name);
+        if settled { self.wakes.remove(&agent.name); }
+        settled
     }
 
     /// One conversation's inbox. `held` is set when its first queued message stays queued, and `park` when nothing
@@ -1166,6 +1283,7 @@ impl InboxPump {
             Ok(stamp) => stamp,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.quiet.remove(&dir);
+                self.observe_pending(&agent.name, &[]);
                 return Ok(false);
             }
             Err(e) => return Err(e.to_string()),
@@ -1178,6 +1296,7 @@ impl InboxPump {
         let _lock = lock(&dir)?;
         let before_scan = FileStamp::read(&dir).map_err(|e| e.to_string())?;
         let mut history = inputs(home, &agent.name)?;
+        self.observe_pending(&agent.name, &history);
         if history.iter().all(|(_, row)| matches!(row.phase, Phase::Received | Phase::Cancelled | Phase::Unknown)) {
             // A folder changed moments ago may change again without a new stamp (a coarse file system clock); it is
             // scanned again next tick until its last change is old enough for the stamp to show the next one.
@@ -1241,19 +1360,38 @@ impl InboxPump {
                 save(&dest, &input)?;
                 continue;
             }
+            if crate::app_session::wake::pending(home, &input.agent) {
+                *held = Some(held_from(&history, index, agent, startup_pid, QueueWait::Starting));
+                note_wait(&dest, &mut input, QueueWait::Starting)?;
+                break;
+            }
             if reply_changed(home, &input) && !outlives_wait(home, &dest, &mut input)? {
                 continue;
             }
             let startup = input.session_id.is_none();
             let same_startup = input.startup_pane_pid.is_some() && input.startup_pane_pid == startup_pid;
-            let same_target = matches(&input, agent);
-            if !same_target && agent.session_id.is_none()
-                && current_conversation(home, &input.agent).is_ok_and(|current| matches(&input, &current))
-            {
-                // A native hook can bind the input after the watcher took its agent snapshot.
-                break;
+            let mut same_target = matches(&input, agent);
+            let follows = !same_target && follows_wake(&input, agent);
+            if !same_target && (agent.session_id.is_none() || follows) {
+                let current = current_conversation(home, &input.agent)?;
+                // A hook or a failed wake can change the record after the watcher's
+                // snapshot. Wait for the next tick instead of cancelling its input.
+                if current.pane_id != agent.pane_id || current.asleep != agent.asleep
+                    || current.session_id != agent.session_id || current.created_at != agent.created_at
+                {
+                    break;
+                }
+                if follows && !current.asleep && current.status != Status::Exited
+                    && crate::app_session::wake::verified(home, tmux, &current)? {
+                    input.pane = current.pane_id.ok_or("original pane is unavailable")?;
+                    input.queue_wait = None;
+                    save(&dest, &input)?;
+                    history[index].1 = input.clone();
+                    same_target = true;
+                }
             }
-            if !same_target || (startup && !same_startup) {
+            let parked_for_wake = follows && agent.asleep && agent.status == Status::Exited;
+            if (!same_target && !parked_for_wake) || (startup && !same_startup) {
                 input.phase = Phase::Cancelled;
                 input.queue_wait = None;
                 input.reason = Some("conversation identity changed".into());
@@ -1304,6 +1442,7 @@ impl InboxPump {
                 if startup && !crate::bridge::codex_welcome(tmux, &input.pane) {
                     return note_wait(&dest, &mut input, QueueWait::Welcome);
                 }
+                align_wake_transcript(home, agent, &mut input);
                 if !current_target(&input, tmux)? {
                     if input.wait_id.is_some() && !outlives_wait(home, &dest, &mut input)? {
                         return Ok(());
@@ -1428,16 +1567,39 @@ pub fn codex_reply_log(session: &str) -> Option<(PathBuf, FileStamp)> {
     Some((path, stamp))
 }
 
+/// A queued message may predate a wake, even in the same pane. Only an untouched
+/// ordinary message may follow its writer. Leave a guarded reply's log alone.
+fn align_wake_transcript(home: &Path, agent: &Agent, input: &mut Input) {
+    if agent.kind != Kind::Codex || input.wait_id.is_some() { return }
+    let Some(id) = input.session_id.as_deref() else { return };
+    match crate::app_session::wake::receipt_home(home, agent) {
+        Ok(Some(provider)) if !input.transcript.as_ref().is_some_and(|p| p.starts_with(provider.join("sessions"))) => {
+            input.transcript = codex_transcript(&provider, id);
+        }
+        Err(_) => input.transcript = None,
+        _ => {}
+    }
+}
+
+fn delivery_transcript(home: &Path, agent: &Agent, session: &str) -> Option<PathBuf> {
+    if agent.kind == Kind::Codex && let Some(provider) = crate::app_session::wake::receipt_home(home, agent).ok()? {
+        return codex_transcript(&provider, session);
+    }
+    transcript_path(agent.kind, session)
+}
+
+fn codex_transcript(provider: &Path, session: &str) -> Option<PathBuf> {
+    find_transcript(&provider.join("sessions"), &format!("-{session}.jsonl"), 6)
+}
+
 fn transcript_path(kind: Kind, session: &str) -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     match kind {
-        Kind::Codex => find_transcript(
+        Kind::Codex => codex_transcript(
             &std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".codex"))
-                .join("sessions"),
-            &format!("-{session}.jsonl"),
-            6,
+                .unwrap_or_else(|| home.join(".codex")),
+            session,
         ),
         Kind::Claude => find_transcript(
             &home.join(".claude/projects"),
@@ -1846,6 +2008,36 @@ mod tests {
     }
 
     #[test]
+    fn pending_state_uses_existing_history_and_keeps_only_one_fingerprint_per_member() {
+        let mut pump = InboxPump::default();
+        let mut row: Input = serde_json::from_value(serde_json::json!({
+            "id":"one", "agent":"demo", "session_id":"s", "pane":"%1", "cwd":"/work",
+            "agent_created_at":1, "created_at":200, "text":"private body", "phase":"queued"
+        })).unwrap();
+        let path = PathBuf::from("fixture-only.json");
+        pump.observe_pending("demo", &[(path.clone(), row.clone())]);
+        let queued = pump.pending_state().clone();
+        row.text = "another body".into();
+        pump.observe_pending("demo", &[(path.clone(), row.clone())]);
+        assert_eq!(pump.pending_state(), &queued, "bodies are not retained or hashed");
+        row.phase = Phase::Unknown;
+        pump.observe_pending("demo", &[(path.clone(), row.clone())]);
+        assert_ne!(pump.pending_state(), &queued, "delivery unconfirmed is a pending-state change");
+        let unknown = pump.pending_state().clone();
+        row.phase = Phase::Received;
+        pump.observe_pending("demo", &[(path.clone(), row.clone())]);
+        assert_ne!(pump.pending_state(), &unknown);
+        let empty = pump.pending_state().clone();
+        let receipts: Vec<_> = (0..1000).map(|n| {
+            let mut receipt = row.clone(); receipt.id = format!("received-{n}"); (path.clone(), receipt)
+        }).collect();
+        pump.observe_pending("demo", &receipts);
+        assert_eq!(pump.pending_state(), &empty, "previous receipt IDs do not accumulate");
+        assert_eq!(pump.pending_state().len(), 1);
+        assert_eq!(pump.scans(), 0, "observing the loaded history performs no new scan");
+    }
+
+    #[test]
     fn the_pump_remembers_a_held_queue_until_it_is_delivered_or_cancelled() {
         let home = crate::test_common::test_dir::root().join(format!("shifu-pump-held-{}", std::process::id()));
         let dir = home.join("inbox/demo");
@@ -1905,6 +2097,12 @@ mod tests {
         tick(&mut pump, &[]).unwrap();
         assert!(pump.held().is_empty());
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_wake_that_lasts_is_looked_at_less_often_but_never_forgotten() {
+        let gap = |seconds| wake_gap(Duration::from_secs(seconds)).as_millis();
+        assert_eq!([0, 4, 40, 80, 3600].map(gap), [0, 500, 5000, 10_000, 10_000]);
     }
 
     /// #531: a queue held because its conversation has ended is scanned again only once something can end the hold:

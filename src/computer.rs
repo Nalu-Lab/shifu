@@ -32,18 +32,44 @@ fn launch_token_dir(home: &std::path::Path) -> std::path::PathBuf { home.join("l
 /// runs `launch` with `SHIFU_COMPUTER_TOKEN` set. It never passes through tmux (not its session or global
 /// environment, not an argument: the command names only the file's generated ID), so only the agent and what it
 /// starts have it, not other panes. Returns the command and the file, which the caller deletes if the launch fails;
-/// when no secret could be made, `launch` as it is (that conversation simply cannot ask for a grant).
+/// when no secret could be made, start without one (that conversation cannot ask for a grant).
 ///
-/// The secret's hash is registered as the launch of `conversation` (titled `title`) in this Shifu home
+/// The secret's hash is registered as the launch of `agent` in this Shifu home
 /// (`grants::register_launch`): who the token is, and which task it asks and is checked in, come from that record.
-pub fn with_launch_token(shifu: &str, launch: &str, conversation: &str, title: Option<&str>) -> (String, Option<std::path::PathBuf>) {
+pub fn with_launch_token(shifu: &str, launch: &str, agent: &crate::agent::Agent) -> (String, Option<std::path::PathBuf>) {
     let home = crate::agent::shifu_home();
     let home = std::path::absolute(&home).unwrap_or(home);
     #[cfg(target_os = "macos")]
     let fixed = launch_registry(&home);
     #[cfg(not(target_os = "macos"))]
     let fixed: Option<std::path::PathBuf> = None;
-    with_launch_token_in(&home, fixed.as_deref(), shifu, launch, conversation, title)
+    let (command, file) = with_launch_token_in(&home, fixed.as_deref(), shifu, launch, &agent.name, agent.label.as_deref());
+    #[cfg(target_os = "macos")]
+    if agent.kind == crate::agent::Kind::Codex {
+        return (codex_pane_command(command, file.is_some()), file);
+    }
+    (command, file)
+}
+
+/// tmux forks from its server, which may still be at 256 descriptors. Use macOS's
+/// /bin/sh for ulimit, then exec the original launcher with its arguments intact.
+/// An older or separately configured companion CLI understands the same command.
+#[cfg(target_os = "macos")]
+fn codex_pane_command(command: String, with_token: bool) -> String {
+    use crate::launch::sh_quote;
+    // On one line: csh and tcsh refuse a line break in quotes, and the pane's command goes through the login shell.
+    // No variables: assigning one the person exports would change what Codex gets.
+    const LIMIT: &str = concat!(
+        r#"[ "$(ulimit -Sn)" = unlimited ] || [ "$(ulimit -Sn)" -ge 4096 ] || ulimit -Sn 4096 2>/dev/null"#,
+        r#" || ulimit -Sn "$(ulimit -Hn)" 2>/dev/null; "#);
+    let (run, args) = if with_token {
+        (r#"exec "$@""#, command)
+    } else {
+        // No one-shot file. The user's shell still resolves Codex, including shell functions.
+        (r#"unset SHIFU_COMPUTER_TOKEN; case "$SHELL" in /*) ;; *) SHELL=/bin/sh;; esac; exec "$SHELL" -c "$1""#, sh_quote(&command))
+    };
+    let script = sh_quote(&format!("{LIMIT}{run}"));
+    format!("/bin/sh -c {script} shifu-codex {args}")
 }
 
 /// Where launches of agents of Shifu home `home` are registered, and what they ask for is kept: the computer folder
@@ -66,6 +92,19 @@ pub fn forget_launch(name: &str) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = name;
+}
+
+/// Pending computer-use approval cards also keep the original task visible.
+pub fn has_pending_request(name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let home = crate::agent::shifu_home();
+        let home = std::path::absolute(&home).unwrap_or(home);
+        launch_registry(&home).is_some_and(|fixed| grants::list_requests(&fixed, std::time::SystemTime::now()).iter().any(|request|
+            request["conversation"].as_str() == Some(name) && request["home"].as_str() == home.to_str()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = name; false }
 }
 
 /// Whether conversation `name` of this Shifu home holds a computer-use grant its present launch can use now
@@ -777,6 +816,40 @@ fn option(command: &str, flag: &str) -> Option<(&'static str, &'static str)> {
 
 #[cfg(test)]
 mod tests {
+    /// tmux gives a pane's command to the person's login shell, whichever that is. Codex gets the higher limit and the
+    /// person's variables as they were.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_codex_pane_command_starts_under_every_login_shell() {
+        use std::os::unix::process::CommandExt;
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: getrlimit writes one rlimit into the storage given.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        let show = r#"/bin/sh -c 'echo "$soft $target"; ulimit -Sn'"#;
+        for hard in [limit.rlim_max, 512] {
+            if hard > limit.rlim_max || hard < 256 { continue; }
+            for shell in ["/bin/zsh", "/bin/bash", "/bin/ksh", "/bin/dash", "/bin/csh", "/bin/tcsh"] {
+                for with_token in [true, false] {
+                    let mut pane = std::process::Command::new(shell);
+                    pane.arg("-c").arg(codex_pane_command(show.into(), with_token))
+                        // No startup file of the person running the test.
+                        .env_clear().env("PATH", "/usr/bin:/bin").env("SHELL", shell).env("HOME", "/var/empty")
+                        .env("soft", "mine").env("target", "arm64");
+                    // SAFETY: only setrlimit, in the forked child.
+                    unsafe {
+                        pane.pre_exec(move || {
+                            let low = libc::rlimit { rlim_cur: 256, rlim_max: hard };
+                            if libc::setrlimit(libc::RLIMIT_NOFILE, &low) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+                        });
+                    }
+                    let out = pane.output().unwrap();
+                    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("mine arm64\n{}\n", hard.min(4096)),
+                        "{shell}, with a token: {with_token}: {}", String::from_utf8_lossy(&out.stderr));
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_launch_token_is_taken_only_from_its_own_private_file() {
         use std::os::unix::fs::PermissionsExt;

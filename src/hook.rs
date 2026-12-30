@@ -9,7 +9,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
-const LAST_MESSAGE_CHARS: usize = 300;
+pub(crate) const LAST_MESSAGE_CHARS: usize = 300;
 /// An approval's words: a command keeps its beginning.
 const WAITING_FOR_CHARS: usize = 200;
 /// A closing line is kept whole: real ones stay below this. The rest of a longer one is its end.
@@ -224,7 +224,7 @@ fn without_bold(line: &str) -> String {
 
 /// The reply's last line that says something, without its Markdown marks: where an agent says what it wants next.
 /// Commands and output inside code fences are not it. A long line keeps its end, since that is where the question is.
-fn closing_line(message: &str) -> Option<String> {
+pub(crate) fn closing_line(message: &str) -> Option<String> {
     let mut fenced = false;
     let prose: Vec<&str> = message
         .lines()
@@ -346,7 +346,16 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     } else if wordless || (!input.from_sub_agent && matches!(event, "UserPromptSubmit" | "PreInvocation")) {
         next.silent = true;
     }
-    next.waiting_for = if !status.is_waiting() {
+    let ended = status == Status::Exited;
+    next.waiting_for = if ended && (agent.status == Status::Exited || agent.asks_person()) {
+        // An end answers nothing: one put to sleep on a question (`app_session::close_idle`) still has it, whatever is told
+        // of it afterwards (its end again, a sub-agent's last tool).
+        agent.waiting_for.clone()
+    } else if ended && agent.turn_done {
+        // Asked nothing. Said too, for a question it took back is still in its reply (`past::asks`); older versions leave
+        // nothing here.
+        Some(String::new())
+    } else if !status.is_waiting() {
         None
     } else if asks_user(tool) && matches!(event, "PreToolUse" | "PermissionRequest") {
         // An explicit question tool can itself quote the question. Preserve its
@@ -555,6 +564,9 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     };
     if foreign_caller(kind, &agent, &input) { return Ok(()); }
     if foreign_thread(kind, &agent.cwd, &input) { return Ok(()); }
+    use crate::app_session::wake;
+    let signal = wake::check_hook(&agent, kind, event, &input)?;
+    if matches!(signal, wake::Hook::Ignore) { return Ok(()) }
     input.asked_you = turn_question(&agent, &input, asked);
     let mut updated = apply_event(&agent, event, &input, now_secs());
     updated.wait.person += u64::from(person);
@@ -563,7 +575,11 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     if updated != agent {
         agent::save(&updated)?;
     }
+    if matches!(signal, wake::Hook::WentOn) { wake::went_on(&name)?; }
     drop(lock);
+    if matches!(signal, wake::Hook::Confirmed) && let Err(e) = wake::finish_late(&updated) {
+        log_error(event, &e);
+    }
     if event == "UserPromptSubmit" && !input.from_sub_agent {
         // A new turn, counted before anything else here can fail: a question an earlier turn asked is not its own.
         if let Err(e) = crate::inbox::turn_started(&agent::shifu_home(), &updated) {
@@ -1072,6 +1088,34 @@ mod tests {
         assert!(!step(&agent(Status::Running), "Interrupt", "{}").turn_done, "an interrupted turn did not finish");
         // Antigravity's Stop while its background tasks still run is no finished turn either.
         assert!(!step(&agent(Status::Running), "Stop", r#"{"session_id":"s","fullyIdle":false}"#).turn_done);
+    }
+
+    /// The person has answered nothing when a conversation ends: its question stays until a turn begins (#636).
+    #[test]
+    fn an_end_keeps_the_question_it_ended_on_and_nothing_else() {
+        let step = |a: &Agent, event: &str, raw: &str| apply_event(a, event, &parse_input(raw), 200);
+        let end = r#"{"session_id":"s"}"#;
+        let running = Agent { session_id: Some("s".into()), ..agent(Status::Running) };
+        let asked = step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"All green.\n\nMerge?"}"#);
+        let ended = step(&asked, "SessionEnd", end);
+        assert_eq!((ended.status, ended.waiting_for.as_deref(), ended.turn_done, ended.asks_person()), (Status::Exited, Some("Merge?"), false, true));
+        // Also when the end is reported after the sleep was recorded, and in a record from before waits had ids.
+        assert!(step(&Agent { asleep: true, ..ended.clone() }, "SessionEnd", end).asks_person());
+        assert!(step(&Agent { wait: Default::default(), ..asked }, "SessionEnd", end).asks_person());
+        assert_eq!(step(&ended, "SessionStart", r#"{"session_id":"s","source":"resume"}"#).waiting_for, None);
+        assert_eq!(step(&ended, "UserPromptSubmit", end).waiting_for, None);
+        // A turn that finished and asked nothing says so; one cut off says nothing.
+        let waits = step(&running, "Stop", r#"{"session_id":"s","last_assistant_message":"Done."}"#);
+        let done = step(&waits, "SessionEnd", end);
+        assert_eq!((done.waiting_for.as_deref(), done.asks_person()), (Some(""), false));
+        assert_eq!(step(&done, "SessionStart", r#"{"session_id":"s","source":"resume"}"#).waiting_for, None);
+        // Neither line goes with what is told of it afterwards. A sub-agent's end is not the conversation's.
+        for (event, raw) in [("SessionEnd", end), ("PostToolUse", r#"{"session_id":"s","tool_name":"Bash","agent_id":"sub-1"}"#)] {
+            assert_eq!((step(&done, event, raw).waiting_for.as_deref(), step(&ended, event, raw).waiting_for.as_deref()), (Some(""), Some("Merge?")), "{event}");
+        }
+        assert_eq!(step(&waits, "SessionEnd", r#"{"agent_id":"sub-1"}"#).waiting_for.as_deref(), Some("Done."));
+        assert_eq!(step(&running, "SessionEnd", end).waiting_for, None);
+        assert_eq!(step(&step(&running, "PermissionRequest", r#"{"session_id":"s","tool_name":"Bash","tool_input":{"command":"ls"}}"#), "SessionEnd", end).waiting_for, None);
     }
 
     /// What Claude Code 2.1.357 sent when the API answered 429, with a background shell of that turn still running

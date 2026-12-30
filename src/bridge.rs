@@ -77,6 +77,11 @@ pub struct Row {
     /// Its pane's process, from the same tmux query as its status.
     #[serde(skip)]
     pub pane_pid: Option<i32>,
+    /// Local delivery checks only. Neither identifier belongs in the public status response.
+    #[serde(skip)]
+    created_at: u64,
+    #[serde(skip)]
+    session_id: Option<String>,
 }
 
 /// Set when `default_to_app` chose the app's home because SHIFU_HOME was not set: `shifu status` then also shows
@@ -350,6 +355,8 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 memory: None,
                 pane_pid,
                 pane: a.pane_id.clone(),
+                created_at: a.created_at,
+                session_id: a.session_id,
                 name: a.name,
             }
         })
@@ -374,8 +381,12 @@ fn codex_startup_prompt(screen: &str) -> bool {
         // `»` from the Codex with the "← for agents" footer, `›` before it (see `inbox::composer_line`).
         && screen.lines().any(|line| matches!(line.trim(), "› Ask Codex to do anything" | "» Ask Codex to do anything"))
         && screen.contains("? for shortcuts")
-        && !["esc to interrupt", "Do you trust", "Would you like", "Enter to confirm", "› 1."]
-            .iter().any(|text| screen.contains(text))
+        && !codex_asks(screen)
+}
+
+/// Whether this part of Codex's screen says that it works, or waits for an answer.
+pub(crate) fn codex_asks(screen: &str) -> bool {
+    ["esc to interrupt", "Do you trust", "Would you like", "Enter to confirm", "› 1."].iter().any(|text| screen.contains(text))
 }
 
 const GROUPS: [(Status, &str, &str); 6] = [
@@ -600,7 +611,7 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
         return Err(crate::lang::tr("「Answer to ask-…」是你本人答复用的格式，只能用 shifu reply 送出",
             "\"Answer to ask-…\" is the form of the person's answer; only shifu reply sends it").into());
     }
-    let rows = woken(rows(), target)?;
+    let rows = wake_for_message(rows(), target, id.as_deref())?;
     let row = resolve(&rows, target)?;
     // Who sends it (#359): the calling conversation, else what --from says. The text names the sender too, so a
     // message from another conversation never arrives as if the person had typed it.
@@ -610,15 +621,14 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
     // A message with a fixed --id keeps its text as given: re-sending that id must match what was queued before.
     let from = if id.is_some() { from } else { from.or(caller) };
     if queued {
-        let mut agent = agent::load(&row.name)?.ok_or("conversation disappeared")?;
-        agent.status = row.status;
+        let agent = recipient(row)?;
         let id = id.unwrap_or_else(|| format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
         let input = crate::inbox::enqueue_sent(&shifu_home(), &agent, &id, &message(from.as_deref(), &text), sender.as_deref(),
             crate::inbox::SentAs::Tell, expires_at, stop_file.as_deref())?;
         return print_input_receipt(&input);
     }
     if id.is_some() || expires_at.is_some() || stop_file.is_some() { return Err("--id, --expires-at and --stop-file require --queue".into()); }
-    let has_session = agent::load(&row.name)?.is_some_and(|a| a.session_id.as_deref().is_some_and(|s| !s.is_empty()));
+    let has_session = recipient(row)?.session_id.as_deref().is_some_and(|s| !s.is_empty());
     if queue_takes(&row.kind) && has_session {
         // Through the queue: it waits for an empty input box and checks the text before pressing Enter.
         // A Codex that has never been prompted has no session to check receipts against; it keeps the direct send.
@@ -633,39 +643,59 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
     Ok(())
 }
 
-/// The rows again after waking the conversation `target` names when it is asleep (#361): it is resumed into the
-/// same conversation, so a message to it is queued and arrives once it is ready, instead of failing as ended.
+/// A typed topic may resolve to someone else after a wake. Keep the selected member, native
+/// conversation and task fixed while the pane changes. Never infer a successful wake from Idle.
+/// One whose program still runs, and has not shown the conversation, stays Starting with its wake pending: a message
+/// is then queued for it, and the queue holds it until the conversation is proven back (#637).
 pub(crate) fn woken(rows: Vec<Row>, target: &str) -> Res<Vec<Row>> {
-    let Ok(row) = resolve(&rows, target) else { return Ok(rows) };
-    if !row.asleep || !queue_takes(&row.kind) {
+    let row = resolve(&rows, target)?;
+    let home = shifu_home();
+    if !queue_takes(&row.kind) || !row.asleep && !crate::app_session::wake::pending(&home, &row.name) {
         return Ok(rows);
     }
-    let (name, title) = (row.name.clone(), row.title.clone());
-    if let Err(e) = crate::app_session::resume_agent(&crate::app_session::cli_config(), &name) {
-        // Woken meanwhile by someone else (the app, on a click or a waiting message): wait for it all the same.
-        let still_asleep = agent::load(&name).ok().flatten().is_none_or(|a| a.asleep && a.status == Status::Exited);
-        if still_asleep {
-            return Err(crate::trf!("「{title}」睡着了，没能叫醒：{e}", "\"{title}\" is asleep and could not be woken: {e}"));
-        }
+    let name = &row.name;
+    let title = &row.title;
+    let before = recipient(row)?;
+    if !crate::app_session::restartable(&before) {
+        return Err(crate::app_session::original_changed());
     }
-    eprintln!("{}", crate::trf!("「{title}」睡着了，正在叫醒…", "\"{title}\" was asleep; waking it…"));
-    // A resumed conversation starts before it can take a message (Claude says so with its SessionStart hook).
-    let end = std::time::Instant::now() + WAKE_WAIT;
-    loop {
-        let rows = self::rows();
-        let ready = rows.iter().find(|r| r.name == name).is_some_and(|r| matches!(r.status, Status::Idle | Status::NeedsReply | Status::Running));
-        if ready {
-            return Ok(rows);
-        }
-        if std::time::Instant::now() >= end {
-            return Err(crate::trf!("「{title}」已叫醒，但 {} 秒内还没准备好；稍后再发一次。", "\"{title}\" was woken but is not ready after {} seconds; send it again in a moment.", WAKE_WAIT.as_secs()));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
+    eprintln!("{}", crate::trf!("正在接回「{title}」…", "Resuming \"{title}\"…"));
+    let back = crate::app_session::wake_for_delivery(&crate::app_session::cli_config(), &before)?;
+    let latest = self::rows();
+    let now = resolve(&latest, target)?;
+    if &now.name != name || now.session_id != row.session_id || now.created_at != row.created_at
+        || now.kind != row.kind || now.cwd != row.cwd || now.task_id != row.task_id
+        || back && crate::app_session::wake::pending(&home, name)
+        || !(matches!(now.status, Status::Idle | Status::NeedsReply | Status::Running) || !back && now.status == Status::Starting)
+    {
+        return Err(crate::app_session::original_changed());
     }
+    Ok(latest)
 }
 
-/// How long `shifu tell`/`ask` waits for a conversation it woke to be ready for the message.
-const WAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+fn recipient(row: &Row) -> Res<agent::Agent> {
+    let mut a = agent::load(&row.name)?.ok_or_else(crate::app_session::original_changed)?;
+    if a.created_at != row.created_at || a.session_id != row.session_id || a.kind.as_str() != row.kind
+        || a.cwd != row.cwd || a.pane_id != row.pane {
+        return Err(crate::app_session::original_changed());
+    }
+    a.status = row.status;
+    Ok(a)
+}
+
+fn wake_for_message(rows: Vec<Row>, target: &str, id: Option<&str>) -> Res<Vec<Row>> {
+    let selected = resolve(&rows, target)?;
+    let name = selected.name.clone();
+    woken(rows, target).map_err(|e| {
+        // A retry with the same id can already have a receipt. Never call it unqueued
+        // unless we could actually rule one out.
+        let status = match id {
+            Some(id) => crate::inbox::submission_status(&shifu_home(), &name, id),
+            None => crate::lang::tr("本次消息未入队。", "Not queued.").to_owned(),
+        };
+        format!("{e} {status}")
+    })
+}
 
 /// The agents whose input box the queue can check (`inbox::enqueue`). Every other kind gets a message pasted
 /// straight into its pane, once it has stopped (`can_tell`).
@@ -680,8 +710,7 @@ pub(crate) fn new_id(prefix: &str) -> String {
 
 /// Queues `text` for `row`; `sent_as` says what kind of message it is (#366), none for an answer delivered late.
 fn enqueue_to(row: &Row, text: &str, from: Option<&str>, sent_as: Option<crate::inbox::SentAs>) -> Res<crate::inbox::Input> {
-    let mut agent = agent::load(&row.name)?.ok_or("conversation disappeared")?;
-    agent.status = row.status;
+    let agent = recipient(row)?;
     match sent_as {
         Some(kind) => crate::inbox::enqueue_sent(&shifu_home(), &agent, &new_id("tell"), text, from, kind, None, None),
         None => crate::inbox::enqueue_from(&shifu_home(), &agent, &new_id("tell"), text, from, None, None),
@@ -727,15 +756,22 @@ pub(crate) fn delivery_report(row: &Row, input: &crate::inbox::Input) -> String 
     use crate::inbox::Phase;
     let who = format!("「{}」[{}]", row.title, row.name);
     match input.phase {
-        Phase::Written | Phase::Received => crate::trf!("已送进{who}", "Delivered to {who}"),
+        Phase::Received => crate::trf!("{who} 已收到消息。", "Received by {who}."),
+        Phase::Written | Phase::Delivering | Phase::Unknown => {
+            let why = match input.phase {
+                Phase::Written => crate::lang::tr("已写入终端，正在等接收回执", "Written to the terminal, awaiting a receipt"),
+                Phase::Delivering => crate::lang::tr("正在投递", "Delivery in progress"),
+                _ => input.reason.as_deref().unwrap_or(crate::lang::tr("投递过程被打断", "Delivery was interrupted")),
+            };
+            crate::trf!("送达未确认。{why}。请先查看{who}和收件记录，避免重复发送（shifu inbox {} {}）。", "Delivery unconfirmed. {why}. Check {who} and its receipt before resending (shifu inbox {} {}).", input.agent, input.id)
+        }
         // A recorded reason means the app looked and held it: say so, so the sender does not report it as received.
         Phase::Queued if input.queue_wait.is_some() => {
             let why = input.queue_wait.map_or("", crate::inbox::QueueWait::description);
-            crate::trf!("还没送进{who}，在排队：{why}。原因解除、Shifu 桌面版开着时会送进去（编号 {}，shifu inbox {} {} 查）", "Not delivered to {who} yet; it is queued: {why}. It goes in once that clears and the Shifu app is open (id {}, check with shifu inbox {} {})", input.id, input.agent, input.id)
+            crate::trf!("已排队，{who} 还未收到消息。{why}。可查收件记录（编号 {}，shifu inbox {} {}）。", "Queued for {who}. Delivery is waiting because {why}. Check the receipt (id {}, shifu inbox {} {}).", input.id, input.agent, input.id)
         }
-        Phase::Queued | Phase::Delivering => crate::trf!("已排队，{who}输入框空出来、Shifu 桌面版开着时送进去（编号 {}，shifu inbox {} {} 查）", "Queued; it goes into {who} when its input box is free and the Shifu app is open (id {}, check with shifu inbox {} {})", input.id, input.agent, input.id),
-        Phase::Cancelled => crate::trf!("没送进{who}：{}", "Not delivered to {who}: {}", input.reason.as_deref().unwrap_or(crate::lang::tr("已取消", "cancelled"))),
-        Phase::Unknown => crate::trf!("不确定是否送进{who}：{}。去那个对话看一眼，别重发", "Not sure it reached {who}: {}. Look at that conversation before sending again", input.reason.as_deref().unwrap_or(crate::lang::tr("送的过程被打断", "delivery was interrupted"))),
+        Phase::Queued => crate::trf!("已排队，{who}输入框空出来、Shifu 桌面版开着时送进去（编号 {}，shifu inbox {} {} 查）", "Queued. Delivery to {who} requires an empty input box and the Shifu app to be open (id {}, check with shifu inbox {} {})", input.id, input.agent, input.id),
+        Phase::Cancelled => crate::trf!("发给{who}的消息已取消。{}", "Message to {who} cancelled. {}", input.reason.as_deref().unwrap_or("")),
     }
 }
 
@@ -832,7 +868,7 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
         return Err(crate::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>").into());
     };
     let question = rest[1..].join(" ");
-    let rows = woken(rows(), target)?;
+    let rows = wake_for_message(rows(), target, None)?;
     let row = resolve(&rows, target)?;
     // As in `tell`: only a conversation of this Shifu is an asker.
     let asker = std::env::var("SHIFU_ID").ok().filter(|n| rows.iter().any(|r| r.name == *n));
@@ -1108,6 +1144,8 @@ mod tests {
             memory: None,
             pane: Some("%1".into()),
             pane_pid: Some(1),
+            created_at: 1,
+            session_id: None,
         }
     }
 
@@ -1388,12 +1426,18 @@ mod tests {
         assert!(plain.starts_with("已排队，「修登录」[claude-a]") && plain.contains("shifu inbox claude-a tell-1"), "{plain}");
         input.queue_wait = Some(crate::inbox::QueueWait::Composer);
         let held = delivery_report(&target, &input);
-        assert!(held.starts_with("还没送进「修登录」[claude-a]"), "{held}");
+        assert!(held.starts_with("已排队，「修登录」[claude-a] 还未收到消息"), "{held}");
         assert!(held.contains(crate::inbox::QueueWait::Composer.description()), "{held}");
         assert!(held.contains("编号 tell-1") && held.contains("shifu inbox claude-a tell-1"), "{held}");
         // Once it went in, a reason left on the record is not repeated.
-        input.phase = crate::inbox::Phase::Written;
-        assert_eq!(delivery_report(&target, &input), "已送进「修登录」[claude-a]");
+        for phase in [crate::inbox::Phase::Delivering, crate::inbox::Phase::Written, crate::inbox::Phase::Unknown] {
+            input.phase = phase;
+            let result = delivery_report(&target, &input);
+            assert!(result.starts_with("送达未确认") && result.contains("shifu inbox claude-a tell-1"), "{result}");
+            assert!(!result.contains("已收到"));
+        }
+        input.phase = crate::inbox::Phase::Received;
+        assert_eq!(delivery_report(&target, &input), "「修登录」[claude-a] 已收到消息。");
     }
 
     #[test]
@@ -1448,7 +1492,7 @@ mod tests {
         let second = with_head_reason(&home, &agent, None, receipt("tell-2", 2, None));
         assert_eq!(second.queue_wait, Some(QueueWait::Approval));
         let report = delivery_report(&target, &second);
-        assert!(report.starts_with("还没送进「修登录」[claude-a]") && report.contains(QueueWait::Approval.description()), "{report}");
+        assert!(report.starts_with("已排队，「修登录」[claude-a]") && report.contains(QueueWait::Approval.description()), "{report}");
         assert!(report.contains("shifu inbox claude-a tell-2"), "{report}");
         // A message that went in is left as it is.
         let mut written = receipt("tell-3", 3, None);

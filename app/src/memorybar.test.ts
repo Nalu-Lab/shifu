@@ -69,14 +69,15 @@ async function openBar(answers: Resources[]) {
   vi.stubGlobal("window", { addEventListener: () => {}, setInterval: (poll: () => void) => polls.push(poll) });
   vi.mocked(resourcesGet).mockImplementation(async () => answers.shift() ?? res());
   const settle = () => new Promise((done) => setTimeout(done));
-  const bar = new MemoryBar({ focusAgent: () => {}, openAgent: () => {}, notify: () => {}, visibleAgents: () => [] });
+  const trimTerminals = vi.fn();
+  const bar = new MemoryBar({ focusAgent: () => {}, openAgent: () => {}, notify: () => {}, visibleAgents: () => [], trimTerminals });
   await settle();
   bar.unfold();
   const tick = async (count = 1) => {
     for (let i = 0; i < count; i++) polls.forEach((poll) => poll());
     await settle();
   };
-  return { root: bar.element as unknown as Element, dom, tick };
+  return { root: bar.element as unknown as Element, dom, tick, trimTerminals };
 }
 
 describe("memory bar", () => {
@@ -86,6 +87,16 @@ describe("memory bar", () => {
     vi.mocked(agentCloseIdle).mockReset();
     vi.mocked(resourcesGet).mockReset();
     known.length = 0;
+  });
+
+  it("uses accepted pressure readings to trim terminal views without closing conversations", async () => {
+    const { tick, trimTerminals } = await openBar([res(), res({ pressure: 2 }), res({ pressure: 4 }), res()]);
+    expect(trimTerminals).not.toHaveBeenCalled();
+    await tick();
+    await tick();
+    await tick();
+    expect(trimTerminals.mock.calls).toEqual([[false], [true]]);
+    expect(agentCloseIdle).not.toHaveBeenCalled();
   });
 
   it("keeps only one slow scan across an hour of timer ticks and resumes without a backlog", async () => {
