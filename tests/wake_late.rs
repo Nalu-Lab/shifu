@@ -843,6 +843,9 @@ fn words_typed_before_the_box_is_there_are_no_error() {
 #[test]
 fn a_conversation_that_was_opened_lets_its_task_go_to_past_tasks_as_while_it_slept() {
     if elsewhere("a_conversation_that_was_opened_lets_its_task_go_to_past_tasks_as_while_it_slept") { return }
+    // Not /bin/sh: Linux's stays above the program it runs, which is then not the pane's own process but one below it.
+    // SAFETY: nothing else in this child, which runs this test alone, reads or changes its environment now.
+    unsafe { std::env::set_var("SHELL", "/bin/bash") };
     for name in ["codex-opened", "claude-opened"] {
         let world = World::new(name);
         fs::write(world.home.join("tasks.json"), json!({"current": "t-1", "tasks": [{"id": "t-1", "project": world.home, "name": "Task", "created_at": 1, "agents": [name]}]}).to_string()).unwrap();
@@ -856,11 +859,7 @@ fn a_conversation_that_was_opened_lets_its_task_go_to_past_tasks_as_while_it_sle
             loop {
                 let left = against();
                 if left.is_empty() { return }
-                assert!(Instant::now() < deadline, "{when}, its task cannot be moved: {left:?}\n{}", {
-                    let pane = world.tmux.run(["display-message", "-p", "-t", world.record().pane_id.as_deref().unwrap(), "#{pane_pid} #{pane_start_command}"]).unwrap();
-                    let all = Command::new("ps").args(["-axo", "pid=,ppid=,pgid=,stat=,args="]).output().unwrap();
-                    format!("pane: {pane}\n{}", String::from_utf8_lossy(&all.stdout).lines().filter(|l| l.contains("stand_in") || l.contains("shifu") || l.contains("sh -c")).map(|l| l.chars().take(300).collect::<String>()).collect::<Vec<_>>().join("\n"))
-                });
+                assert!(Instant::now() < deadline, "{when}, its task cannot be moved: {left:?}");
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
