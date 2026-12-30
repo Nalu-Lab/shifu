@@ -197,6 +197,8 @@ export type CodexFileLink = { label: string; target: string; other?: boolean };
 export const codexFileLinkLabels = (name: string, sessionId: string) =>
   invoke<CodexFileLink[]>("codex_file_link_labels", { name, sessionId });
 export const pathOpenWith = (path: string) => invoke<void>("path_open_with", { path });
+/** A folder in Finder. Never `pathOpen`, which starts a folder that is an app. */
+export const folderOpen = (path: string) => invoke<void>("folder_open", { path });
 export const pathOpen = (target: string) => invoke<void>("path_open", { target });
 export const fileRead = (path: string, limit: number | null) => invoke<ArrayBuffer>("file_read", { path, limit });
 export const docxPreview = (path: string) => invoke<string>("docx_preview", { path });

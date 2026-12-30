@@ -1141,7 +1141,9 @@ fn a_start_whose_caller_was_killed_goes_on_in_the_pane_it_opened() {
             assert_eq!(world.record().pane_id, Some(pane), "{next} did not find the pane");
             world.act("box");
             wait_for("the conversation did not come back", || { world.tick(); !world.pending() });
-            assert_eq!((world.runs(), world.shown().status, world.events(Event::Woke)), (1, Status::Idle, 1));
+            assert_eq!((world.runs(), world.events(Event::Woke)), (1, 1));
+            // A message sent to it may have gone in by now, and been answered: only without one is it known to rest.
+            if next == "the queue" { assert_eq!(world.shown().status, Status::Idle); }
         }
     }
 }

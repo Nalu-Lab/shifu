@@ -824,6 +824,12 @@ fn paths_resolve(paths: Vec<String>, cwd: String) -> Vec<Option<files::Resolved>
     paths.iter().take(64).map(|p| files::resolve(p, &cwd, &home)).collect()
 }
 
+/// A folder in Finder, whatever it has become since the link to it was looked up: nothing is started (`reveal_inside`).
+#[tauri::command]
+async fn folder_open(path: String) -> Result<(), String> {
+    off_main(move || session::reveal_inside(&path)).await?
+}
+
 #[tauri::command]
 async fn path_open(target: String) -> Result<(), String> {
     off_main(move || files::open(&target)).await?
@@ -1391,6 +1397,7 @@ fn main() {
             path_reveal,
             file_link_hostname,
             paths_resolve,
+            folder_open,
             path_open,
             path_open_with,
             file_read,
