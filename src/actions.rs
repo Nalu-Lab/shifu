@@ -8,9 +8,8 @@ use crate::commands::{open_agent_window, write_claude_hooks};
 use crate::launch::model_flags;
 use crate::status::Status;
 use crate::tabs::page_name;
-use crate::tmux::{SIDEBAR_WIDTH, Tmux, page_panes, run_command};
+use crate::tmux::{SIDEBAR_WIDTH, Tmux, page_panes};
 use std::collections::HashMap;
-use std::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -60,7 +59,7 @@ pub fn run(tmux: &Tmux, shifu: &str, action: Action, name: &str, page: &str) -> 
         Action::Below => join(tmux, &agent, &tmux.panes(), page, "-v"),
         Action::Own => own(tmux, shifu, &agent, &tmux.panes()),
         Action::Even => even(tmux, page),
-        Action::Finder => open_in_finder(&agent),
+        Action::Finder => crate::app_session::reveal_inside(&agent.cwd),
         Action::Resume => resume(tmux, shifu, &agent),
         Action::Close => close(tmux, &agent.name),
     }
@@ -223,12 +222,6 @@ fn resize_in_order(tmux: &Tmux, axis: &str, sizes: &[(String, u32)]) -> Res<()> 
         tmux.run(["resize-pane", "-t", pane, axis, &size.to_string()])?;
     }
     Ok(())
-}
-
-fn open_in_finder(agent: &Agent) -> Res<()> {
-    let mut cmd = Command::new("open");
-    cmd.arg(&agent.cwd);
-    run_command(cmd).map(|_| ())
 }
 
 /// 恢复已退出的会话。窗格还在（remain-on-exit 留下的死窗格）就原地重开，pane_id 不变；窗格没了就新开一页。
