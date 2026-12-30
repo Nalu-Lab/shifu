@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PERSON_INPUT_MS, answerKind, inputKind, picksOption, sentByPerson } from "./personinput";
+import { PERSON_INPUT_MS, answerKind, inputKind, logInput, onlyAnswered, picksOption, sentByPerson } from "./personinput";
 
 describe("sentByPerson (#393)", () => {
   it("counts keys, text, Enter and a click the program takes, right after the person's own input", () => {
@@ -72,5 +72,27 @@ describe("picksOption (#457)", () => {
     for (const data of ["\x1b[A", "\x1b[B", "0", "a", "12", "\x7f", "\x1b", "main", "1 ", ""]) {
       expect(picksOption(data), JSON.stringify(data)).toBe(false);
     }
+  });
+});
+
+describe("onlyAnswered (#654)", () => {
+  const log = (...keys: string[]) => keys.reduce((log, data) => logInput(log, data, answerKind(data, 5), inputKind(data)), "");
+  const [UP, DOWN, ESC, TAB, CLICK] = ["\x1b[A", "\x1b[B", "\x1b", "\t", "\x1b[<0;10;5M"];
+  const typed = (text: string) => [...text];
+  it("is so for an answer alone", () => {
+    for (const keys of [["y"], ["2"], ["\r"], [ESC], [CLICK], [TAB, "y"], [DOWN, DOWN, "\r"], ["y", "\r"], [CLICK, "\r"]]) expect(onlyAnswered(log(...keys), "approval"), JSON.stringify(keys)).toBe(true);
+    for (const keys of [["1"], [" "], ["\r"], [CLICK], [DOWN, "\r"], ["1", "3", "\r"], [...typed("release 2"), "\r"], [CLICK, ...typed("main"), "\r"]]) expect(onlyAnswered(log(...keys), "picker"), JSON.stringify(keys)).toBe(true);
+    for (const keys of [["\r"], [...typed("yes"), "\r"], [CLICK, ...typed("yes"), "\r"], ["好的", "\r"], [UP, "\r"], ["\x1b[200~a\rb\x1b[201~", "\r"], ["yes\r"]]) expect(onlyAnswered(log(...keys), "message"), JSON.stringify(keys)).toBe(true);
+    for (const keys of [[], [CLICK], [DOWN]]) expect(onlyAnswered(log(...keys), "button"), JSON.stringify(keys)).toBe(true);
+  });
+  it("is not once a next message may have begun, sent or not", () => {
+    for (const keys of [["y", "k"], ["\r", "k"], [ESC, "k"], [CLICK, "/"], ["2", ..."654"], ["\r", UP], ["\r", TAB], ["y", "继续"], ["y", ...typed("and"), "\r"]]) expect(onlyAnswered(log(...keys), "approval"), JSON.stringify(keys)).toBe(false);
+    for (const keys of [["\r", "6"], ["\r", ...typed("v2")], ["1", "6", "5"], [CLICK, "/"], ["\r", UP]]) expect(onlyAnswered(log(...keys), "picker"), JSON.stringify(keys)).toBe(false);
+    for (const keys of [[...typed("yes"), "\r", "k"], [...typed("yes"), "\r", ...typed("654"), "\r"], [...typed("yes"), "\r", UP], ["one\rtwo"], [...typed("yes"), "\x1b\r"]]) expect(onlyAnswered(log(...keys), "message"), JSON.stringify(keys)).toBe(false);
+    for (const keys of [["k"], [...typed("yes"), "\r"]]) expect(onlyAnswered(log(...keys), "button"), JSON.stringify(keys)).toBe(false);
+  });
+  it("does not count what the terminal sends by itself, and stays short", () => {
+    expect(log("\x1b[I", "\x1b[12;40R", "\x1b[<64;10;5M")).toBe("");
+    expect(log(...typed("a long message, written one key at a time"), "\r", "\r", UP, UP)).toBe("tten");
   });
 });
