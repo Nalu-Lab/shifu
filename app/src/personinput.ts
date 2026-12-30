@@ -65,14 +65,14 @@ export function inputKind(data: string): "text" | "other" | null {
 }
 
 /** What the person did in a terminal since something was asked there, one letter each (#654): "t" wrote a character ("tt": more
- *  than one), "e" Enter, "a" another key or click that can answer (Esc), "n" a key that moves, completes or erases. */
+ *  than one), "e" Enter, "a" Esc or a click, "n" any other key: one that moves, completes, erases or recalls. */
 export function logInput(log: string, data: string, kind: "none" | "act" | "submit", input: "text" | "other" | null): string {
   if (input === null) return log;
   let mark: string;
   // Alt+Enter starts a new line in a message. Lines pasted without brackets are sent one by one, but for the last.
   if (kind === "submit") mark = data === "\r" ? "e" : input === "other" ? "tt" : data.endsWith("\r") ? "tte" : "ttett";
   else if (input === "text") mark = /^[ -~]$/.test(data) ? "t" : "tt";
-  else mark = kind === "none" || /^[\t\b\x7f]$/.test(data) ? "n" : "a";
+  else mark = data === "\x1b" || mouseReport(data) ? "a" : "n";
   return (log + mark).replace(/([nae])\1+/g, "$1").replace(/t{3,}/g, "tt");
 }
 
@@ -80,5 +80,5 @@ export function logInput(log: string, data: string, kind: "none" | "act" | "subm
  *  approval and a picker take one key, a picker and a question in text a line with Enter, a button nothing in the terminal. */
 export function onlyAnswered(log: string, asked: "approval" | "picker" | "message" | "button"): boolean {
   const line = "[ant]*e[ae]*", key = "n*(?:t[ae]*|[ae]+)";
-  return new RegExp(`^(?:${{ approval: key, picker: `${key}|${line}`, message: line, button: "[nae]*" }[asked]})$`).test(log);
+  return new RegExp(`^(?:${{ approval: key, picker: `${key}|${line}`, message: line, button: "n*[ae]*" }[asked]})$`).test(log);
 }

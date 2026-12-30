@@ -83,13 +83,13 @@ describe("onlyAnswered (#654)", () => {
     for (const keys of [["y"], ["2"], ["\r"], [ESC], [CLICK], [TAB, "y"], [DOWN, DOWN, "\r"], ["y", "\r"], [CLICK, "\r"]]) expect(onlyAnswered(log(...keys), "approval"), JSON.stringify(keys)).toBe(true);
     for (const keys of [["1"], [" "], ["\r"], [CLICK], [DOWN, "\r"], ["1", "3", "\r"], [...typed("release 2"), "\r"], [CLICK, ...typed("main"), "\r"]]) expect(onlyAnswered(log(...keys), "picker"), JSON.stringify(keys)).toBe(true);
     for (const keys of [["\r"], [...typed("yes"), "\r"], [CLICK, ...typed("yes"), "\r"], ["好的", "\r"], [UP, "\r"], ["\x1b[200~a\rb\x1b[201~", "\r"], ["yes\r"]]) expect(onlyAnswered(log(...keys), "message"), JSON.stringify(keys)).toBe(true);
-    for (const keys of [[], [CLICK], [DOWN]]) expect(onlyAnswered(log(...keys), "button"), JSON.stringify(keys)).toBe(true);
+    for (const keys of [[], [CLICK], [DOWN], [DOWN, CLICK]]) expect(onlyAnswered(log(...keys), "button"), JSON.stringify(keys)).toBe(true);
   });
   it("is not once a next message may have begun, sent or not", () => {
-    for (const keys of [["y", "k"], ["\r", "k"], [ESC, "k"], [CLICK, "/"], ["2", ..."654"], ["\r", UP], ["\r", TAB], ["y", "继续"], ["y", ...typed("and"), "\r"]]) expect(onlyAnswered(log(...keys), "approval"), JSON.stringify(keys)).toBe(false);
+    for (const keys of [["y", "k"], ["\r", "k"], [ESC, "k"], [CLICK, "/"], ["2", ..."654"], ["\r", UP], ["\r", TAB], ["y", "\x10"], ["y", "继续"], ["y", ...typed("and"), "\r"]]) expect(onlyAnswered(log(...keys), "approval"), JSON.stringify(keys)).toBe(false);
     for (const keys of [["\r", "6"], ["\r", ...typed("v2")], ["1", "6", "5"], [CLICK, "/"], ["\r", UP]]) expect(onlyAnswered(log(...keys), "picker"), JSON.stringify(keys)).toBe(false);
     for (const keys of [[...typed("yes"), "\r", "k"], [...typed("yes"), "\r", ...typed("654"), "\r"], [...typed("yes"), "\r", UP], ["one\rtwo"], [...typed("yes"), "\x1b\r"]]) expect(onlyAnswered(log(...keys), "message"), JSON.stringify(keys)).toBe(false);
-    for (const keys of [["k"], [...typed("yes"), "\r"]]) expect(onlyAnswered(log(...keys), "button"), JSON.stringify(keys)).toBe(false);
+    for (const keys of [["k"], [CLICK, UP], [...typed("yes"), "\r"]]) expect(onlyAnswered(log(...keys), "button"), JSON.stringify(keys)).toBe(false);
   });
   it("does not count what the terminal sends by itself, and stays short", () => {
     expect(log("\x1b[I", "\x1b[12;40R", "\x1b[<64;10;5M")).toBe("");
