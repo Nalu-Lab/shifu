@@ -409,18 +409,46 @@ pub fn collect(codex: &Path, shifu: &Path, screenshots: &Path, session_ids: Vec<
             let mut linked_files = BTreeSet::new();
             let mut indexed_files = BTreeSet::new();
             let mut resolved = BTreeSet::new();
-            for row in threads {
-                check(stop)?;
-                let path = PathBuf::from(&row[1]);
-                if let Some(file) = all_sessions.get(&path) {
-                    indexed_files.insert(file.identity);
-                    if linked.contains(&row[0]) {
-                        resolved.insert(row[0].clone());
-                        if linked_files.insert(file.identity) { reading.linked.allocated += file.allocated; reading.linked.file_bytes += file.size; reading.linked.files += 1; }
+            let mut count_linked = |id: &String, file: &Observed| {
+                if linked.contains(id) {
+                    resolved.insert(id.clone());
+                    if linked_files.insert(file.identity) {
+                        reading.linked.allocated += file.allocated;
+                        reading.linked.file_bytes += file.size;
+                        reading.linked.files += 1;
                     }
-                } else if linked.contains(&row[0]) { issue(&mut reading.issues, "linked_path_missing_or_outside_roots"); }
+                }
+            };
+            // Codex can keep the nominal .jsonl path in SQLite after packing the file.
+            // Defer those matches until all exact owners are known, including hard-link aliases.
+            let mut packed = BTreeMap::new();
+            for row in &threads {
+                check(stop)?;
+                let (id, path) = (&row[0], Path::new(&row[1]));
+                if let Some(file) = all_sessions.get(path) {
+                    indexed_files.insert(file.identity);
+                    count_linked(id, file);
+                    continue;
+                }
+                if row[1].ends_with(".jsonl") {
+                    let sibling = PathBuf::from(format!("{}.zst", row[1]));
+                    if let Some(file) = all_sessions.get(&sibling) {
+                        // Two missing rows claim one file. Neither may win by scan order.
+                        packed.entry(file.identity).and_modify(|owner| *owner = None).or_insert(Some((id, file)));
+                        continue;
+                    }
+                }
+                if linked.contains(id) { issue(&mut reading.issues, "linked_path_missing_or_outside_roots"); }
             }
-            for file in all_sessions.values() { if !indexed_files.contains(&file.identity) { issue(&mut reading.issues, "unindexed_session_file"); } }
+            for (identity, owner) in packed {
+                check(stop)?;
+                if let Some((id, file)) = owner && indexed_files.insert(identity) { count_linked(id, file); }
+            }
+            // Report each unindexed file once, even when several names refer to its inode.
+            for file in all_sessions.values() {
+                check(stop)?;
+                if indexed_files.insert(file.identity) { issue(&mut reading.issues, "unindexed_session_file"); }
+            }
             if resolved != linked { issue(&mut reading.issues, "linked_session_missing"); }
             reading.linked_sessions = resolved.len();
         },
@@ -495,6 +523,93 @@ mod tests {
         assert_eq!(result.linked.files, 2);
         assert!(result.totals["databases"].allocated > 0);
         assert_eq!(result.totals["databases"].files, 1);
+    }
+
+    #[test]
+    fn compressed_files_match_only_the_indexed_jsonl_path_and_stay_compressed() {
+        let (_dir, codex, shifu, db) = fixture();
+        let main = record(&db, &codex, "main", 20);
+        let child = record(&db, &codex, "child", 39);
+        record(&db, &codex, "unrelated", 7);
+        let packed = child.with_extension("jsonl.zst");
+        // Even a non-zstd payload must be counted from its metadata alone.
+        fs::rename(&child, &packed).unwrap();
+        fs::hard_link(&packed, codex.join("sessions/alias.jsonl.zst")).unwrap();
+        db.query("INSERT INTO thread_spawn_edges VALUES ('main', 'child'), ('main', 'child')", &AtomicBool::new(false)).unwrap();
+        drop(db);
+        let inspect = || collect(&codex, &shifu, &shifu.join("computer/screenshots"), vec!["main".into()], &AtomicBool::new(false)).unwrap();
+        let result = inspect();
+        assert!(result.complete, "{:?}", result.issues);
+        assert_eq!((result.linked_sessions, result.linked.files, result.linked.file_bytes), (2, 2, 59));
+        assert_eq!(result.linked.allocated, (fs::metadata(main).unwrap().blocks() + fs::metadata(&packed).unwrap().blocks()) * 512);
+        assert_eq!((result.totals["sessions"].files, result.totals["sessions"].file_bytes), (3, 66));
+        assert!(!child.exists());
+        assert_eq!(fs::read(&packed).unwrap(), vec![b'x'; 39]);
+
+        // Once the plain file exists it wins. A separate compressed copy is still unaccounted for.
+        fs::write(&child, b"plain").unwrap();
+        let both = inspect();
+        assert!(!both.complete);
+        assert_eq!(both.linked.file_bytes, 25);
+        assert_eq!(both.issues["unindexed_session_file"], 1);
+    }
+
+    #[test]
+    fn a_compressed_path_already_indexed_for_another_session_cannot_fill_a_missing_row() {
+        let (_dir, codex, shifu, db) = fixture();
+        let plain = record(&db, &codex, "missing", 8);
+        let packed = plain.with_extension("jsonl.zst");
+        fs::rename(plain, &packed).unwrap();
+        db.query(&format!("INSERT INTO threads VALUES ('owner', '{}')", packed.display()), &AtomicBool::new(false)).unwrap();
+        drop(db);
+        let result = collect(&codex, &shifu, &shifu.join("computer/screenshots"), vec!["missing".into()], &AtomicBool::new(false)).unwrap();
+        assert!(!result.complete);
+        assert_eq!((result.totals["sessions"].files, result.linked.files), (1, 0));
+        assert_eq!(result.issues["linked_session_missing"], 1);
+    }
+
+    #[test]
+    fn a_packed_hard_link_cannot_claim_a_different_threads_file_in_either_order() {
+        for owner_path in ["owner.jsonl.zst", "owner.jsonl"] {
+            for reverse in [false, true] {
+                let (_dir, codex, shifu, db) = fixture();
+                let other = codex.join("sessions/owner.jsonl.zst");
+                fs::write(&other, b"other").unwrap();
+                fs::hard_link(other, codex.join("sessions/missing.jsonl.zst")).unwrap();
+                let mut rows = [("missing", "missing.jsonl"), ("owner", owner_path)];
+                if reverse { rows.reverse(); }
+                for (id, name) in rows {
+                    let indexed = codex.join("sessions").join(name);
+                    db.query(&format!("INSERT INTO threads VALUES ('{id}', '{}')", indexed.display()), &AtomicBool::new(false)).unwrap();
+                }
+                drop(db);
+                let result = collect(&codex, &shifu, &shifu.join("computer/screenshots"), vec!["missing".into()], &AtomicBool::new(false)).unwrap();
+                assert!(!result.complete);
+                assert_eq!((result.linked_sessions, result.linked.files, result.totals["sessions"].files), (0, 0, 1));
+                assert_eq!(result.issues["linked_session_missing"], 1);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_resolution_never_searches_other_directories_or_appends_to_arbitrary_names() {
+        let (_dir, codex, shifu, db) = fixture();
+        let archived = codex.join("archived_sessions");
+        fs::create_dir(&archived).unwrap();
+        let plain = archived.join("entry.jsonl");
+        fs::write(plain.with_extension("jsonl.zst"), b"archived").unwrap();
+        fs::write(codex.join("sessions/unrelated.txt.zst"), b"unattributed").unwrap();
+        db.query(&format!("INSERT INTO threads VALUES ('archived', '{}'), ('other', '{}'), ('text', '{}')",
+            plain.display(), codex.join("sessions/entry.jsonl").display(), codex.join("sessions/unrelated.txt").display()),
+            &AtomicBool::new(false)).unwrap();
+        drop(db);
+        let ids = vec!["archived".into(), "other".into(), "text".into()];
+        let result = collect(&codex, &shifu, &shifu.join("computer/screenshots"), ids, &AtomicBool::new(false)).unwrap();
+        assert!(!result.complete);
+        assert_eq!((result.linked_sessions, result.linked.files, result.linked.file_bytes), (1, 1, 8));
+        assert_eq!(result.totals["archived_sessions"].files, 1);
+        assert_eq!(result.issues["unindexed_session_file"], 1);
+        assert_eq!(result.issues["linked_path_missing_or_outside_roots"], 2);
     }
 
     #[test]
