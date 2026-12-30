@@ -212,6 +212,82 @@ it.skipIf(!connector)("a previewed web page runs its scripts, module charts, CSS
   }
 }, 30000);
 
+it.skipIf(!connector)("a closed file tab ignores late data and a text preview asks for just one byte beyond the displayed prefix", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await createServer({
+    configFile: false,
+    optimizeDeps: { entries: ["src/preview.ts"] },
+    server: { host: "127.0.0.1", port: 0, hmr: false },
+    logLevel: "error",
+  });
+  try {
+    await server.listen();
+    const page = await browser.newPage();
+    await page.route("**/preview-reads", route => route.fulfill({
+      contentType: "text/html",
+      headers: cspHeader ? { "Content-Security-Policy": cspHeader } : {},
+      body: "<title>Shifu</title><body></body>",
+    }));
+    await page.goto(server.resolvedUrls.local[0] + "preview-reads");
+    const observed = await page.evaluate(String.raw`(async () => {
+      const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
+      const { setChinese } = await import("/src/i18n.ts");
+      const { FilePanel } = await import("/src/preview.ts");
+      setChinese(false);
+      const requests = [], queue = [], urls = new Map();
+      const create = URL.createObjectURL.bind(URL), revoke = URL.revokeObjectURL.bind(URL);
+      URL.createObjectURL = blob => {
+        const url = create(blob);
+        urls.set(url, blob.size);
+        return url;
+      };
+      URL.revokeObjectURL = url => { urls.delete(url); revoke(url); };
+      mockIPC((cmd, args) => {
+        if (cmd === "docx_preview") return new Promise(resolve => queue.push(() => resolve("<p>Report</p>")));
+        if (cmd !== "file_read") throw Error(cmd);
+        requests.push(args.limit ?? null);
+        return new Promise(resolve => queue.push(bytes => resolve(bytes.slice(0, args.limit ?? bytes.byteLength))));
+      });
+      const open = path => {
+        const panel = new FilePanel();
+        panel.init({ params: { path } });
+        document.body.append(panel.element);
+        return panel;
+      };
+      const close = panel => { panel.dispose(); panel.element.remove(); };
+      const finish = async bytes => {
+        queue.shift()(bytes);
+        await new Promise(resolve => setTimeout(resolve, 0));
+      };
+      const shown = open("/fixture/shown.svg");
+      await finish(new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>').buffer);
+      const before = urls.size;
+      close(shown);
+      const after = urls.size;
+      for (const path of ["/fixture/picture.PNG", "/fixture/report.pdf"]) {
+        const late = open(path);
+        close(late);
+        await finish(new ArrayBuffer(1024 * 1024));
+      }
+      const word = open("/fixture/report.docx");
+      close(word);
+      await finish();
+      const text = open("/fixture/readme.md");
+      await finish(new TextEncoder().encode("a".repeat(2 * 1024 * 1024 + 8)).buffer);
+      const truncated = text.element.textContent.includes("the rest is not shown");
+      const editable = !!text.element.querySelector("textarea");
+      close(text);
+      return { before, after, retained: urls.size, lateWord: !!word.element.querySelector("article"),
+        requests, truncated, editable };
+    })()`);
+    expect(observed).toEqual({ before: 1, after: 0, retained: 0, lateWord: false,
+      requests: [null, null, null, 2 * 1024 * 1024 + 1], truncated: true, editable: false });
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+}, 30000);
+
 it.skipIf(!connector)("a Markdown preview asks for nothing before it knows where an image leads, shows files named with a percent sign, takes no other host's address for a local file, and reloads once however fast Reload is clicked", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({

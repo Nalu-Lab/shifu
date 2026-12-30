@@ -42,11 +42,24 @@ export function automaticReport(data: string): boolean {
 
 export function sentByPerson(data: string, msSinceDomInput: number): boolean {
   if (!data || msSinceDomInput > PERSON_INPUT_MS || msSinceDomInput < 0) return false;
-  if (automaticReport(data)) return false;
-  const mouse = mouseReport(data);
-  if (mouse === "wheel") return false;
+  return !passive(data);
+}
+
+/** What the terminal answers by itself, a wheel turn, and the pointer moving: no key, click or text. */
+function passive(data: string): boolean {
+  if (automaticReport(data) || mouseReport(data) === "wheel") return true;
   // Motion with no button held, or with one held (a drag in progress): the pointer moving is not an answer.
   const motion = /^\x1b\[<(\d+);\d+;\d+M$/.exec(data);
-  if (motion && Number(motion[1]) & 32) return false;
-  return true;
+  return !!motion && !!(Number(motion[1]) & 32);
+}
+
+/** Escape sequences: CSI (keys, mouse reports, the brackets of a paste), SS3 (arrows) and Alt with a key. */
+const SEQUENCES = /\x1b+(?:\[[0-?]*[ -/]*[@-~]|O[ -~]|[^[O\x1b])/g;
+
+/** What input does to the program's input box (#636): "text" writes there; "other" may change it all the same (a click, a
+ *  key that recalls an earlier line, erases, completes or sends); null, `passive`, cannot. It asks no clock: a paste from a
+ *  menu or a dropped file comes long after the last key. */
+export function inputKind(data: string): "text" | "other" | null {
+  if (!data || passive(data)) return null;
+  return /[^\x00-\x1f\x7f-\x9f]/.test(data.replace(SEQUENCES, "")) ? "text" : "other";
 }

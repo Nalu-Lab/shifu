@@ -163,6 +163,20 @@ impl Procs {
     }
 }
 
+/// `root` and every program under it, as `Procs::tree` gives them, from the process list alone: no figure is read and no
+/// `ps` started. Only `root` where this process cannot read that list.
+pub(crate) fn tree_now(root: i32) -> Vec<i32> {
+    #[cfg(target_os = "macos")]
+    if let Some(list) = live::list() {
+        let mut procs = Procs::default();
+        for (pid, ppid, _) in list {
+            procs.kids.entry(ppid).or_default().push(pid);
+        }
+        return procs.tree(root);
+    }
+    vec![root]
+}
+
 /// `Procs::read`'s reads (#524). `ps` (Apple's adv_cmds) lists `sysctl kern.proc.all`, leaves out pid 0, and asks
 /// each process's task for its `resident_size` and each of its threads for its `cpu_usage`; libproc gives this user
 /// the same two figures for its own processes, with no task port and no `ps` to start.
@@ -636,6 +650,7 @@ mod tests {
         assert_eq!(list.iter().filter(|(pid, _, _)| *pid == me).collect::<Vec<_>>(), [&(me, parent, false)]);
         assert!(list.len() > 50, "{} processes", list.len());
         assert!(!list.iter().any(|(pid, _, _)| *pid == 0));
+        assert!(tree_now(parent).contains(&me) && !tree_now(me).contains(&parent));
         assert!(!Procs::read().contains(0) && !Procs::snapshot().contains(0));
         // In `ps`'s order (by terminal, then pid), so that a tree is walked, and its CPU added up, in the same order.
         // Processes start, end and take a terminal between the two looks: those that did not are compared, and

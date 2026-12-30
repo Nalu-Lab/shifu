@@ -550,7 +550,8 @@ body.side-hidden .under-lights .dv-tabs-and-actions-container {
   padding-left: calc(82px - var(--tool-rail-width));
 }
 
-/* The team bar (#364), when there is one, is the top row: it leaves the traffic lights' corner free too. */
+/* Without a team bar, the activity strip can be the first row under the window controls. */
+body.side-hidden:not(.fullscreen) .team-bar[hidden] ~ .since-looked,
 body.side-hidden .team-bar {
   padding-left: calc(82px - var(--tool-rail-width));
 }

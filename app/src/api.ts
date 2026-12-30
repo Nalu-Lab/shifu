@@ -198,7 +198,7 @@ export const codexFileLinkLabels = (name: string, sessionId: string) =>
   invoke<CodexFileLink[]>("codex_file_link_labels", { name, sessionId });
 export const pathOpenWith = (path: string) => invoke<void>("path_open_with", { path });
 export const pathOpen = (target: string) => invoke<void>("path_open", { target });
-export const fileRead = (path: string) => invoke<ArrayBuffer>("file_read", { path });
+export const fileRead = (path: string, limit: number | null) => invoke<ArrayBuffer>("file_read", { path, limit });
 export const docxPreview = (path: string) => invoke<string>("docx_preview", { path });
 /** Opens what showing `path` as `kind` needs on the `preview:` protocol, which serves nothing otherwise (preview.rs). */
 export const previewAllow = (path: string, kind: PreviewKind) =>
@@ -413,6 +413,8 @@ export const claudeReadFolders = (name: string, review: boolean) => invoke<void>
 /** Exact identity-gated resume; never substitute the ordinary name-only relaunch. */
 export const agentResumeOriginal = (taskId: string, name: string, sessionId: string, cwd: string, kind: string) =>
   invoke<void>("agent_resume_original", { taskId, name, sessionId, cwd, kind });
-export const pastTasksCheck = (taskId: string) => invoke<import("./pasttasks").PastCheck>("pasttasks_check", { taskId });
+/** `kept`: the mark the task was moved with, to ask whether it stays; null to ask whether it may be moved. */
+export const pastTasksCheck = (taskId: string, kept: string | null) =>
+  invoke<import("./pasttasks").PastCheck>("pasttasks_check", { taskId, kept });
 
 export const pastTasksOpenDeliverable = (path: string) => invoke<void>("pasttasks_open_deliverable", { path });

@@ -1,5 +1,6 @@
 import { onTerminalPersonInput } from "./terminal";
-import { PastTasks, originalResumeOffered, resumeOriginal, pastTaskOrder, pastTaskError, taskView } from "./pasttasks";
+import { PastTasks, originalResumeOffered, resumeOriginal, pastTaskOrder, pastTaskError } from "./pasttasks";
+import { toRequests, type WatchSnapshot } from "./computerfeed";
 import { agentResumeOriginal, pastTasksCheck } from "./api";
 import { listen } from "@tauri-apps/api/event";
 import { open as openPanel } from "@tauri-apps/plugin-dialog";
@@ -168,6 +169,7 @@ function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
   }
 }
 import { type Place, Workspace } from "./workspace";
+import { TerminalPanel } from "./terminal";
 import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
@@ -891,6 +893,7 @@ async function main() {
   /** The saved task is back on screen after startup (see `ready` below). */
   let startupShown = false;
   const memoryBar = new MemoryBar({
+    trimTerminals: TerminalPanel.trimParked,
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
     openAgent: (name) => { hideProgress(); workspace.open(name); },
     notify: (title, body) => void notifySend(MEMORY_NOTICE, title, body).catch(reportError),
@@ -914,22 +917,28 @@ async function main() {
   const refreshTaskGoals = progressReader(taskGoalsGet, (goals) => progress.setTaskGoals(goals), reportError);
   const refreshProjectGoals = progressReader(goalsGet, (goals) => progress.setGoals(goals), reportError);
   dock.append(progress.element);
-  let pastObserved = "";
-  const reconcilePast = (force = false) => {
-    const state = JSON.stringify([getTasks().map(task => taskView(task, getAgents())), drafts().map(draft => [draft.of, draft.field, !!draft.text.trim()])]);
-    if (!force && state === pastObserved) return;
-    pastObserved = state;
-    void pastTasks.reconcile(getTasks(), getAgents(), drafts()).catch(reportError);
+  const reconcilePast = () => void pastTasks.reconcile(getTasks(), getAgents(), drafts()).catch(reportError);
+  /** An event that names whose it is: only the tasks of those conversations are looked at again. */
+  const recheckPast = (names: readonly string[]) => {
+    const owners = names.flatMap(name => taskOfAgent(getTasks(), name)?.id ?? []);
+    void pastTasks.recheck(owners).catch(reportError);
   };
-  subscribe(() => reconcilePast());
-  document.addEventListener("input", () => reconcilePast());
-  onTerminalPersonInput(name => {
+  subscribe(reconcilePast);
+  document.addEventListener("input", () => pastTasks.drafted(getTasks(), drafts()));
+  // Text written there makes the task the person's again. What anything else did, its member's input box tells.
+  onTerminalPersonInput((name, input) => {
+    if (input === "other") return recheckPast([name]);
     const task = taskOfAgent(getTasks(), name);
-    if (task && pastTasks.has(task.id)) {
-      try { pastTasks.returnToList(task.id); } catch (error) { reportError(error); }
-    }
-    reconcilePast(true);
+    if (!task) return;
+    try { pastTasks.typed(task.id); } catch (error) { reportError(error); }
   });
+  // Asked for before the first look at each past task, so that nothing which comes after that look is missed.
+  void Promise.all([
+    listen<string[]>("pasttasks-state-changed", ({ payload }) => recheckPast(payload ?? [])),
+    listen<string[]>("signoffs-changed", ({ payload }) => void pastTasks.recheck(payload ?? []).catch(reportError)),
+    listen<WatchSnapshot>("computer", ({ payload }) =>
+      recheckPast(toRequests(payload?.requests).filter(request => !request.home).map(request => request.conversation))),
+  ]).catch(reportError);
   reconcilePast();
   subscribe(() => progress.setAgents(getAgents()));
   let progressTimer: number | undefined;
@@ -1384,9 +1393,7 @@ async function main() {
   // A change written between the first read and the listener being in place would wait for the next one.
   void syncTasks();
   const signoffs = sidebarSignoffs(signoffsAwaiting, setAwaitingSignoffs, reportError);
-  await listen("computer", () => reconcilePast(true));
-  await listen("pasttasks-state-changed", () => reconcilePast(true));
-  await listen("signoffs-changed", () => { reconcilePast(true); void signoffs.refresh(); });
+  await listen("signoffs-changed", () => void signoffs.refresh());
   void signoffs.refresh();
   await prepareLaunchDir(taskDir(file.current));
   // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the

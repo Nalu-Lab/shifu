@@ -1,7 +1,7 @@
 //! A Past Tasks check needs a unique, stable source for each member. Never feed a
 //! compressed path to search, closing, delivery or any code that might resume a session.
 use crate::search::{CODEX_DEPTH, CODEX_ENTRIES, session_id_is_a_file_name};
-use shifu::agent::{Agent, Kind};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
@@ -40,57 +40,68 @@ impl Source {
     }
 }
 
-#[derive(PartialEq, Eq)]
-pub(super) struct Histories<'a>(HashMap<&'a str, Option<Source>>);
+/// The histories one check reads, and what each was when it was read.
+pub(super) struct Histories {
+    root: PathBuf,
+    read: RefCell<HashMap<String, Source>>,
+}
 
-impl<'a> Histories<'a> {
-    /// One bounded walk for all members. A first match is insufficient: it could
-    /// be a stale copy with no question while the other file has a pending one.
-    pub(super) fn find(root: &Path, members: &'a [Agent]) -> io::Result<Self> {
-        let ids: Vec<_> = members.iter().filter(|m| m.kind == Kind::Codex)
-            .filter_map(|m| m.session_id.as_deref()).filter(|id| session_id_is_a_file_name(id))
-            .map(|id| (id, format!("-{id}.jsonl"))).collect();
-        let mut found = HashMap::new();
-        if ids.is_empty() { return Ok(Self(found)); }
-        let mut dirs = vec![(root.to_path_buf(), CODEX_DEPTH)];
-        let mut left = CODEX_ENTRIES;
-        while let Some((dir, depth)) = dirs.pop() {
-            let metadata = dir.symlink_metadata()?;
-            if !metadata.is_dir() || offloaded(&metadata) { return Err(io::Error::other("invalid sessions folder")); }
-            for entry in fs::read_dir(dir)? {
-                left = left.checked_sub(1).ok_or_else(|| io::Error::other("too many session entries"))?;
-                let entry = entry?;
-                let kind = entry.file_type()?;
-                if kind.is_dir() {
-                    let next = depth.checked_sub(1).ok_or_else(|| io::Error::other("session depth exceeded"))?;
-                    dirs.push((entry.path(), next));
-                }
-                let name = entry.file_name();
-                let name = name.as_encoded_bytes();
-                let plain = name.strip_suffix(b".zst").unwrap_or(name);
-                for &(id, ref suffix) in &ids {
-                    if !plain.ends_with(suffix.as_bytes()) { continue; }
-                    let source = Source::at(entry.path(), &entry.metadata()?);
-                    found.entry(id).and_modify(|item| *item = None).or_insert(source);
-                }
-            }
-        }
-        Ok(Self(found))
+impl Histories {
+    pub(super) fn under(root: PathBuf) -> Self {
+        Self { root, read: RefCell::default() }
     }
 
+    /// Unanswered question tools in the one history of session `id`.
     pub(super) fn questions(&self, id: &str) -> io::Result<usize> {
-        let source = self.0.get(id).and_then(Option::as_ref).ok_or_else(|| io::Error::other("no unique history"))?;
-        // Another member's check may have taken time since the directory walk.
-        if Source::at(source.path.clone(), &source.path.symlink_metadata()?).as_ref() != Some(source) {
-            return Err(io::Error::other("history changed"));
-        }
+        let source = find(&self.root, &[id])?.remove(id).flatten().ok_or_else(|| io::Error::other("no unique history"))?;
         let file = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&source.path)?;
-        if Source::at(source.path.clone(), &file.metadata()?).as_ref() != Some(source) {
+        if Source::at(source.path.clone(), &file.metadata()?).as_ref() != Some(&source) {
             return Err(io::Error::other("history changed"));
         }
         let compressed = source.path.extension().is_some_and(|ext| ext == "zst");
-        read_source(file, source.length, compressed, id)
+        let open = read_source(file, source.length, compressed, id)?;
+        self.read.borrow_mut().insert(id.to_string(), source);
+        Ok(open)
     }
+
+    /// Whether each history that was read is still the only one of its session, and as it was then.
+    pub(super) fn unchanged(&self) -> bool {
+        let read = self.read.borrow();
+        let ids: Vec<&str> = read.keys().map(String::as_str).collect();
+        find(&self.root, &ids).is_ok_and(|now| read.iter().all(|(id, source)| now.get(id.as_str()).and_then(Option::as_ref) == Some(source)))
+    }
+}
+
+/// One bounded walk for all of `ids`. A first match is insufficient: it could be a stale copy with no question while the
+/// other file has a pending one, so a session with two is `None`.
+fn find<'a>(root: &Path, ids: &[&'a str]) -> io::Result<HashMap<&'a str, Option<Source>>> {
+    let ids: Vec<_> = ids.iter().filter(|id| session_id_is_a_file_name(id)).map(|id| (*id, format!("-{id}.jsonl"))).collect();
+    let mut found = HashMap::new();
+    if ids.is_empty() { return Ok(found); }
+    let mut dirs = vec![(root.to_path_buf(), CODEX_DEPTH)];
+    let mut left = CODEX_ENTRIES;
+    while let Some((dir, depth)) = dirs.pop() {
+        let metadata = dir.symlink_metadata()?;
+        if !metadata.is_dir() || offloaded(&metadata) { return Err(io::Error::other("invalid sessions folder")); }
+        for entry in fs::read_dir(dir)? {
+            left = left.checked_sub(1).ok_or_else(|| io::Error::other("too many session entries"))?;
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                let next = depth.checked_sub(1).ok_or_else(|| io::Error::other("session depth exceeded"))?;
+                dirs.push((entry.path(), next));
+            }
+            let name = entry.file_name();
+            let name = name.as_encoded_bytes();
+            let plain = name.strip_suffix(b".zst").unwrap_or(name);
+            for &(id, ref suffix) in &ids {
+                if !plain.ends_with(suffix.as_bytes()) { continue; }
+                let source = Source::at(entry.path(), &entry.metadata()?);
+                found.entry(id).and_modify(|item| *item = None).or_insert(source);
+            }
+        }
+    }
+    Ok(found)
 }
 
 fn read_source(input: impl Read, length: u64, compressed: bool, id: &str) -> io::Result<usize> {

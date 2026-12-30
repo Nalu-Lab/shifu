@@ -2,6 +2,8 @@
 use super::*;
 use crate::test_dir::{self, TmuxServer};
 use serde_json::json;
+use shifu::{agent, app_session};
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
@@ -82,9 +84,9 @@ fi
             fs::write(file, contents).unwrap();
             let before = app_session::FileStamp::read(file).unwrap();
             let start = std::time::Instant::now();
-            let first = check(&cfg, "case").unwrap();
+            let first = check(&cfg, "case", None).unwrap();
             for _ in 1..5 {
-                let again = check(&cfg, "case").unwrap();
+                let again = check(&cfg, "case", None).unwrap();
                 assert_eq!(again.fingerprint, first.fingerprint);
                 assert_eq!(again.reasons, first.reasons);
             }
@@ -105,9 +107,9 @@ fi
     }
     // Simulate a concurrent writer when the first pane check runs, after lead's history was read.
     fs::write(&packed, pack(&header(selected))).unwrap();
-    assert!(check(&cfg, "case").unwrap().reasons.is_empty());
+    assert!(check(&cfg, "case", None).unwrap().reasons.is_empty());
     fs::write(home.join("compete"), header("lead")).unwrap();
-    assert_eq!(check(&cfg, "case").err().as_deref(), Some("Task changed during the check"));
+    assert_eq!(check(&cfg, "case", None).err().as_deref(), Some("Task changed during the check"));
     assert!(sessions.join("other-lead.jsonl").is_file());
     assert!(!plain.exists());
     let commands = fs::read_to_string(home.join("commands")).unwrap();
@@ -117,15 +119,20 @@ fi
 
 const META: &str = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"original\"}}\n";
 
+/// A sessions folder of its own.
+fn sessions(tag: &str) -> test_dir::TestDir {
+    test_dir::TestDir::create(test_dir::root().join(format!("past-tasks-{tag}"))).unwrap()
+}
+
 fn pack(data: &str) -> Vec<u8> {
     zstd::stream::encode_all(data.as_bytes(), 1).unwrap()
 }
 
 #[test]
 fn incomplete_or_misidentified_history_is_never_clear() {
-    let (_dir, cfg, _, members) = tests::fixture("unreadable-history");
-    let path = cfg.home.join("rollout-original.jsonl.zst");
-    let read = || Histories::find(&cfg.home, &members).unwrap().questions("original");
+    let dir = sessions("unreadable-history");
+    let path = dir.join("rollout-original.jsonl.zst");
+    let read = || Histories::under(dir.path().into()).questions("original");
     assert!(read().is_err());
     let complete = pack(META);
     let mut truncated = complete.clone();
@@ -162,16 +169,16 @@ fn incomplete_or_misidentified_history_is_never_clear() {
         let data = format!("{META}{bad}\n");
         fs::write(&path, pack(&data)).unwrap();
         assert!(read().is_err(), "an unidentified question cannot count as answered");
-        fs::rename(&path, cfg.home.join("held")).unwrap();
+        fs::rename(&path, dir.join("held")).unwrap();
         fs::write(&plain, data).unwrap();
         assert!(read().is_err(), "the same plain event must block too");
-        fs::rename(&plain, cfg.home.join("held-plain")).unwrap();
+        fs::rename(&plain, dir.join("held-plain")).unwrap();
     }
 }
 
 #[test]
 fn another_tools_failure_cannot_clear_a_question_with_the_same_id() {
-    let (_dir, cfg, _, members) = tests::fixture("conflicting-question-id");
+    let dir = sessions("conflicting-question-id");
     let question = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async",
         "call_id":"q","arguments":json!({"questions":[{"title":"Continue?"}]}).to_string()}});
     let other = json!({"type":"response_item","payload":{"type":"function_call","name":"lookup","call_id":"q","arguments":"{}"}});
@@ -183,11 +190,11 @@ fn another_tools_failure_cannot_clear_a_question_with_the_same_id() {
         ("duplicate lookup failure", format!("{META}{other}\n{failed}\n{question}\n{failed}\n")),
     ] {
         for (ext, bytes) in [("jsonl", text.as_bytes().to_vec()), ("jsonl.zst", pack(&text))] {
-            let path = cfg.home.join(format!("rollout-original.{ext}"));
+            let path = dir.join(format!("rollout-original.{ext}"));
             fs::write(&path, bytes).unwrap();
-            let result = Histories::find(&cfg.home, &members).unwrap().questions("original");
+            let result = Histories::under(dir.path().into()).questions("original");
             if matches!(result, Ok(0)) { cleared.push((case, ext)); }
-            fs::rename(path, cfg.home.join("held")).unwrap();
+            fs::rename(path, dir.join("held")).unwrap();
         }
     }
     assert!(cleared.is_empty(), "unanswered question cleared (case, format): {cleared:?}");
@@ -196,24 +203,24 @@ fn another_tools_failure_cannot_clear_a_question_with_the_same_id() {
     let mut distinct = question;
     distinct["payload"]["call_id"] = json!("different");
     let text = format!("{META}{other}\n{distinct}\n{failed}\n");
-    fs::write(cfg.home.join("rollout-original.jsonl.zst"), pack(&text)).unwrap();
-    assert_eq!(Histories::find(&cfg.home, &members).unwrap().questions("original").unwrap(), 1);
+    fs::write(dir.join("rollout-original.jsonl.zst"), pack(&text)).unwrap();
+    assert_eq!(Histories::under(dir.path().into()).questions("original").unwrap(), 1);
 }
 
 #[test]
 fn an_ambiguous_or_changing_source_keeps_the_task_visible() {
-    let (_dir, cfg, _, members) = tests::fixture("ambiguous-history");
-    let root = &cfg.home;
+    let dir = sessions("ambiguous-history");
+    let root = dir.path();
     let plain = root.join("rollout-original.jsonl");
     let packed = plain.with_extension("jsonl.zst");
-    let find = || Histories::find(root, &members).unwrap();
-    let read = || find().questions("original");
+    let read = || Histories::under(root.into()).questions("original");
     fs::write(&packed, pack(META)).unwrap();
-    let before = find();
+    let before = Histories::under(root.into());
     assert_eq!(before.questions("original").unwrap(), 0);
+    assert!(before.unchanged());
     fs::write(&plain, META).unwrap();
     assert!(read().is_err(), "two representations");
-    assert!(find() != before, "a competing path appeared during preflight");
+    assert!(!before.unchanged(), "a competing path appeared during preflight");
     fs::rename(&plain, root.join("held")).unwrap();
     fs::create_dir(&plain).unwrap();
     assert!(read().is_err(), "a conflicting directory at the nominal path");
@@ -222,8 +229,7 @@ fn an_ambiguous_or_changing_source_keeps_the_task_visible() {
     fs::write(&other, pack(META)).unwrap();
     assert!(read().is_err(), "two compressed histories");
     fs::rename(&other, &packed).unwrap();
-    assert!(before.questions("original").is_err(), "replaced after lookup");
-    assert!(find() != before, "same data in a different file");
+    assert!(!before.unchanged(), "same data in a different file");
     fs::hard_link(&packed, root.join("alias")).unwrap();
     assert!(read().is_err(), "hard link");
     fs::rename(&packed, root.join("saved")).unwrap();

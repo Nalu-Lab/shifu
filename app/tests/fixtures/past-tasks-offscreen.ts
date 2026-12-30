@@ -19,7 +19,7 @@ const calls: string[] = [];
 mockIPC(async (command, args: any) => {
   calls.push(command);
   if (command === "app_name") return "Shifu";
-  if (command === "pasttasks_check") return { fingerprint: "local-original", reasons: [] };
+  if (command === "pasttasks_check") return { fingerprint: "local-original", reasons: [], unclear: [] };
   if (command === "search_conversations") return [];
   if (command === "task_record") return [{ at: 1, kind: "reported", from: "data", to: "manager", text: "Checked rows. [Handoff](/fixture/HANDOFF.md) [Result](/fixture/result.csv)" }];
   if (command === "pasttasks_open_deliverable") { if (fileMissing) throw Error("file missing"); deliverables++; return; }
