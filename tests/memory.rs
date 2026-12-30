@@ -134,9 +134,9 @@ fn conversation(socket: &str, home: &Path, name: &str, status: Status, session: 
     conversation_with(socket, home, name, status, session, false)
 }
 
-/// `stubborn`: its process ignores SIGHUP, so closing it has to wait and escalate.
+/// Its input box is empty. `stubborn`: its process ignores SIGHUP, so closing it has to wait and escalate.
 fn conversation_with(socket: &str, home: &Path, name: &str, status: Status, session: Option<&str>, stubborn: bool) -> (Agent, i32) {
-    conversation_env(socket, home, name, status, session, &[if stubborn { "SHIFU_TEST_IGNORE_HUP=1" } else { "SHIFU_TEST_QUIET=1" }])
+    conversation_env(socket, home, name, status, session, &["SHIFU_TEST_COMPOSER=", if stubborn { "SHIFU_TEST_IGNORE_HUP=1" } else { "SHIFU_TEST_QUIET=1" }])
 }
 
 /// `env`: more variables for the pane's process (`NAME=value`). The sleeper is labelled `name`: it writes
@@ -1031,6 +1031,16 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     // A resume (or any status but Exited) ends the sleep, even when the copy saved still says asleep.
     agent::save(&Agent { status: Status::Starting, ..slept.clone() }).unwrap();
     assert!(!agent::load(&plain.name).unwrap().unwrap().asleep);
+    // The person's own close keeps a draft too: nothing in Process Monitor tells of it (#652).
+    for (a, pid, reason) in [
+        (&drafting, drafting_pid, shifu::lang::tr("未发送的文字", "unsent text")),
+        (&unread, unread_pid, shifu::lang::tr("无法确认输入框为空", "could not confirm that the input box was empty")),
+    ] {
+        let refused = close(a).expect_err("closed over what stands in its input box");
+        assert!(refused.contains(reason) && !refused.contains("half a reply"), "{refused}");
+        assert!(alive(pid), "{}", a.name);
+        assert_eq!(agent::load(&a.name).unwrap().unwrap(), *a, "not even rewritten");
+    }
     // A close by hand marks it asleep too: it comes back the same way.
     let (by_hand, by_hand_pid) = conversation(&socket, &home, "claude-by-hand", Status::NeedsReply, Some("saved-h"));
     close(&by_hand).unwrap();
@@ -1089,7 +1099,11 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     assert_eq!(of(&by_hand), [(Event::Closed, String::new())]);
     assert_eq!(of(&serving), [(Event::KeptAwake, refused), (Event::Closed, String::new())]);
     assert_eq!(of(&ending), [(Event::Slept, String::new())]);
-    for a in [&drafting, &working_on, &helped] {
+    for a in [&drafting, &unread] {
+        let lines = of(a);
+        assert!(matches!(lines.as_slice(), [(Event::KeptAwake, slept), (Event::LeftOpen, closed)] if slept.contains(&a.name) && closed.contains(&a.name)), "{}: {lines:?}", a.name);
+    }
+    for a in [&working_on, &helped] {
         let lines = of(a);
         assert!(matches!(lines.as_slice(), [(Event::KeptAwake, why)] if why.contains(&a.name)), "{}: {lines:?}", a.name);
     }
@@ -1380,6 +1394,22 @@ fn restart_ends_its_own_agent_and_resumes_the_same_conversation() {
     wait_for("it was not resumed", || starts("claude-stubborn").lines().count() == 2);
     // SAFETY: pids this test started.
     unsafe { libc::kill(unsaved_pid, libc::SIGKILL); libc::kill(untouched_pid, libc::SIGKILL); libc::kill(busy_pid, libc::SIGKILL) };
+}
+
+/// Only conversations whose input box Shifu can read are offered for closing: one of another kind would only be refused,
+/// or lose what stands in its box (#652).
+#[test]
+fn only_conversations_with_a_readable_input_box_are_offered_to_close() {
+    let of = |kind, session: Option<&str>| -> Agent {
+        serde_json::from_value(serde_json::json!({ "name": "one", "kind": kind, "command": "agent", "cwd": "/", "created_at": 1,
+            "status": "needs_reply", "status_since": 1, "session_id": session })).unwrap()
+    };
+    for kind in [agent::Kind::Claude, agent::Kind::Codex] {
+        assert!(app_session::offered_to_close(&of(kind, Some("saved"))), "{kind:?}");
+        assert!(!app_session::offered_to_close(&of(kind, None)), "{kind:?}");
+    }
+    let other = of(agent::Kind::Antigravity, Some("saved"));
+    assert!(app_session::resumable_later(&other) && !app_session::offered_to_close(&other));
 }
 
 /// Closes `a` as last read, with nothing more for the app to check.

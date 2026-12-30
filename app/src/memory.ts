@@ -12,7 +12,7 @@ export interface AgentMem {
   bytes: number;
   processes: number;
   cpu: number;
-  /** Can be closed now and resumed into the same conversation later (`app_session::resumable_later`). */
+  /** Can be closed now and resumed into the same conversation later (`app_session::offered_to_close`). */
   resumable: boolean;
 }
 
@@ -515,7 +515,7 @@ export class MemoryBar {
     names.textContent = frozen.map((f) => `${f.label} ${formatBytes(f.bytes)}`).join(tr("、", ", "));
     const note = document.createElement("div");
     note.className = "membar-free-note";
-    note.textContent = tr("这些都存下了会话编号：点开会按编号接回原来那一个对话。Claude 和 Codex 的对话显示「睡着」，别的对话给它发消息也会叫醒它。", "Each has a saved session id: opening one reopens exactly that conversation by its id. Claude and Codex ones show as Asleep, and a message from another conversation wakes them too.");
+    note.textContent = tr("这些都存下了会话编号：点开会按编号接回原来那一个对话。它们会显示「睡着」，别的对话给它发消息也会叫醒它。输入框里还有字没发送的，不会关。", "Each has a saved session id: opening one reopens exactly that conversation by its id. They show as Asleep, and a message from another conversation wakes them too. One with unsent text in its input box stays open.");
     const actions = document.createElement("div");
     actions.className = "membar-free-actions";
     const n = frozen.length;
