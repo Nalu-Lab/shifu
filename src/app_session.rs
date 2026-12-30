@@ -921,6 +921,12 @@ pub fn resumable_later(record: &Agent) -> bool {
         && crate::agents_spec::of_kind(record.kind).is_some_and(|spec| !spec.resume_by_id.is_empty())
 }
 
+/// Whether closing `record` to free memory can be offered: it comes back by its id (`resumable_later`), and Shifu can
+/// read its input box, as Claude's and Codex's, so a reply being typed is never closed over (#652).
+pub fn offered_to_close(record: &Agent) -> bool {
+    resumable_later(record) && matches!(record.kind, agent::Kind::Claude | agent::Kind::Codex)
+}
+
 /// Whether Restart can bring back `record`'s very conversation: resumable by its saved id (`resumable_later`), and a
 /// relaunch would open that id (`Agent::launch_intent`), not start fresh as it does for one never given a turn.
 pub fn restartable(record: &Agent) -> bool {
@@ -1267,11 +1273,17 @@ fn close_idle_now(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
             if !target.current(&tmux, &pane) {
                 return Err(format!("{name}: pane {pane} has another process now; nothing more was signalled"));
             }
-            // Shifu's own sleep keeps a reply being typed: a saved session brings the conversation back, not a
-            // draft in its input box. Only a box positively seen empty, as the queue sees it before it types (#361).
+            // Neither the person's close nor Shifu's own sleep ends a reply being typed: a saved session brings the
+            // conversation back, not a draft in its input box, and typing changes nothing in the record. Only a box
+            // positively seen empty, as the queue sees it before it types (#361, #652).
+            if signal == libc::SIGHUP {
+                require_empty_composer(&tmux, Some(&pane), now.kind).map_err(|reason| if seen.sleep {
+                    crate::trf!("「{name}」未休眠。{reason}", "{name} was left running. {reason}")
+                } else {
+                    crate::trf!("「{name}」没有关闭。{reason}", "{name} was left open. {reason}")
+                })?;
+            }
             if seen.sleep && signal == libc::SIGHUP {
-                require_empty_composer(&tmux, Some(&pane), now.kind)
-                    .map_err(|reason| crate::trf!("「{name}」未休眠。{reason}", "{name} was left running. {reason}"))?;
                 // Again just before the signal: a job may have started since the first look.
                 stray_refusal(name, target.pid)?;
             }
