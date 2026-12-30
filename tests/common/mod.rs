@@ -24,6 +24,19 @@ pub fn write_script_mode(path: &Path, text: impl AsRef<str>, mode: u32) {
     assert!(status.success(), "could not write {}: {status}", path.display());
 }
 
+/// Keep the private server and ownership checks. The caller sets REAL_TMUX for every operation
+/// except the failed capture, whose error must stay out of the CLI and sleep log.
+pub fn tmux_without_capture(dir: &Path) -> std::path::PathBuf {
+    let wrapper = dir.join("no-capture");
+    write_script_mode(&wrapper, r#"#!/bin/sh
+for arg do
+    if [ "$arg" = capture-pane ]; then echo "private error" >&2; exit 1; fi
+done
+exec "$REAL_TMUX" "$@"
+"#, 0o700);
+    wrapper
+}
+
 /// `command` with an empty environment but for what any process needs to run, for a process a test starts that reads
 /// the tests' settings or starts panes: a child test process, or a tmux server (whose panes get its environment).
 /// Passed on: `PATH`; the temporary folder (`TMPDIR`, which `test_dir` builds on); and the locale (`LANG`, `LC_ALL`,

@@ -31,15 +31,20 @@ fn publish(path: &Path, text: &str) {
 }
 
 /// A pane's process in the tests below; does nothing in a normal run. `SHIFU_TEST_END_PANE` is its label. It draws
-/// Claude's input box, holding `SHIFU_TEST_END_DRAFT`, then runs what it finds in `<label>-go<n>` (a JSON list: the
+/// Claude's input box or a bordered Codex prompt, then runs what it finds in `<label>-go<n>` (a JSON list: the
 /// arguments of `shifu`, and settings added to its environment) and reports in `<label>-result<n>`.
 #[test]
 fn pane() {
     let Some(label) = std::env::var_os("SHIFU_TEST_END_PANE") else { return };
     // Only in a pane of its own test's server, in the home that test issued it.
     let (user, label) = child::fake_agent_home(SOCKET, "pane", &label);
-    let rule = "─".repeat(40);
-    print!("\n{rule}\n❯ {}\n{rule}\n  ready", std::env::var("SHIFU_TEST_END_DRAFT").unwrap_or_default());
+    if let Ok(text) = std::env::var("SHIFU_TEST_END_CODEX") {
+        let rule = "─".repeat(42);
+        print!("\n{rule}\n\x1b[1m›\x1b[0m {text}\n{rule}\n  Codex · project\n  ← for agents · ? for shortcuts");
+    } else {
+        let rule = "─".repeat(40);
+        print!("\n{rule}\n❯ {}\n{rule}\n  ready", std::env::var("SHIFU_TEST_END_DRAFT").unwrap_or_default());
+    }
     std::io::Write::flush(&mut std::io::stdout()).unwrap();
     child::write_new(&user.join(format!("{label}-ready")), "");
     let until = Instant::now() + Duration::from_secs(300);
@@ -99,7 +104,8 @@ impl Desk {
     /// Returns its pane and window.
     fn start(&self, server: &TmuxServer, label: &str, id: Option<&str>, env: &[&str]) -> (String, String) {
         let mut command = server.tmux();
-        command.args(["-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "20", "-P", "-F", "#{pane_id} #{window_id}", "-s", &shifu::app_session::session_name(label)]);
+        let width = if env.iter().any(|e| e.starts_with("SHIFU_TEST_END_CODEX=")) { "42" } else { "100" };
+        command.args(["-f", "/dev/null", "new-session", "-d", "-x", width, "-y", "20", "-P", "-F", "#{pane_id} #{window_id}", "-s", &shifu::app_session::session_name(label)]);
         // Always the home's server: a person's terminal names it too, or the default, which is the same one.
         for (key, value) in [("SHIFU_HOME", self.user.path().as_os_str()), ("SHIFU_SOCKET", OsStr::new(self.server.name())),
             ("TMUX_TMPDIR", self.server.tmpdir().as_os_str()), ("SHIFU_TMUX", self.bin.as_os_str())] {
@@ -374,6 +380,51 @@ fn one_that_works_waits_or_holds_something_is_left_open() {
     let said = desk.end("lead", "helper");
     assert!(said.starts_with("true "), "{said}");
     assert!(!desk.pane_lives(&helper));
+}
+
+#[test]
+fn codex_end_distinguishes_a_draft_from_an_unrecognized_box() {
+    let desk = Desk::new("codex-end", &["draft", "typed", "unknown", "empty"]);
+    desk.conversation("lead");
+    let sessions = desk.user.join("codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let codex = |name: &str, text: &str| {
+        let mut record = desk.conversation_env(name, &[&format!("SHIFU_TEST_END_CODEX={text}")]);
+        record["kind"] = json!("codex");
+        record["command"] = json!("codex");
+        desk.save(&record);
+        fs::write(sessions.join(format!("rollout-1-s-{name}.jsonl")), "{}\n").unwrap();
+        record
+    };
+    for (name, text, reason) in [
+        ("draft", "private draft", "unsent text"),
+        ("typed", "Ask Codex to do anything", "unsent text"),
+        ("unknown", "\x1b[2mAsk Codex to do\x1b[0m", "could not confirm that the input box was empty"),
+    ] {
+        let record = codex(name, text);
+        desk.refused(&record, reason, || {
+            let said = desk.end("lead", name);
+            assert!(!said.contains("private draft") && !said.contains("Ask Codex"), "{said}");
+            assert_eq!(said.contains("unsent text"), name != "unknown", "{said}");
+            said
+        });
+    }
+
+    // Same words as the typed draft, now the real dim placeholder between matching rules (#607).
+    let empty = codex("empty", "\x1b[2mAsk Codex to do anything\x1b[0m");
+    let wrapper = common::tmux_without_capture(desk.user.path());
+    desk.refused(&empty, "could not read the terminal pane", || {
+        let env = [("SHIFU_TMUX", wrapper.to_str().unwrap()), ("REAL_TMUX", desk.bin.to_str().unwrap())];
+        let said = wait_for(&desk.tell("lead", &["end", "empty"], &env)).unwrap();
+        assert!(!said.contains("private error") && !said.contains("unsent text"), "{said}");
+        said
+    });
+
+    let said = desk.end("lead", "empty");
+    assert!(said.starts_with("true ") && said.contains("codex resume s-empty"), "{said}");
+    assert!(!desk.record("empty").exists() && !desk.pane_lives(&empty));
+    assert_eq!(serde_json::from_str::<Value>(&desk.tasks()).unwrap()["tasks"][0]["agents"], json!(["lead", "draft", "typed", "unknown"]));
+    assert!(sessions.join("rollout-1-s-empty.jsonl").is_file());
 }
 
 /// Ending a conversation ends its whole tmux session: nothing else may be in it.
