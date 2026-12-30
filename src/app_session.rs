@@ -984,10 +984,23 @@ fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collec
     Ok(())
 }
 
-/// The pane's input box is positively empty (`inbox::box_surely_empty`, stricter than the queue's check): a sleep
-/// would lose a draft, so anything that might be one keeps the conversation awake.
+/// The pane's input box is positively empty, for a check that has one answer for every reason it is not (`past`).
 pub(crate) fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
-    tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| crate::inbox::box_surely_empty(kind, &screen))
+    require_empty_composer(tmux, Some(pane), kind).is_ok()
+}
+
+/// End and automatic sleep both lose drafts. Keep the refusal safe for the CLI and sleep log:
+/// never include the captured text or raw tmux errors.
+pub(crate) fn require_empty_composer(tmux: &Tmux, pane: Option<&str>, kind: agent::Kind) -> Result<(), &'static str> {
+    use crate::inbox::BoxState;
+    use crate::lang::tr;
+    let screen = pane.and_then(|p| tmux.run(["capture-pane", "-e", "-p", "-t", p]).ok())
+        .ok_or_else(|| tr("师傅读取终端窗格失败。", "Shifu could not read the terminal pane."))?;
+    match crate::inbox::box_state(kind, &screen) {
+        BoxState::Empty => Ok(()),
+        BoxState::PossibleDraft => Err(tr("输入框里似乎有未发送的文字。", "The input box appears to contain unsent text.")),
+        BoxState::Unknown => Err(tr("师傅无法确认输入框为空，请在对话里检查。", "Shifu could not confirm that the input box was empty. Check the prompt in the conversation.")),
+    }
 }
 
 /// A process the sleep's signal could reach, as `ps` shows it, with the file it runs (`exe`) when known.
@@ -1256,11 +1269,10 @@ fn close_idle_now(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
             }
             // Shifu's own sleep keeps a reply being typed: a saved session brings the conversation back, not a
             // draft in its input box. Only a box positively seen empty, as the queue sees it before it types (#361).
-            if seen.sleep && signal == libc::SIGHUP && !composer_blank(&tmux, &pane, now.kind) {
-                return Err(crate::trf!("「{name}」的输入框里有没发出的字（或认不出输入框），没有让它睡", "{name} has unsent text in its input box (or the box could not be read); it was left running"));
-            }
-            // Again just before the signal: a job may have started since the first look.
             if seen.sleep && signal == libc::SIGHUP {
+                require_empty_composer(&tmux, Some(&pane), now.kind)
+                    .map_err(|reason| crate::trf!("「{name}」未休眠。{reason}", "{name} was left running. {reason}"))?;
+                // Again just before the signal: a job may have started since the first look.
                 stray_refusal(name, target.pid)?;
             }
             // Before each signal: the person may have approved a grant since the first look, or while an agent that
