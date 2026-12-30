@@ -1141,7 +1141,10 @@ fn a_start_whose_caller_was_killed_goes_on_in_the_pane_it_opened() {
             assert_eq!(world.record().pane_id, Some(pane), "{next} did not find the pane");
             world.act("box");
             wait_for("the conversation did not come back", || { world.tick(); !world.pending() });
-            assert_eq!((world.runs(), world.shown().status, world.events(Event::Woke)), (1, Status::Idle, 1));
+            assert_eq!((world.runs(), world.events(Event::Woke)), (1, 1));
+            // Its message may have gone in by now, and the agent be at work on it.
+            let status = world.shown().status;
+            assert!(status == Status::Idle || next == "a message" && status == Status::Running, "{next}: {status:?}");
         }
     }
 }

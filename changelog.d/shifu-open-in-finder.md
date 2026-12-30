@@ -1,2 +1,2 @@
-- 终端里文件夹链接的「在 Finder 中打开」遇到应用程序、工作流这类包时，只在 Finder 中显示它，不会启动它。
-- **Open in Finder** on a folder link in a terminal only shows an app, a workflow or another package in Finder. It never starts it.
+- 终端里文件夹链接的「在 Finder 中打开」只会在 Finder 中显示，不会启动任何东西，那个文件夹是应用程序也一样。Finder 打开文件夹时会选中里面的第一项。`shifu` 工作台菜单里的「在 Finder 打开」也是这样。
+- **Open in Finder** on a folder link in a terminal only shows the folder in Finder and never starts anything, also when the folder is an app. Finder opens it with its first item selected. **Open in Finder** in the menu of the `shifu` workbench does the same.

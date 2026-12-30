@@ -1518,14 +1518,49 @@ fn cancel_scroll(target: &str) -> String {
     format!("send-keys -t {} -X cancel", crate::launch::tmux_dq(target))
 }
 
-pub fn reveal(cwd: &str) -> Res<()> {
+/// Shows `path` in Finder, selected in the folder it is in. This never starts or opens it.
+pub fn reveal(path: &str) -> Res<()> {
+    run_command(showing(std::path::Path::new(path))).map(|_| ())
+}
+
+/// Opens the folder `path` in Finder, by showing the first item in it. `open` on the folder itself starts one that is an
+/// app, and what a path names can change between a look at it and the click. Showing starts nothing, whatever is there.
+pub fn reveal_inside(path: &str) -> Res<()> {
+    run_command(showing(&first_inside(std::path::Path::new(path)))).map(|_| ())
+}
+
+fn showing(path: &std::path::Path) -> Command {
     let mut cmd = Command::new("open");
-    cmd.args(["-R", cwd]);
-    run_command(cmd).map(|_| ())
+    cmd.arg("-R").arg(path);
+    cmd
+}
+
+/// The first item in `folder` that Finder lists; `folder` itself when there is none, and for an app, which Finder shows as
+/// one item.
+fn first_inside(folder: &std::path::Path) -> std::path::PathBuf {
+    let app = folder.canonicalize().is_ok_and(|real| real.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")));
+    let first = || std::fs::read_dir(folder).ok()?.flatten().find(|item| !item.file_name().as_encoded_bytes().starts_with(b"."));
+    if app { None } else { first() }.map_or_else(|| folder.to_path_buf(), |item| item.path())
 }
 
 #[cfg(test)]
 mod tests {
+    /// Only `open -R` is ever run for a folder: it shows, and starts nothing.
+    #[test]
+    fn a_folder_is_opened_in_finder_by_showing_what_is_in_it() {
+        let home = std::env::temp_dir().join(format!("shifu-open-folder-{}", std::process::id()));
+        for made in ["plain/notes", "v1.2/.git", "v1.2/src", "hidden/.git", "empty", "Tool.app/Contents", "Shell.APP/Contents"] {
+            std::fs::create_dir_all(home.join(made)).unwrap();
+        }
+        std::os::unix::fs::symlink(home.join("Tool.app"), home.join("link")).unwrap();
+        for (folder, shown) in [("plain", "plain/notes"), ("v1.2", "v1.2/src"), ("hidden", "hidden"), ("empty", "empty"), ("gone", "gone"),
+            ("Tool.app", "Tool.app"), ("Tool.app/", "Tool.app"), ("Shell.APP", "Shell.APP"), ("link", "link")] {
+            let cmd = super::showing(&super::first_inside(&home.join(folder)));
+            assert_eq!(cmd.get_args().map(std::path::Path::new).collect::<Vec<_>>(), [std::path::Path::new("-R"), &home.join(shown)], "{folder}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     #[test]
     fn a_peek_is_the_last_lines_above_the_blank_bottom() {
         let screen = "one\ntwo  \nthree\n\n   \n";

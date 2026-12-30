@@ -4,7 +4,7 @@ import { Terminal } from "@xterm/xterm";
 import type { IBufferCellPosition, ILink } from "@xterm/xterm";
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview";
 import { attachErrorText } from "./attacherror";
-import { type CodexFileLink, agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropPaths, dropSave, fileLinkHostname, pathOpen, pathOpenWith, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
+import { type CodexFileLink, agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropPaths, dropSave, fileLinkHostname, folderOpen, pathOpen, pathOpenWith, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
 import { TerminalInput } from "./terminalinput";
 import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
@@ -880,7 +880,7 @@ export class TerminalPanel implements IContentRenderer {
     const view = () => openFile(path, line, this.group);
     showMenu(e.clientX, e.clientY, [
       ...(isDir || cannotShow(path) || opensOutsideShifu(path) ? [] : [{ label: tr("在 Shifu 里查看", "View in Shifu"), run: view }]),
-      { label: isDir ? tr("在 Finder 中打开", "Open in Finder") : tr("用默认程序打开", "Open with Default App"), run: () => pathOpen(path).catch(reportError) },
+      { label: isDir ? tr("在 Finder 中打开", "Open in Finder") : tr("用默认程序打开", "Open with Default App"), run: () => (isDir ? folderOpen : pathOpen)(path).catch(reportError) },
       ...(isDir ? [] : [{ label: tr("选择其他应用…", "Open With…"), run: () => pathOpenWith(path).catch(reportError) }]),
       ...(!isDir && opensOutsideShifu(path) && wordFormat(path) !== null ? [{ label: tr("在 Shifu 中预览", "Preview in Shifu"), run: view }] : []),
       { label: tr("在 Finder 中显示", "Show in Finder"), run: () => pathReveal(path).catch(reportError) },
