@@ -40,6 +40,10 @@ Damaged or missing preferences show the original tasks. A changed home or socket
 
 The `shifu.past-tasks.v1` local preference stores one entry per task: its ID and its mark. It stores no transcript, message body, draft text, deliverable copy, layout copy or second task. The Show All Tasks control disables the display rule in the current window; the original list immediately reappears. Moving a task again reenables the display rule.
 
+### Codex transcripts that Codex has packed
+
+Codex packs the transcript of a session that has not been used for a while: `<name>.jsonl` becomes `<name>.jsonl.zst`, and its own index can still name the first. When only the packed one is there, a look at a task reads that, unpacking it in memory, by the same rules as a plain one: what counts as an open question and what cannot be told do not differ. It must be read to its end and stay unchanged meanwhile; a cut-off, damaged or empty one is one that cannot be told. Nothing is written, and no conversation is started. Search, closing a conversation and delivering a reply go by plain transcripts alone, as before.
+
 ## Read and resume paths
 
 Expanding a Past Task reads existing task collaboration records. It does not use the ordinary task-opening path, start the lead or mark unread work read. Existing reported/told/sign-off text and absolute local Markdown file links are displayed. Missing handoff records, absent deliverable links and failed file opens are reported; Show in Finder locates the original project without generating substitutes. File contents and paths are not guessed from another same-name task. The existing task-record API only exposes a shortened first line; links outside that bounded summary are currently unrecognized, and the view offers Show in Finder. No generic event payload or cache is expanded to retain original message bodies. The native deliverable gate resolves symlinks immediately before opening; runnable files, application bundles, directories and unrecognized types go to Finder instead of being launched.

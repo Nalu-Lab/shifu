@@ -2,7 +2,9 @@
 //! still open. The app lists them and leaves such a conversation open; `shifu end` refuses to end one. Tests are in
 //! the app's `search.rs`, which reads the same lines for its search.
 use serde_json::Value;
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 
 /// A question keeps its identity when other questions in the same call are answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +165,15 @@ pub const MAX_LINE: u64 = 16 << 20;
 
 /// `strict_questions`, calling `after_line` with each line's number once it is parsed (tests change the file there).
 pub fn strict_questions_with(path: &Path, after_line: &mut dyn FnMut(usize)) -> Result<usize, String> {
+    strict_questions_through(path, &Ok, after_line)
+}
+
+/// The bytes read out of a file, as they are and as `strict_questions_through` is to read them.
+pub type Bytes = Box<dyn std::io::Read>;
+
+/// `strict_questions` of the transcript that `unpack` makes of the file at `path`: the app's, for one Codex has packed.
+/// The rules are the same, and so is what is said of the file: it must be read to its end and stay as it was.
+pub fn strict_questions_through(path: &Path, unpack: &dyn Fn(Bytes) -> std::io::Result<Bytes>, after_line: &mut dyn FnMut(usize)) -> Result<usize, String> {
     use std::io::BufRead;
     use std::os::unix::fs::MetadataExt;
     let shown = path.display();
@@ -171,9 +182,11 @@ pub fn strict_questions_with(path: &Path, after_line: &mut dyn FnMut(usize)) -> 
     if !before.is_file() {
         return Err(format!("{shown} is not a file"));
     }
-    let mut reader = std::io::BufReader::with_capacity(256 * 1024, f);
+    let taken = Rc::new(Cell::new(0));
+    let file = unpack(Box::new(Counted { file: f, taken: taken.clone() })).map_err(|e| format!("{shown}: {e}"))?;
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, file);
     let mut questions = PendingQuestions::default();
-    let (mut line, mut read, mut n) = (Vec::new(), 0u64, 0usize);
+    let (mut line, mut n) = (Vec::new(), 0usize);
     loop {
         line.clear();
         let got = std::io::Read::take(&mut reader, MAX_LINE + 1).read_until(b'\n', &mut line).map_err(|e| format!("{shown}: {e}"))?;
@@ -183,7 +196,6 @@ pub fn strict_questions_with(path: &Path, after_line: &mut dyn FnMut(usize)) -> 
         if got as u64 > MAX_LINE {
             return Err(format!("{shown} has a line over {} MiB", MAX_LINE >> 20));
         }
-        read += got as u64;
         if line.last() != Some(&b'\n') {
             return Err(format!("{shown} ends in an event still being written"));
         }
@@ -196,8 +208,22 @@ pub fn strict_questions_with(path: &Path, after_line: &mut dyn FnMut(usize)) -> 
     }
     let after = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
     let id = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
-    if id(&before) != id(&after) || read != before.len() {
+    if id(&before) != id(&after) || taken.get() != before.len() {
         return Err(format!("{shown} changed while it was read"));
     }
     Ok(questions.blocking())
+}
+
+/// A file, and how much of it has been read.
+struct Counted {
+    file: std::fs::File,
+    taken: Rc<Cell<u64>>,
+}
+
+impl std::io::Read for Counted {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let got = self.file.read(into)?;
+        self.taken.set(self.taken.get() + got as u64);
+        Ok(got)
+    }
 }
