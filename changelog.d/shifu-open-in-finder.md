@@ -1,2 +1,2 @@
-- 终端里文件夹链接的「在 Finder 中打开」只会在 Finder 中显示，不会启动任何东西，那个文件夹是应用程序也一样。Finder 打开文件夹时会选中里面的第一项。`shifu` 工作台菜单里的「在 Finder 打开」也是这样。
-- **Open in Finder** on a folder link in a terminal only shows the folder in Finder and never starts anything, also when the folder is an app. Finder opens it with its first item selected. **Open in Finder** in the menu of the `shifu` workbench does the same.
+- 终端里文件夹链接的「在 Finder 中打开」只会在 Finder 中显示，不会启动任何东西，那个文件夹是应用程序也一样。Finder 打开文件夹时会选中里面的一项；空文件夹和应用程序，则在它所在的文件夹里选中。`shifu` 工作台菜单里的「在 Finder 打开」也是这样。
+- **Open in Finder** on a folder link in a terminal only shows the folder in Finder and never starts anything, also when the folder is an app. Finder opens it with an item in it selected; an empty folder or an app is selected in the folder it is in. **Open in Finder** in the menu of the `shifu` workbench does the same.

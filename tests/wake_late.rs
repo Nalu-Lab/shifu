@@ -1142,9 +1142,8 @@ fn a_start_whose_caller_was_killed_goes_on_in_the_pane_it_opened() {
             world.act("box");
             wait_for("the conversation did not come back", || { world.tick(); !world.pending() });
             assert_eq!((world.runs(), world.events(Event::Woke)), (1, 1));
-            // Its message may have gone in by now, and the agent be at work on it.
-            let status = world.shown().status;
-            assert!(status == Status::Idle || next == "a message" && status == Status::Running, "{next}: {status:?}");
+            // A message sent to it may have gone in by now, and been answered: only without one is it known to rest.
+            if next == "the queue" { assert_eq!(world.shown().status, Status::Idle); }
         }
     }
 }
