@@ -4,7 +4,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use shifu::codex_questions::{MAX_LINE, PendingQuestions, strict_questions};
+use shifu::codex_questions::{MAX_LINE, PendingQuestions, strict_questions, strict_questions_through};
 pub use shifu::codex_questions::PendingQuestion;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -404,8 +404,8 @@ fn in_subdir(root: &Path, file: &str) -> Option<PathBuf> {
 
 /// How far below Codex's sessions folder a transcript is looked for (Codex writes `<year>/<month>/<day>/<file>`),
 /// and how many files and folders one lookup looks at before it gives up.
-pub(super) const CODEX_DEPTH: usize = 8;
-pub(super) const CODEX_ENTRIES: usize = 200_000;
+const CODEX_DEPTH: usize = 8;
+const CODEX_ENTRIES: usize = 200_000;
 
 /// The Codex transcript whose name ends in `suffix`, somewhere under `dir`.
 fn find_codex(dir: &Path, suffix: &str) -> Option<PathBuf> {
@@ -471,7 +471,7 @@ fn transcript(kind: &str, sid: &str) -> Option<PathBuf> {
 /// UUIDs (Claude, Codex) or short names such as `session_1377-abc` (Kimi Code); the rule is what a path needs, not
 /// one CLI's alphabet: not empty, not `.` or `..`, no `/`, `\`, NUL or other control character, no space, and at
 /// most 200 bytes (a file name holds 255, and `.jsonl` or `rollout-<time>-` is added to it).
-pub(super) fn session_id_is_a_file_name(sid: &str) -> bool {
+fn session_id_is_a_file_name(sid: &str) -> bool {
     !sid.is_empty()
         && sid.len() <= 200
         && sid != "."
@@ -491,6 +491,19 @@ fn transcript_in(roots: &Roots, kind: &str, sid: &str) -> Option<PathBuf> {
         "kimi" => in_subdir(&roots.kimi, &format!("{sid}/agents/main/wire.jsonl")),
         _ => None,
     }
+}
+
+/// `SearchCache::open_questions_packed_too` under `roots`. A plain transcript goes first: Codex writes on in that one. A
+/// packed one is read by the same rules as it is unpacked in memory, all of it, and nothing is written.
+fn open_questions_in(roots: &Roots, sid: &str) -> Result<usize, String> {
+    if let Some(path) = transcript_in(roots, "codex", sid) { return strict_questions(&path); }
+    let packed = Some(format!("-{sid}.jsonl.zst")).filter(|_| session_id_is_a_file_name(sid));
+    let path = packed.and_then(|suffix| find_codex(&roots.codex, &suffix)).ok_or_else(|| format!("no transcript for {sid}"))?;
+    let mut events = 0;
+    let open = strict_questions_through(&path, &|file| Ok(Box::new(zstd::stream::read::Decoder::new(file)?)), &mut |_| events += 1)?;
+    // Cut off to nothing, it would read as a conversation that asked nothing.
+    if events == 0 { return Err(format!("{} is empty", path.display())); }
+    Ok(open)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -733,6 +746,12 @@ impl SearchCache {
     pub fn open_questions_now(session_id: &str) -> Result<usize, String> {
         let path = transcript("codex", session_id).ok_or_else(|| format!("no transcript for {session_id}"))?;
         strict_questions(&path)
+    }
+
+    /// `open_questions_now` for Past Tasks, which only looks: also when Codex has packed the transcript away
+    /// (`<name>.jsonl.zst`), which it does to one that has not been used for a while.
+    pub fn open_questions_packed_too(session_id: &str) -> Result<usize, String> {
+        open_questions_in(&Roots::from_env(), session_id)
     }
 
     /// The inbox rechecks this exact file before it pastes and again before it submits.
@@ -1551,6 +1570,82 @@ mod tests {
         std::fs::write(&path, format!("{}{long}\n", quiet("q"))).unwrap();
         assert!(strict_questions(&path).unwrap_err().contains("MiB"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn pack(text: &str) -> Vec<u8> {
+        zstd::stream::encode_all(text.as_bytes(), 3).unwrap()
+    }
+
+    #[test]
+    fn a_packed_transcript_is_judged_as_the_plain_one_is() {
+        let scratch = Scratch::new("packed");
+        let (roots, day) = (scratch.roots(), scratch.0.join(".codex/sessions/2026/12/20"));
+        std::fs::create_dir_all(&day).unwrap();
+        let (plain, packed) = (day.join("rollout-2026-12-20T10-00-00-s1.jsonl"), day.join("rollout-2026-12-20T10-00-00-s1.jsonl.zst"));
+        let meta = |id: &str| format!("{}\n", serde_json::json!({"type":"session_meta","payload":{"id":id}}));
+        let call = |tool: &str| format!("{}\n", question_call(tool, "q", serde_json::json!([{"id":"a","title":"Ship?"}])));
+        let output = |value: Value| format!("{}\n", question_output("q", value));
+        let answered = |ids: &[usize]| format!("{}\n", question_answer("request_user_input_async", "q", ids));
+        for (what, text, open) in [
+            ("nothing asked", quiet("w"), Some(0)),
+            ("asked", asked("q"), Some(1)),
+            ("answered", asked("q") + &answered(&[0]), Some(0)),
+            ("asked after much else", quiet("w").repeat(20_000) + &asked("q"), Some(1)),
+            // Codex writes the parent's header into a fork as well.
+            ("a fork", meta("s1") + &meta("parent") + &quiet("w"), Some(0)),
+            ("a fork that asked", meta("s1") + &meta("parent") + &asked("q"), Some(1)),
+            ("a menu on screen", call("request_user_input"), Some(1)),
+            ("a menu answered", call("request_user_input") + &output(serde_json::json!({"answers":{"a":{"answers":["yes"]}}})), Some(0)),
+            // What Codex writes for one that timed out, and for one that was passed over.
+            ("a menu nobody answered", call("request_user_input") + &output(serde_json::json!({"answers":{}})), Some(0)),
+            ("a menu passed over", call("request_user_input") + &output(serde_json::json!({"answers":{"a":{"answers":[]}}})), Some(0)),
+            ("an unclear receipt", call("request_user_input_async") + &output(serde_json::json!({"shown":"maybe"})), None),
+            ("an event being written", quiet("w") + "{\"type\":\"resp", None),
+        ] {
+            std::fs::write(&plain, &text).unwrap();
+            assert_eq!(open_questions_in(&roots, "s1").ok(), open, "{what}, plain");
+            std::fs::remove_file(&plain).unwrap();
+            std::fs::write(&packed, pack(&text)).unwrap();
+            assert_eq!(open_questions_in(&roots, "s1").ok(), open, "{what}, packed");
+            assert_eq!(std::fs::read(&packed).unwrap(), pack(&text), "{what}: only read");
+            assert_eq!(std::fs::read_dir(&day).unwrap().count(), 1, "{what}: nothing was unpacked beside it");
+            std::fs::remove_file(&packed).unwrap();
+        }
+        // Codex has unpacked it again to go on: the plain one is the conversation now.
+        std::fs::write(&packed, pack(&quiet("w"))).unwrap();
+        std::fs::write(&plain, asked("q")).unwrap();
+        assert_eq!(open_questions_in(&roots, "s1"), Ok(1));
+        // Another session's file is not this one's, and closing and replying still go by the plain one alone.
+        assert!(open_questions_in(&roots, "s2").is_err() && open_questions_in(&roots, "../s1").is_err());
+        std::fs::remove_file(&plain).unwrap();
+        assert_eq!(transcript_in(&roots, "codex", "s1"), None);
+    }
+
+    #[test]
+    fn a_damaged_packed_transcript_is_unknown_never_clear() {
+        let scratch = Scratch::new("packed-damage");
+        let path = scratch.write(".codex/sessions/2026/12/20/rollout-x-s1.jsonl.zst", "");
+        let read = |bytes: &[u8]| { std::fs::write(&path, bytes).unwrap(); open_questions_in(&scratch.roots(), "s1") };
+        let whole = pack(&quiet("w"));
+        assert_eq!(read(&whole), Ok(0));
+        assert!(read(b"").is_err() && read(&pack("")).is_err(), "nothing in it");
+        for cut in [1, 5, whole.len() / 2, whole.len() - 1] { assert!(read(&whole[..cut]).is_err(), "cut off at {cut}"); }
+        assert!(read(&[&whole[..], b"junk"].concat()).is_err(), "something else behind it");
+        assert!(read(quiet("w").as_bytes()).is_err(), "not packed at all");
+        // Packed in several pieces, it is read to the last one.
+        assert_eq!(read(&[whole.clone(), pack(&asked("q"))].concat()), Ok(1));
+        // One that Codex packs anew, or goes on writing, while it is read.
+        for next in [pack(&asked("q")), [whole.clone(), pack(&asked("q"))].concat()] {
+            std::fs::write(&path, &whole).unwrap();
+            let mut swapped = false;
+            let read = strict_questions_through(&path, &|file| Ok(Box::new(zstd::stream::read::Decoder::new(file)?)), &mut |_| if !swapped {
+                swapped = true;
+                let other = path.with_extension("new");
+                std::fs::write(&other, &next).unwrap();
+                std::fs::rename(&other, &path).unwrap();
+            });
+            assert!(swapped && read.is_err(), "{read:?}");
+        }
     }
 
     #[test]

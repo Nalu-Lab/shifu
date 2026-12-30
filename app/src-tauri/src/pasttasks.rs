@@ -1,7 +1,5 @@
 //! The local Past Tasks display preference: its read-only check, and opening a deliverable from it.
-mod history;
-use crate::config::Config;
-use history::Histories;
+use crate::{config::Config, search::SearchCache};
 use shifu::{agent::Res, app_session::past};
 use std::path::{Path, PathBuf};
 
@@ -9,13 +7,7 @@ pub use past::Check;
 
 /// Whether task `id` may go to Past Tasks (`kept` none), or still belongs there with the mark it was moved with.
 pub fn check(cfg: &Config, id: &str, kept: Option<&str>) -> Res<Check> {
-    let histories = Histories::under(crate::limits::codex_sessions_dir());
-    let check = past::check(cfg, id, kept, &|session| histories.questions(session).map_err(|e| e.to_string()))?;
-    // A move is of what was read: not of a history that changed, or got a second copy, while later members were checked.
-    if kept.is_none() && check.reasons.is_empty() && check.unclear.is_empty() && !histories.unchanged() {
-        return Err("Task changed during the check".into());
-    }
-    Ok(check)
+    past::check(cfg, id, kept, &|session| SearchCache::open_questions_packed_too(session))
 }
 
 /// Resolve the actual target immediately before handing a known document to LaunchServices.
@@ -64,7 +56,48 @@ mod tests {
         assert!(deliverable_target("https://example.com/document.pdf").is_err());
         assert!(deliverable_target(home.join("missing.pdf").to_str().unwrap()).is_err());
     }
-}
 
-#[cfg(test)]
-mod history_tests;
+    /// The app's own check of a task whose conversation Codex has packed away, moved and then kept. It runs in a process
+    /// with a home of its own, where the only tmux is a script that answers `list-panes`.
+    #[test]
+    fn a_task_whose_transcript_is_packed_moves_and_stays_unless_a_question_is_open() {
+        use crate::test_dir::{self, TmuxServer};
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "SHIFU_PACKED_TASK_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let name = format!("shifu-packed-task-{}", std::process::id());
+            let server = TmuxServer::new(shifu::tmux::find_tmux_bin(), name.clone());
+            let home = test_dir::issue(&name, &server).unwrap();
+            let tmux = home.join("tmux");
+            fs::write(&tmux, "#!/bin/sh\n[ \"$5\" = list-panes ]\n").unwrap();
+            fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = server.env(&mut command)
+                .args(["--exact", "pasttasks::tests::a_task_whose_transcript_is_packed_moves_and_stays_unless_a_question_is_open", "--nocapture"])
+                .env(CHILD, "1").env("HOME", home.path()).env("CODEX_HOME", home.join("codex"))
+                .env("SHIFU_HOME", home.path()).env("SHIFU_SOCKET", server.name()).env("SHIFU_TMUX", tmux)
+                .output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        // SAFETY: getppid has no preconditions.
+        let (socket, home) = test_dir::issued(unsafe { libc::getppid() }).unwrap();
+        let day = home.join("codex/sessions/2026/12/20");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir(home.join("agents")).unwrap();
+        fs::write(home.join("agents/data.json"), serde_json::json!({"name":"data","kind":"codex","command":"codex","cwd":"/fixture","created_at":1,
+            "status":"exited","status_since":1,"window_id":null,"pane_id":null,"session_id":"s1","last_message":null,"turn_done":false,"asleep":true}).to_string()).unwrap();
+        fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-1","project":"/fixture","name":"Example","created_at":1,"agents":["data"]}]}"#).unwrap();
+        let cfg = Config { home, socket, shifu_bin: "/fixture/shifu".into(), user_statusline: None };
+        let look = |kept: Option<&str>| { let found = check(&cfg, "t-1", kept).unwrap(); (found.fingerprint, found.reasons, found.unclear) };
+        let transcript = |more: &str| fs::write(day.join("rollout-2026-12-20T10-00-00-s1.jsonl.zst"),
+            zstd::stream::encode_all(format!("{}\n{more}", r#"{"type":"session_meta","payload":{"id":"s1"}}"#).as_bytes(), 3).unwrap()).unwrap();
+        let (mark, reasons, unclear) = look(None);
+        assert!(reasons.is_empty());
+        assert_eq!(unclear, ["data: unanswered questions cannot be verified"], "no transcript at all");
+        transcript("");
+        for kept in [None, Some(&*mark)] { assert_eq!(look(kept), (mark.clone(), vec![], vec![])); }
+        transcript(concat!(r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":"{\"questions\":[{\"id\":\"a\",\"title\":\"Which day?\"}]}"}}"#, "\n"));
+        for kept in [None, Some(&*mark)] { assert_eq!(look(kept), (mark.clone(), vec!["data: an answer is pending".to_string()], vec![])); }
+    }
+}

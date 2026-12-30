@@ -40,11 +40,9 @@ Damaged or missing preferences show the original tasks. A changed home or socket
 
 The `shifu.past-tasks.v1` local preference stores one entry per task: its ID and its mark. It stores no transcript, message body, draft text, deliverable copy, layout copy or second task. The Show All Tasks control disables the display rule in the current window; the original list immediately reappears. Moving a task again reenables the display rule.
 
-### Checking questions in a saved Codex conversation
+### Codex transcripts that Codex has packed
 
-Past Tasks looks for one local transcript per Codex member under the configured sessions folder. A file ending in `-<session-id>.jsonl.zst` can be the only copy even when the Codex index still names `.jsonl`. Shifu reads either format directly, checks the opening session ID and follows questions, receipts and explicit answers to the end. An accepted asynchronous question still needs an answer. A lookup does not start a conversation, write a plain copy or change the index. Search, closing a conversation and delivering a reply keep their existing paths.
-
-Two matching files, a link in place of a local transcript, conflicting session or tool call IDs, unreadable events and incomplete compressed streams keep the task in the Task List. On macOS the check stops before reading an offloaded transcript or listing an offloaded session directory. Shifu checks for replacements, edits and new competing files before accepting a move. The lookup uses the existing search bounds of eight subdirectories and 200,000 entries. Each history is limited to 256 MiB on disk and after decoding, 16 MiB per line and an 8 MiB Zstandard window. Reaching a limit without verifying the entire history keeps the task visible. A look at a task already in Past Tasks reads the histories in the same way; only a move also checks at its end that none of them changed meanwhile.
+Codex packs the transcript of a session that has not been used for a while: `<name>.jsonl` becomes `<name>.jsonl.zst`, and its own index can still name the first. When only the packed one is there, a look at a task reads that, unpacking it in memory, by the same rules as a plain one: what counts as an open question and what cannot be told do not differ. It must be read to its end and stay unchanged meanwhile; a cut-off, damaged or empty one is one that cannot be told. Nothing is written, and no conversation is started. Search, closing a conversation and delivering a reply go by plain transcripts alone, as before.
 
 ## Read and resume paths
 
