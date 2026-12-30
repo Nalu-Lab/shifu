@@ -22,6 +22,14 @@ The linked allocation is a **subset of the session directories**, never an extra
 are listed separately. Unindexed files have unknown ownership. No transcript file, compressed transcript, first
 message, title, preview or message body is read.
 
+**Indexed path / 索引路径** is the filename recorded by Codex. **Stored file / 实存文件** is the file found
+by the current scan. Codex can still index `a.jsonl` after storing it as `a.jsonl.zst`. If the indexed file
+is absent, inspection accepts only that same path with `.zst` appended, within the scanned session roots.
+An explicit index entry for the same file, including a hard link, takes precedence over this fallback.
+When multiple missing rows claim one compressed file, none gets its bytes by fallback. If both files exist,
+the original path wins and a separate unindexed copy keeps the reading incomplete. Multiple hard links to one
+unindexed file contribute one issue. No file is decompressed or renamed.
+
 The reader runs the system `sqlite3` through macOS `sandbox-exec`, with READONLY, NOFOLLOW, `query_only`, disabled
 trusted schema and a single compound metadata SELECT. This preserves WAL snapshot consistency while the OS denies
 all file writes and network access, including attempts to recreate a sidecar after a writer exits. Missing tools,
