@@ -1,2 +1,0 @@
-- 遇到输入框里疑似有草稿、无法确认输入框为空或读取终端失败时，`shifu end` 和自动休眠会分别说明原因，并保留对话。
-- When `shifu end` or automatic sleep leaves a conversation open, Shifu distinguishes a possible draft from an input box it could not identify or a terminal it could not read.

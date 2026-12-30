@@ -1,2 +1,0 @@
-- Codex 会把一段时间没用的对话记录压缩起来，以前这样的任务移不进「历史任务」，提示「无法核实有没有未回答的问题」。现在 Shifu 能直接读压缩的记录，规则和没压缩的一样：有问题没答，或者记录读不完整，任务仍留在列表里。不会接回对话，也不会在磁盘上解压。
-- Codex packs away the record of a conversation that has not been used for a while, and a task with one could not move to Past Tasks: Shifu said its unanswered questions could not be verified. Shifu now reads a packed record too, by the same rules as a plain one: with a question open, or a record that cannot be read to its end, the task stays in the list. No conversation is started and nothing is unpacked on disk.
