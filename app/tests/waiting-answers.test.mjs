@@ -1083,6 +1083,22 @@ scene("a row that slides under the pointer gets nothing from a press aimed at th
   expect((await replyCalls(page))[0]).toMatchObject({ name: "claude-s", waitId: "wait-S", text: "Yes, go ahead" });
 });
 
+/** A teammate that asks in the text of its turn, or for an approval, with nobody else asking. */
+const drawerAsks = (approval) => {
+  const asking = state();
+  asking.agents = asking.agents.map((a) => a.name === "codex-r" ? { ...a, mark: "new", wait_id: "w-1", ...(approval
+    ? { status: "needs_approval", wait_kind: "approval", approval: "Bash: ls" }
+    : { status: "needs_reply", wait_kind: "turn_done", turn_done: true, waiting_for: null, last_message: "Shall I merge?" }) }
+    : a.name === "kimi-r" ? { ...a, mark: "parked" } : a);
+  return asking;
+};
+const openDrawer = async (page) => {
+  await chip(page, "Smoke tests").waitFor();
+  await page.locator(".team-ask-answer").click();
+  await inDrawer(page, "Review release PR");
+  await expect.poll(() => page.evaluate("!!document.activeElement?.closest('.agent-drawer .xterm')"), { timeout: 5000 }).toBe(true);
+};
+
 scene("a question tool's picker answered with a number or Space closes the Answer drawer; arrows and an erased draft, even with a number in it, do not (#457)", async (open) => {
   for (const step of ["1", " ", "arrows", "draft", "numbered draft"]) {
     const asking = state();
@@ -1121,39 +1137,38 @@ scene("a question tool's picker answered with a number or Space closes the Answe
   }
 });
 
-scene("the Answer drawer stays while the next message is typed in it, and closes once that is sent; an approval's own key is no such message (#654)", async (open) => {
-  const asking = (over) => {
-    const next = state();
-    next.agents = next.agents.map((a) => a.name === "codex-r" ? { ...a, mark: "new", wait_id: "w-1", ...over } : a.name === "kimi-r" ? { ...a, mark: "parked" } : a);
-    return next;
-  };
-  const page = await open(asking({ status: "needs_reply", wait_kind: "turn_done", turn_done: true, waiting_for: null, last_message: "Shall I merge?" }));
-  await chip(page, "Smoke tests").waitFor();
-  await page.locator(".team-ask-answer").click();
-  await inDrawer(page, "Review release PR");
-  await typeInDrawer(page, "yes");
-  await page.keyboard.press("Enter");
+// What answers it, and what is typed next: before the conversation is seen to go back to work, or after.
+for (const [asks, answer, next, before] of [
+  ["a question in text", "Enter", "and then", false], ["a question in text", "Enter", "654", false], ["a question in text", "Enter", "and then", true],
+  ["an approval", "Enter", "继续", true], ["an approval", "y", "and then", true], ["an approval", "2", "654", false],
+]) scene(`the Answer drawer stays while “${next}” is typed ${before ? "right" : "some time"} after ${answer} answered ${asks}, and closes once that is sent (#654)`, async (open) => {
+  const page = await open(drawerAsks(asks === "an approval"));
+  await openDrawer(page);
+  if (asks !== "an approval") await typeInDrawer(page, "yes");
+  await page.keyboard.press(answer);
   await page.waitForTimeout(200);
-  await emitAgents(page, working);
-  await page.keyboard.type("and then");
+  if (!before) await emitAgents(page, working);
+  // One key at a time, or whole as an input method commits it.
+  if (next === "继续") await page.keyboard.insertText(next);
+  else await page.keyboard.type(next, { delay: 20 });
+  if (before) { await page.waitForTimeout(300); await emitAgents(page, working); }
   // Well past the moment it closes after an answer (drawer.ts ANSWERED_CLOSE_MS).
-  await page.waitForTimeout(3000);
+  await page.waitForTimeout(2500);
   expect(await drawerShows(page)).toBe("Review release PR");
   await page.keyboard.type("k");
   await expect.poll(() => lastKeyTo(page)).toBe(2);
+  // Sent: it closes by itself, with no other news of the conversation.
   await page.keyboard.press("Enter");
+  await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
+});
+
+for (const key of ["y", "2", "Enter", "Escape"]) scene(`the Answer drawer closes after ${key} answered an approval (#654)`, async (open) => {
+  const page = await open(drawerAsks(true));
+  await openDrawer(page);
+  await page.keyboard.press(key);
   await page.waitForTimeout(200);
   await emitAgents(page, working);
   await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
-
-  const approving = await open(asking({ status: "needs_approval", wait_kind: "approval", approval: "Bash: ls" }));
-  await chip(approving, "Smoke tests").waitFor();
-  await approving.locator(".team-ask-answer").click();
-  await inDrawer(approving, "Review release PR");
-  await typeInDrawer(approving, "y");
-  await approving.waitForTimeout(200);
-  await emitAgents(approving, working);
-  await expect.poll(() => drawerShows(approving), { timeout: 8000 }).toBe(null);
 });
 
 scene("a question's buttons and Other… are out of use while its answer is on its way, and offered again if it fails", async (open) => {
