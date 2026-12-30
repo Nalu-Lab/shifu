@@ -190,7 +190,10 @@ impl World {
     fn finish(&mut self, name: &str) { let kind = self.load(name).kind; self.hook(name, "Stop", stop_of(kind)); }
 
     /// Its record as the version before left one that reported its own end: without the line it had ended on.
-    fn forget_the_line(&self, name: &str) { let record = self.load(name); self.save(&Agent { waiting_for: None, wait: record.wait.ended(), ..record }); }
+    fn forget_the_line(&self, name: &str) {
+        let record = self.load(name);
+        self.save(&Agent { waiting_for: None, wait: crate::agent::WaitRecord { slept: None, ..record.wait.ended() }, ..record });
+    }
 
     /// Whether main's rule moves the task (`snapshot` and `past_task_ready` at b135fb1c), on the same stand-ins.
     fn moves_on_main(&self, id: &str) -> bool { self.moves(id, &|_| None) }
@@ -531,6 +534,10 @@ fn a_sleeping_conversation_that_was_opened_lets_its_task_go_as_while_it_slept() 
         world.hook(name, "SessionStart", RESUMED);
         assert_eq!(world.look("t-1", None).unwrap().unclear, [format!("{name}: the input box has a draft or cannot be read")]);
         world.with(name, |body| body.input = Input::Empty);
+        // Shifu has not made sure yet that it is this conversation that came back.
+        world.write(&format!("agents/.wake-{name}"), "{}");
+        assert_eq!(world.look("t-1", None).unwrap().unclear, [format!("{name}: it is still starting: try again in a moment")]);
+        world.remove(&format!("agents/.wake-{name}"));
         assert_eq!(world.moved("t-1"), kept, "{name}, told {told}");
         // A compaction begins nothing, and a finished turn is one again.
         world.hook(name, "SessionStart", r#"{"session_id":"$","source":"compact"}"#);
@@ -1056,7 +1063,7 @@ struct Walk {
     /// Those that once ended a turn on their own `--you` question, answered or taken back since.
     closed: BTreeSet<&'static str>,
     /// Those that have slept.
-    woken: BTreeSet<&'static str>,
+    slept: BTreeSet<&'static str>,
     /// Records that cannot be read now, and what to do to them so that they can: the file, its text, whose it is.
     damage: Option<(String, Option<String>, Option<&'static str>)>,
     signed: bool,
@@ -1078,7 +1085,7 @@ impl Walk {
         Walk {
             world: World::of("walk", kinds), truth: EVERYONE.iter().map(|name| (*name, Truth { how: "awake", ..Default::default() })).collect(),
             elsewhere: EVERYONE.iter().map(|name| (*name, (1, Truth::default(), 0))).collect(),
-            tasks: [("t-1", vec!["a", "b"]), ("t-2", vec!["c", "d"])].into(), past: HashMap::new(), asks: vec![], closed: BTreeSet::new(), woken: BTreeSet::new(), damage: None, signed: false, reached, wrong,
+            tasks: [("t-1", vec!["a", "b"]), ("t-2", vec!["c", "d"])].into(), past: HashMap::new(), asks: vec![], closed: BTreeSet::new(), slept: BTreeSet::new(), damage: None, signed: false, reached, wrong,
         }
     }
 
@@ -1142,7 +1149,7 @@ impl Walk {
                 if here && truth.failed { self.note(&format!("may move: a wake of it failed, {}{old}", truth.how)); }
                 let unfinished = found.as_ref().is_ok_and(|found| found.unclear.contains(&format!("{name}: the last turn is not confirmed finished")));
                 if unfinished && truth.ended_woken && truth.how == "awake" && self.finished_one(name) { self.note("not moved: ended after it was woken, and opened again"); }
-                if unfinished && truth.old && truth.woken && self.finished_one(name) { self.note("not moved: opened, an older record"); }
+                if unfinished && truth.old && truth.how == "woken" && self.finished_one(name) { self.note("not moved: woken by the version before"); }
                 if truth.repeats && truth.reread && truth.how == "asleep" && self.closed.contains(name) && !here { self.note("not moved: asks again as before, asleep, an older record"); }
                 if found.as_ref().is_ok_and(|found| found.unclear.contains(&format!("{name}: {OTHER_KIND}"))) { self.note(&format!("never moved: {kind}")); }
             }
@@ -1269,7 +1276,7 @@ impl Walk {
                     self.world.sleep(name, false);
                 }
                 *self.truth(name) = Truth { how: "asleep", failed: false, ..self.truth[name].clone() };
-                if !self.woken.insert(name) { self.note("slept again after a wake"); }
+                if !self.slept.insert(name) { self.note("slept again after a wake"); }
                 said("slept")
             }
             // Its program ends before it is back, or a sub-agent's last tool is told of late.
@@ -1405,7 +1412,7 @@ impl Walk {
             // turn. A question in words stands until its conversation's next reply, as everywhere in Shifu; the person
             // has answered nothing.
             12..=14 if !truth.messages.is_empty() && body.input == Input::Empty && !(live && truth.asked.contains(&Asked::ByTool)) => {
-                if !live { self.world.wake(name); self.woken.insert(name); }
+                if !live { self.world.wake(name); }
                 for id in &truth.messages { self.world.message(name, id, "received"); }
                 self.world.hook(name, if kind == Kind::Antigravity { "PreInvocation" } else { "UserPromptSubmit" }, r#"{"session_id":"$","prompt":"m"}"#);
                 self.world.finish(name);
@@ -1585,7 +1592,7 @@ fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one(
         "may move: claude woken", "may move: codex woken", "may move: claude woken, an older record", "may move: codex woken, an older record",
         "slept again after a wake", "may move: a wake of it failed, asleep", "may move: a wake of it failed, woken", "failed to wake: began, a long question",
         "may move: its question taken back, woken", "may move: its question taken back, woken, an older record",
-        "not moved: ended after it was woken, and opened again", "not moved: opened, an older record",
+        "not moved: ended after it was woken, and opened again", "not moved: woken by the version before",
         "refused: InWords woken", "refused: InTranscript woken", "refused: asked-you woken", "refused: messages woken", "only main moves: InWords woken",
         "Stays after told-late-of", "Stays after starting", "Shows after starting",
         "may move: its question taken back, awake", "may move: its question taken back, asleep",

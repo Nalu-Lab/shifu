@@ -8,7 +8,7 @@
 //! while the mark is the one the task was moved with, nothing has begun in it, and a conversation found at rest then does
 //! not have to be found at rest again. Only what stands in its input box is in no record, and is read each time.
 use super::{Agent, Config, Owner, Path, PathBuf, Res, Status, Target, Tmux};
-use super::{composer_blank, owns, pane_process, read_bounded_record, resumable_later, serves, stray_work};
+use super::{composer_blank, owns, pane_process, read_bounded_record, resumable_later, serves, stray_work, wake};
 use crate::agent::{self, Kind, Slept, now_secs};
 use crate::status::WaitKind;
 use crate::{inbox, taskfile};
@@ -301,9 +301,10 @@ fn standing(home: &Path, record: &Agent, kept: bool, system: &dyn System) -> Res
         Ok(Status::Exited) if record.asleep => Ok(()),
         // Its record no longer says whether its last turn finished.
         Ok(Status::Exited) => unclear("it ended without going to sleep: open it again and let it finish a turn first"),
-        // Woken, and nothing has begun since the turn it slept after. What that turn left open, `open` has refused.
-        Ok(Status::Idle) if record.wait.slept.is_some() => system.at_rest(record),
-        Ok(Status::Starting) if record.wait.slept.is_some() => unclear("it is still starting: try again in a moment"),
+        // Woken, and nothing has begun since the turn it slept after. What that turn left open, `open` has refused. Until the
+        // wake is over, what runs there may be in another conversation.
+        Ok(Status::Idle) if record.wait.slept.is_some() && !wake::pending(home, &record.name) => system.at_rest(record),
+        Ok(Status::Idle | Status::Starting) if record.wait.slept.is_some() => unclear("it is still starting: try again in a moment"),
         _ if !record.asleep && !record.turn_done => unclear("the last turn is not confirmed finished"),
         Ok(Status::NeedsReply) => system.at_rest(record),
         Ok(_) => unclear("background state is not confirmed"),
@@ -336,7 +337,10 @@ impl System for Mac<'_> {
         let Some(pane) = record.pane_id.as_deref() else { return unclear("pane identity is unavailable") };
         if !matches!(owns(&tmux, pane, record), Owner::Yes) { return unclear("pane ownership is not confirmed"); }
         let Some(target) = pane_process(&tmux, pane).and_then(Target::of) else { return unclear("process identity is unavailable") };
-        if !composer_blank(&tmux, pane, record.kind) { return unclear("the input box has a draft or cannot be read"); }
+        // What a Codex asks as it starts can be below its box, and no turn has ended there since it was woken.
+        let waits = || tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| inbox::codex_box_waits(&screen));
+        let started = record.kind == Kind::Codex && record.wait.slept.is_some();
+        if !composer_blank(&tmux, pane, record.kind) || started && !waits() { return unclear("the input box has a draft or cannot be read"); }
         if serves(target.pid) != Some(false) { return unclear("a listening program exists or cannot be ruled out"); }
         if stray_work(target.pid) != Some(false) { return unclear("background programs exist or cannot be ruled out"); }
         if !target.current(&tmux, pane) || agent::load(&record.name).ok().flatten().as_ref() != Some(record) {

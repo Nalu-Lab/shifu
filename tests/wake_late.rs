@@ -851,16 +851,25 @@ fn a_conversation_that_was_opened_lets_its_task_go_to_past_tasks_as_while_it_sle
             found.reasons.into_iter().chain(found.unclear).collect::<Vec<_>>()
         };
         let none: [String; 0] = [];
+        let movable = |when: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let left = against();
+                if left.is_empty() { return }
+                assert!(Instant::now() < deadline, "{when}, its task cannot be moved: {left:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
         assert_eq!(against(), none, "{name} sleeps");
         world.click().unwrap();
         wait_for("the conversation was not back", || { world.tick(); !world.pending() && world.shown().status == Status::Idle });
-        wait_for("it is back, and its task cannot be moved", || against().is_empty());
+        movable("it is back");
         world.person("half a reply");
         assert_eq!(against(), [format!("{name}: the input box has a draft or cannot be read")]);
         world.person("submit");
         wait_for("the turn did not finish", || world.record().turn_done);
         assert_eq!(world.record().wait.slept, None);
-        wait_for("it finished a turn, and its task cannot be moved", || against().is_empty());
+        movable("it finished a turn");
         world.sleep();
         agent::save(&Agent { waiting_for: Some("Shall I merge?".into()), wait: world.record().wait.ended(), ..world.record() }).unwrap();
         let asks = [format!("{name}: an answer or approval is pending")];
@@ -868,6 +877,15 @@ fn a_conversation_that_was_opened_lets_its_task_go_to_past_tasks_as_while_it_sle
         world.click().unwrap();
         wait_for("the conversation was not back again", || { world.tick(); !world.pending() && world.shown().status == Status::Idle });
         assert_eq!(against(), asks, "opened");
+        // What Codex asks as it starts, below a box that is empty.
+        if name.starts_with("claude") { continue }
+        world.sleep();
+        agent::save(&Agent { waiting_for: None, wait: Default::default(), ..world.record() }).unwrap();
+        assert_eq!(against(), none, "asleep on nothing");
+        world.plan_with("box", "now", json!({"below": "\r\nDo you trust the files in this folder?\r\nEnter to confirm\r\n"}));
+        world.click().unwrap();
+        wait_for("the conversation was not back a third time", || { world.tick(); !world.pending() && world.shown().status == Status::Idle });
+        assert_eq!(against(), [format!("{name}: the input box has a draft or cannot be read")]);
     }
 }
 
