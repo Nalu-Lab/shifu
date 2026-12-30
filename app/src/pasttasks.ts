@@ -268,9 +268,11 @@ export function pastTaskError(error: unknown): string {
     ["Question state cannot be verified", tr("无法确认提问的状态", "Question state cannot be verified")],
   ]);
   return text.split("\n").map(line => {
+    // A reason can hold a colon itself: only what is no reason as a whole begins with a member's name.
+    const whole = reasons.get(line);
+    if (whole) return whole;
     const split = line.indexOf(": ");
-    const reason = split < 0 ? line : line.slice(split + 2);
-    const translated = reasons.get(reason) ?? reasons.get(line);
-    return translated ? `${split < 0 ? "" : line.slice(0, split + 2)}${translated}` : `${tr("本机状态无法确认", "Local state cannot be verified")}: ${line}`;
+    const translated = split < 0 ? undefined : reasons.get(line.slice(split + 2));
+    return translated ? `${line.slice(0, split + 2)}${translated}` : `${tr("本机状态无法确认", "Local state cannot be verified")}: ${line}`;
   }).join("\n");
 }

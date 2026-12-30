@@ -8,7 +8,7 @@
 //! while the mark is the one the task was moved with, nothing has begun in it, and a conversation found at rest then does
 //! not have to be found at rest again. Only what stands in its input box is in no record, and is read each time.
 use super::{Agent, Config, Owner, Path, PathBuf, Res, Status, Target, Tmux};
-use super::{composer_blank, owns, pane_process, read_bounded_record, resumable_later, serves, stray_work, wake};
+use super::{owns, pane_process, read_bounded_record, resumable_later, serves, stray_work, wake};
 use crate::agent::{self, Kind, Slept, now_secs};
 use crate::status::WaitKind;
 use crate::{inbox, taskfile};
@@ -45,7 +45,7 @@ trait System {
     fn status(&self, record: &Agent) -> Res<Status>;
     /// Its live pane is its own, its input box is empty and nothing it started still runs.
     fn at_rest(&self, record: &Agent) -> Result<(), Stop>;
-    /// Its input box is surely empty (`composer_blank`).
+    /// Its input box is surely empty, and nothing is asked below it (`box_rests`).
     fn blank(&self, record: &Agent) -> bool;
 }
 
@@ -267,11 +267,26 @@ fn open(home: &Path, record: &Agent) -> Result<(), Stop> {
     }
 }
 
+/// Whether `screen`, what `record`'s pane shows, has its input box surely empty (`inbox::box_surely_empty`). A Codex that has
+/// ended no turn since it started can also ask something below that box, whether its folder is trusted say.
+fn box_rests(record: &Agent, screen: &str) -> bool {
+    inbox::box_surely_empty(record.kind, screen) && (record.kind != Kind::Codex || record.turn_done || inbox::codex_box_waits(screen))
+}
+
+/// Whether the program that runs in `record`'s pane is surely back in this conversation and waits at an empty box. No record
+/// says that, so it is asked each time, of one whose task stays in Past Tasks as of one that was woken and goes there.
+fn at_its_box(home: &Path, record: &Agent, system: &dyn System) -> Result<(), Stop> {
+    let unclear = |reason: &str| Err(Stop::Unclear(format!("{}: {reason}", record.name)));
+    if !wake::back(home, record) { return unclear("it is still starting: try again in a moment"); }
+    if !system.blank(record) { return unclear("the input box has a draft or cannot be read"); }
+    Ok(())
+}
+
 /// Whether `record` lets its task go to Past Tasks, or stay there (`kept`: with the mark it was moved with). Nothing may be
 /// open for either. One that is moved is also asleep, or at rest after a turn that finished, whether it slept since or not;
 /// it is a Claude or a Codex, for Shifu puts no other kind to sleep and can read no other box. One that is kept was, and
 /// nothing has begun in it since, so whether that can be confirmed again now says nothing about its work; but while it has
-/// a pane its box must surely be empty, as for a move, since nothing else tells of a draft.
+/// a pane it must be at its box (`at_its_box`), as for a move, since nothing else tells of a draft or of what it asks as it starts.
 fn standing(home: &Path, record: &Agent, kept: bool, system: &dyn System) -> Result<(), Stop> {
     let needs = |reason: &str| Err(Stop::Needs(format!("{}: {reason}", record.name)));
     let unclear = |reason: &str| Err(Stop::Unclear(format!("{}: {reason}", record.name)));
@@ -292,8 +307,7 @@ fn standing(home: &Path, record: &Agent, kept: bool, system: &dyn System) -> Res
     if kept {
         return match status {
             Ok(Status::Exited) => Ok(()),
-            Ok(_) if system.blank(record) => Ok(()),
-            Ok(_) => unclear("the input box has a draft or cannot be read"),
+            Ok(_) => at_its_box(home, record, system),
             Err(e) => unclear(&e),
         };
     }
@@ -301,10 +315,9 @@ fn standing(home: &Path, record: &Agent, kept: bool, system: &dyn System) -> Res
         Ok(Status::Exited) if record.asleep => Ok(()),
         // Its record no longer says whether its last turn finished.
         Ok(Status::Exited) => unclear("it ended without going to sleep: open it again and let it finish a turn first"),
-        // Woken, and nothing has begun since the turn it slept after. What that turn left open, `open` has refused. Until the
-        // wake is over, what runs there may be in another conversation.
-        Ok(Status::Idle) if record.wait.slept.is_some() && !wake::pending(home, &record.name) => system.at_rest(record),
-        Ok(Status::Idle | Status::Starting) if record.wait.slept.is_some() => unclear("it is still starting: try again in a moment"),
+        // Woken, and nothing has begun since the turn it slept after. What that turn left open, `open` has refused.
+        Ok(Status::Idle) if record.wait.slept.is_some() => at_its_box(home, record, system).and_then(|()| system.at_rest(record)),
+        Ok(Status::Starting) if record.wait.slept.is_some() => unclear("it is still starting: try again in a moment"),
         _ if !record.asleep && !record.turn_done => unclear("the last turn is not confirmed finished"),
         Ok(Status::NeedsReply) => system.at_rest(record),
         Ok(_) => unclear("background state is not confirmed"),
@@ -337,10 +350,7 @@ impl System for Mac<'_> {
         let Some(pane) = record.pane_id.as_deref() else { return unclear("pane identity is unavailable") };
         if !matches!(owns(&tmux, pane, record), Owner::Yes) { return unclear("pane ownership is not confirmed"); }
         let Some(target) = pane_process(&tmux, pane).and_then(Target::of) else { return unclear("process identity is unavailable") };
-        // What a Codex asks as it starts can be below its box, and no turn has ended there since it was woken.
-        let waits = || tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| inbox::codex_box_waits(&screen));
-        let started = record.kind == Kind::Codex && record.wait.slept.is_some();
-        if !composer_blank(&tmux, pane, record.kind) || started && !waits() { return unclear("the input box has a draft or cannot be read"); }
+        if !self.blank(record) { return unclear("the input box has a draft or cannot be read"); }
         if serves(target.pid) != Some(false) { return unclear("a listening program exists or cannot be ruled out"); }
         if stray_work(target.pid) != Some(false) { return unclear("background programs exist or cannot be ruled out"); }
         if !target.current(&tmux, pane) || agent::load(&record.name).ok().flatten().as_ref() != Some(record) {
@@ -350,7 +360,7 @@ impl System for Mac<'_> {
     }
 
     fn blank(&self, record: &Agent) -> bool {
-        record.pane_id.as_deref().is_some_and(|pane| composer_blank(&Tmux::from_env(), pane, record.kind))
+        record.pane_id.as_deref().is_some_and(|pane| Tmux::from_env().run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| box_rests(record, &screen)))
     }
 }
 

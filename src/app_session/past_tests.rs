@@ -17,6 +17,8 @@ struct Body {
     unread: bool,
     /// A computer-use approval that waits for the person.
     approval: bool,
+    /// Its program has not said yet that it is the conversation it was woken for (`World::attempt`).
+    unproven: bool,
 }
 
 /// What its terminal shows of its input box.
@@ -28,6 +30,8 @@ enum Input {
     Draft(usize),
     /// Not drawn yet, or drawn over: an agent that starts shows its history first.
     Undrawn,
+    /// Empty, and a Codex that starts asks something below it.
+    Asks,
 }
 
 /// The first is short, the second reads like Codex's footer, and the others end in a prompt mark, under words or nothing
@@ -42,6 +46,7 @@ fn screen(kind: Kind, input: Input, framed: bool) -> String {
     let typed = match input {
         Input::Undrawn => return said.into(),
         Input::Draft(which) => DRAFTS[which],
+        Input::Asks => return screen(kind, Input::Empty, framed) + "\n\nDo you trust the files in this folder?\nEnter to confirm",
         Input::Empty if codex => "\x1b[2mAsk Codex to do anything\x1b[0m",
         Input::Empty => "",
     };
@@ -87,7 +92,7 @@ impl System for World {
     fn blank(&self, record: &Agent) -> bool {
         let body = self.body(&record.name);
         // `b` is the older Codex, `d` the newer.
-        body.live && !self.dark.get() && inbox::box_surely_empty(record.kind, &screen(record.kind, body.input, record.name != "b"))
+        body.live && !self.dark.get() && box_rests(record, &screen(record.kind, body.input, record.name != "b"))
     }
 }
 
@@ -211,7 +216,7 @@ impl World {
                     .is_some_and(|message| matches!(message["phase"].as_str(), Some("received" | "cancelled")));
                 records(&home.join("inbox").join(&record.name)).unwrap().into_iter().all(|(_, path)| received(path))
                     && match slept(&record.name) {
-                        Some(before) => self.ready_on_main(&before, Ok(Status::Exited)) && System::status(self, record) == Ok(Status::Idle) && self.at_rest(record).is_ok(),
+                        Some(before) => self.ready_on_main(&before, Ok(Status::Exited)) && !self.body(&record.name).unproven && System::status(self, record) == Ok(Status::Idle) && self.at_rest(record).is_ok(),
                         None => self.ready_on_main(record, System::status(self, record)),
                     }
             })
@@ -257,6 +262,17 @@ impl World {
         self.with(name, |body| body.live = true);
         self.save(&Agent { pane_id: Some("%9".into()), window_id: Some("@9".into()), ..record });
     }
+
+    /// Its wake is not over (`wake::Attempt`): its program has not said yet that it is this conversation, or (`said`) it has,
+    /// or it has named `another` since.
+    fn attempt(&self, name: &str, said: bool, another: bool) {
+        let record = self.load(name);
+        self.write(&format!("agents/.wake-{name}"), &json!({"nonce": "1-1-1", "session": record.session_id, "created": record.created_at, "cwd": record.cwd, "kind": record.kind,
+            "was_asleep": true, "task": null, "confirmed_pane": record.pane_id.filter(|_| said), "codex_home": null, "owner": null, "conflicting_session": another}).to_string());
+        self.with(name, |body| body.unproven = !said || another);
+    }
+
+    fn end_attempt(&self, name: &str) { self.remove(&format!("agents/.wake-{name}")); self.with(name, |body| body.unproven = false); }
 
     /// A Codex that says nothing of its start is found back in its pane (`wake::Wake::look`).
     fn found_back(&mut self, name: &str) {
@@ -366,6 +382,51 @@ enum Verdict {
     Shows,
     /// Shown, and its choice gone.
     Returns,
+}
+
+/// What a program that starts again must show is asked of a task that is in Past Tasks as of one that is to go there: that it
+/// is this conversation, at an empty box, with nothing asked below it. However its conversation was before.
+#[test]
+fn a_conversation_that_is_not_surely_back_at_its_box_keeps_no_task_in_past_tasks() {
+    for (name, before) in ["a", "b"].into_iter().flat_map(|name| ["asleep", "ended", "woken by the version before"].map(|before| (name, before))) {
+        let mut world = World::new("back");
+        world.sleep(name, false);
+        let kept = world.moved("t-1");
+        let record = world.load(name);
+        if before == "ended" { world.save(&Agent { asleep: false, ..record }); }
+        world.wake(name);
+        if before == "woken by the version before" { let record = world.load(name); world.save(&Agent { wait: crate::agent::WaitRecord { slept: None, ..record.wait.clone() }, ..record }); }
+        let refused = |world: &World, why: &str| {
+            assert_eq!(world.verdict("t-1", &kept), Verdict::Shows, "{name}, {before}: {why}");
+            assert_eq!(world.look("t-1", Some(&kept)).unwrap().unclear, [format!("{name}: {why}")], "{before}");
+            // The same is said of a move, unless its record has no finished turn to go by.
+            if before == "asleep" { assert_eq!(world.look("t-1", None).unwrap().unclear, [format!("{name}: {why}")]); }
+        };
+        let stays = |world: &World| {
+            assert_eq!(world.verdict("t-1", &kept), Verdict::Stays, "{name}, {before}");
+            if before == "asleep" { assert_eq!(world.moved("t-1"), kept); }
+        };
+        const STARTING: &str = "it is still starting: try again in a moment";
+        stays(&world);
+        world.write(&format!("agents/.wake-{name}"), "{}");
+        refused(&world, STARTING);
+        for (said, another) in [(false, false), (true, true)] { world.attempt(name, said, another); refused(&world, STARTING); }
+        // It said so in another pane than the record names now.
+        world.attempt(name, true, false);
+        world.save(&Agent { pane_id: Some("%10".into()), ..world.load(name) });
+        refused(&world, STARTING);
+        // Filing the end of a wake need not change the record, so nobody would look again: what its program said is enough.
+        world.attempt(name, true, false);
+        stays(&world);
+        world.end_attempt(name);
+        stays(&world);
+        if name == "b" {
+            world.with(name, |body| body.input = Input::Asks);
+            refused(&world, "the input box has a draft or cannot be read");
+            world.with(name, |body| body.input = Input::Empty);
+            stays(&world);
+        }
+    }
 }
 
 // Cause 1 of #636.
@@ -534,10 +595,6 @@ fn a_sleeping_conversation_that_was_opened_lets_its_task_go_as_while_it_slept() 
         world.hook(name, "SessionStart", RESUMED);
         assert_eq!(world.look("t-1", None).unwrap().unclear, [format!("{name}: the input box has a draft or cannot be read")]);
         world.with(name, |body| body.input = Input::Empty);
-        // Shifu has not made sure yet that it is this conversation that came back.
-        world.write(&format!("agents/.wake-{name}"), "{}");
-        assert_eq!(world.look("t-1", None).unwrap().unclear, [format!("{name}: it is still starting: try again in a moment")]);
-        world.remove(&format!("agents/.wake-{name}"));
         assert_eq!(world.moved("t-1"), kept, "{name}, told {told}");
         // A compaction begins nothing, and a finished turn is one again.
         world.hook(name, "SessionStart", r#"{"session_id":"$","source":"compact"}"#);
@@ -1120,7 +1177,7 @@ impl Walk {
     /// Whether anything about this task cannot be told now.
     fn doubt(&self, id: &str) -> bool {
         self.damage.as_ref().is_some_and(|(_, _, whose)| whose.is_none_or(|name| self.task_of(name) == Some(id)))
-            || self.tasks[id].iter().any(|name| self.world.body(name).input != Input::Empty || self.world.body(name).unread)
+            || self.tasks[id].iter().any(|name| { let body = self.world.body(name); body.input != Input::Empty || body.unread || body.unproven })
     }
 
     /// The person was asked something here and has not answered, as far as anything Shifu ever kept can say.
@@ -1302,7 +1359,15 @@ impl Walk {
                 // A Codex may say nothing of its start.
                 if codex && random.below(2) == 0 { self.world.found_back(name); } else { self.world.hook(name, "SessionStart", RESUMED); }
                 self.check("waking (its box not drawn)");
+                if codex { self.world.with(name, |body| body.input = Input::Asks); self.check("asking-as-it-starts"); }
                 self.world.with(name, |body| body.input = Input::Empty);
+                if how == "woken" {
+                    self.world.attempt(name, false, false);
+                    self.check("unproven (at its box)");
+                    self.world.attempt(name, true, false);
+                    self.check("proven (its wake not over)");
+                    self.world.end_attempt(name);
+                }
                 said("woke")
             }
             6 if random.below(3) == 0 => {
@@ -1594,7 +1659,7 @@ fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one(
         "may move: its question taken back, woken", "may move: its question taken back, woken, an older record",
         "not moved: ended after it was woken, and opened again", "not moved: woken by the version before",
         "refused: InWords woken", "refused: InTranscript woken", "refused: asked-you woken", "refused: messages woken", "only main moves: InWords woken",
-        "Stays after told-late-of", "Stays after starting", "Shows after starting",
+        "Stays after told-late-of", "Stays after starting", "Shows after starting", "Shows after asking-as-it-starts", "Shows after unproven", "Stays after proven",
         "may move: its question taken back, awake", "may move: its question taken back, asleep",
         "may move: its question taken back, asleep, an older record", "not moved: asks again as before, asleep, an older record",
         // What main moved with a question open: the two ways it had to lose one.

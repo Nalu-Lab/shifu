@@ -849,10 +849,13 @@ fn a_conversation_that_was_opened_lets_its_task_go_to_past_tasks_as_while_it_sle
     for name in ["codex-opened", "claude-opened"] {
         let world = World::new(name);
         fs::write(world.home.join("tasks.json"), json!({"current": "t-1", "tasks": [{"id": "t-1", "project": world.home, "name": "Task", "created_at": 1, "agents": [name]}]}).to_string()).unwrap();
-        let against = || {
-            let found = app_session::past::check(&world.cfg, "t-1", None, &|_| Ok(0)).unwrap();
-            found.reasons.into_iter().chain(found.unclear).collect::<Vec<_>>()
+        let look = |kept: Option<&str>| {
+            let found = app_session::past::check(&world.cfg, "t-1", kept, &|_| Ok(0)).unwrap();
+            (found.fingerprint, found.reasons.into_iter().chain(found.unclear).collect::<Vec<_>>())
         };
+        let against = || look(None).1;
+        // The same look at a task that was moved while it slept, and is there already.
+        let against_staying = |kept: &str| { let (mark, left) = look(Some(kept)); assert_eq!(mark, kept); left };
         let none: [String; 0] = [];
         let movable = |when: &str| {
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -864,9 +867,11 @@ fn a_conversation_that_was_opened_lets_its_task_go_to_past_tasks_as_while_it_sle
             }
         };
         assert_eq!(against(), none, "{name} sleeps");
+        let kept = look(None).0;
         world.click().unwrap();
         wait_for("the conversation was not back", || { world.tick(); !world.pending() && world.shown().status == Status::Idle });
         movable("it is back");
+        assert_eq!(against_staying(&kept), none, "back");
         world.person("half a reply");
         assert_eq!(against(), [format!("{name}: the input box has a draft or cannot be read")]);
         world.person("submit");
@@ -885,10 +890,25 @@ fn a_conversation_that_was_opened_lets_its_task_go_to_past_tasks_as_while_it_sle
         world.sleep();
         agent::save(&Agent { waiting_for: None, wait: Default::default(), ..world.record() }).unwrap();
         assert_eq!(against(), none, "asleep on nothing");
+        let kept = look(None).0;
         world.plan_with("box", "now", json!({"below": "\r\nDo you trust the files in this folder?\r\nEnter to confirm\r\n"}));
         world.click().unwrap();
         wait_for("the conversation was not back a third time", || { world.tick(); !world.pending() && world.shown().status == Status::Idle });
-        assert_eq!(against(), [format!("{name}: the input box has a draft or cannot be read")]);
+        let asks = [format!("{name}: the input box has a draft or cannot be read")];
+        assert_eq!((against(), against_staying(&kept)), (asks.to_vec(), asks.to_vec()));
+        // Its box is there, and nothing says yet that it is this conversation.
+        world.sleep();
+        assert_eq!((against(), against_staying(&kept)), (vec![], vec![]));
+        world.plan_with("load with a box", "never", json!({}));
+        world.click().unwrap();
+        assert!(world.pending());
+        let starts = [format!("{name}: it is still starting: try again in a moment")];
+        assert_eq!((against(), against_staying(&kept)), (starts.to_vec(), starts.to_vec()));
+        world.act("box");
+        world.act("hook");
+        wait_for("the conversation was not back a fourth time", || { world.tick(); !world.pending() && world.shown().status == Status::Idle });
+        movable("it is back after a long start");
+        assert_eq!(against_staying(&kept), none, "back after a long start");
     }
 }
 

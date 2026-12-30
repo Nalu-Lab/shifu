@@ -459,11 +459,15 @@ it("has a text of its own in both languages for every reason of the native check
     for (const chinese of [true, false]) {
       setChinese(chinese);
       const unknown = pastTaskError("something new").split(":")[0];
-      for (const reason of reasons) for (const name of ["", "data: "]) {
-        const shown = pastTaskError(new Error(`${name}${reason}`));
+      for (const reason of reasons) {
+        const shown = pastTaskError(new Error(reason));
         expect(shown, reason).not.toContain(unknown);
-        expect(shown.startsWith(name), reason).toBe(true);
-        expect(/\p{Script=Han}/u.test(shown), reason).toBe(chinese);
+        if (chinese) {
+          expect(shown, reason).toMatch(/\p{Script=Han}/u);
+          expect(shown, reason).not.toContain(reason.split(": ")[0]);
+        } else if (reason === "unanswered questions cannot be verified") expect(shown).toMatch(/^its Codex transcript is missing or cannot be read, /);
+        else expect(shown).toBe(reason);
+        expect(pastTaskError(new Error(`data: ${reason}`)), reason).toBe(`data: ${shown}`);
       }
     }
   } finally { setChinese(true); }
