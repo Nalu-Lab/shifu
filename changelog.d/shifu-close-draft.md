@@ -1,0 +1,2 @@
+- 进程监控里「关掉 … 个在等回复的对话」以前会连输入框里还没发送的字一起关掉。现在输入框里有字、或 Shifu 看不清输入框的对话不会关，并说明原因；也只列出 Shifu 能看清输入框的 Claude 和 Codex 对话。
+- Closing conversations from Process Monitor used to lose a reply typed there but not sent. A conversation with text in its input box, or whose input box Shifu cannot read, now stays open and is named with the reason. Only Claude and Codex conversations, whose input box Shifu can read, are offered.

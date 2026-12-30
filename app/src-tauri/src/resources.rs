@@ -27,7 +27,7 @@ pub struct AgentMem {
     pub processes: usize,
     /// `ps` %CPU summed over the tree: 100 is one core busy.
     pub cpu: f32,
-    /// Can be closed now and resumed into the same conversation later (`app_session::resumable_later`).
+    /// Can be closed now, no draft lost, and resumed into the same conversation later (`app_session::offered_to_close`).
     pub resumable: bool,
 }
 
@@ -188,7 +188,7 @@ fn scan(tmux: &dyn Fn(&[&str]) -> Res<String>, records: &[agent::Agent]) -> Reso
     let live: Vec<(String, i32, bool)> = records
         .iter()
         .filter(|a| a.effective_status(&panes) != Status::Exited)
-        .filter_map(|a| Some((a.name.clone(), pane_pid(a.pane_id.as_deref()?)?, app_session::resumable_later(a))))
+        .filter_map(|a| Some((a.name.clone(), pane_pid(a.pane_id.as_deref()?)?, app_session::offered_to_close(a))))
         .collect();
     let agents = agent_mems(&live, &procs);
     let owned: Vec<&str> = records.iter().filter_map(|a| a.pane_id.as_deref()).collect();
