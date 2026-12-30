@@ -838,6 +838,39 @@ fn words_typed_before_the_box_is_there_are_no_error() {
     }
 }
 
+/// Opening a finished, sleeping conversation to look at it wakes it. Its task can go to Past Tasks as while it slept, once the
+/// conversation is really back in its pane (#645), and a question it slept on still keeps it in the list.
+#[test]
+fn a_conversation_that_was_opened_lets_its_task_go_to_past_tasks_as_while_it_slept() {
+    if elsewhere("a_conversation_that_was_opened_lets_its_task_go_to_past_tasks_as_while_it_slept") { return }
+    for name in ["codex-opened", "claude-opened"] {
+        let world = World::new(name);
+        fs::write(world.home.join("tasks.json"), json!({"current": "t-1", "tasks": [{"id": "t-1", "project": world.home, "name": "Task", "created_at": 1, "agents": [name]}]}).to_string()).unwrap();
+        let against = || {
+            let found = app_session::past::check(&world.cfg, "t-1", None, &|_| Ok(0)).unwrap();
+            found.reasons.into_iter().chain(found.unclear).collect::<Vec<_>>()
+        };
+        let none: [String; 0] = [];
+        assert_eq!(against(), none, "{name} sleeps");
+        world.click().unwrap();
+        wait_for("the conversation was not back", || { world.tick(); !world.pending() && world.shown().status == Status::Idle });
+        wait_for("it is back, and its task cannot be moved", || against().is_empty());
+        world.person("half a reply");
+        assert_eq!(against(), [format!("{name}: the input box has a draft or cannot be read")]);
+        world.person("submit");
+        wait_for("the turn did not finish", || world.record().turn_done);
+        assert_eq!(world.record().wait.slept, None);
+        wait_for("it finished a turn, and its task cannot be moved", || against().is_empty());
+        world.sleep();
+        agent::save(&Agent { waiting_for: Some("Shall I merge?".into()), wait: world.record().wait.ended(), ..world.record() }).unwrap();
+        let asks = [format!("{name}: an answer or approval is pending")];
+        assert_eq!(against(), asks, "asleep");
+        world.click().unwrap();
+        wait_for("the conversation was not back again", || { world.tick(); !world.pending() && world.shown().status == Status::Idle });
+        assert_eq!(against(), asks, "opened");
+    }
+}
+
 /// A scheduled job has no UTF-8 locale. tmux then writes `_` for a tab and for every byte outside ASCII, and the wake
 /// could not tell the two folders apart that it asks for (#637).
 #[test]

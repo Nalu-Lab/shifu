@@ -138,6 +138,24 @@ pub struct WaitRecord {
     /// whoever sees that a turn began sees whose it is.
     #[serde(default)]
     pub person: u64,
+    /// It was woken from sleep, and nothing has begun in it or come to it since: how its last turn stood as it slept, which
+    /// the wake leaves nowhere else. Set by the wake (`Agent::restarting`) and cleared by the first event that is more than
+    /// its own start, compaction or end (`hook::apply_event`). Only Past Tasks goes by it (`app_session::past`). A record
+    /// that an earlier version woke does not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slept: Option<Slept>,
+}
+
+/// How the last turn of a conversation that sleeps stood (`Agent::slept`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Slept {
+    /// It had asked the person nothing.
+    Done,
+    /// It had asked them something.
+    Asking,
+    /// Its record does not say, as an earlier version leaves it: its reply may.
+    Untold,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,7 +175,7 @@ pub struct Wait {
 
 impl WaitRecord {
     pub fn is_empty(&self) -> bool {
-        self.epoch.is_empty() && self.seq == 0 && self.current.is_none() && self.person == 0
+        *self == WaitRecord::default()
     }
 
     /// A new wait, with the next id.
@@ -165,7 +183,7 @@ impl WaitRecord {
         let epoch = if self.epoch.is_empty() { new_epoch() } else { self.epoch.clone() };
         let seq = self.seq + 1;
         let id = format!("w-{epoch}-{seq}");
-        WaitRecord { epoch, seq, current: Some(Wait { id, kind, event: event.to_string(), key, call }), person: self.person }
+        WaitRecord { epoch, seq, current: Some(Wait { id, kind, event: event.to_string(), key, call }), person: self.person, slept: None }
     }
 
     /// No wait on now; the epoch and the counts stay.
@@ -257,14 +275,25 @@ impl Agent {
         }
     }
 
+    /// How the last turn of this record stood, which is asleep. The line it ended on says so, or an empty one.
+    pub fn slept(&self) -> Slept {
+        if self.asks_person() { return Slept::Asking }
+        let told = self.silent || self.wait.current.is_some() || self.waiting_for.is_some();
+        if told { Slept::Done } else { Slept::Untold }
+    }
+
     /// This record as a resume writes it before relaunching: `status` from now, and no finished turn on record
     /// (`turn_done`) until the relaunched agent reports one. Both resumes (the app's and the workbench's) use it.
+    /// Only one that is asleep takes with it how its last turn stood (`WaitRecord::slept`), from before a wake that failed
+    /// when there was one: a conversation that ended in any other way may have been cut off in a turn.
     /// A record from before `prompted` whose only sign of earlier work is that finished turn would lose it here, and
     /// a Retry after this launch would then take it for untouched and start blank (#315): the evidence is folded
     /// into `prompted` first. An untouched one stays without the flag, as before.
     pub fn restarting(&self, status: Status) -> Agent {
         let prompted = if self.prompted.is_none() && self.shows_earlier_work() { Some(true) } else { self.prompted };
-        Agent { status, status_since: now_secs(), turn_done: false, prompted, wait: self.wait.ended(), ..self.clone() }
+        let slept = self.asleep.then(|| self.wait.slept.unwrap_or_else(|| self.slept()));
+        let wait = WaitRecord { slept, ..self.wait.ended() };
+        Agent { status, status_since: now_secs(), turn_done: false, prompted, wait, ..self.clone() }
     }
 
     /// This record as a relaunch writes it: `restarting`, and for a `fresh` start (a new conversation, not a resume)
@@ -789,6 +818,28 @@ mod tests {
         assert_eq!((restarted.status, restarted.turn_done), (Status::Starting, false));
         assert!(restarted.status_since > done.status_since);
         assert_eq!(restarted.session_id, done.session_id);
+    }
+
+    /// Past Tasks goes by it (#645): how the last turn stood is written down as a sleep ends, and by nothing else.
+    #[test]
+    fn only_a_wake_from_sleep_writes_down_how_the_last_turn_stood() {
+        let asleep = |line: Option<&str>, silent: bool| Agent {
+            asleep: true, silent, waiting_for: line.map(Into::into), last_message: Some("Done.".into()), ..sample("slept", Status::Exited, 5, "%1")
+        };
+        for (before, stood) in [(asleep(Some(""), false), Slept::Done), (asleep(Some("All set."), false), Slept::Done), (asleep(Some("Merge?"), false), Slept::Asking),
+            (asleep(None, false), Slept::Untold), (asleep(None, true), Slept::Done)] {
+            let woken = before.restarting(Status::Starting);
+            // Kept in the file also when no wait of this record ever had an id.
+            let read: Agent = serde_json::from_str(&serde_json::to_string(&woken).unwrap()).unwrap();
+            assert_eq!(read.wait.slept, Some(stood));
+            // That wake failed, and its start had cleared the line: the next one has no other way to know.
+            let failed = Agent { asleep: true, status: Status::Exited, waiting_for: None, ..read };
+            assert_eq!(failed.restarting(Status::Starting).wait.slept, Some(stood));
+            // It ended, awake, or had never slept.
+            assert_eq!(Agent { asleep: false, status: Status::Exited, ..woken }.restarting(Status::Starting).wait.slept, None);
+            assert_eq!(Agent { asleep: false, ..before }.restarting(Status::Starting).wait.slept, None);
+        }
+        assert!(!serde_json::to_string(&sample("awake", Status::Idle, 5, "%1")).unwrap().contains("slept"));
     }
 
     #[test]

@@ -400,6 +400,11 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
         next.pending_work = false;
     }
     next.wait = wait_after(agent, &next, event, input);
+    // Since a wake from sleep nothing has begun or come (`WaitRecord::slept`) for as long as all it tells of is its own start
+    // or a compaction, in the same conversation, or its end.
+    let same = !input.from_sub_agent && input.session_id.is_some() && input.session_id == agent.session_id;
+    let started = same && event == "SessionStart" && matches!(input.source.as_deref(), Some("resume" | "compact"));
+    if !started && !ended { next.wait.slept = None; }
     // The app knows by this time which reply the person has read: one that takes the place of another, with no work seen
     // in between, is not read yet.
     if status == Status::NeedsReply && next.wait.seq != agent.wait.seq {

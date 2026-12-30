@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import nativeCheck from "../../src/app_session/past.rs?raw";
+import { setChinese } from "./i18n";
 import { pastTaskError, deliverableLinks, PastTasks, PAST_TASKS_KEY, taskView, type PastCheck } from "./pasttasks";
 import type { AgentView } from "./format";
 import type { Task } from "./tasks";
@@ -446,11 +448,25 @@ describe("B5 Resume Original Conversation", () => {
 });
 
 import { originalResumeOffered, ORIGINAL_RESUME_KINDS_KEY } from "./pasttasks";
-it("says what to do about a conversation that ended without sleeping, in the words of the native check", () => {
-  const ended = "it ended without going to sleep: open it again and let it finish a turn first";
-  const other = pastTaskError("data: something new");
-  expect(pastTaskError(`data: ${ended}`)).not.toContain(other.slice(0, other.indexOf(": data")));
-  expect(pastTaskError(`data: ${ended}`)).toMatch(/^data: /);
+/** Every text in the native check's source that has two words is one a person can be shown, with or without the name before it. */
+const nativeReasons = () => [...new Set([...nativeCheck.replace(/^\s*\/\/.*$/gm, "")
+  .matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(([, text]) => text.replace(/^\{\w*\}: /, "")).filter(text => /[a-z] [a-z]/i.test(text)))];
+it("has a text of its own in both languages for every reason of the native check", () => {
+  const reasons = nativeReasons();
+  for (const known of ["it ended without going to sleep: open it again and let it finish a turn first", "unanswered questions cannot be verified", "conversation record is unavailable",
+    "Awaiting your sign-off", "a computer-use approval is still live"]) expect(reasons).toContain(known);
+  try {
+    for (const chinese of [true, false]) {
+      setChinese(chinese);
+      const unknown = pastTaskError("something new").split(":")[0];
+      for (const reason of reasons) for (const name of ["", "data: "]) {
+        const shown = pastTaskError(new Error(`${name}${reason}`));
+        expect(shown, reason).not.toContain(unknown);
+        expect(shown.startsWith(name), reason).toBe(true);
+        expect(/\p{Script=Han}/u.test(shown), reason).toBe(chinese);
+      }
+    }
+  } finally { setChinese(true); }
 });
 it("keeps Resume Original Conversation off until that local kind is explicitly opted in", () => {
   const disk = storage();
