@@ -37,6 +37,16 @@ pub(crate) fn pending(home: &Path, name: &str) -> bool {
     path(home, name).try_exists().unwrap_or(true)
 }
 
+/// Whether nothing is open about a wake of `a` any more: there is none, or its own program has said from its pane that it is
+/// this conversation, and named no other since. That comes before the record says so, which the end of the wake may not
+/// change again: whoever looks when the record changes would otherwise wait for a change that never comes.
+pub(super) fn back(home: &Path, a: &Agent) -> bool {
+    match Attempt::load(home, &a.name) {
+        Ok(attempt) => attempt.matches(a) && !attempt.conflicting_session && a.pane_id.is_some() && attempt.confirmed_pane == a.pane_id,
+        Err(_) => !pending(home, &a.name),
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Attempt {
     nonce: String,

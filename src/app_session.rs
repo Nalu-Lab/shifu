@@ -990,11 +990,6 @@ fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collec
     Ok(())
 }
 
-/// The pane's input box is positively empty, for a check that has one answer for every reason it is not (`past`).
-pub(crate) fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
-    require_empty_composer(tmux, Some(pane), kind).is_ok()
-}
-
 /// End and automatic sleep both lose drafts. Keep the refusal safe for the CLI and sleep log:
 /// never include the captured text or raw tmux errors.
 pub(crate) fn require_empty_composer(tmux: &Tmux, pane: Option<&str>, kind: agent::Kind) -> Result<(), &'static str> {

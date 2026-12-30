@@ -223,7 +223,8 @@ export function pastTaskOrder(full: readonly string[], visible: readonly string[
   return full.map(id => moved.has(id) ? visible[index++] : id);
 }
 
-/** Preserve native evidence while wording ordinary eligibility reasons in the selected UI language. */
+/** Preserve native evidence while wording the reasons of the native check (`past.rs`) in the selected UI language: each has
+ *  its text here (pasttasks.test.ts checks). */
 export function pastTaskError(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
   const reasons = new Map([
@@ -231,13 +232,17 @@ export function pastTaskError(error: unknown): string {
     ["Task changed during the check", tr("检查期间任务发生了变化", "Task changed during the check")],
     ["Awaiting your sign-off", tr("等你签字", "Awaiting your sign-off")],
     ["Changes requested at sign-off", tr("签字时要求修改", "Changes requested at sign-off")],
+    ["only Claude and Codex conversations can go to Past Tasks, so a task with this one in it cannot be moved", tr("只有 Claude 和 Codex 的对话能移入历史任务，有它在的任务移不了", "only Claude and Codex conversations can go to Past Tasks, so a task with this one in it cannot be moved")],
     ["original session identity is unavailable", tr("没有可核对的原会话身份", "original session identity is unavailable")],
     ["background work or a scheduled wakeup is pending", tr("仍有后台工作或计划唤醒", "background work or a scheduled wakeup is pending")],
     ["work or approval is pending", tr("仍在工作或等待审批", "work or approval is pending")],
     ["it ended without going to sleep: open it again and let it finish a turn first", tr("它没有休眠就结束了：先重新打开它，让它答完一轮", "it ended without going to sleep: open it again and let it finish a turn first")],
+    ["it is still starting: try again in a moment", tr("它还在启动，过一会儿再试", "it is still starting: try again in a moment")],
     ["the last turn is not confirmed finished", tr("尚未确认上一轮回复结束", "the last turn is not confirmed finished")],
     ["an answer or approval is pending", tr("仍在等待回答或审批", "an answer or approval is pending")],
     ["an answer is pending", tr("仍在等待回答", "an answer is pending")],
+    ["unanswered questions cannot be verified", tr("它的 Codex 记录找不到或读不了，不知道还有没有等你回答的提问：等记录读得到了，或者把它移出这个任务，才能移", "its Codex transcript is missing or cannot be read, so it may still ask you something: the task can be moved once it can be read, or without this conversation")],
+    ["an active observation is pending", tr("仍在按目标观察进度", "an active observation is pending")],
     ["messages are pending", tr("仍有待送达消息", "messages are pending")],
     ["messages are pending or delivery is unconfirmed", tr("仍有待送达消息或送达未确认", "messages are pending or delivery is unconfirmed")],
     ["a later reminder is pending", tr("仍有稍后提醒", "a later reminder is pending")],
@@ -247,11 +252,27 @@ export function pastTaskError(error: unknown): string {
     ["background state is not confirmed", tr("后台状态无法确认", "background state is not confirmed")],
     ["background programs exist or cannot be ruled out", tr("仍有后台程序或无法排除", "background programs exist or cannot be ruled out")],
     ["a listening program exists or cannot be ruled out", tr("仍有监听端口的程序或无法排除", "a listening program exists or cannot be ruled out")],
+    ["pane identity is unavailable", tr("找不到它的终端", "pane identity is unavailable")],
+    ["pane ownership is not confirmed", tr("无法确认终端里运行的就是它", "pane ownership is not confirmed")],
+    ["process identity is unavailable", tr("无法确认它的进程", "process identity is unavailable")],
+    ["the conversation changed during the check", tr("检查期间对话有了新动静", "the conversation changed during the check")],
+    ["conversation record is unavailable", tr("读不到对话的记录", "conversation record is unavailable")],
+    ["Something came to this task since it was moved", tr("移入以后任务有了新动静", "Something came to this task since it was moved")],
+    ["Task identity is invalid", tr("任务的编号不对", "Task identity is invalid")],
+    ["Task list is unavailable", tr("读不到任务列表", "Task list is unavailable")],
+    ["Task no longer exists", tr("任务已不在", "Task no longer exists")],
+    ["Task membership conflicts with another task", tr("有成员同时在另一个任务里", "Task membership conflicts with another task")],
+    ["Pending state cannot be verified", tr("无法确认是否还有待处理的事", "Pending state cannot be verified")],
+    ["Message state cannot be verified", tr("无法确认消息的状态", "Message state cannot be verified")],
+    ["Reminder state cannot be verified", tr("无法确认提醒的状态", "Reminder state cannot be verified")],
+    ["Question state cannot be verified", tr("无法确认提问的状态", "Question state cannot be verified")],
   ]);
   return text.split("\n").map(line => {
+    // A reason can hold a colon itself: only what is no reason as a whole begins with a member's name.
+    const whole = reasons.get(line);
+    if (whole) return whole;
     const split = line.indexOf(": ");
-    const reason = split < 0 ? line : line.slice(split + 2);
-    const translated = reasons.get(reason) ?? reasons.get(line);
-    return translated ? `${split < 0 ? "" : line.slice(0, split + 2)}${translated}` : `${tr("本机状态无法确认", "Local state cannot be verified")}: ${line}`;
+    const translated = split < 0 ? undefined : reasons.get(line.slice(split + 2));
+    return translated ? `${line.slice(0, split + 2)}${translated}` : `${tr("本机状态无法确认", "Local state cannot be verified")}: ${line}`;
   }).join("\n");
 }

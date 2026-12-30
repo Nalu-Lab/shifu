@@ -838,6 +838,80 @@ fn words_typed_before_the_box_is_there_are_no_error() {
     }
 }
 
+/// Opening a finished, sleeping conversation to look at it wakes it. Its task can go to Past Tasks as while it slept, once the
+/// conversation is really back in its pane (#645), and a question it slept on still keeps it in the list.
+#[test]
+fn a_conversation_that_was_opened_lets_its_task_go_to_past_tasks_as_while_it_slept() {
+    if elsewhere("a_conversation_that_was_opened_lets_its_task_go_to_past_tasks_as_while_it_slept") { return }
+    // Not /bin/sh: Linux's stays above the program it runs, which is then not the pane's own process but one below it.
+    // SAFETY: nothing else in this child, which runs this test alone, reads or changes its environment now.
+    unsafe { std::env::set_var("SHELL", "/bin/bash") };
+    for name in ["codex-opened", "claude-opened"] {
+        let world = World::new(name);
+        fs::write(world.home.join("tasks.json"), json!({"current": "t-1", "tasks": [{"id": "t-1", "project": world.home, "name": "Task", "created_at": 1, "agents": [name]}]}).to_string()).unwrap();
+        let look = |kept: Option<&str>| {
+            let found = app_session::past::check(&world.cfg, "t-1", kept, &|_| Ok(0)).unwrap();
+            (found.fingerprint, found.reasons.into_iter().chain(found.unclear).collect::<Vec<_>>())
+        };
+        let against = || look(None).1;
+        // The same look at a task that was moved while it slept, and is there already.
+        let against_staying = |kept: &str| { let (mark, left) = look(Some(kept)); assert_eq!(mark, kept); left };
+        let none: [String; 0] = [];
+        let movable = |when: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let left = against();
+                if left.is_empty() { return }
+                assert!(Instant::now() < deadline, "{when}, its task cannot be moved: {left:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert_eq!(against(), none, "{name} sleeps");
+        let kept = look(None).0;
+        world.click().unwrap();
+        wait_for("the conversation was not back", || { world.tick(); !world.pending() && world.shown().status == Status::Idle });
+        movable("it is back");
+        assert_eq!(against_staying(&kept), none, "back");
+        world.person("half a reply");
+        assert_eq!(against(), [format!("{name}: the input box has a draft or cannot be read")]);
+        world.person("submit");
+        wait_for("the turn did not finish", || world.record().turn_done);
+        assert_eq!(world.record().wait.slept, None);
+        movable("it finished a turn");
+        world.sleep();
+        agent::save(&Agent { waiting_for: Some("Shall I merge?".into()), wait: world.record().wait.ended(), ..world.record() }).unwrap();
+        let asks = [format!("{name}: an answer or approval is pending")];
+        assert_eq!(against(), asks, "asleep");
+        world.click().unwrap();
+        wait_for("the conversation was not back again", || { world.tick(); !world.pending() && world.shown().status == Status::Idle });
+        assert_eq!(against(), asks, "opened");
+        // What Codex asks as it starts, below a box that is empty.
+        if name.starts_with("claude") { continue }
+        world.sleep();
+        agent::save(&Agent { waiting_for: None, wait: Default::default(), ..world.record() }).unwrap();
+        assert_eq!(against(), none, "asleep on nothing");
+        let kept = look(None).0;
+        world.plan_with("box", "now", json!({"below": "\r\nDo you trust the files in this folder?\r\nEnter to confirm\r\n"}));
+        world.click().unwrap();
+        wait_for("the conversation was not back a third time", || { world.tick(); !world.pending() && world.shown().status == Status::Idle });
+        let asks = [format!("{name}: the input box has a draft or cannot be read")];
+        assert_eq!((against(), against_staying(&kept)), (asks.to_vec(), asks.to_vec()));
+        // Its box is there, and nothing says yet that it is this conversation.
+        world.sleep();
+        assert_eq!((against(), against_staying(&kept)), (vec![], vec![]));
+        world.plan_with("load with a box", "never", json!({}));
+        world.click().unwrap();
+        assert!(world.pending());
+        let starts = [format!("{name}: it is still starting: try again in a moment")];
+        assert_eq!((against(), against_staying(&kept)), (starts.to_vec(), starts.to_vec()));
+        world.act("box");
+        world.act("hook");
+        wait_for("the conversation was not back a fourth time", || { world.tick(); !world.pending() && world.shown().status == Status::Idle });
+        movable("it is back after a long start");
+        assert_eq!(against_staying(&kept), none, "back after a long start");
+    }
+}
+
 /// A scheduled job has no UTF-8 locale. tmux then writes `_` for a tab and for every byte outside ASCII, and the wake
 /// could not tell the two folders apart that it asks for (#637).
 #[test]
