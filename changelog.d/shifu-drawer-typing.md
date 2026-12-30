@@ -1,0 +1,2 @@
+- 在回答抽屉里答完后接着打下一条消息时，抽屉不再自己关上，后面打的字也不会跑到它下面的对话里。只要开始打下一条，抽屉就一直开着，由你来关。只是回答的，照常自己关上；Shifu 分不清的时候（例如先在抽屉里点一下，再按键批准），也会开着。
+- The Answer drawer no longer closes by itself while you type a next message in it, which sent the rest of your typing to the conversation under it. Once you begin a next message, it stays open until you close it. After an answer alone it still closes by itself; where Shifu cannot tell, as when you click in the drawer before pressing an approval's key, it stays open too.

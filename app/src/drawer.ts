@@ -2,7 +2,7 @@
  *  window, not in a tab of its own. It holds the conversation's real terminal (the same panel a tab holds, so an
  *  approval or a question is answered on the agent's own screen), with "Open as tab" and "Close". One at a time.
  *  Opened to answer something, it closes by itself once the person's answer from here sends that conversation back
- *  to work, unless it left text not sent above the terminal; a message Shifu delivers to it meanwhile (a report, a
+ *  to work, unless it left text not sent above the terminal, or began a next message in it; a message Shifu delivers to it meanwhile (a report, a
  *  `shifu tell`) moves nothing (#393). */
 import type { GroupPanelPartInitParameters } from "dockview";
 import { type AgentView, agentLabel, displayKey, needsYou, statusLine } from "./format";
@@ -10,6 +10,7 @@ import { tr } from "./i18n";
 import { setText } from "./settext";
 import { TerminalPanel } from "./terminal";
 import { buttonAnswerAt } from "./answered";
+import { onlyAnswered } from "./personinput";
 
 export interface DrawerHooks {
   find(name: string): AgentView | undefined;
@@ -57,6 +58,8 @@ export class AgentDrawer {
   /** Opened by "Answer": it closes by itself once the conversation's status moves on from `answeringFrom`, the one
    *  it was opened on. A reply that only became seen keeps its status, so the drawer stays for the answer (#412). */
   private answering = false;
+  /** A next message may have been begun in its terminal: it closes only by hand (#654). */
+  private staysOpen = false;
   private answeringFrom: string | null = null;
   /** When it last came to need the person (opened to answer, or asking again): only what the person sends from the
    *  drawer after that answers it. Going back to work without that was a message Shifu delivered (a report or a
@@ -119,10 +122,12 @@ export class AgentDrawer {
     if (this.agent === name) {
       // Chosen again: a close already on its way after an answer stays on its way. What it asked since counts as opened,
       // as a click on the row of the tab in front does.
-      if (answer && !this.answering) {
+      if (answer && (!this.answering || this.staysOpen)) {
+        this.staysOpen = false;
         this.answeringFrom = this.hooks.find(name)?.status ?? null;
         this.askedAt = Date.now();
         this.panel?.forgetDraft();
+        if (this.panel) this.panel.answerLog = "";
       }
       this.answering ||= answer;
       this.panel?.focus();
@@ -134,11 +139,13 @@ export class AgentDrawer {
     this.agent = name;
     this.hadKeyboard = false;
     this.answering = answer;
+    this.staysOpen = false;
     this.answeringFrom = answer ? this.hooks.find(name)?.status ?? null : null;
     this.askedAt = Date.now();
     this.resumedByPerson = null;
     const panel = TerminalPanel.create(name);
     this.panel = panel;
+    panel.answerLog = "";
     this.body.append(panel.element);
     this.element.hidden = false;
     const noop = () => ({ dispose: () => {} });
@@ -186,6 +193,10 @@ export class AgentDrawer {
       if (agent.status !== this.answeringFrom || key !== this.askedKey) {
         this.askedAt = Date.now();
         this.panel?.forgetDraft();
+        // An approval or a picker in the middle of a message: its answer does not send that. (A question in text: it does.)
+        const oneKey = agent.status === "needs_approval" || agent.wait_kind === "question_tool";
+        if (oneKey && !/^[na]*$/.test(this.panel?.answerLog ?? "") && !this.onlyAnswered()) this.staysOpen = true;
+        if (this.panel) this.panel.answerLog = "";
       }
       this.answeringFrom = agent.status;
       this.askedKey = key;
@@ -198,13 +209,21 @@ export class AgentDrawer {
     // A button answer can still turn out not to have gone in (cancelled as stale): looked at again until it closes.
     const byPerson = () => this.resumedByPerson === "terminal"
       || (this.resumedByPerson === "button" && this.buttonAnswered());
-    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && byPerson() && !this.hooks.hasDraft();
+    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && byPerson() && !this.hooks.hasDraft() && !this.staysOpen;
     if (this.answering && answered(agent) && this.closeTimer === undefined) {
-      this.closeTimer = window.setTimeout(() => {
-        this.closeTimer = undefined;
-        const still = this.agent && this.hooks.find(this.agent);
-        if (this.agent === name && this.answering && still && answered(still)) this.close();
-      }, ANSWERED_CLOSE_MS);
+      const soon = () => {
+        this.closeTimer = window.setTimeout(() => {
+          this.closeTimer = undefined;
+          const still = this.agent && this.hooks.find(this.agent);
+          if (this.agent !== name || !this.answering || !still || !answered(still)) return;
+          // Once a next message was begun in its terminal, the drawer stays until the person closes it: the rest of the
+          // typing would go to the conversation under it (#654).
+          if (!this.onlyAnswered()) this.staysOpen = true;
+          else if (this.panel?.busyTyping(ANSWERED_CLOSE_MS)) soon();
+          else this.close();
+        }, ANSWERED_CLOSE_MS);
+      };
+      soon();
     } else if (this.answering && !answered(agent) && this.closeTimer !== undefined) {
       // It asks again (the next approval, or a reply), or something is typed in Other…: stay.
       window.clearTimeout(this.closeTimer);
@@ -221,6 +240,12 @@ export class AgentDrawer {
     if ((at ?? -Infinity) >= this.askedAt) return "terminal";
     // Or with a button for that same wait: an ask's option or Other above the drawer, a one-tap reply elsewhere.
     return this.buttonAnswered() ? "button" : false;
+  }
+
+  /** All the person did in its terminal since it last asked was to answer that. */
+  private onlyAnswered(): boolean {
+    return onlyAnswered(this.panel?.answerLog ?? "", this.resumedByPerson === "button" ? "button" : this.answeringFrom !== "needs_reply" ? "approval"
+      : this.askedKind === "question_tool" ? "picker" : "message");
   }
 
   /** A button answer to the wait it last asked, given since, and not taken back. */

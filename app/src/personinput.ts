@@ -63,3 +63,22 @@ export function inputKind(data: string): "text" | "other" | null {
   if (!data || passive(data)) return null;
   return /[^\x00-\x1f\x7f-\x9f]/.test(data.replace(SEQUENCES, "")) ? "text" : "other";
 }
+
+/** What the person did in a terminal since something was asked there, one letter each (#654): "t" wrote a character ("tt": more
+ *  than one), "e" Enter, "a" Esc or a click, "n" any other key: one that moves, completes, erases or recalls. */
+export function logInput(log: string, data: string, kind: "none" | "act" | "submit", input: "text" | "other" | null): string {
+  if (input === null) return log;
+  let mark: string;
+  // Alt+Enter starts a new line in a message. Lines pasted without brackets are sent one by one, but for the last.
+  if (kind === "submit") mark = data === "\r" ? "e" : input === "other" ? "tt" : data.endsWith("\r") ? "tte" : "ttett";
+  else if (input === "text") mark = /^[ -~]$/.test(data) ? "t" : "tt";
+  else mark = data === "\x1b" || mouseReport(data) ? "a" : "n";
+  return (log + mark).replace(/([nae])\1+/g, "$1").replace(/t{3,}/g, "tt");
+}
+
+/** Whether all of that was the answer to what was asked, with nothing after it that may have begun a next message. An
+ *  approval and a picker take one key, a picker and a question in text a line with Enter, a button nothing in the terminal. */
+export function onlyAnswered(log: string, asked: "approval" | "picker" | "message" | "button"): boolean {
+  const line = "[ant]*e[ae]*", key = "n*(?:t[ae]*|[ae]+)";
+  return new RegExp(`^(?:${{ approval: key, picker: `${key}|${line}`, message: line, button: "n*[ae]*" }[asked]})$`).test(log);
+}

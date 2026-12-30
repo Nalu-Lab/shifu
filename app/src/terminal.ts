@@ -10,7 +10,7 @@ import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
 import { wrapComposition } from "./composition";
 import { inPlaceText, saveDroppedFiles } from "./drops";
-import { answerKind, automaticReport, inputKind, picksOption } from "./personinput";
+import { answerKind, automaticReport, inputKind, logInput, picksOption } from "./personinput";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
 import { type Cell, type FileChoice, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, titleLinksAt, underlinedFileLinks } from "./links";
@@ -209,6 +209,8 @@ export class TerminalPanel implements IContentRenderer {
   /** Since when the person has been typing a draft here (other keys than a choice), until Enter sends it or a new
    *  question is asked (`forgetDraft`): a number or a space in it ("release 2") is text, not a choice. */
   private draftSince: number | null = null;
+  /** What the person did here since something was asked (`logInput`), for the drawer opened to answer it. */
+  answerLog = "";
   /** When the person last pressed a key, clicked, pasted or committed input-method text in this terminal. */
   private domInputAt = -Infinity;
   /** The person's last input was no text, and nothing was drawn since (`tellInput`). */
@@ -902,6 +904,7 @@ export class TerminalPanel implements IContentRenderer {
     // Counted once it reached the program: a key dropped with an attachment that went away answered nothing.
     const send = () => this.send(data).then((wrote) => {
       if (!wrote) return;
+      this.answerLog = logInput(this.answerLog, data, kind, input);
       if (input) this.tellInput(input);
       if (kind === "none") return;
       this.personSentAt = Date.now();
@@ -1091,6 +1094,12 @@ export class TerminalPanel implements IContentRenderer {
   /** A new question is being asked here: what was typed before it is not a draft of its answer. */
   forgetDraft(): void {
     this.draftSince = null;
+  }
+
+  /** The person is at it here: an input within the last `ms`, a key still on its way, or a text being composed. */
+  busyTyping(ms: number): boolean {
+    return Date.now() - this.domInputAt < ms || this.outbox.busy || this.writeUnconfirmed
+      || !!this.term.element?.querySelector(".composition-view.active");
   }
 
   focus(): void {
