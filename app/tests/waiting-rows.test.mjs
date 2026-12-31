@@ -1309,11 +1309,14 @@ const kept = async (page) => Object.values(await entries(page));
 /** What is stored at every change of the page: a text that comes back is there with it, not a look later. */
 const watch = (page) => page.evaluate(`(() => {
   window.__stored = [];
-  new MutationObserver(() => window.__stored.push({ sending: !!document.querySelector(".wait-reply-form input:disabled"), notices: document.querySelectorAll(".sidebar-error > span").length,
+  new MutationObserver(() => window.__stored.push({ sending: [...document.querySelectorAll(":is(.wait-reply-form, .ask-other) input:disabled")].some((field) => field.value), notices: document.querySelectorAll(".sidebar-error > span").length,
     words: document.querySelectorAll(".sidebar-error > span").length > 0 || !!document.querySelector(".waiting form input:enabled:not(:placeholder-shown)")?.value,
     texts: Object.keys(localStorage).filter((key) => key.startsWith("shifu.unsentDrafts:")).map((key) => localStorage[key]).join() })).observe(document.body, { subtree: true, childList: true, attributes: true });
 })()`);
 const stored = (page) => page.evaluate("window.__stored");
+/** What the storage held at each change while the text was on its way: Shifu may close before its answer is heard. */
+const underWay = async (page) => [...new Set((await stored(page)).filter((then) => then.sending).map((then) => then.texts))];
+const onItsWay = (label, text) => `Still on its way when Shifu closed, and may not have been sent (${label}): ${text}`;
 
 scene("what was typed and not sent is in a notice after a restart, until the person closes it; what was sent or erased is not (#600)", async (open) => {
   const said = async (page) => (await kept(page)).join();
@@ -1357,7 +1360,7 @@ scene("what was typed and not sent is in a notice after a restart, until the per
     await expect.poll(() => calls(page, "reply_to_wait")).toHaveLength(1);
     await expect.poll(async () => (await stored(page)).at(-1)?.sending).toBe(false);
     const at = await stored(page);
-    expect(at.some((then) => then.sending && !then.texts)).toBe(true);
+    expect(await underWay(page)).toEqual([onItsWay("Push notifications", text)]);
     expect([error, at[at.findLastIndex((then) => then.sending) + 1].texts]).toEqual([error, `Not sent or saved (Push notifications): ${text}`]);
     page = await restart(page);
     await expect.poll(() => notices(page)).toEqual([`Not sent or saved (Push notifications): ${text}`]);
@@ -1395,12 +1398,15 @@ scene("a typed answer that is refused or cancelled is written down with that (#6
     await watch(page);
     await field.press("Enter");
     await expect.poll(() => calls(page, "answer_ask")).toHaveLength(1);
-    await expect.poll(async () => (await stored(page)).some((at) => !at.texts)).toBe(true);
+    await expect.poll(() => underWay(page)).toEqual([onItsWay("Release build", "Neither, wait")]);
+    // Taken: it is in the queue, and nothing of it is left here.
+    if (outcome) await expect.poll(() => kept(page)).toEqual([]);
     if (outcome) await page.evaluate(`void (window.__state.outcome = ${JSON.stringify(outcome)})`);
     // The first change after which the page has the words again: in the field, or in a notice.
-    const back = async () => { const at = await stored(page); return at.slice(at.findIndex((then) => !then.texts)).find((then) => then.words); };
+    const back = async () => { const at = await stored(page); return at.slice(at.findLastIndex((then) => then.sending) + 1).find((then) => then.words); };
     await expect.poll(async () => !!await back(), { timeout: 8000 }).toBe(true);
-    expect([error, (await back()).texts]).toEqual([error, expect.stringContaining("Neither, wait")]);
+    const { texts } = await back();
+    expect([error, texts, texts.includes("on its way")]).toEqual([error, expect.stringContaining("Neither, wait"), false]);
     await page.close();
   }
 });

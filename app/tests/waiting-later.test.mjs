@@ -397,6 +397,9 @@ scene("a kept editor emptied and typed in again, with new lists in between, is s
 
 /** The conversations with a text in one of their fields; a text that moved to a notice is looked for there. */
 const drafts = (page) => page.evaluate(`import("/src/store.ts").then((s) => [...new Set(s.drafts().filter((d) => d.field !== "notice").map((d) => d.of))])`);
+/** How often a text is written down for the next start of the window. */
+const written = (page, text) => page.evaluate(`import("/src/keptdrafts.ts").then((kept) => { kept.saveDrafts();
+  return Object.entries(localStorage).filter(([key, value]) => key.startsWith("shifu.unsentDrafts:") && value.includes(${JSON.stringify(text)})).length; })`);
 /** The three fields a text is typed in, each with its call, where it is and where it says what became of the text. */
 const typedFields = {
   "the sidebar's Reply": { cmd: "reply_to_wait", poll: "wait_reply_status", error: "replyError", status: "replyStatus", over: {}, name: "Reply text",
@@ -441,9 +444,9 @@ for (const [where, field] of Object.entries(typedFields)) scene(`text sent from 
     const { page, panel, box, become, waits, send, works, calls, shown, sendOff } = await openField(open, field);
     if (!taken) await page.evaluate(`window.__state.${field.error} = "stale_wait"`);
     await send(text, field.cmd + ":return");
-    // On its way: no draft, and not to be sent twice.
+    // On its way: no draft, and not to be sent twice. Shifu may close before it is heard: it is still written down.
     if (listFirst) await works();
-    expect(await drafts(page), label).toEqual([]);
+    expect([await drafts(page), await written(page, text)], label).toEqual([[], 1]);
     expect([await box.inputValue(), await box.isDisabled()], label).toEqual([text, true]);
     await box.evaluate((e) => e.form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     expect(await calls(), label).toBe(1);
@@ -451,7 +454,7 @@ for (const [where, field] of Object.entries(typedFields)) scene(`text sent from 
     if (!listFirst) { await page.waitForTimeout(100); await works(); }
     await expect.poll(() => badge(page)).toBe(1);
     await expect.poll(shown, label).toBe(!taken);
-    expect(await drafts(page), label).toEqual(taken ? [] : ["codex-r"]);
+    expect([await drafts(page), await written(page, text)], label).toEqual(taken ? [[], 0] : [["codex-r"], 1]);
     if (taken) continue;
     expect(await box.inputValue(), label).toBe(text);
     expect(await panel.locator(field.says).textContent(), label).toMatch(/draft is kept/i);

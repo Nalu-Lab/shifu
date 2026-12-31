@@ -1,10 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { PAGE_OWNER } from "./api";
-import { type AgentView, displayKey } from "./format";
+import { type AgentView, agentLabel, displayKey } from "./format";
 import { tr } from "./i18n";
 import { getAgents, reportError, reportKept } from "./store";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
-import { saveDrafts } from "./keptdrafts";
+import { keepWhileSent, saveDrafts } from "./keptdrafts";
 import { MOVED, bindPress, movedText, takePress } from "./onetap";
 
 let nextReply = 0;
@@ -365,6 +365,7 @@ export class WaitReply {
     }
     this.busy(true);
     setSending(true);
+    const heard = typed ? keepWhileSent(agent.name, agentLabel(agent), text) : () => {};
     this.outstanding.add(requestId);
     this.feedback.replaceChildren(quiet(submitting()));
     // The person answered this wait (the Answer drawer counts it, #393), unless it turns out not to go in.
@@ -378,6 +379,8 @@ export class WaitReply {
         // Taken: no draft any more, whether the list or this came first, and never one again.
         typedTexts.set(requestId, text);
         typed.close();
+        heard();
+        saveDrafts();
       }
       this.showPhase(phase, agent.name, requestId, epoch, identity);
       if (pending(phase)) void this.poll(agent.name, requestId, epoch, identity);
@@ -402,6 +405,7 @@ export class WaitReply {
         setSending(false);
         typed?.redraw(true);
         this.onDraft();
+        heard();
         saveDrafts();
         if (epoch !== this.epoch || identity !== this.identity) return;
         this.busy(false);
@@ -431,6 +435,7 @@ export class WaitReply {
       else if (epoch === this.epoch) this.feedback.textContent = answered();
       typed?.redraw(true);
       this.onDraft();
+      heard();
       saveDrafts();
     });
   }

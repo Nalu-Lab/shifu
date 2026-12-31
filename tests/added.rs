@@ -85,8 +85,8 @@ fn report_describes_real_hooks_and_configured_launches_without_executing_them() 
         assert!(generated.iter().any(|f| f["path"].as_str().unwrap().ends_with(suffix)));
     }
     let text = |args: &[&str]| String::from_utf8(f.run(args).stdout).unwrap();
-    assert!(!text(&[]).contains("Reach the other conversations"));
-    assert!(text(&["--context"]).contains("Reach the other conversations"));
+    assert!(!text(&[]).contains("Reach other chats by command"));
+    assert!(text(&["--context"]).contains("Reach other chats by command"));
     fs::write(&kimi, shifu::launch::kimi_config("", "/previous app/shifu").unwrap().unwrap()).unwrap();
     fs::write(&gravity, shifu::launch::antigravity_config("", "/previous app/shifu").unwrap().unwrap()).unwrap();
     let report = f.report(&["--json", "--context"]);

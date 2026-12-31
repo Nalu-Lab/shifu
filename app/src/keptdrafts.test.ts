@@ -10,7 +10,7 @@ async function start(store: Map<string, string>, setItem: (key: string, value: s
   vi.resetModules();
   listeners.clear();
   const { addDraftSource, onError } = await import("./store");
-  const { keepDrafts, leaveInNotice, saveDrafts } = await import("./keptdrafts");
+  const { keepDrafts, keepWhileSent, leaveInNotice, saveDrafts } = await import("./keptdrafts");
   const typed: ReturnType<typeof reply>[] = [], notices: string[] = [], errors: string[] = [];
   onError((message, keep) => void (keep ? notices : errors).push(message));
   addDraftSource(() => typed.map((draft) => ({ ...draft })));
@@ -18,7 +18,7 @@ async function start(store: Map<string, string>, setItem: (key: string, value: s
   expect(saveDrafts()).toBe(false);
   keepDrafts({ get length() { return store.size; }, key: (i) => [...store.keys()][i] ?? null,
     getItem: (key) => store.get(key) ?? null, setItem, removeItem: (key) => void store.delete(key) });
-  return { typed, notices, errors, leaveInNotice, saveDrafts };
+  return { typed, notices, errors, keepWhileSent, leaveInNotice, saveDrafts };
 }
 /** An event in the window, and what is done once the fields have taken it: no time goes by. */
 const happens = (kind: string, inTerminal = false) => {
@@ -48,6 +48,45 @@ it("shows at the next start what was typed and not sent, and again as it was unt
   third.notices.length = 0;
   happens("click");
   expect(store.size).toBe(0);
+});
+
+it("keeps what was sent until something took it: the next start shows it, and says that it may not have gone", async () => {
+  const store = new Map<string, string>();
+  const first = await start(store);
+  first.typed.push(reply("wait for CI", "a"));
+  happens("input");
+  // Sent: no draft any more, and nothing has answered yet.
+  first.typed.length = 0;
+  const heard = [first.keepWhileSent("a", "Login", "wait for CI"), first.keepWhileSent("a", "Login", "ship it")];
+  // At once: no timer has run.
+  expect([...store.values()].map((text) => /wait for CI|ship it/.exec(text)?.[0])).toEqual(["wait for CI", "ship it"]);
+  // Taken: nothing is left of that one.
+  heard[1]();
+  expect(first.saveDrafts()).toBe(true);
+  expect(store.size).toBe(1);
+  const second = await start(store);
+  expect(second.notices).toEqual([expect.stringMatching(/Login.*wait for CI/)]);
+  expect(second.notices[0]).toMatch(/可能没有发出去|may not have been sent/);
+});
+
+it("an answer that was refused keeps its entry while the storage takes nothing longer, whatever another one on its way does", async () => {
+  const store = new Map<string, string>();
+  let room = Infinity;
+  const { keepWhileSent, notices, saveDrafts } = await start(store, (key, value) => {
+    if (value.length > room) throw new Error("full");
+    store.set(key, value);
+  });
+  const long = "wait for CI, and then for the review of the head that is there by then";
+  const heard = [keepWhileSent("a", "Login", long), keepWhileSent("a", "Login", "ship it")];
+  // Enough for the short one, not for the notice that quotes the long one.
+  room = Math.min(...[...store.values()].map((text) => text.length));
+  notices.push(`Your answer “${long}” to “a” was not sent.`);
+  heard[0]();
+  expect(saveDrafts()).toBe(false);
+  heard[1]();
+  expect(saveDrafts()).toBe(false);
+  const after = await start(store);
+  expect(after.notices.some((text) => text.includes(long))).toBe(true);
 });
 
 it("writes at once what is typed, and forgets at once what is erased or sent", async () => {

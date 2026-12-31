@@ -46,6 +46,9 @@ fn new_claude_and_codex_receive_a_short_session_context() {
         assert!(context.contains("API/CLI") && context.contains("截图"));
         // A question stays until it is answered or taken back (#563), so its asker is told how to take one back.
         assert!(context.contains("shifu ask --you --option 选项... <问题>") && context.contains("--withdraw <编号>"), "{context}");
+        // It is asked in one place, the one with the buttons: not once more as the last line of the reply, which would be
+        // answered in words. That goes for what needs a permission too.
+        assert!(context.contains("要本人选择或许可只用 shifu ask --you") && context.contains("回复里不重复"), "{context}");
         // Measure the installed context independently of the worktree's build path.
         let installed = context.replacen(&shifu::launch::sh_quote(env!("CARGO_BIN_EXE_shifu")), "'/Applications/Shifu.app/Contents/Resources/bin/shifu'", 1);
         assert!(installed.chars().count() < 570, "{} characters", installed.chars().count());

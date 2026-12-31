@@ -5297,9 +5297,9 @@ body.fullscreen.side-hidden .team-bar {
 .ask-reply.ask-answered :is(.ask-option, .ask-other input, .ask-other button):disabled { opacity: 0.35; border-style: dashed; cursor: default; }
 .ask-reply.ask-answered .ask-option.ask-chosen:disabled { opacity: 1; border-style: solid; background: var(--bg-active); }
 .ask-option.ask-chosen::before { content: "\2713\00a0"; }
-/* The mark takes no room in a row: it could need another line, and the rows below would move. Nor does it reach out of the row,
-   whose edge is 10 px away. */
-.wait-row .ask-chosen { padding-inline: 5px; margin-right: -0.8em; }
+/* The mark takes no room in a row or under a terminal: it could need another line, and the rows below, or the terminal, would
+   move. Nor does it reach out of the row, whose edge is 10 px away. */
+:is(.wait-row, .tab-ask) .ask-chosen { padding-inline: 5px; margin-right: -0.8em; }
 .ask-option { max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ask-more { color: var(--text-2); font-size: 11px; align-self: center; }
 .ask-other { display: flex; gap: 4px; flex: 1 1 12em; min-width: 0; }
@@ -5309,11 +5309,15 @@ body.fullscreen.side-hidden .team-bar {
 .ask-status { flex: 1 1 100%; color: var(--text-2); overflow-wrap: anywhere; }
 .ask-status:empty { display: none; }
 .agent-drawer-top > .ask-reply { padding: 6px 8px; border-bottom: 1px solid var(--line); }
-/* The tab in front's question, hidden from Waiting for you as it was read: one line under its terminal. */
-.tab-ask { display: flex; flex: none; gap: 8px; align-items: center; padding: 4px 8px; border-top: 1px solid var(--line); }
-.tab-ask[hidden] { display: none; }
-.tab-ask > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tab-ask > button { flex: none; }
+/* The question of the tab in front, under its terminal (tabask.ts), whole: the agent does not say it again in its reply. What
+   a press says stands beside the field where there is room, so the terminal keeps its height. */
+.tab-ask { flex: none; }
+.tab-ask > .ask-reply { padding: 6px 8px; border-top: 1px solid var(--line); }
+.tab-ask .ask-question { display: block; max-height: 9em; overflow-y: auto; white-space: pre-wrap; }
+.tab-ask .ask-option { max-width: 100%; }
+.tab-ask .ask-status { flex: 0 1 auto; }
+.tab-ask .ask-open { display: none; }
+.tab-ask :disabled { pointer-events: none; }
 
 /* "Not now" (decision queue step 5): its times open over the rows below (above, at the foot of the list), so the row keeps
    its height and nothing moves under the pointer (onetap.ts). In a narrow sidebar with large text they are made no wider
