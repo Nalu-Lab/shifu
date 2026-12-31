@@ -116,6 +116,11 @@ pub struct Agent {
     /// hooks (`hook::apply_event`); absent in records from before it, whose wait then has no id until its next prompt.
     #[serde(default, skip_serializing_if = "WaitRecord::is_empty")]
     pub wait: WaitRecord,
+    /// The question to the person its last turns left behind, for its row to say once a turn that is not theirs has covered
+    /// it. Set by the hooks; no wait, count, notice or sleep goes by it. Absent in records from before it, and lost, with
+    /// nothing else, when an earlier version writes the record.
+    #[serde(default, skip_serializing_if = "crate::earlier::Earlier::is_empty")]
+    pub earlier: crate::earlier::Earlier,
 }
 
 /// Which wait a conversation is in, so an answer can be matched to exactly that wait later and refused once it is
@@ -301,7 +306,7 @@ impl Agent {
     /// (#313). Both relaunches (the app's and the workbench's) use it, on the record read under the record lock.
     pub fn relaunching(&self, status: Status, fresh: bool) -> Agent {
         let next = self.restarting(status);
-        if fresh { Agent { session_id: None, prompted: Some(false), ..next } } else { next }
+        if fresh { Agent { session_id: None, prompted: Some(false), earlier: Default::default(), ..next } } else { next }
     }
 
     /// The wait it is in, given the status it shows (`effective_status`): its kind and id, or `WaitKind::None` and no
@@ -1021,7 +1026,7 @@ mod tests {
             last_message: None, waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+            label: None, turn_done: false, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(), earlier: Default::default(),
         }
     }
 

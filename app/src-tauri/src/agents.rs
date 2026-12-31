@@ -94,6 +94,11 @@ pub struct AgentView {
     /// it, so the page offers none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<shifu::ask_you::Pending>,
+    /// The question it ended an earlier reply with and the person has not settled, though something else has begun a turn
+    /// since (`shifu::earlier`), also while the conversation waits on something else: the page says that first. Only its
+    /// rows say it: no list, count or notification goes by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked_earlier: Option<shifu::earlier::Question>,
 }
 
 /// A queue that has waited: how many messages, when the oldest was queued (Unix seconds; the page words the age),
@@ -179,6 +184,7 @@ pub fn build_view(
         restartable: shifu::app_session::restartable(agent),
         held: None,
         ask: None,
+        asked_earlier: agent.earlier.shown().cloned(),
     }
 }
 
@@ -1444,7 +1450,7 @@ mod tests {
             model: None,
             effort: None,
             label: None,
-            turn_done: false, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+            turn_done: false, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(), earlier: Default::default(),
         }
     }
 
@@ -1462,6 +1468,22 @@ mod tests {
         assert_eq!(view.icon_kind, Some("minimax-code"));
         record.command = "another-cli".into();
         assert_eq!(build_view(&record, &HashMap::new(), None, None).icon_kind, None);
+    }
+
+    /// The page reads it off the view, so a view that differs in nothing else is sent.
+    #[test]
+    fn the_question_asked_earlier_reaches_the_page_while_a_later_turn_covers_it() {
+        let view = |earlier: serde_json::Value| {
+            let mut record = agent("a", Status::Running, Some("%1"));
+            record.earlier = serde_json::from_value(earlier).unwrap();
+            build_view(&record, &panes(&[("%1", false)]), None, None)
+        };
+        let question = |covered: bool| serde_json::json!({"question": {"id": "w-1", "text": "Merge it?", "at": 40, "covered": covered}});
+        let (none, waits, covered) = (view(serde_json::json!({})), view(question(false)), view(question(true)));
+        assert_eq!(covered.asked_earlier.as_ref().map(|q| (q.id.as_str(), q.text.as_str(), q.at)), Some(("w-1", "Merge it?", 40)));
+        assert!(same_for_page(&[none], std::slice::from_ref(&waits)), "one it still waits on is said by the wait");
+        assert!(!serde_json::to_string(&waits).unwrap().contains("asked_earlier"));
+        assert!(!same_for_page(&[waits], &[covered]));
     }
 
     #[test]

@@ -163,6 +163,13 @@ async fn rest_wait(name: String, wait_id: String) -> Result<(), String> {
     off_main(move || shifu::rest::let_rest(&name, &wait_id, &shifu::tmux::Tmux::from_env().known_panes()?)).await?
 }
 
+/// The × beside a question that a conversation's row says it asked earlier: takes question `id` off it, in its record.
+/// False, with nothing written, when that is not the question it says (any more).
+#[tauri::command]
+async fn dismiss_question(name: String, id: String) -> Result<bool, String> {
+    off_main(move || shifu::earlier::dismiss(&name, &id)).await?
+}
+
 /// Tasks awaiting the master's sign-off, listed read-only in Waiting for you: signing is `shifu sign --master`, typed
 /// by the person in a terminal of their own, never from the window.
 #[tauri::command]
@@ -1304,6 +1311,7 @@ fn main() {
             answer_ask,
             snooze_wait,
             rest_wait,
+            dismiss_question,
             signoffs_awaiting,
             ask_answer_status,
             goals_get,

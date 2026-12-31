@@ -18,6 +18,7 @@ pub mod web;
 pub mod codex_questions;
 pub mod commands;
 pub mod computer;
+pub mod earlier;
 pub mod end;
 pub mod find;
 pub mod hook;

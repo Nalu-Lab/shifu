@@ -165,7 +165,7 @@ fn conversation_env(socket: &str, home: &Path, name: &str, status: Status, sessi
         status, status_since: 1, window_id: Some(window.into()), pane_id: Some(pane.into()), session_id: session.map(Into::into),
         last_message: Some("done".into()), waiting_for: None, approval: None, model: None, effort: None, label: None,
         // As the new hook writes a finished turn.
-        turn_done: status == Status::NeedsReply, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
+        turn_done: status == Status::NeedsReply, silent: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(), earlier: Default::default(),
     };
     agent::save(&record).unwrap();
     (agent::load(name).unwrap().unwrap(), pid)
@@ -507,7 +507,7 @@ exec /bin/sleep 30
             name: name.into(), kind: Kind::Codex, command: command.into(), cwd: home.to_string_lossy().into(), created_at: 1,
             status: Status::Exited, status_since: 1, window_id: None, pane_id: pane, session_id: Some(format!("saved-{name}")),
             last_message: Some("Done".into()), waiting_for: None, approval: None, model: None, effort: None, label: None,
-            turn_done: false, silent: false, prompted: Some(true), asleep: true, pending_work: false, rev: 0, wait: Default::default(),
+            turn_done: false, silent: false, prompted: Some(true), asleep: true, pending_work: false, rev: 0, wait: Default::default(), earlier: Default::default(),
         };
         // An input parked for this session should survive both failures even if the
         // old server is gone and a failed attempt gets a different pane number.
@@ -589,7 +589,7 @@ fn only_the_selected_member_and_current_launch_can_confirm_a_resume() {
         name: name.into(), kind: Kind::Codex, command: program.display().to_string(), cwd: cwd.into(), created_at: 100,
         status: Status::Exited, status_since: 100, window_id: None, pane_id: None, session_id: Some("saved-id".into()),
         last_message: Some("Done".into()), waiting_for: None, approval: None, model: None, effort: None, label: None,
-        turn_done: false, silent: false, prompted: Some(true), asleep: true, pending_work: false, rev: 0, wait: Default::default(),
+        turn_done: false, silent: false, prompted: Some(true), asleep: true, pending_work: false, rev: 0, wait: Default::default(), earlier: Default::default(),
     };
     for member in members {
         agent::save(&Agent { name: member.into(), ..record.clone() }).unwrap();

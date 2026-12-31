@@ -50,6 +50,7 @@ export const parts = [
     "tests/phone-reply.test.mjs": 9,
     "tests/update-card.test.mjs": 6,
     "tests/image-beside.test.mjs": 5,
+    "tests/asked-earlier.test.mjs": 15,
     "tests/guide-recorded.test.mjs": 4,
     "tests/task-record.test.mjs": 3,
     "tests/large-drop.test.mjs": 2,

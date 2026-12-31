@@ -18,6 +18,9 @@ export const snoozeWait = (name: string, waitId: string, until: number) => invok
 /** "Done, let it rest" (#542): ends wait `waitId` of `name`, a finished turn that asks nothing; refused with
  *  "stale_wait" when that is no longer its wait. */
 export const restWait = (name: string, waitId: string) => invoke<void>("rest_wait", { name, waitId });
+/** Takes question `id`, which the row of `name` says was asked earlier, off it (src/earlier.rs). False, with nothing done,
+ *  when that is not the question it says (any more). */
+export const dismissQuestion = (name: string, id: string) => invoke<boolean>("dismiss_question", { name, id });
 /** Tasks awaiting the master's sign-off, listed read-only in Waiting for you. */
 export const signoffsAwaiting = () => invoke<AwaitingSignoff[]>("signoffs_awaiting");
 export const agentsList = async () => asAgentsSnapshot(await invoke<AgentsSnapshot | AgentView[]>("agents_list"));
