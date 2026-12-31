@@ -306,13 +306,29 @@ fn a_question_that_ended_a_reply_is_kept_until_the_person_writes_or_dismisses_it
     notice(3);
     assert_eq!(home.earlier(), kept(&id, "Shall I close it instead?"));
     home.stop("The build is green.");
-    // Another conversation's message, typed in by Shifu, and what the turn it began asks of that conversation.
+    // Another conversation tells it something, typed in by Shifu, and gets no reply: what that turn ends on is the person's.
     home.run(Some("claude-other"), &["tell", ME, "--queue", "--id", "from-other", "PR 13 is ready too"], "");
     let told = home.deliver();
     home.prompt(json!({"prompt": told.strip_suffix("\n<Enter>\n").unwrap(), "source": "user"}));
-    let other = closing("Which PR do you mean?");
-    notice(4);
     assert_eq!(home.earlier(), kept(&id, "Shall I close it instead?"));
+    let id = closing("PR 13 is ready. Shall I merge that one?");
+    notice(4);
+    assert_eq!(home.earlier(), kept(&id, "PR 13 is ready. Shall I merge that one?"));
+    home.stop("Noted.");
+    // It asks, and waits for the reply: what that turn ends on is for it.
+    let asking = home.start(Some("claude-other"), &["ask", ME, "--wait", "0", "Is PR 12 yours?"], "");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut typed = home.deliver();
+    while typed == told && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        typed = home.deliver();
+    }
+    assert!(asking.wait_with_output().unwrap().status.success());
+    let asked = typed.strip_prefix(&told).and_then(|new| new.strip_suffix("\n<Enter>\n")).unwrap();
+    home.prompt(json!({"prompt": asked, "source": "user"}));
+    let other = closing("Which PR do you mean?");
+    notice(6);
+    assert_eq!(home.earlier(), kept(&id, "PR 13 is ready. Shall I merge that one?"));
     // Dismissed as the question the row showed, once, and not by a press meant for another one.
     assert_eq!(shifu::earlier::dismiss(ME, &other), Ok(false));
     assert_eq!(shifu::earlier::dismiss("claude-other", &id), Ok(false));

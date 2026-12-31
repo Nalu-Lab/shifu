@@ -9,7 +9,7 @@ import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
 import { AGENT_MIME, agentsList, appName, dismissQuestion, searchConversations, type BotId, type BotProfile, type ResidentBot } from "./api";
 import { findAgents, type Found, highlight, type Hit, transcriptSearch } from "./search";
-import { type AgentView, agentLabel, ageText, askedEarlier, heldSummary, heldText, rowSubline, shownAsk, statusHint, statusLabel, waitSince } from "./format";
+import { type AgentView, agentLabel, ageText, askedEarlier, heldSummary, heldText, menuUp, rowSubline, shownAsk, statusHint, statusLabel, waitSince } from "./format";
 import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
@@ -321,8 +321,9 @@ function tell(row: HTMLElement, ...lines: string[]): void {
   row.setAttribute("aria-label", said.join(tr("，", ", ")));
 }
 
-/** One conversation's row: its name and age, and on a second line the question it asked earlier, else what it said last. Built once and updated in place so
- *  a drag in progress is not cancelled by a refresh. With `taskHooks` it stands for a task, under the task's name. */
+/** One conversation's row: its name and age, and on a second line what it waits on or said last, or a question it asked
+ *  earlier. Built once and updated in place so a drag in progress is not cancelled by a refresh. With `taskHooks` it stands
+ *  for a task, under the task's name. */
 class Row {
   readonly element = el("div", "row");
   readonly name = el("span", "row-name");
@@ -445,8 +446,11 @@ class Row {
     this.element.classList.toggle("active", highlight);
     setText(this.name, label);
     setText(this.age, ageText(now - agent.status_since));
-    const said = rowSaid(agent, wait, now), asked = askedEarlier(agent);
-    this.question = agent.asked_earlier?.id ?? null;
+    const said = rowSaid(agent, wait, now);
+    // What it waits on now comes first: an approval, a menu of its own, an open `shifu ask --you`. Until that is over the
+    // question asked earlier is on hover only, and the row is what it would be without one.
+    const asked = menuUp(agent) || shownAsk(agent) ? "" : askedEarlier(agent);
+    this.question = asked ? agent.asked_earlier!.id : null;
     setText(this.words, asked || said || rowSubline(agent, now, label) || statusLabel(status));
     this.dismiss.hidden = !asked;
     this.dismiss.setAttribute("aria-label", asked ? tr(`不再提示：${asked}`, `Dismiss: ${asked}`) : "");
@@ -455,7 +459,7 @@ class Row {
     this.held.set(agent.held?.count ?? 0, held);
     const title = agentLabel(agent);
     const memory = agentMemory(agent.name);
-    tell(this.element, label, askedEarlier(agent, now), wait ? tr("在等你", "Waiting for you") : "", said, [statusLabel(status), statusHint(status)].filter(Boolean).join(tr("：", ": ")),
+    tell(this.element, label, wait ? tr("在等你", "Waiting for you") : "", said, askedEarlier(agent, now), [statusLabel(status), statusHint(status)].filter(Boolean).join(tr("：", ": ")),
       title === label ? "" : title, [agent.cwd, agent.branch].filter(Boolean).join("  "),
       memory ? `${agent.name}  ${tr(`内存 ${memory}`, `Memory ${memory}`)}` : agent.name, held);
   }

@@ -1,8 +1,14 @@
 //! A question an agent ended its reply with stays on its conversation's row after a later turn covered it.
 //!
 //! The rule: when a turn of a conversation ended on a question to the person and something other than the person began the
-//! next turn, the row keeps saying that question, marked as asked earlier, until the person writes in that conversation,
-//! dismisses it, or a newer closing question takes its place.
+//! next turn, the row says that question, marked as asked earlier, whenever the conversation waits on no approval, no menu
+//! of its own and no open `shifu ask --you` question, until the person writes in that conversation, dismisses it, or a newer
+//! closing question to them takes its place. What waits now is the page's to tell (sidebar.ts); all the rest is here.
+//!
+//! A closing question is to the person, but for two kinds of turn. One that another conversation's `shifu ask` began: that
+//! conversation gets the reply. And one that any other message they did not write began, where they have never written
+//! (`WaitRecord::person`): a helper that only other conversations talk to has nobody to ask. Such a message, a report or
+//! work handed over, only tells something, and nobody gets the reply: a lead that asks after it asks the person.
 //!
 //! The record keeps it in a field of its own (`Agent::earlier`), beside the waits and never one of them: nothing that
 //! waits, counts, notifies, sleeps, ends or goes to Past Tasks reads it. The hooks alone set it (`after`), so a sleep, a
@@ -10,8 +16,8 @@
 //!
 //! It is kept only where Shifu knows what happened. A turn that nothing says who began counts as the person's, and the
 //! question goes, as every covered question did before. So does one that they began by answering a `shifu ask --you`
-//! question. What a turn ends on is not to the person when a message they did not write began that turn. And beside an open
-//! `shifu ask --you` question a closing line is taken for the same question, which has a life of its own (`ask_you`).
+//! question. And beside an open `shifu ask --you` question a closing line is taken for the same question, which has a life
+//! of its own (`ask_you`).
 
 use crate::agent::{self, Agent, Res};
 use crate::hook::{By, HookInput, is_turn, new_session};
@@ -21,7 +27,7 @@ use serde::{Deserialize, Serialize};
 /// What a conversation's last turns left behind (`Agent::earlier`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Earlier {
-    /// A message the person did not write began the turn it is in, or was in last: what that turn asks is not asked of them.
+    /// What the turn it is in, or was in last, ends on is not asked of the person, by what began that turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     for_other: bool,
     /// The last question a turn ended on that was the person's to answer, while nothing has settled it.
@@ -61,9 +67,11 @@ pub(crate) fn after(before: &Agent, next: &Agent, event: &str, input: &HookInput
     let mut now = if new_session(before, event, input) { Earlier::default() } else { before.earlier.clone() };
     if matches!(event, "UserPromptSubmit" | "PreInvocation") {
         match input.begun {
+            Some(By::Asker) => now.for_other = true,
             // Told in the middle of a turn, it does not say whose that turn is.
-            Some(By::Program) => now.for_other &= before.status == Status::Running,
-            Some(By::Message) => now.for_other = true,
+            Some(By::Program | By::Message) if before.status == Status::Running && now.for_other => {}
+            Some(By::Program) => now.for_other = false,
+            Some(By::Message) => now.for_other = before.wait.person == 0,
             Some(By::Person | By::Answer) | None => return Earlier::default(),
         }
         if let Some(question) = &mut now.question { question.covered = true; }

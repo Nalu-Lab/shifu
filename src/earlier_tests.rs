@@ -33,8 +33,10 @@ impl Chat {
         if raw.get("session_id").is_none() { raw["session_id"] = json!(self.agent.session_id); }
         let raw = raw.to_string();
         let without = |agent: &Agent| Agent { earlier: Default::default(), ..agent.clone() };
-        let next = apply_event(&self.agent, event, &HookInput { begun, ask_open, ..parse_input(&raw) }, self.clock);
+        let mut next = apply_event(&self.agent, event, &HookInput { begun, ask_open, ..parse_input(&raw) }, self.clock);
         assert_eq!(without(&next), without(&apply_event(&without(&self.agent), event, &parse_input(&raw), self.clock)), "{event} {raw}");
+        // As `hook::handle` counts it.
+        next.wait.person += u64::from(begun == Some(By::Person));
         let written: Agent = serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap();
         assert_eq!(written, next);
         self.agent = next;
@@ -87,7 +89,7 @@ impl Chat {
 
 #[test]
 fn a_question_that_a_later_turn_covered_is_said_until_the_person_writes() {
-    for by in [By::Program, By::Message] {
+    for by in [By::Program, By::Message, By::Asker] {
         let mut chat = Chat::new();
         chat.turn(By::Person, "Merge it?");
         assert_eq!((chat.says(), chat.agent.waiting_for.as_deref()), (None, Some("Merge it?")), "it still waits on that question");
@@ -115,13 +117,18 @@ fn a_question_that_a_later_turn_covered_is_said_until_the_person_writes() {
 #[test]
 fn only_a_question_to_the_person_is_kept() {
     let says = |chat: &Chat| chat.says().map(str::to_string);
-    // The turn that asked was another conversation's.
-    assert_eq!(says(Chat::new().turn(By::Message, "Which branch do you mean?").prompt(By::Program)), None);
-    // So it was when its program told it something on the way, and once another conversation spoke in the person's turn.
-    assert_eq!(says(Chat::new().prompt(By::Message).prompt(By::Program).stop("Which branch?").prompt(By::Program)), None);
-    assert_eq!(says(Chat::new().prompt(By::Person).prompt(By::Message).stop("Which branch?").prompt(By::Program)), None);
-    // A turn of the agent's own after it is not.
-    assert_eq!(says(Chat::new().turn(By::Message, "Started it.").turn(By::Program, "It failed. Try again?").prompt(By::Program)), Some("It failed. Try again?".into()));
+    // The turn that asked was another conversation's `shifu ask`, whether the person ever wrote there or not.
+    let led = || { let mut chat = Chat::new(); chat.turn(By::Person, "On it."); chat };
+    for start in [Chat::new, led] {
+        assert_eq!(says(start().turn(By::Asker, "Which branch do you mean?").prompt(By::Program)), None);
+        // So it was when something was told on the way, and once another conversation asked in the person's turn.
+        for told in [By::Program, By::Message] {
+            assert_eq!(says(start().prompt(By::Asker).prompt(told).stop("Which branch?").prompt(By::Program)), None, "{told:?}");
+        }
+        assert_eq!(says(start().prompt(By::Person).prompt(By::Asker).stop("Which branch?").prompt(By::Program)), None);
+        // A turn of the agent's own after it is not.
+        assert_eq!(says(start().turn(By::Asker, "Started it.").turn(By::Program, "It failed. Try again?").prompt(By::Program)), Some("It failed. Try again?".into()));
+    }
     // Asked with `shifu ask --you` as well, in its last line or without one.
     for raw in [json!({"last_assistant_message": "I asked you in Shifu: merge it?"}), json!({"last_assistant_message": null})] {
         let mut chat = Chat::new();
@@ -134,6 +141,27 @@ fn only_a_question_to_the_person_is_kept() {
     assert_eq!(says(chat.stop("Done.").prompt(By::Program)), None);
 }
 
+/// `shifu tell`, a report back, work handed over or a note of Shifu's own only tells something: nobody there gets the reply.
+#[test]
+fn a_question_that_ends_a_turn_a_message_began_is_to_the_person_who_has_written_there() {
+    // A lead that a worker reports to. What it asks takes the place of what it asked before.
+    let mut lead = Chat::new();
+    lead.turn(By::Person, "Shall I start with the tests?").turn(By::Message, "The report is in. Shall I merge it?");
+    assert_eq!((lead.says(), lead.agent.asks_person()), (None, true), "it waits on the newer one");
+    for by in [By::Message, By::Asker, By::Program] {
+        assert_eq!(lead.prompt(by).says(), Some("The report is in. Shall I merge it?"), "{by:?}");
+        lead.stop("Noted.");
+    }
+    // They wrote before a /clear, a sleep or in the very turn it came into.
+    assert_eq!(lead.event("SessionStart", json!({"source": "clear"})).says(), None);
+    assert_eq!(lead.turn(By::Message, "Shall I tag it?").sleep().wake().prompt(By::Message).says(), Some("Shall I tag it?"));
+    assert_eq!(Chat::new().prompt(By::Person).prompt(By::Message).stop("Which one first?").prompt(By::Message).says(), Some("Which one first?"));
+    // A helper that only other conversations talk to: nobody to ask, until the person writes there.
+    let mut helper = Chat::new();
+    assert_eq!(helper.turn(By::Message, "Which branch do you mean?").turn(By::Message, "Done. Anything else?").prompt(By::Program).says(), None);
+    assert_eq!(helper.stop("Done.").turn(By::Person, "Yes.").turn(By::Message, "Shall I merge it?").prompt(By::Message).says(), Some("Shall I merge it?"));
+}
+
 #[test]
 fn a_newer_closing_question_to_the_person_takes_its_place() {
     let mut chat = Chat::new();
@@ -141,7 +169,7 @@ fn a_newer_closing_question_to_the_person_takes_its_place() {
     assert_eq!((chat.says(), chat.agent.asks_person()), (None, true), "the row waits on the newer one");
     assert_eq!(chat.prompt(By::Program).says(), Some("It is green now. Shall I tag it?"));
     // One asked of another conversation does not.
-    assert_eq!(chat.stop("Noted.").turn(By::Message, "Which tag do you mean?").says(), Some("It is green now. Shall I tag it?"));
+    assert_eq!(chat.stop("Noted.").turn(By::Asker, "Which tag do you mean?").says(), Some("It is green now. Shall I tag it?"));
     // One asked with `shifu ask --you` too is shown by itself.
     chat.prompt(By::Program).hook("Stop", json!({"last_assistant_message": "Which tag?"}), None, true);
     assert_eq!(chat.says(), None);
@@ -265,19 +293,25 @@ enum Fact {
 /// The question the rule says the row says, from all that happened.
 fn due(facts: &[Fact]) -> Option<String> {
     let start = facts.iter().rposition(|fact| matches!(fact, Fact::Forgotten)).map_or(0, |at| at + 1);
-    let facts = &facts[start..];
-    // Whose turn the one at `at` was: of the last prompt before it that says so.
-    let others = |at: usize| facts[..at].iter().rev().find_map(|fact| match fact {
-        Fact::Prompt { by: Some(By::Program), within: true } => None,
-        Fact::Prompt { by, .. } => Some(*by == Some(By::Message)),
-        Fact::Untold => Some(false),
-        _ => None,
-    }).unwrap_or(false);
-    let last = (0..facts.len()).rev().find(|&at| matches!(facts[at], Fact::Asked { .. }) && !others(at))?;
+    // A new session or an earlier version forgets no prompt of theirs.
+    let wrote = |before: usize| facts[..before].iter().any(|fact| matches!(fact, Fact::Prompt { by: Some(By::Person), .. }));
+    // Whether the turn that `at` is in was another's: by the prompts before it, from the last one that began a turn.
+    let others = |at: usize| {
+        let turn = &facts[start..at];
+        let began = turn.iter().rposition(|fact| matches!(fact, Fact::Untold | Fact::Prompt { within: false, .. })).unwrap_or(0);
+        turn.iter().enumerate().skip(began).fold(false, |others, (i, fact)| match fact {
+            Fact::Prompt { by: Some(By::Asker), .. } => true,
+            Fact::Prompt { by: Some(By::Message), within } => (others && *within) || !wrote(start + i),
+            Fact::Prompt { by: Some(By::Program), within } => others && *within,
+            Fact::Prompt { .. } | Fact::Untold => false,
+            _ => others,
+        })
+    };
+    let last = (start..facts.len()).rev().find(|&at| matches!(facts[at], Fact::Asked { .. }) && !others(at))?;
     let Fact::Asked { line, ask: false } = &facts[last] else { return None };
     let since = &facts[last + 1..];
     let settled = since.iter().any(|fact| match fact {
-        Fact::Prompt { by, .. } => !matches!(by, Some(By::Program | By::Message)),
+        Fact::Prompt { by, .. } => !matches!(by, Some(By::Program | By::Message | By::Asker)),
         Fact::Untold | Fact::Dismissed => true,
         _ => false,
     });
@@ -295,7 +329,14 @@ fn seeded_random_walk_the_row_says_the_covered_question_and_nothing_else() {
         let mut chat = Chat::new();
         let mut facts: Vec<Fact> = Vec::new();
         let (mut n, mut sessions) = (0, 1);
+        // What the last prompt was, for the counts.
+        let mut began: Option<By> = None;
         let mut ids: Vec<String> = Vec::new();
+        // Nobody but other conversations writes to a helper.
+        let helper = round % 3 == 0;
+        let mut wrote = false;
+        // The last turn ended on a question of its own, and a message had begun it.
+        let mut asked_after_message = false;
         for step in 0..steps {
             let before = chat.says().map(str::to_string);
             let mut note = |what: &'static str, when: bool| if when { *reached.entry(what).or_default() += 1; };
@@ -306,12 +347,18 @@ fn seeded_random_walk_the_row_says_the_covered_question_and_nothing_else() {
                 || (status == Status::NeedsReply && chat.agent.wait.current.as_ref().is_none_or(|wait| is_turn(wait.kind)));
             let did = match random.below(if working { 14 } else { 11 }) {
                 0..=2 => {
-                    let by = random.of(&[Some(By::Program), Some(By::Program), Some(By::Program), Some(By::Message), Some(By::Message), Some(By::Person), Some(By::Answer), None]);
+                    let by = random.of(&[Some(By::Program), Some(By::Program), Some(By::Message), Some(By::Message), Some(By::Message), Some(By::Asker), Some(By::Person), Some(By::Answer), None]);
+                    if helper && by == Some(By::Person) { continue }
+                    wrote |= by == Some(By::Person);
+                    began = by;
+                    let by_message = std::mem::take(&mut asked_after_message);
                     // A turn whose end was not told of can be going on for all Shifu knows.
                     facts.push(Fact::Prompt { by, within: working });
                     chat.hook("UserPromptSubmit", json!({"prompt": "go on"}), by, false);
                     note("a notice covered it", before.is_none() && chat.says().is_some() && by == Some(By::Program));
                     note("a message covered it", before.is_none() && chat.says().is_some() && by == Some(By::Message));
+                    note("a shifu ask covered it", before.is_none() && chat.says().is_some() && by == Some(By::Asker));
+                    note("kept from a turn a message began", before.is_none() && chat.says().is_some() && by_message);
                     note("stays through a later turn", before.is_some() && chat.says().is_some());
                     note("the person wrote", before.is_some() && by == Some(By::Person));
                     note("the person answered in Shifu", before.is_some() && by == Some(By::Answer));
@@ -401,6 +448,9 @@ fn seeded_random_walk_the_row_says_the_covered_question_and_nothing_else() {
                     let asks = line.ends_with('?');
                     if asks { facts.push(Fact::Asked { line: line.clone(), ask }); }
                     chat.hook("Stop", json!({"last_assistant_message": line}), None, asks && ask);
+                    asked_after_message = asks && !ask && began == Some(By::Message);
+                    note("a helper asked after a message", asked_after_message && !wrote);
+                    note("asked by a shifu ask", asks && !ask && began == Some(By::Asker));
                     if asks { ids.push(chat.agent.wait.current.clone().unwrap().id); }
                     note("beside a finished turn", !asks && chat.says().is_some());
                     note("beside a question to another conversation", asks && chat.says().is_some());
@@ -416,6 +466,6 @@ fn seeded_random_walk_the_row_says_the_covered_question_and_nothing_else() {
     }
     let seen: Vec<String> = reached.iter().map(|(what, times)| format!("{times:6}  {what}")).collect();
     println!("kept question walk: {} steps, {} kinds of state\n{}", rounds as usize * steps, reached.len(), seen.join("\n"));
-    assert_eq!(reached.len(), 19, "{}", seen.join("\n"));
+    assert_eq!(reached.len(), 23, "{}", seen.join("\n"));
     assert!(reached.values().all(|times| *times >= 10), "{}", seen.join("\n"));
 }

@@ -95,7 +95,8 @@ pub struct AgentView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<shifu::ask_you::Pending>,
     /// The question it ended an earlier reply with and the person has not settled, though something else has begun a turn
-    /// since (`shifu::earlier`). Only its rows say it: no list, count or notification goes by it.
+    /// since (`shifu::earlier`), also while the conversation waits on something else: the page says that first. Only its
+    /// rows say it: no list, count or notification goes by it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked_earlier: Option<shifu::earlier::Question>,
 }

@@ -50,8 +50,8 @@ export interface AgentView {
    *  decides when there is one, whatever the conversation does; `shownAsk` says when the window shows it. */
   ask?: { id: string; question: string; options: string[]; at?: number } | null;
   /** The question it ended an earlier reply with, at `at` (Unix seconds), which something other than the person has begun a
-   *  turn over since (src/earlier.rs). Its rows say it until the person writes there or dismisses it; nothing else goes
-   *  by it. */
+   *  turn over since (src/earlier.rs). Its rows say it until the person writes there or dismisses it, its own row on hover
+   *  only while it waits on something else (sidebar.ts); nothing else goes by it. */
   asked_earlier?: { id: string; text: string; at: number } | null;
   /** Claude's session id from the hooks; null before the first one. */
   session_id?: string | null;

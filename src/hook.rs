@@ -69,7 +69,10 @@ pub enum By {
     Answer,
     /// The agent's own program: a background task that finished, a wakeup, going on after a compaction.
     Program,
-    /// A message Shifu typed in that the person did not write: another conversation's, or a note of Shifu's own.
+    /// Another conversation, with `shifu ask`: the reply is for it.
+    Asker,
+    /// Any other message Shifu typed in that the person did not write: another conversation's `shifu tell` or report, or a
+    /// note of Shifu's own.
     Message,
 }
 
@@ -683,6 +686,7 @@ fn begun_by(home: &std::path::Path, agent: &Agent, input: &HookInput) -> By {
     match crate::inbox::writer(home, agent, prompt) {
         Writer::Person => By::Person,
         Writer::Answer => By::Answer,
+        Writer::Asker => By::Asker,
         Writer::Other => By::Message,
     }
 }
@@ -1541,7 +1545,7 @@ mod tests {
             for phase in ["delivering", "written", "received", "unknown"] {
                 row(id, phase, &|_| ());
                 // The answer is the person's all the same, but not a prompt they wrote.
-                let by = if id.starts_with("answer-") { By::Answer } else { By::Message };
+                let by = if id.starts_with("answer-") { By::Answer } else if id == "asked" { By::Asker } else { By::Message };
                 assert_eq!(begun(&a, &json!({"prompt": format!("{id}\n"), "source": "user"})), by, "{id} {phase}");
             }
             row(id, "received", &|row| row["hook_claimed"] = true.into());
@@ -1558,8 +1562,12 @@ mod tests {
         inbox::enqueue_sent(&home, &a, "both", "from-outside", Some("codex-b"), SentAs::Tell, None, None).unwrap();
         row("both", "written", &|_| ());
         assert!(theirs(json!({"prompt": "from-outside"})));
-        // So is anything while the queue cannot be read.
+        // Told and asked in the same words: one of the two waits for the reply.
+        inbox::enqueue_sent(&home, &a, "both-asked", "told", Some("codex-b"), SentAs::Ask, None, None).unwrap();
+        row("both-asked", "written", &|_| ());
         row("told", "written", &|row| row["hook_claimed"] = false.into());
+        assert_eq!(begun(&a, &json!({"prompt": "told"})), By::Asker);
+        // Anything is the person's while the queue cannot be read.
         assert!(!theirs(json!({"prompt": "told"})));
         std::fs::write(home.join("inbox/claude-p/broken.json"), "{").unwrap();
         assert!(theirs(json!({"prompt": "told"})));

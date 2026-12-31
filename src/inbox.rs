@@ -139,17 +139,20 @@ impl Input {
     /// answer to a question is the person's too, but it names that question and says nothing about a newer one.
     fn writer(&self) -> Writer {
         if crate::ask_you::question_of(&self.id, self.sent_as).is_some() { return Writer::Answer }
-        if self.wait_id.is_some() || (self.from.is_none() && self.sent_as.is_some()) { Writer::Person } else { Writer::Other }
+        if self.wait_id.is_some() || (self.from.is_none() && self.sent_as.is_some()) { return Writer::Person }
+        if self.sent_as == Some(SentAs::Ask) { Writer::Asker } else { Writer::Other }
     }
 }
 
-/// Who wrote a queued message (`Input::writer`).
+/// Who wrote a queued message (`Input::writer`). Of several messages in the same words, the first of these (`writer`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Writer {
     Person,
     /// The person, as the answer to a question of `shifu ask --you`.
     Answer,
-    /// Another conversation, or Shifu itself.
+    /// Another conversation, with `shifu ask`: it waits for the reply.
+    Asker,
+    /// Another conversation in any other way, or Shifu itself: it only tells something, and the reply goes to nobody.
     Other,
 }
 
