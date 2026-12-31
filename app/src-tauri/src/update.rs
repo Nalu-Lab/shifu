@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-/// The quiet check at launch runs at most this often.
+/// The quiet check, asked for after launch and every hour the window is open (update.ts), runs at most this often.
 const BACKGROUND_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// A check that has had no answer by then fails, so that a feed that stops answering ends on an error with Try Again
 /// rather than "Checking for updates…" for good (a manual check that is waiting takes further clicks, update.ts).
@@ -83,7 +83,7 @@ fn unsupported(exe: &Path) -> Option<(&'static str, &'static str)> {
     None
 }
 
-/// `update_check: false` in settings.json turns the launch check off; the menu item still works.
+/// `update_check: false` in settings.json turns the quiet check off; the menu item still works.
 fn background_enabled(home: &Path) -> bool {
     std::fs::read_to_string(home.join("settings.json")).ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -136,7 +136,7 @@ pub async fn update_check(app: AppHandle, cfg: State<'_, Config>, pending: State
         }
         return Ok(check);
     }
-    // Recorded before asking, so a launch without network does not retry on every start.
+    // Recorded before asking, so without network it is not tried again on every start and every hour.
     let _ = crate::config::write_atomic(&cfg.home.join("update-check.json"), &json!({ "checked_at": now }).to_string());
     let found = limited(CHECK_LIMIT, zh, app.updater().map_err(|e| e.to_string())?.check()).await?;
     match found {
