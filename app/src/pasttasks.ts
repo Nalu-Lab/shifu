@@ -230,7 +230,6 @@ export function pastTaskError(error: unknown): string {
   const reasons = new Map([
     ["unsent draft", tr("有未发送的草稿", "unsent draft")],
     ["Task changed during the check", tr("检查期间任务发生了变化", "Task changed during the check")],
-    ["Awaiting your sign-off", tr("等你签字", "Awaiting your sign-off")],
     ["Changes requested at sign-off", tr("签字时要求修改", "Changes requested at sign-off")],
     ["only Claude and Codex conversations can go to Past Tasks, so a task with this one in it cannot be moved", tr("只有 Claude 和 Codex 的对话能移入历史任务，有它在的任务移不了", "only Claude and Codex conversations can go to Past Tasks, so a task with this one in it cannot be moved")],
     ["original session identity is unavailable", tr("没有可核对的原会话身份", "original session identity is unavailable")],

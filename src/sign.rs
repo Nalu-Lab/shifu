@@ -256,9 +256,11 @@ fn read(home: &Path, id: &str) -> Res<Vec<SignOff>> {
         .collect()
 }
 
-/// Validated latest sign-off state for read-only task-list eligibility.
-pub fn task_state(home: &Path, id: &str) -> Res<Option<SignState>> {
-    Ok(read(home, id)?.last().map(SignState::of))
+/// What a task's sign-offs, checked as they are read, say to Past Tasks: how many its conversations have given, and whether
+/// the latest one, a conversation's or the master's, asks for changes.
+pub fn given(home: &Path, id: &str) -> Res<(usize, bool)> {
+    let history = read(home, id)?;
+    Ok((history.iter().filter(|record| record.by.is_some()).count(), history.last().is_some_and(|record| record.verdict == Verdict::Changes)))
 }
 
 fn append(home: &Path, rec: &SignOff, expected: Option<&[SignOff]>) -> Res<()> {
