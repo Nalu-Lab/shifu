@@ -7,14 +7,14 @@ import { NotNow } from "./notnow";
 import { botNameError, type PickerRole, showBotPicker } from "./botpicker";
 import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
-import { AGENT_MIME, appName, searchConversations, type BotId, type BotProfile, type ResidentBot } from "./api";
+import { AGENT_MIME, agentsList, appName, dismissQuestion, searchConversations, type BotId, type BotProfile, type ResidentBot } from "./api";
 import { findAgents, type Found, highlight, type Hit, transcriptSearch } from "./search";
-import { type AgentView, agentLabel, ageText, heldSummary, heldText, rowSubline, shownAsk, statusHint, statusLabel, waitSince } from "./format";
+import { type AgentView, agentLabel, ageText, askedEarlier, heldSummary, heldText, rowSubline, shownAsk, statusHint, statusLabel, waitSince } from "./format";
 import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, type Draft, findAgent, isWindowFocused, markRead, onError, reportError, reportNotice, subscribe } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, addDraftSource, type Draft, findAgent, isWindowFocused, markRead, onError, receiveAgents, reportError, reportNotice, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -304,9 +304,10 @@ let draggingRow: { task: string; agent: string } | null = null;
 const TWO_LINES_SECS = 12 * 3600;
 
 /** How a conversation row under the projects looks: it is bold while its conversation is in Waiting for you (`waits`),
- *  and has two lines while that changed lately (`since`). So no press moves another row. */
-function shape(row: HTMLElement, second: HTMLElement, waits: boolean, since: number, now: number): void {
-  const two = now - since < TWO_LINES_SECS;
+ *  and has two lines while that changed lately (`since`) or it says a question asked earlier (`asked`). So no press moves
+ *  another row. */
+function shape(row: HTMLElement, second: HTMLElement, waits: boolean, asked: boolean, since: number, now: number): void {
+  const two = asked || now - since < TWO_LINES_SECS;
   row.classList.toggle("needs-you", waits);
   row.classList.toggle("two-line", two);
   second.hidden = !two;
@@ -320,7 +321,7 @@ function tell(row: HTMLElement, ...lines: string[]): void {
   row.setAttribute("aria-label", said.join(tr("，", ", ")));
 }
 
-/** One conversation's row: its name and age, and on a second line what it said last. Built once and updated in place so
+/** One conversation's row: its name and age, and on a second line the question it asked earlier, else what it said last. Built once and updated in place so
  *  a drag in progress is not cancelled by a refresh. With `taskHooks` it stands for a task, under the task's name. */
 class Row {
   readonly element = el("div", "row");
@@ -332,6 +333,13 @@ class Row {
   private readonly leadTag = el("span", "row-lead", tr("组长", "Lead"));
   private readonly age = el("span", "row-age");
   private readonly words = el("div", "row-words");
+  /** Takes the question asked earlier off the row. */
+  private readonly dismiss = el("button", "row-dismiss");
+  /** The id of that question; null when the row says none. */
+  private question: string | null = null;
+  /** When the person last dismissed one (Unix seconds): the row keeps its second line as after any change, so that the press
+   *  moves no other row. */
+  private dismissedAt = 0;
 
   constructor(
     readonly agentName: string,
@@ -347,7 +355,21 @@ class Row {
     this.leadTag.title = tr("其他对话向它汇报；打开任务时先到它。右键别的对话可「设为组长」。",
       "The others report to it, and opening the task lands here. Right-click another conversation to make it the lead.");
     head.append(this.dot, this.mark, who, this.held.element, ...(taskHooks?.fresh ? [taskHooks.fresh.element] : []), this.age);
-    this.element.append(head, this.words);
+    this.dismiss.type = "button";
+    this.dismiss.innerHTML = cross;
+    this.dismiss.title = tr("不再提示这个问题", "Dismiss this question");
+    // A press takes off the question that was there when it began.
+    bindPress(this.dismiss, () => this.question);
+    this.dismiss.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const pressed = takePress(this.dismiss, e);
+      if (pressed !== MOVED) void this.dismissEarlier(pressed ?? this.question);
+    });
+    // On a task's row a double click renames the task.
+    this.dismiss.addEventListener("dblclick", (e) => e.stopPropagation());
+    const foot = el("div", "row-foot");
+    foot.append(this.words, this.dismiss);
+    this.element.append(head, foot);
     this.element.classList.toggle("row-task", !!taskHooks);
 
     // Once for a double click: its first click may have been on a folded task, whose rows come up under the pointer.
@@ -375,6 +397,18 @@ class Row {
   private open(): void {
     if (this.taskHooks) this.actions.selectTask(this.taskId);
     else this.actions.focusAgent(this.taskId, this.agentName);
+  }
+
+  /** The backend takes question `id` off only while it is the one the record says; the list is read again at once. */
+  private async dismissEarlier(id: string | null): Promise<void> {
+    if (!id || id !== this.question) return;
+    this.dismissedAt = nowSecs();
+    try {
+      await dismissQuestion(this.agentName, id);
+      receiveAgents(await agentsList());
+    } catch (e) {
+      reportError(e);
+    }
   }
 
   /** The same menu as the agent's tab. */
@@ -411,14 +445,17 @@ class Row {
     this.element.classList.toggle("active", highlight);
     setText(this.name, label);
     setText(this.age, ageText(now - agent.status_since));
-    const said = rowSaid(agent, wait, now);
-    setText(this.words, said || rowSubline(agent, now, label) || statusLabel(status));
-    shape(this.element, this.words, !!wait, agent.status_since, now);
+    const said = rowSaid(agent, wait, now), asked = askedEarlier(agent);
+    this.question = agent.asked_earlier?.id ?? null;
+    setText(this.words, asked || said || rowSubline(agent, now, label) || statusLabel(status));
+    this.dismiss.hidden = !asked;
+    this.dismiss.setAttribute("aria-label", asked ? tr(`不再提示：${asked}`, `Dismiss: ${asked}`) : "");
+    shape(this.element, this.words, !!wait, !!asked, Math.max(agent.status_since, this.dismissedAt), now);
     const held = heldText(agent, now);
     this.held.set(agent.held?.count ?? 0, held);
     const title = agentLabel(agent);
     const memory = agentMemory(agent.name);
-    tell(this.element, label, wait ? tr("在等你", "Waiting for you") : "", said, [statusLabel(status), statusHint(status)].filter(Boolean).join(tr("：", ": ")),
+    tell(this.element, label, askedEarlier(agent, now), wait ? tr("在等你", "Waiting for you") : "", said, [statusLabel(status), statusHint(status)].filter(Boolean).join(tr("：", ": ")),
       title === label ? "" : title, [agent.cwd, agent.branch].filter(Boolean).join("  "),
       memory ? `${agent.name}  ${tr(`内存 ${memory}`, `Memory ${memory}`)}` : agent.name, held);
   }
@@ -439,6 +476,8 @@ class WaitingRow {
   /** What its conversation says itself, below a question and its buttons, which do not answer it, and which stay where
    *  they are when it comes. */
   private readonly turn = el("div", "wait-turn");
+  /** The question it asked earlier: last, away from what the buttons answer. */
+  private readonly earlier = el("div", "wait-earlier");
   /** The question to the person that the row showed last: its lines, and its whole text. */
   private asked: { lines: string[]; full: string } = { lines: [], full: "" };
   /** The wait it showed last, and the waits its buttons answered. */
@@ -466,14 +505,14 @@ class WaitingRow {
     said.append(this.ask.feedback, this.reply.below, this.notNow.status);
     // The reply field's clicks and keys are its own.
     for (const kind of ["click", "keydown"]) said.addEventListener(kind, (e) => e.stopPropagation());
-    this.element.append(head, words, said, this.turn);
+    this.element.append(head, words, said, this.turn, this.earlier);
     if (typeof ResizeObserver !== "undefined") {
       const sizes = new ResizeObserver(() => {
         // What a press opened or said goes again: a row that is held (`render`) stays as high as it was with it.
         if (this.element.style.minHeight) this.element.style.minHeight = heldHeight(this.element);
         lookIn(this.element);
       });
-      for (const part of [head, words, said, this.turn]) sizes.observe(part);
+      for (const part of [head, words, said, this.turn, this.earlier]) sizes.observe(part);
     }
     this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
   }
@@ -549,9 +588,11 @@ class WaitingRow {
     setText(this.what, what || statusLabel(status));
     setText(this.turn, turn);
     this.turn.hidden = !turn;
+    setText(this.earlier, askedEarlier(agent));
+    this.earlier.hidden = !agent.asked_earlier;
     // A question can wait while its conversation works.
     const works = agent.status === "running" && status !== "running" ? statusLabel("running") : "";
-    tell(this.element, agentLabel(agent), [statusLabel(status), works].filter(Boolean).join(tr("，", ", ")), leftover ? this.asked.full : "", full, agent.name);
+    tell(this.element, agentLabel(agent), [statusLabel(status), works].filter(Boolean).join(tr("，", ", ")), leftover ? this.asked.full : "", full, askedEarlier(agent, now), agent.name);
   }
 }
 

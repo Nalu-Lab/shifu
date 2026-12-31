@@ -133,6 +133,11 @@ impl Home {
         rows.as_array().unwrap().iter().find(|r| r["name"] == ME).unwrap().clone()
     }
 
+    /// What the row of `ME` says it asked earlier, at the end of a reply.
+    fn earlier(&self) -> Option<(String, String)> {
+        self.agent().earlier.shown().map(|question| (question.id.clone(), question.text.clone()))
+    }
+
     fn agent(&self) -> Agent {
         serde_json::from_slice(&fs::read(self.root.join(format!("agents/{ME}.json"))).unwrap()).unwrap()
     }
@@ -279,4 +284,44 @@ fn a_newer_question_replaces_the_older_one_and_its_asker_is_told() {
     home.stop("Noted.");
     assert_eq!(home.press_yes(&fourth).unwrap_err(), "stale_wait");
     assert_eq!(home.row()["ask"]["id"], json!(third));
+}
+
+/// The question a reply ends on, asked in no other way: the record keeps it once a turn that is not the person's covers it.
+#[test]
+fn a_question_that_ended_a_reply_is_kept_until_the_person_writes_or_dismisses_it() {
+    let (home, _) = Home::asking("closing", "Merge PR 12?");
+    let notice = |n: u32| home.prompt(json!({"prompt": format!("<task-notification>\n<task-id>b{n}</task-id>"), "source": "system"}));
+    let closing = |line: &str| { home.stop(line); home.agent().wait.current.unwrap().id };
+    let kept = |id: &str, line: &str| Some((id.to_string(), line.to_string()));
+    // While a question of `shifu ask --you` is open, the closing line is taken for the same one.
+    notice(1);
+    closing("Shall I merge it?");
+    notice(2);
+    assert_eq!(home.earlier(), None);
+    home.stop("Noted.");
+    // The person writes there, which closes that one, and the reply asks them something.
+    home.prompt(json!({"prompt": "leave PR 12", "source": "user"}));
+    let id = closing("Shall I close it instead?");
+    assert_eq!(home.earlier(), None, "it still waits on that question");
+    notice(3);
+    assert_eq!(home.earlier(), kept(&id, "Shall I close it instead?"));
+    home.stop("The build is green.");
+    // Another conversation's message, typed in by Shifu, and what the turn it began asks of that conversation.
+    home.run(Some("claude-other"), &["tell", ME, "--queue", "--id", "from-other", "PR 13 is ready too"], "");
+    let told = home.deliver();
+    home.prompt(json!({"prompt": told.strip_suffix("\n<Enter>\n").unwrap(), "source": "user"}));
+    let other = closing("Which PR do you mean?");
+    notice(4);
+    assert_eq!(home.earlier(), kept(&id, "Shall I close it instead?"));
+    // Dismissed as the question the row showed, once, and not by a press meant for another one.
+    assert_eq!(shifu::earlier::dismiss(ME, &other), Ok(false));
+    assert_eq!(shifu::earlier::dismiss("claude-other", &id), Ok(false));
+    assert_eq!(shifu::earlier::dismiss(ME, &id), Ok(true));
+    assert_eq!((home.earlier(), shifu::earlier::dismiss(ME, &id)), (None, Ok(false)));
+    // A turn of its own asks the person, and what they write settles it.
+    let id = closing("Shall I tag it?");
+    notice(5);
+    assert_eq!(home.earlier(), kept(&id, "Shall I tag it?"));
+    home.prompt(json!({"prompt": "yes, tag it", "source": "user"}));
+    assert_eq!(home.earlier(), None);
 }

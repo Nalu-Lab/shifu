@@ -134,13 +134,23 @@ pub struct Input {
 }
 
 impl Input {
-    /// Whether the person wrote it: a reply from its row or the Answer drawer, or a `shifu tell` or `shifu ask` from
+    /// Who wrote it. The person: a reply from its row or the Answer drawer, or a `shifu tell` or `shifu ask` from
     /// outside Shifu that names no sender. Any other message is another conversation's, or a note of Shifu's own. The
     /// answer to a question is the person's too, but it names that question and says nothing about a newer one.
-    fn by_person(&self) -> bool {
-        crate::ask_you::question_of(&self.id, self.sent_as).is_none()
-            && (self.wait_id.is_some() || (self.from.is_none() && self.sent_as.is_some()))
+    fn writer(&self) -> Writer {
+        if crate::ask_you::question_of(&self.id, self.sent_as).is_some() { return Writer::Answer }
+        if self.wait_id.is_some() || (self.from.is_none() && self.sent_as.is_some()) { Writer::Person } else { Writer::Other }
     }
+}
+
+/// Who wrote a queued message (`Input::writer`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Writer {
+    Person,
+    /// The person, as the answer to a question of `shifu ask --you`.
+    Answer,
+    /// Another conversation, or Shifu itself.
+    Other,
 }
 
 /// What a message from another conversation is (#366).
@@ -1810,19 +1820,18 @@ pub fn turn_started(home: &Path, agent: &Agent) -> Res<()> {
     count_turn(home, agent, |ended| ended.started += 1)
 }
 
-/// Whether `prompt`, which begins a turn of `agent`, is a queued message the person did not write
-/// (`Input::by_person`). Asked before `acknowledge` marks that message as received. False when it cannot be told: no
-/// such message, the same text from the person too, or an inbox that cannot be read.
-pub fn from_elsewhere(home: &Path, agent: &Agent, prompt: &str) -> bool {
-    let (mut found, mut by_person) = (false, false);
+/// Who wrote `prompt`, which begins a turn of `agent`, by the queued message it is (`Input::writer`). Asked before
+/// `acknowledge` marks that message as received. The person when it cannot be told: no such message, the same text from the
+/// person too, or an inbox that cannot be read.
+pub fn writer(home: &Path, agent: &Agent, prompt: &str) -> Writer {
+    let mut found: Option<Writer> = None;
     let read = scan_inputs(home, &agent.name, |_, row| {
         if same_conversation(&row, agent) && !row.hook_claimed && row.text.trim() == prompt.trim()
             && matches!(row.phase, Phase::Delivering | Phase::Written | Phase::Received | Phase::Unknown) {
-            found = true;
-            by_person |= row.by_person();
+            found = Some(found.map_or(row.writer(), |other| other.min(row.writer())));
         }
     });
-    read.is_ok() && found && !by_person
+    found.filter(|_| read.is_ok()).unwrap_or(Writer::Person)
 }
 
 fn count_turn(home: &Path, agent: &Agent, count: impl FnOnce(&mut Ended)) -> Res<()> {
