@@ -454,7 +454,7 @@ const nativeReasons = () => [...new Set([...nativeCheck.replace(/^\s*\/\/.*$/gm,
 it("has a text of its own in both languages for every reason of the native check", () => {
   const reasons = nativeReasons();
   for (const known of ["it ended without going to sleep: open it again and let it finish a turn first", "unanswered questions cannot be verified", "conversation record is unavailable",
-    "Awaiting your sign-off", "a computer-use approval is still live"]) expect(reasons).toContain(known);
+    "Changes requested at sign-off", "a computer-use approval is still live"]) expect(reasons).toContain(known);
   try {
     for (const chinese of [true, false]) {
       setChinese(chinese);
