@@ -1,5 +1,5 @@
-/** Updating Shifu from inside the app: a quiet check soon after launch (at most once a day, `update_check: false`
- *  in settings.json turns it off) and 「检查更新…」 in the Shifu menu. Text follows the system language (i18n.ts). */
+/** Updating Shifu from inside the app: a quiet check soon after launch and about once a day while it is open
+ *  (`update_check: false` in settings.json turns it off) and 「检查更新…」 in the Shifu menu. Text follows the system language (i18n.ts). */
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isChinese, tr } from "./i18n";
@@ -18,6 +18,9 @@ export interface UpdateCheck {
 type Progress = { phase: "download"; downloaded: number; total: number | null } | { phase: "install" } | { phase: "restart" };
 
 const LAUNCH_DELAY_MS = 20_000;
+/** How often an open window asks for the quiet check. The backend lets one through a day, so after a night's sleep the
+ *  next one comes within the hour. */
+const ASK_AGAIN_MS = 60 * 60_000;
 
 /** Release notes are written Chinese first, then English after a `---` line; each language gets its half. */
 export function notesFor(notes: string | null, zh: boolean): string {
@@ -294,10 +297,11 @@ function showAvailable(check: UpdateCheck): void {
 }
 
 /** A manual check puts up its card at once and fills it in place with the answer, open or minimized as the user
- *  left it; another manual check while it waits opens that card. The automatic one shows only a new release. A
- *  failure never drops a release the other check found, whichever answers first. */
+ *  left it; another manual check while it waits opens that card. The automatic one shows only a new release, also in
+ *  a card that is up for something else or for an older one. A failure never drops a release the other check found,
+ *  whichever answers first. */
 async function check(manual: boolean): Promise<void> {
-  if (installing || asking || (!manual && card)) {
+  if (installing || asking) {
     if (manual) setCardOpen(true);
     return;
   }
@@ -328,8 +332,10 @@ async function check(manual: boolean): Promise<void> {
   if (result?.status === "available" && !installing) found = result;
   else if (manual && result?.status === "latest") found = null;
   if (superseded() && !(failed && result?.status === "available")) return;
-  if (result?.status === "available") showAvailable(result);
-  else if (!manual) return;
+  if (result?.status === "available") {
+    // The one the card offers already stays as it is, with what it says and asks.
+    if (manual || result.version !== availableVersion) showAvailable(result);
+  } else if (!manual) return;
   else if (result?.status === "latest")
     showMessage(tr(`Shifu ${result.current} 已是最新版本。`, `Shifu ${result.current} is up to date.`), okButton());
   else showMessage(result?.message ?? tr("没有拿到检查结果。", "The check returned no result."), okButton());
@@ -370,10 +376,13 @@ export function checkForUpdates(): void {
   void check(true);
 }
 
-/** Once after launch; failures stay quiet (the menu item reports them). The Computer Use helper inside this app
+/** Soon after launch and then for as long as the window is open; failures stay quiet (the menu item reports them). The Computer Use helper inside this app
  *  replaces an installed older one; `notice` gets a message when that should have happened and could not, and once
  *  when the helper moved to the Developer ID signature (macOS then asks for its permissions again). */
 export function startUpdateChecks(notice: (text: string) => void): void {
   void invoke<string | null>("computer_helper_sync").then((why) => why && notice(why)).catch(() => {});
-  window.setTimeout(() => void check(false), LAUNCH_DELAY_MS);
+  window.setTimeout(() => {
+    void check(false);
+    window.setInterval(() => void check(false), ASK_AGAIN_MS);
+  }, LAUNCH_DELAY_MS);
 }
