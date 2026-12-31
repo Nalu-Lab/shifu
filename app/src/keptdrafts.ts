@@ -29,14 +29,17 @@ const entries = new Map<string, Entry>();
 let left: Entry[] = [];
 const idOf = (field: string, of: string): string => JSON.stringify([field, of]);
 
-/** Typed answers that were sent and that nothing has taken or refused yet. They are no drafts, but Shifu may close first. */
-const onTheirWay = new Set<Draft>();
+/** Typed answers that were sent and that nothing has taken or refused yet. They are no drafts, but Shifu may close first.
+ *  Each has an id of its own for as long as it is here, so none is ever written over another one's entry. */
+const onTheirWay = new Map<string, Draft>();
+let sends = 0;
 /** Keeps `text`, sent to `of`, written down until what this returns is called: once it was taken, or is a draft or in a
  *  notice again. Call `saveDrafts` after that. */
 export function keepWhileSent(of: string, label: string, text: string): () => void {
-  const sent = { field: "sent", of, label, text };
-  onTheirWay.add(sent);
-  return () => void onTheirWay.delete(sent);
+  const id = idOf("sent", String(++sends));
+  onTheirWay.set(id, { field: "sent", of, label, text });
+  saveDrafts();
+  return () => void onTheirWay.delete(id);
 }
 
 /** Writes down what the window holds. False when some of it is not on disk: the page's storage refused it. Call it too
@@ -44,7 +47,8 @@ export function keepWhileSent(of: string, label: string, text: string): () => vo
 export function saveDrafts(): boolean {
   if (!store) return false;
   const held = new Map<string, string>();
-  for (const draft of [...drafts(), ...onTheirWay]) {
+  for (const [id, draft] of onTheirWay) held.set(id, noticeOf(draft));
+  for (const draft of drafts()) {
     let id = idOf(draft.field, draft.field === "notice" ? draft.text : draft.of);
     while (held.has(id)) id += "+";
     held.set(id, noticeOf(draft));

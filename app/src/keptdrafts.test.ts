@@ -58,7 +58,7 @@ it("keeps what was sent until something took it: the next start shows it, and sa
   // Sent: no draft any more, and nothing has answered yet.
   first.typed.length = 0;
   const heard = [first.keepWhileSent("a", "Login", "wait for CI"), first.keepWhileSent("a", "Login", "ship it")];
-  happens("submit");
+  // At once: no timer has run.
   expect([...store.values()].map((text) => /wait for CI|ship it/.exec(text)?.[0])).toEqual(["wait for CI", "ship it"]);
   // Taken: nothing is left of that one.
   heard[1]();
@@ -67,6 +67,26 @@ it("keeps what was sent until something took it: the next start shows it, and sa
   const second = await start(store);
   expect(second.notices).toEqual([expect.stringMatching(/Login.*wait for CI/)]);
   expect(second.notices[0]).toMatch(/可能没有发出去|may not have been sent/);
+});
+
+it("an answer that was refused keeps its entry while the storage takes nothing longer, whatever another one on its way does", async () => {
+  const store = new Map<string, string>();
+  let room = Infinity;
+  const { keepWhileSent, notices, saveDrafts } = await start(store, (key, value) => {
+    if (value.length > room) throw new Error("full");
+    store.set(key, value);
+  });
+  const long = "wait for CI, and then for the review of the head that is there by then";
+  const heard = [keepWhileSent("a", "Login", long), keepWhileSent("a", "Login", "ship it")];
+  // Enough for the short one, not for the notice that quotes the long one.
+  room = Math.min(...[...store.values()].map((text) => text.length));
+  notices.push(`Your answer “${long}” to “a” was not sent.`);
+  heard[0]();
+  expect(saveDrafts()).toBe(false);
+  heard[1]();
+  expect(saveDrafts()).toBe(false);
+  const after = await start(store);
+  expect(after.notices.some((text) => text.includes(long))).toBe(true);
 });
 
 it("writes at once what is typed, and forgets at once what is erased or sent", async () => {
