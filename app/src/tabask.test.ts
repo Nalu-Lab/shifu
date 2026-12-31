@@ -7,7 +7,8 @@ import { AskReply, askIdentity } from "./askreply";
 import { type AgentView, menuUp, shownAsk } from "./format";
 import { setChinese } from "./i18n";
 import { resetPresses } from "./onetap";
-import { onError } from "./store";
+import { keepDrafts, saveDrafts } from "./keptdrafts";
+import { type Draft, addDraftSource, onError } from "./store";
 import { TabAsk } from "./tabask";
 
 setChinese(false);
@@ -69,8 +70,13 @@ const conversation = (name: string, kind: string, over: Partial<AgentView> = {})
   wait_kind: "turn_done", turn_done: true, ask: null, ...over });
 
 /** What is told where errors are. */
-const told: string[] = [];
-onError((message) => told.push(message));
+const told: string[] = [], notices: string[] = [];
+onError((message, keep) => { told.push(message); if (keep) notices.push(message); });
+/** What a restart now would find: the texts of the card and of the notices, as the window writes them down. */
+const disk = new Map<string, string>();
+let inCards: () => Draft[] = () => [];
+addDraftSource(() => inCards());
+addDraftSource(() => notices.map((text, i) => ({ field: "notice", of: String(i), label: "a notice", text })));
 
 const part = (card: FakeElement, cls: string) => card.children.find((c) => c.className === cls)!;
 const labels = (card: FakeElement) => part(card, "ask-options").children.filter((c) => c.tagName === "BUTTON").map((b) => b.textContent);
@@ -101,7 +107,8 @@ beforeEach(() => {
   vi.stubGlobal("document", { createElement: (tag: string) => new FakeElement(tag.toUpperCase()), addEventListener() {}, get activeElement() { return keyboard.activeElement; } });
   vi.stubGlobal("performance", { now: () => clock });
   resetPresses();
-  page.children.length = told.length = 0;
+  page.children.length = told.length = notices.length = 0;
+  inCards = () => [];
   keyboard.activeElement = terminal;
   clock += 10_000;
   vi.mocked(invoke).mockImplementation((() => new Promise(() => {})) as never);
@@ -113,7 +120,7 @@ afterEach(() => {
 const answers = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "answer_ask").map(([, args]) => args as { name: string; askId: string; text: string });
 
 describe("the question of the tab in front, under its terminal", () => {
-  it("shows its buttons as soon as it is asked, read or not, keeps the keyboard where it is, and answers once however often it is pressed", () => {
+  it("shows its buttons as soon as the list has it, read or not, keeps the keyboard where it is, and answers once however often it is pressed", () => {
     const { set, press, card, host } = open([conversation("a", "claude")]);
     expect(host.children).toEqual([]);
     set("a", { ask: question(1) });
@@ -204,12 +211,13 @@ describe("whatever the person and the agents do", () => {
     const next = seeded(seed);
     const pick = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)];
     resetPresses();
-    page.children.length = told.length = 0;
+    page.children.length = told.length = notices.length = 0;
     keyboard.activeElement = terminal;
     let asks = 0, words = 0, waits = 0;
     const kinds: Record<string, string> = { a: "claude", b: "codex", c: "kimi" };
     const names = Object.keys(kinds);
     const { tab, at, find, set, press, type, card } = open(names.map((name) => conversation(name, kinds[name])));
+    inCards = () => tab.drafts;
     /** The rows of Waiting for you, whose buttons answer the same questions. */
     const list = new FakeElement("DIV");
     page.append(list);
@@ -221,6 +229,8 @@ describe("whatever the person and the agents do", () => {
     type Call = { name: string; askId: string; text: string; take: (v: unknown) => void; fail: (e: unknown) => void };
     const calls: Call[] = [], polls: { call: Call; take: (phase: string) => void }[] = [];
     const taken = new Map<string, Call>();
+    /** The texts among those that did not go in after all. */
+    const cancelled = new Set<string>();
     /** The question a claimed answer took off the list, to be put back if its delivery is cancelled. */
     const claimed = new Map<string, AgentView["ask"]>();
     vi.mocked(invoke).mockImplementation(((cmd: string, args: { name: string; askId: string; text: string; input: string }) => new Promise((take, fail) => {
@@ -348,6 +358,7 @@ describe("whatever the person and the agents do", () => {
       if (next() < 0.4 && agent && !agent.ask && back) {
         saw("an answer was given back");
         becomes(call.name, { ask: back });
+        cancelled.add(call.text);
         take("cancelled");
       } else take("received");
     };
@@ -371,6 +382,8 @@ describe("whatever the person and the agents do", () => {
 
       const agent = at.drawer || !at.front ? undefined : find(at.front), ask = shownAsk(agent), c = shown();
       const drafts = tab.drafts;
+      saveDrafts();
+      const written = [...disk.values()];
       saw("under the drawer, or with no conversation in front", !agent);
       if (!agent || menuUp(agent)) expect(c, why()).toBeUndefined();
       else if (ask) {
@@ -398,7 +411,15 @@ describe("whatever the person and the agents do", () => {
         const held = drafts.filter((d) => d.text === text);
         for (const call of sent) expect([call.name, call.askId], `${text}, ${why()}`).toEqual([name, of]);
         expect(held.map((d) => d.of), `${text}, ${why()}`).toEqual(held.length ? [name] : []);
-        if (!dropped) expect(sent.length + held.length + told.filter((message) => message.includes(text)).length, `${text} is lost, ${why()}`).toBeGreaterThan(0);
+        if (dropped) continue;
+        // One that was given back is in no call any more: a notice has it.
+        const going = sent.filter((call) => !cancelled.has(call.text));
+        expect(going.length + held.length + told.filter((message) => message.includes(text)).length, `${text} is lost, ${why()}`).toBeGreaterThan(0);
+        // Shifu can end at any moment: until its answer is taken, every text is written down for the next start.
+        const accepted = going.some((call) => !calls.includes(call));
+        if (!accepted) expect(written.some((line) => line.includes(text)), `${text} would be lost in a restart, ${why()}`).toBe(true);
+        saw("a restart with an answer on its way", !accepted && going.length > 0);
+        saw("a restart after an answer was given back", cancelled.has(text));
       }
     }
     for (const call of calls) call.take({ phase: "received", input: "" });
@@ -407,9 +428,12 @@ describe("whatever the person and the agents do", () => {
   };
 
   it("the buttons of the question in front stand under its terminal, and no typed answer is lost or goes elsewhere", async () => {
+    vi.stubGlobal("window", { setInterval() {} });
+    keepDrafts({ get length() { return disk.size; }, key: (i) => [...disk.keys()][i] ?? null, getItem: (key) => disk.get(key) ?? null,
+      setItem: (key, value) => void disk.set(key, value), removeItem: (key) => void disk.delete(key) });
     for (let seed = 1; seed <= 20; seed++) await walk(seed, 1000);
     // Each state was reached, and more than by chance.
     expect(Object.entries(reached).filter(([, times]) => times < 10)).toEqual([]);
-    expect(Object.keys(reached)).toHaveLength(18);
+    expect(Object.keys(reached)).toHaveLength(20);
   }, 60_000);
 });

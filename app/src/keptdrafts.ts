@@ -11,6 +11,7 @@ const LOOK_MS = 1000;
 
 /** The notice for it. One that is a notice already stays as it is, and is not quoted in another. */
 const noticeOf = ({ field, label, text }: Draft): string => field === "notice" ? text
+  : field === "sent" ? tr(`Shifu 关闭时还没送到，可能没有发出去（${label}）：${text}`, `Still on its way when Shifu closed, and may not have been sent (${label}): ${text}`)
   : tr(`还没发送或保存（${label}）：${text}`, `Not sent or saved (${label}): ${text}`);
 
 /** The window is about to drop them: each goes to a notice. */
@@ -28,12 +29,22 @@ const entries = new Map<string, Entry>();
 let left: Entry[] = [];
 const idOf = (field: string, of: string): string => JSON.stringify([field, of]);
 
+/** Typed answers that were sent and that nothing has taken or refused yet. They are no drafts, but Shifu may close first. */
+const onTheirWay = new Set<Draft>();
+/** Keeps `text`, sent to `of`, written down until what this returns is called: once it was taken, or is a draft or in a
+ *  notice again. Call `saveDrafts` after that. */
+export function keepWhileSent(of: string, label: string, text: string): () => void {
+  const sent = { field: "sent", of, label, text };
+  onTheirWay.add(sent);
+  return () => void onTheirWay.delete(sent);
+}
+
 /** Writes down what the window holds. False when some of it is not on disk: the page's storage refused it. Call it too
  *  right after a text went from its field or came back by itself, before anything else can be typed there. */
 export function saveDrafts(): boolean {
   if (!store) return false;
   const held = new Map<string, string>();
-  for (const draft of drafts()) {
+  for (const draft of [...drafts(), ...onTheirWay]) {
     let id = idOf(draft.field, draft.field === "notice" ? draft.text : draft.of);
     while (held.has(id)) id += "+";
     held.set(id, noticeOf(draft));

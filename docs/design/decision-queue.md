@@ -114,7 +114,7 @@ conversation's message or a compaction begins a turn, and the question stays. At
   text, its buttons, and its place and age by when it was asked (`ask.at`), read or not. A question five days old says
   so, though its agent finished something a minute ago.
 - **Where it is answered:** in its row, above the Answer drawer, and in the open chat itself, under the terminal of the
-  tab in front (`app/src/tabask.ts`), from the moment it is asked, read or not. The person who reads the question is in
+  tab in front (`app/src/tabask.ts`), from the end of the turn that asked it, read or not. The person who reads the question is in
   the chat, so the buttons are there too. Agents are told to ask only this way and not to repeat the question at the end
   of the reply: the same question twice is answered in words. Answering in one place settles the others, since the first
   answer wins. What is typed in "Other…" under a tab stays there while another tab is in front.

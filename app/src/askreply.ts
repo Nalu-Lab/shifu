@@ -7,9 +7,9 @@
  *  question outlives them, and so does an answer half typed. Only Claude and Codex get answers this way (the kinds
  *  step 3 delivers to); any other shows the question and "Open". */
 import { invoke } from "@tauri-apps/api/core";
-import { type AgentView, menuUp, shownAsk } from "./format";
+import { type AgentView, agentLabel, menuUp, shownAsk } from "./format";
 import { tr } from "./i18n";
-import { saveDrafts } from "./keptdrafts";
+import { keepWhileSent, saveDrafts } from "./keptdrafts";
 import { getAgents, reportError, reportKept } from "./store";
 import { inSight, quiet, quoted, validReply } from "./waitreply";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
@@ -286,6 +286,8 @@ export class AskReply {
     const { shown, more } = visibleOptions(ask);
     const all = Array.isArray(ask.options) ? ask.options : [];
     setText(this.question, ask.question);
+    // Another question starts at its beginning, wherever a long one before it was scrolled to.
+    if (this.drawnAsk !== ask.id) this.question.scrollTop = 0;
     this.question.title = [ask.question, ...(all.length ? [all.join(" / ")] : [])].join("\n");
     this.drawnAsk = ask.id;
     const key = JSON.stringify([identity !== null, shown, more]);
@@ -373,6 +375,7 @@ export class AskReply {
     const words = typed ? text : undefined;
     const attempt = ++this.attempt;
     if (typed) this.sending = this.draftFor = identity;
+    const heard = typed ? keepWhileSent(agent.name, agentLabel(agent), text) : () => {};
     this.outstanding.add(identity);
     this.stale = this.why = "";
     const going = tr("正在提交答复", "Submitting answer");
@@ -385,6 +388,7 @@ export class AskReply {
     void invoke<{ phase: Phase; input: string }>("answer_ask", {
       name: agent.name, askId: agent.ask.id, sessionId: agent.session_id, paneId: agent.pane_id ?? "", waitId: waitId ?? "", text,
     }).then(({ phase, input }) => {
+      heard();
       this.outstanding.delete(identity);
       if (typed && this.sending === identity) {
         // Taken: no draft any more, whether the list or this came first, and never one again.
@@ -426,6 +430,7 @@ export class AskReply {
       }
       this.update(this.agent);
       this.onDraft();
+      heard();
       saveDrafts();
     });
   }
