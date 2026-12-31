@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { setChinese } from "./i18n";
-import { ageText, agentLabel, displayKey, heldSummary, heldText, lastReply, nearlySame, needsYou, rowSubline, shortPath, sortAgents, statusHint, statusLabel, statusLine, viewKey, waitingFor, type AgentView, type Mark, type Status } from "./format";
+import { ageText, agentLabel, askedEarlier, displayKey, heldSummary, heldText, lastReply, nearlySame, needsYou, rowSubline, shortPath, sortAgents, statusHint, statusLabel, statusLine, viewKey, waitingFor, type AgentView, type Mark, type Status } from "./format";
 
 function agent(name: string, status: Status, since: number, mark?: Mark, title: string | null = null, last: string | null = null): AgentView {
   return {
@@ -32,6 +32,27 @@ describe("ageText", () => {
 
   it("treats a clock that is slightly behind as just now", () => {
     expect(ageText(-5)).toBe("刚刚");
+  });
+});
+
+describe("askedEarlier", () => {
+  const row = { ...agent("a", "running", 0), asked_earlier: { id: "w-1", text: "要合并吗？", at: 1000 } };
+
+  it("says the question, and its age where asked for, in the window's language", () => {
+    expect([askedEarlier(row), askedEarlier(row, 1000 + 7200)]).toEqual(["之前问过：要合并吗？", "之前问过（2 小时）：要合并吗？"]);
+    setChinese(false);
+    try {
+      expect([askedEarlier(row), askedEarlier(row, 1000 + 7200)]).toEqual(["Asked earlier: 要合并吗？", "Asked earlier (2h): 要合并吗？"]);
+    } finally {
+      setChinese(true);
+    }
+  });
+
+  it("is empty without one, and changes nothing else that is said of the conversation", () => {
+    expect([askedEarlier(agent("a", "idle", 0)), askedEarlier({ asked_earlier: null }, 5000)]).toEqual(["", ""]);
+    const done = { ...agent("a", "needs_reply", 0, "new", null, "Done."), wait_kind: "turn_done" as const };
+    const says = (a: AgentView) => [viewKey(a), displayKey(a, 5000), needsYou(a), statusLine(a, 5000)];
+    expect(says({ ...done, asked_earlier: row.asked_earlier })).toEqual(says(done));
   });
 });
 

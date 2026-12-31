@@ -253,6 +253,75 @@ it.skipIf(!connector)("a failed check keeps the release another check found, whi
   });
 }, 30000);
 
+it.skipIf(!connector)("goes on asking for the quiet check while the window is open, and never takes the keyboard (#651)", async () => {
+  // `window.next`: what the backend answers, as it does when the quiet check is not due ("skipped") or was let through.
+  await updatePage(`(() => {
+    window.checks = 0;
+    window.next = { status: "skipped", current: "1.0" };
+    return (cmd) => {
+      if (cmd === "computer_helper_sync") return null;
+      if (cmd === "update_check") {
+        window.checks++;
+        if (window.next instanceof Error) throw window.next;
+        return window.next;
+      }
+    };
+  })()`, async (page) => {
+    const card = page.locator("#update-card"), title = card.locator(".update-title"), entry = page.locator("nav button");
+    const checks = () => page.evaluate(() => window.checks);
+    const answers = (next) => page.evaluate((value) => { window.next = value === "offline" ? new Error(value) : value; }, next);
+    const found = (version) => ({ status: "available", current: "1.0", version });
+    const typing = () => page.evaluate(() => document.activeElement === window.field);
+    await page.clock.install();
+    await page.evaluate(() => {
+      window.field = document.body.appendChild(document.createElement("textarea"));
+      window.field.focus();
+      window.startUpdateChecks(() => {});
+    });
+    expect(await checks()).toBe(0);
+    await page.clock.runFor(20_000);
+    expect(await checks()).toBe(1);
+    await page.clock.runFor(24 * 3_600_000);
+    expect(await checks()).toBe(25);
+    // Asleep for two days: the timer that came due meanwhile fires once.
+    await page.clock.fastForward(48 * 3_600_000);
+    expect(await checks()).toBe(26);
+    await answers("offline");
+    await page.clock.runFor(3_600_000);
+    expect([await checks(), await card.count()]).toEqual([27, 0]);
+
+    await answers(found("1.1"));
+    await page.clock.runFor(3_600_000);
+    await expect.poll(() => title.textContent()).toBe("Shifu 1.1 可以更新了");
+    expect(await typing()).toBe(true);
+    // The same one again leaves the card as it is, and one with nothing to say too.
+    await page.evaluate(() => { window.body = document.querySelector(".update-sub"); });
+    const same = () => page.evaluate(() => document.querySelector(".update-sub") === window.body);
+    for (const next of [found("1.1"), { status: "latest", current: "1.0" }, "offline"]) {
+      await answers(next);
+      await page.clock.runFor(3_600_000);
+      expect([await title.textContent(), await same()]).toEqual(["Shifu 1.1 可以更新了", true]);
+    }
+    // A newer one takes its place, where the person left the card.
+    await card.getByRole("button", { name: "收起" }).click();
+    await page.evaluate(() => window.field.focus());
+    await answers(found("1.2"));
+    await page.clock.runFor(3_600_000);
+    await expect.poll(() => entry.getAttribute("title")).toBe("Shifu 1.2 可以更新了");
+    expect([await card.isHidden(), await typing()]).toEqual([true, true]);
+
+    // "Up to date", left up or tucked away, does not stop it.
+    await answers({ status: "latest", current: "1.0" });
+    await page.evaluate(() => window.menu());
+    await expect.poll(() => card.textContent()).toContain("Shifu 1.0 已是最新版本。");
+    await card.getByRole("button", { name: "收起" }).click();
+    await answers(found("1.3"));
+    await page.clock.runFor(3_600_000);
+    await expect.poll(() => entry.getAttribute("title")).toBe("Shifu 1.3 可以更新了");
+    expect(await card.isHidden()).toBe(true);
+  });
+}, 30000);
+
 /** An update to 1.1; `window.fail(why)` fails the install under way. `window.typed`: the drafts in the window. */
 const offered = `(() => {
   window.installs = 0;

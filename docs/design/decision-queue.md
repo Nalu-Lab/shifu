@@ -106,7 +106,7 @@ conversation's message or a compaction begins a turn, and the question stays. At
   the terminal workbench's can each have a conversation of one name, and an answer goes to the one in the question's
   home. Where no pane says who asked (a script outside every pane, a sandbox that keeps the agent from running `ps`),
   any other turn ends the question, as before.
-- **Who began a turn** is told by the prompt hook (`hook::by_person`): not Eddie when the agent's own program wrote the
+- **Who began a turn** is told by the prompt hook (`hook::begun_by`): not Eddie when the agent's own program wrote the
   prompt (Claude Code's `source`, or its `<task-notification>`), or when Shifu typed in a message he did not write
   (its queue record). When it cannot be told, it was him.
 - **Shown** from the end of the turn that asked, also while the agent works on something else; and asleep, but not once
@@ -134,6 +134,21 @@ conversation's message or a compaction begins a turn, and the question stays. At
   something else. It is cancelled when Eddie writes there before it is in: the agent would read it after what he wrote
   since. A press, and a draft in "Other…", belong to the question and not to a wait: they outlast turns that begin and
   end.
+
+### A question that only ended a reply
+
+An agent can also ask in the last line of its reply and in no other way. That is a wait like any other, and the next turn
+ends it, whoever begins it. When that was not the person, the conversation's own row under its project says the question,
+marked as asked earlier, whenever the conversation waits on no approval, no menu of its own and no open `shifu ask --you`
+question, until the person writes there, presses the × beside it, or a newer closing question to them takes its place
+(`src/earlier.rs`). What waits now has the row; the question is on hover meanwhile. It is a reminder and no wait: the row does not come to Waiting for you for it, no count
+or notification goes by it, and it has no answer buttons, as nothing in the terminal waits for that answer any more. Where
+it cannot be told who began a turn, it was the person, and the question goes.
+
+Whom a closing question is for goes by what began its turn. Another conversation's `shifu ask` waits for the reply, so the
+question is for that conversation. Any other message (a `shifu tell`, a report, work handed over) only tells something and
+nobody gets the reply: a lead that reads a report and then asks, asks the person. The exception is a conversation where the
+person has never written: a helper that only other conversations talk to has nobody to ask.
 
 ## The plan, ranked
 

@@ -805,6 +805,7 @@ body.fullscreen.side-hidden .team-bar {
 /* Under the title: dot 8px, gap 6px. */
 .wait-words,
 .wait-turn,
+.wait-earlier,
 .wait-said {
   padding: 0 10px 0 26px;
   font-size: 12px;
@@ -825,9 +826,10 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 /* What it waits for: two lines at most, the rest is in the tooltip, but all of a question. Below a question that was read
-   and its buttons, what its conversation's turn ended with since. */
+   and its buttons, what its conversation's turn ended with since; below everything, a question it asked earlier. */
 .wait-what,
-.wait-turn {
+.wait-turn,
+.wait-earlier {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
@@ -838,7 +840,7 @@ body.fullscreen.side-hidden .team-bar {
   -webkit-line-clamp: none;
 }
 
-.wait-turn {
+:is(.wait-turn, .wait-earlier) {
   padding-top: 6px;
 }
 
@@ -1001,8 +1003,31 @@ body.fullscreen.side-hidden .team-bar {
   color: var(--text-2);
 }
 
-/* The second line, under the name: dot 8px + mark 12px, each with a gap of 6px. */
+/* The second line, under the name: dot 8px + mark 12px, each with a gap of 6px. At its end, what takes a question asked
+   earlier off it: always in sight, and no higher than the line. */
+.row-foot {
+  display: flex;
+}
+
+.row-dismiss {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 15px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.row-dismiss:hover { background: var(--bg-pressed); }
+
 .row-words {
+  flex: 1;
+  min-width: 0;
   height: 15px;
   padding-left: 32px;
   font-size: 12px;

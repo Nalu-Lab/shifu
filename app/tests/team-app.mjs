@@ -1,4 +1,5 @@
-// What the scenes of the team bar and of Waiting for you share (team-bar, waiting-answers and waiting-later.test.mjs):
+// What the scenes of the team bar and of Waiting for you share (team-bar, waiting-answers, waiting-later and
+// asked-earlier.test.mjs):
 // the real main.ts in the browser, against a small backend that keeps its state like the native one, and the parts of
 // the page those scenes look at. A test file that takes `scene` from here is a scene file (scene-parts.mjs).
 // waiting-rows.test.mjs has a backend of its own. SHIFU_SHOTS=<dir> saves pictures.
@@ -117,6 +118,13 @@ async function start(browser, server, state, again) {
           if (!agent || agent.wait_id !== args.waitId || agent.wait_kind !== "turn_done" || agent.ask) throw "stale_wait";
           agent.rested = true;
           return null;
+        }
+        // A question asked earlier: only the one the row showed, as src/earlier.rs does.
+        case "dismiss_question": {
+          const agent = state.agents.find((a) => a.name === args.name);
+          if (agent?.asked_earlier?.id !== args.id) return false;
+          delete agent.asked_earlier;
+          return true;
         }
         case "signoffs_awaiting": return copy(state.signoffs ?? []);
         // The daily nudge (step 6): the home's last nudge day, as nudge.rs keeps it; off unless a scene gives one.

@@ -452,7 +452,7 @@ impl World {
             name: name.into(), kind: kind_of(name).0, command: bin.join(program).display().to_string(),
             cwd: home.to_string_lossy().into(), created_at: 1, status: Status::Exited, status_since: 1, window_id: None, pane_id: None,
             session_id: Some(FIRST.into()), last_message: Some("Done".into()), waiting_for: None, approval: None, model: None, effort: None,
-            label: None, turn_done: false, silent: false, prompted: Some(true), asleep: true, pending_work: false, rev: 0, wait: Default::default(),
+            label: None, turn_done: false, silent: false, prompted: Some(true), asleep: true, pending_work: false, rev: 0, wait: Default::default(), earlier: Default::default(),
         }).unwrap();
         let cfg = app_session::Config { home: home.clone(), socket, shifu_bin: SHIFU.into(), user_statusline: None };
         let world = World { home, cfg, tmux: Tmux::from_env(), name: name.into(), pump: Mutex::default(), keys: Mutex::default(), marks: Mutex::default() };

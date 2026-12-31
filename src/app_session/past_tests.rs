@@ -200,7 +200,8 @@ impl World {
         self.save(&Agent { waiting_for: None, wait: crate::agent::WaitRecord { slept: None, ..record.wait.ended() }, ..record });
     }
 
-    /// Whether main's rule moves the task (`snapshot` and `past_task_ready` at b135fb1c), on the same stand-ins.
+    /// Whether main's rule moves the task (`snapshot` and `past_task_ready` at b135fb1c), on the same stand-ins, but that a
+    /// conversation's approval holds no task.
     fn moves_on_main(&self, id: &str) -> bool { self.moves(id, &|_| None) }
 
     /// The same, where a member that `slept` still has a record for is judged by that one, as while it slept, and must be at
@@ -210,7 +211,7 @@ impl World {
         let home = &self.cfg.home;
         let asks = |path: PathBuf| fs::read(path).ok().and_then(|data| serde_json::from_slice::<crate::bridge::Ask>(&data).ok());
         records(&home.join("asks")).unwrap().into_iter().all(|(_, path)| asks(path).is_some())
-            && matches!(crate::sign::task_state(home, id), Ok(None | Some(crate::sign::SignState::SignedOff)))
+            && matches!(crate::sign::given(home, id), Ok((_, false)))
             && members.iter().all(|record| {
                 let received = |path: PathBuf| fs::read(path).ok().and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
                     .is_some_and(|message| matches!(message["phase"].as_str(), Some("received" | "cancelled")));
@@ -921,13 +922,35 @@ fn a_member_that_waits_for_the_person_in_any_way_brings_its_task_back() {
 }
 
 #[test]
-fn a_recorded_signoff_waits_for_the_person_until_they_sign() {
+fn a_conversations_approval_holds_no_task_and_a_later_one_brings_it_back() {
     let world = World::new("signoffs");
-    let line = |by: serde_json::Value| format!("{}\n", json!({"task_id": "t-1", "by": by, "verdict": "approved", "at": 1, "task": "Task", "checked": "Checked rows", "commit": null}));
-    world.write("signoffs/t-1.jsonl", &line(json!("a")));
-    assert_eq!(world.look("t-1", None).unwrap().reasons, ["Awaiting your sign-off"]);
-    world.write("signoffs/t-1.jsonl", &line(json!(null)));
-    world.moved("t-1");
+    let sign = |given: &[(Option<&str>, &str)]| world.write("signoffs/t-1.jsonl", &signoffs(given));
+    let unsigned = world.moved("t-1");
+    let (approved, own) = ((Some("a"), "approved"), (None, "approved"));
+    sign(&[approved]);
+    assert_eq!(world.verdict("t-1", &unsigned), Verdict::Returns, "the first since it was moved");
+    let kept = world.moved("t-1");
+    assert_eq!(world.verdict("t-1", &kept), Verdict::Stays);
+    // The person's own approval asks nothing of them; the same words of the same conversation once more are news.
+    sign(&[approved, own]);
+    assert_eq!(world.verdict("t-1", &kept), Verdict::Stays);
+    sign(&[approved, approved]);
+    assert_eq!(world.verdict("t-1", &kept), Verdict::Returns);
+    // Without a conversation's sign-off the mark is the one earlier versions gave.
+    sign(&[own]);
+    assert_eq!(world.verdict("t-1", &unsigned), Verdict::Stays);
+    for who in [Some("a"), None] {
+        sign(&[approved, (who, "changes")]);
+        assert_eq!(world.look("t-1", None).unwrap().reasons, ["Changes requested at sign-off"], "{who:?}");
+        assert_eq!(world.verdict("t-1", &kept), Verdict::Returns, "{who:?}");
+        sign(&[approved, (who, "changes"), approved]);
+        world.moved("t-1");
+    }
+}
+
+/// Task `t-1`'s history of sign-offs: by whom (the person: none) and with what verdict.
+fn signoffs(given: &[(Option<&str>, &str)]) -> String {
+    given.iter().map(|(by, verdict)| format!("{}\n", json!({"task_id": "t-1", "by": by, "verdict": verdict, "at": 1, "task": "Task", "checked": "Checked rows", "commit": null}))).collect()
 }
 
 #[test]
@@ -999,10 +1022,15 @@ fn what_comes_while_a_task_is_looked_at_counts_against_it() {
     let world = World::new("meanwhile");
     let kept = world.moved("t-1");
     let sign = |w: &World| w.write("signoffs/t-1.jsonl", "{\"task_id\":\"t-1\",\"by\":\"a\",\"verdict\":\"approved\",\"at\":1,\"task\":\"Task\",\"checked\":\"Checked rows\",\"commit\":null}\n");
+    assert_eq!(check_with(&world.cfg, "t-1", None, &Meanwhile(&world, &sign)).unwrap_err(), "Task changed during the check");
+    world.remove("signoffs/t-1.jsonl");
+    assert_eq!(check_with(&world.cfg, "t-1", Some(&kept), &Meanwhile(&world, &sign)).unwrap().reasons, ["Something came to this task since it was moved"]);
+    let changes = |w: &World| w.write("signoffs/t-1.jsonl", &signoffs(&[(None, "changes")]));
     for kept in [None, Some(kept.as_str())] {
-        assert_eq!(check_with(&world.cfg, "t-1", kept, &Meanwhile(&world, &sign)).unwrap().reasons, ["Awaiting your sign-off"]);
         world.remove("signoffs/t-1.jsonl");
+        assert_eq!(check_with(&world.cfg, "t-1", kept, &Meanwhile(&world, &changes)).unwrap().reasons, ["Changes requested at sign-off"]);
     }
+    world.remove("signoffs/t-1.jsonl");
     // Neither of these is in the mark: an observation that starts, and a late word of a sub-agent.
     let observe = |w: &World| w.write("supervision/a.json", &json!({"run_id": "r", "agent": "a", "session_id": "a.0", "cwd": "/fixture/project", "deadline": "", "batch": null,
         "completed": 1, "target": 2, "last_progress_at": 1, "phase": "observing", "error": null}).to_string());
@@ -1106,6 +1134,8 @@ struct Past {
     members: BTreeSet<&'static str>,
     /// Those to whom something has come since, whichever task they were in then.
     came: BTreeSet<String>,
+    /// One of its conversations has signed since.
+    signed: bool,
 }
 
 /// One walk's state beside its `World`.
@@ -1123,7 +1153,8 @@ struct Walk {
     slept: BTreeSet<&'static str>,
     /// Records that cannot be read now, and what to do to them so that they can: the file, its text, whose it is.
     damage: Option<(String, Option<String>, Option<&'static str>)>,
-    signed: bool,
+    /// `t-1`'s sign-offs: by whom, and with what verdict.
+    signoffs: Vec<(Option<&'static str>, &'static str)>,
     reached: BTreeMap<String, usize>,
     /// Each way the rule was broken: how often, and the first time.
     wrong: BTreeMap<String, (usize, String)>,
@@ -1142,7 +1173,7 @@ impl Walk {
         Walk {
             world: World::of("walk", kinds), truth: EVERYONE.iter().map(|name| (*name, Truth { how: "awake", ..Default::default() })).collect(),
             elsewhere: EVERYONE.iter().map(|name| (*name, (1, Truth::default(), 0))).collect(),
-            tasks: [("t-1", vec!["a", "b"]), ("t-2", vec!["c", "d"])].into(), past: HashMap::new(), asks: vec![], closed: BTreeSet::new(), slept: BTreeSet::new(), damage: None, signed: false, reached, wrong,
+            tasks: [("t-1", vec!["a", "b"]), ("t-2", vec!["c", "d"])].into(), past: HashMap::new(), asks: vec![], closed: BTreeSet::new(), slept: BTreeSet::new(), damage: None, signoffs: vec![], reached, wrong,
         }
     }
 
@@ -1161,7 +1192,7 @@ impl Walk {
     /// the task showed for another reason has changed nothing.
     fn caused(&self, id: &str) -> bool {
         let (past, members) = (&self.past[id], &self.tasks[id]);
-        members.iter().any(|name| past.came.contains(*name)) || members.iter().copied().collect::<BTreeSet<_>>() != past.members
+        past.signed || members.iter().any(|name| past.came.contains(*name)) || members.iter().copied().collect::<BTreeSet<_>>() != past.members
     }
 
     fn truth(&mut self, name: &str) -> &mut Truth { self.truth.get_mut(name).unwrap() }
@@ -1195,6 +1226,7 @@ impl Walk {
             let found = self.world.look(id, None);
             let here = found.as_ref().is_ok_and(|found| found.reasons.is_empty() && found.unclear.is_empty());
             let left = self.left(id);
+            if here && id == "t-1" && self.signoffs.last() == Some(&(Some("a"), "approved")) { self.note("may move: awaits the person's sign-off"); }
             if here != (on_main && !asks) {
                 self.wrong(format!("on main {on_main}, here {here}, with {left:?}"), || format!("{step}: {id}: {found:?}"));
             }
@@ -1221,7 +1253,7 @@ impl Walk {
 
     /// Nothing in this task is unfinished, going by what happened in it.
     fn finished(&self, id: &str) -> bool {
-        self.tasks[id].iter().all(|name| self.finished_one(name)) && !(id == "t-1" && self.signed)
+        self.tasks[id].iter().all(|name| self.finished_one(name)) && !(id == "t-1" && self.signoffs.last().is_some_and(|(_, verdict)| *verdict == "changes"))
     }
 
     /// What each member still wants of the person, or cannot say, and how that member is.
@@ -1269,7 +1301,7 @@ impl Walk {
                 self.note(if awake == 0 { "moved asleep" } else { "moved awake" });
                 // A question no record of the version before can show is gone for Shifu, as on main.
                 for name in self.tasks[id].clone() { if self.truth[name].lost_the_line { self.truth(name).asked.remove(&Asked::InWords); } }
-                self.past.insert(id, Past { mark: found.fingerprint, members: self.tasks[id].iter().copied().collect(), came: BTreeSet::new() });
+                self.past.insert(id, Past { mark: found.fingerprint, members: self.tasks[id].iter().copied().collect(), came: BTreeSet::new(), signed: false });
             }
             _ => {
                 self.note("move refused");
@@ -1461,8 +1493,9 @@ impl Walk {
                 self.world.withdraw(name, &truth.question.unwrap());
                 self.truth(name).question = None;
                 self.settle(name);
-                // The words of its reply were that question, unless an older Shifu's record cannot tell.
-                if truth.quoted && !truth.old { self.truth(name).asked.remove(&Asked::InWords); }
+                // The words of its reply were that question, or the same words before or after it (`ask_you::asks_nothing` goes by
+                // the words), unless an older Shifu's record cannot tell.
+                if (truth.quoted || truth.repeats) && !truth.old { self.truth(name).asked.remove(&Asked::InWords); }
                 self.cause(name);
                 said("withdrew")
             }
@@ -1571,10 +1604,11 @@ impl Walk {
                 format!("member {name} {from:?} {to:?}")
             }
             23 if !self.damage.as_ref().is_some_and(|(file, ..)| file.starts_with("signoffs")) => {
-                self.signed = !self.signed;
-                let by = if self.signed { json!("a") } else { json!(null) };
-                self.world.write("signoffs/t-1.jsonl", &format!("{}\n", json!({"task_id": "t-1", "by": by, "verdict": "approved", "at": 1, "task": "Task", "checked": "Checked", "commit": null})));
-                "signed".into()
+                let (by, verdict) = [(Some("a"), "approved"), (None, "approved"), (Some("a"), "changes"), (None, "changes")][random.below(4)];
+                self.signoffs.push((by, verdict));
+                self.world.write("signoffs/t-1.jsonl", &signoffs(&self.signoffs));
+                if by.is_some() && let Some(past) = self.past.get_mut("t-1") { past.signed = true; }
+                format!("{} {verdict}", if by.is_some() { "signed" } else { "signed-by-the-person" })
             }
             // No hook tells of either. A transcript can show its question at any time, also once its conversation ended.
             24 if codex => {
@@ -1668,14 +1702,14 @@ fn seeded_random_walk_a_past_task_stays_without_a_cause_and_comes_back_with_one(
         "Stays after slept", "Stays after sleeping", "Stays after woke", "Stays after failed-to-wake", "Stays after told-late-of", "Stays after withdrew", "Stays after ended-on-its-own-question", "Stays after restarted", "Stays after forgot-the-panes", "Stays after ended",
         "Stays after asked", "Stays after replied", "Stays after asked-you", "Stays after answered-you", "Stays after messaged", "Stays after delivered",
         "Stays after working", "Stays after finished-a-turn", "Stays after ended-on-a-question", "Stays after ended-without-its-words", "Stays after asks-by-tool", "Stays after wants-approval",
-        "Stays after asks-in-its-transcript", "Stays after member", "Stays after signed", "Stays after switched-session", "Stays after compacted", "Stays after reordered",
+        "Stays after asks-in-its-transcript", "Stays after member", "Stays after signed-by-the-person", "may move: awaits the person's sign-off", "Stays after switched-session", "Stays after compacted", "Stays after reordered",
         "Stays after repaired", "Stays after undrafted", "Stays after transcript-back",
         // In doubt.
         "Shows after damaged", "Shows after drafted", "Shows after transcript-away", "Shows after waking",
         // With one.
         "Returns after asked", "Returns after replied", "Returns after asked-you", "Returns after messaged", "Returns after working",
         "Returns after asks-after-all", "Returns after asks-in-its-transcript", "Returns after wants-computer-use", "Returns after sub-agent-of",
-        "Returns after switched-session", "Returns after member", "Returns after signed", "Returns after repaired",
+        "Returns after switched-session", "Returns after member", "Returns after signed", "Returns after signed-by-the-person", "Returns after repaired",
         // One question of each kind, and nothing else, in a conversation in each state it can be left in.
         "refused: InWords awake", "refused: InWords asleep", "refused: InWords ended", "refused: InWords lost",
         "refused: ByTool+open awake", "refused: ByTool+open ended", "refused: ByTool+open lost",

@@ -49,6 +49,10 @@ export interface AgentView {
   /** The question it has open to the person (`shifu ask --you`, step 3), asked at `at` (Unix seconds). The backend alone
    *  decides when there is one, whatever the conversation does; `shownAsk` says when the window shows it. */
   ask?: { id: string; question: string; options: string[]; at?: number } | null;
+  /** The question it ended an earlier reply with, at `at` (Unix seconds), which something other than the person has begun a
+   *  turn over since (src/earlier.rs). Its rows say it until the person writes there or dismisses it, its own row on hover
+   *  only while it waits on something else (sidebar.ts); nothing else goes by it. */
+  asked_earlier?: { id: string; text: string; at: number } | null;
   /** Claude's session id from the hooks; null before the first one. */
   session_id?: string | null;
   /** Its last report was a finished turn (`Agent::turn_done`); absent in records from before the marker. */
@@ -287,6 +291,14 @@ export function ageText(secs: number): string {
   if (secs < 3600) return tr(`${Math.floor(secs / 60)} 分钟`, `${Math.floor(secs / 60)}m`);
   if (secs < 86400) return tr(`${Math.floor(secs / 3600)} 小时`, `${Math.floor(secs / 3600)}h`);
   return tr(`${Math.floor(secs / 86400)} 天`, `${Math.floor(secs / 86400)}d`);
+}
+
+/** What a row says of the question its conversation asked earlier; empty when there is none. `nowSecs`: with its age. */
+export function askedEarlier(agent: Pick<AgentView, "asked_earlier">, nowSecs?: number): string {
+  const question = agent.asked_earlier;
+  if (!question) return "";
+  const age = nowSecs === undefined ? "" : ageText(nowSecs - question.at);
+  return tr(`之前问过${age && `（${age}）`}：${question.text}`, `Asked earlier${age && ` (${age})`}: ${question.text}`);
 }
 
 /** What a row says about messages held in its queue ("1 条消息已等 3 分钟：…"); empty when none are. */

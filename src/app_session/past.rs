@@ -3,7 +3,7 @@
 //!
 //! A task goes there only while every member is finished and at rest. It comes back when something in that task needs the
 //! person or changes who is in it, and until then it stays. The task's `mark` holds who is in it and what has come to it:
-//! the turns its members were given, their waits, their messages and the questions they asked or were asked. Another
+//! the turns its members were given, their waits, their messages, the questions they asked or were asked and their sign-offs. Another
 //! task's events are not in it, and neither is what sleeping, waking, a lost pane or a restart changes in a record. So
 //! while the mark is the one the task was moved with, nothing has begun in it, and a conversation found at rest then does
 //! not have to be found at rest again. Only what stands in its input box is in no record, and is read each time.
@@ -77,7 +77,7 @@ fn check_with(cfg: &Config, id: &str, kept: Option<&str>, system: &dyn System) -
     let (task, members) = task_now(cfg, id)?;
     // A move is of what was looked at, whatever changed in its records since: one that slept may be starting again.
     if kept.is_none() && members != looked_at { return Err("Task changed during the check".into()); }
-    // What waits now, not what waited when the look began: a sign-off is in no mark.
+    // What waits now, not what waited when the look began: the person's own request for changes is in no mark.
     let (after, found) = look(cfg, &task, &members)?;
     reasons.splice(0..0, found);
     // Transcripts and terminals take a while to read, and not all that can come meanwhile is in the mark either.
@@ -205,11 +205,11 @@ fn look(cfg: &Config, task: &taskfile::Task, members: &[Agent]) -> Res<(String, 
             mark.add(if read_own(&asks.join(format!("{id}.{end}")))?.is_some() { end } else { "" });
         }
     }
-    match crate::sign::task_state(&cfg.home, &task.id)? {
-        Some(crate::sign::SignState::AwaitingMasterSignoff) => reasons.push("Awaiting your sign-off".into()),
-        Some(crate::sign::SignState::ChangesRequested) => reasons.push("Changes requested at sign-off".into()),
-        _ => {}
-    }
+    // A conversation's approval awaits the person's own, which may never come: it holds no task in the list. One given after the
+    // move has come to the task. The person's own approval asks nothing, so it is not in the mark.
+    let (signed, changes) = crate::sign::given(&cfg.home, &task.id)?;
+    if signed > 0 { mark.add(&format!("signed {signed}")); }
+    if changes { reasons.push("Changes requested at sign-off".into()); }
     Ok((format!("{:016x}", mark.0), reasons))
 }
 
