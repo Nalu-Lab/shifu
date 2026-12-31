@@ -25,7 +25,7 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
   shifu ask <对话> [--wait 秒] <问题>
                                问另一个对话并等它用 shifu reply 回答；等不到时答复自动送回你的对话
   shifu ask --you [--option 答案]... <问题>
-                               Agent 问你本人一个封闭问题：记下问题和选项、打印编号，不等答复（问完结束这一轮）
+                               Agent 要你本人选择或许可：记下问题和选项、打印编号，不等答复（问完结束这一轮，回复里不重复）
   shifu ask --you --withdraw <编号> [原因]
                                提问的对话撤回还没答的问题：不再在「在等你」里等你，记录里记下撤回和原因
   shifu reply <提问编号> <答复>   回答别的对话用 shifu ask 问你的问题；问你本人的（ask-you-…）只能由你回答，
@@ -75,7 +75,7 @@ usage:
   shifu ask <conversation> [--wait seconds] <question>
                                ask another conversation and wait for its shifu reply; if it comes late, the answer is sent to your conversation
   shifu ask --you [--option ANSWER]... <question>
-                               for an agent to ask the person a closed question: records it with its options, prints the id, does not wait (end your turn after)
+                               for an agent to ask the person for a choice or permission: records it with its options, prints the id, does not wait (end your turn after, without repeating it)
   shifu ask --you --withdraw <id> [reason]
                                for the conversation that asked to take back an unanswered question: it leaves Waiting for you, and the record keeps why
   shifu reply <question id> <answer>

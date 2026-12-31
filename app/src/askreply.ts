@@ -1,6 +1,7 @@
-/** Buttons for a `shifu ask --you` question (decision queue step 4, Eddie 2026-12-16): on a Waiting row and above the
- *  Answer drawer, the question, one button per option (at most four), a free-text "Other" answer, and "Open". A tap
- *  answers through `shifu reply`'s own path (`answer_ask`, src/ask_you.rs `answer_shown`); nothing new is stored.
+/** Buttons for a `shifu ask --you` question (decision queue step 4, Eddie 2026-12-16): on a Waiting row, above the
+ *  Answer drawer and under the terminal of the tab in front (tabask.ts), the question, one button per option (at most
+ *  four), a free-text "Other" answer, and "Open". A tap answers through `shifu reply`'s own path (`answer_ask`,
+ *  src/ask_you.rs `answer_shown`); nothing new is stored.
  *  Each press is bound to the question the row showed when it began: if that changed, or was answered meanwhile,
  *  nothing is sent, the row says so, and the item stays on the list. Turns that begin or end change nothing: the
  *  question outlives them, and so does an answer half typed. Only Claude and Codex get answers this way (the kinds

@@ -181,8 +181,8 @@ pub(crate) fn cmd_ask(args: &[String]) -> Res<()> {
     let agent = agent::load(&asker.name)?.ok_or("conversation disappeared")?;
     let id = record(&home, &agent, &asker.title, options, &question, proven.is_some())?;
     println!("{}", crate::trf!(
-        "已问本人（编号 {id}）。现在结束这一轮，别等；答复会作为新消息进来：Answer to {id}: <答复>",
-        "Asked the person (id {id}). End your turn now, without waiting; the answer comes in as a new message: Answer to {id}: <answer>"
+        "已问本人（编号 {id}），问题已经显示给本人。现在结束这一轮，别等，也别在回复里重复它；答复会作为新消息进来：Answer to {id}: <答复>",
+        "Asked the person (id {id}): the question is shown to them. End your turn now, without waiting or repeating it; the answer comes in as a new message: Answer to {id}: <answer>"
     ));
     let replaced = proven.map_or_else(Vec::new, |(_, shell_started)| replace_older(&home, &agent, shell_started, &id));
     if !replaced.is_empty() {

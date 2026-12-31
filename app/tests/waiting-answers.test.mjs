@@ -244,12 +244,91 @@ scene("with read questions hidden, the keyboard in a row keeps it, on a button o
   await expect.poll(() => listed(page)).toEqual(["Login bug"]);
 });
 
-scene("with read questions hidden, one line under the tab's terminal has the question and brings its row back; an answer that failed after the row left is told in a notice", async (open) => {
+/** The question of the tab in front, under its terminal (tabask.ts). */
+const card = (page) => page.locator(".tab-ask .ask-reply");
+const cardButton = (page, name) => card(page).getByRole("button", { name, exact: true });
+const inTerminal = (page) => page.evaluate("!!document.activeElement?.closest('.dock-area .xterm')");
+/** codex-r at work in the tab in front, with claude-r's tab behind it, and the keyboard in codex-r's terminal. */
+const chatInFront = async (open) => {
+  const page = await open({ ...guardedState({ status: "running", wait_kind: "none", wait_id: null, last_message: null }), layouts: { "t-release": tabsLayout(["codex-r", "claude-r"]) }, hideRead: true });
+  await frontIs(page, "Review release PR");
+  await page.locator(".dock-area .xterm-screen:visible").click();
+  await expect.poll(() => inTerminal(page)).toBe(true);
+  const becomes = (over) => emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, ...${JSON.stringify(over)} } : a`);
+  const asks = (over = {}) => becomes({ status: "needs_reply", wait_kind: "turn_done", turn_done: true, wait_id: "wait-A", ask: asked, ...over });
+  return { page, becomes, asks };
+};
+
+scene("a question asked in the chat in front has its buttons under the terminal, which keeps the keyboard and, until it is answered, its size; pressed twice, one answer goes", async (open) => {
+  const { page, becomes, asks } = await chatInFront(open);
+  const height = async () => (await page.locator(".dock-area").boundingBox()).height;
+  const resizes = () => page.evaluate("(window.__calls.pty_resize ?? []).length");
+  const before = await height();
+  expect(await card(page).count()).toBe(0);
+  await asks();
+  await expect.poll(() => card(page).locator(".ask-question").textContent()).toBe(asked.question);
+  expect(await card(page).locator(".ask-option").allTextContents()).toEqual(asked.options);
+  expect([await cardButton(page, "Open").isVisible(), await inTerminal(page)]).toEqual([false, true]);
+  await page.keyboard.type("k");
+  await expect.poll(() => lastKeyTo(page)).toBe(2);
+  // The same question told again, at work and after a later turn: the terminal over it does not move.
+  await settle(page);
+  const [under, sized] = [await height(), await resizes()];
+  expect(under).toBeLessThan(before);
+  for (const over of [{}, { status: "running", wait_id: null, wait_kind: "none" }, { status: "needs_reply", wait_id: "wait-B", wait_kind: "turn_done", last_message: "All green." }]) {
+    await becomes(over);
+    await page.waitForTimeout(300);
+    expect([await height(), await resizes()]).toEqual([under, sized]);
+  }
+  await shot(page, "ask-in-chat");
+  await cardButton(page, "Stable").dblclick();
+  await expect.poll(() => card(page).locator(".ask-status").textContent()).toBe("Answer queued");
+  expect((await answerCalls(page)).map(({ name, askId, text }) => [name, askId, text])).toEqual([["codex-r", "ask-you-7", "Stable"]]);
+  expect([await height(), await resizes(), await inTerminal(page)]).toEqual([under, sized, true]);
+  await shot(page, "ask-in-chat-answered");
+  await becomes({ status: "running", wait_id: null, wait_kind: "none", ask: null });
+  await expect.poll(height).toBe(before);
+  expect([await card(page).isVisible(), await inTerminal(page)]).toEqual([false, true]);
+});
+
+scene("under the terminal, an answer half typed waits for its tab, is a draft meanwhile, gives way to an approval, and goes to its own question alone", async (open) => {
+  const { page, becomes, asks } = await chatInFront(open);
+  const typed = () => page.evaluate(`import("/src/store.ts").then((s) => s.drafts().map(({ field, of, text }) => [field, of, text]))`);
+  const protectedNow = () => page.evaluate("(window.__calls.on_screen_set ?? []).at(-1)?.names ?? []");
+  await asks();
+  const box = card(page).getByRole("textbox", { name: "Other answer" });
+  await box.click();
+  await page.keyboard.type("The beta, ");
+  await tab(page, "Release plan").click();
+  await frontIs(page, "Release plan");
+  await expect.poll(() => card(page).count()).toBe(0);
+  // A row of the same question has a field of its own.
+  expect(await typed()).toEqual([["tab", "codex-r", "The beta,"]]);
+  expect(await protectedNow()).toContain("codex-r");
+  await tab(page, "Review release PR").click();
+  await expect.poll(() => box.inputValue()).toBe("The beta, ");
+  await box.click();
+  await page.keyboard.press("End");
+  // What is typed at the approval is in no answer.
+  await becomes({ status: "needs_approval", wait_kind: "approval", wait_id: "wait-P", waiting_for: "Bash：git push" });
+  await expect.poll(() => card(page).isVisible()).toBe(false);
+  await page.keyboard.type("yes");
+  await page.keyboard.press("Enter");
+  await asks({ wait_id: "wait-B", waiting_for: null });
+  await expect.poll(() => box.inputValue()).toBe("The beta, ");
+  expect(await answerCalls(page)).toEqual([]);
+  await box.click();
+  await page.keyboard.press("End");
+  await page.keyboard.type("then stable");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => answerCalls(page)).toEqual([expect.objectContaining({ name: "codex-r", askId: "ask-you-7", text: "The beta, then stable" })]);
+  await expect.poll(typed).toEqual([]);
+});
+
+scene("a press begun under the terminal on one question sends nothing once another is there; a read question's buttons stay, and its row's answer that failed is told in a notice", async (open) => {
   const { page, rows: [row], openFirst } = await twoAsk(open, { turn_done: true, wait_kind: "turn_done", ask: asked });
-  const line = page.locator(".tab-ask");
   await page.evaluate("window.__hold('answer_ask'); window.__state.answerError = 'no luck'");
   await row.getByRole("button", { name: "Stable", exact: true }).hover();
-  expect(await line.isVisible()).toBe(false);
   await openFirst();
   await page.mouse.down();
   await page.mouse.up();
@@ -258,36 +337,15 @@ scene("with read questions hidden, one line under the tab's terminal has the que
   await expect.poll(() => listed(page)).toEqual(["Login bug"]);
   await page.evaluate("window.__unhold('answer_ask')");
   await expect.poll(() => notices(page)).toEqual([expect.stringMatching(/^Your answer to “codex-r” was not sent \(no luck\)/)]);
-  expect(await line.locator("span").textContent()).toBe(asked.question);
-  // Also when the projects show, behind what a search found, in a sidebar that is hidden.
-  await openProjects(page);
-  await page.locator(".side-search input").fill("release");
-  await expect.poll(() => page.locator(".search-row").count()).toBeGreaterThan(0);
-  await page.locator(".side-toggle").click();
-  await line.getByRole("button", { name: "Show in Waiting for you" }).click();
-  await expect.poll(() => row.isVisible()).toBe(true);
-  // In front all the while, it stays until it is opened again.
-  await page.waitForTimeout(2200);
-  expect(await listed(page)).toHaveLength(2);
-  expect(await line.isVisible()).toBe(false);
-  await badgeMatches(page);
-  await row.locator(".wait-task").click();
-  await away(page);
-  await expect.poll(() => listed(page)).toEqual(["Login bug"]);
-});
-
-scene("a press begun on one question's line under the tab does nothing once another question's line is there", async (open) => {
-  const { page, openFirst } = await twoAsk(open, { turn_done: true, wait_kind: "turn_done", ask: asked });
-  await openFirst();
-  await page.mouse.move(...centre(await page.locator(".tab-ask button").boundingBox()));
+  expect(await card(page).locator(".ask-question").textContent()).toBe(asked.question);
+  await settle(page);
+  await page.mouse.move(...centre(await cardButton(page, "Stable").boundingBox()));
   await page.mouse.down();
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B", ask: { ...a.ask, id: "ask-you-8", question: "And the notes?" } } : a`);
-  await expect.poll(() => listed(page)).toHaveLength(2);
-  await openFirst();
-  await expect.poll(() => page.locator(".tab-ask span").textContent()).toBe("And the notes?");
+  await expect.poll(() => card(page).locator(".ask-question").textContent()).toBe("And the notes?");
   await page.mouse.up();
   await page.waitForTimeout(300);
-  expect(await listed(page)).toEqual(["Login bug"]);
+  expect(await answerCalls(page)).toHaveLength(1);
 });
 
 // With read questions hidden, a question leaves the list once the person opens its conversation while it waits, or another

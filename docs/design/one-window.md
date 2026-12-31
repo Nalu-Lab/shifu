@@ -20,6 +20,8 @@ is one window, the lead's, and the others run behind it.
    send is still in Other… (#393: a message Shifu delivers to it, such as a report, is no answer and closes nothing; see
    report-back.md). Opening a task lands on the lead, and the line shows what waits, instead of jumping to the
    conversation that needs you.
+   The conversation of the tab in front needs no such line: what it asks with `shifu ask --you` has its buttons under its
+   own terminal (`app/src/tabask.ts`), while no drawer lies over it.
 
 ## Not in this round
 

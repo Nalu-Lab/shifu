@@ -93,7 +93,7 @@ import { routeMenu } from "./menuroute";
 import { setChinese, tr } from "./i18n";
 import { watchAgents } from "./agentwatch";
 import { baselineSeen } from "./attention";
-import { agentLabel, asAgentsSnapshot, shownAsk, type AgentView, type AgentsSnapshot } from "./format";
+import { agentLabel, asAgentsSnapshot, type AgentView, type AgentsSnapshot } from "./format";
 import { closeMenu } from "./menu";
 import { waitForVerdict } from "./jev";
 import { currentlyNeeding, dailyNudger, nextNotices, type Notice, type Notified, NUDGE_NOTICE, nudgeTarget, oldWaits, staleNotices } from "./notify";
@@ -128,7 +128,6 @@ import {
   getPickedFolders,
   initUnreadHold,
   initWaitingOpened,
-  markUnread,
   initPinnedTasks,
   onAgentsReceived,
   onWaitingOpenedChange,
@@ -176,10 +175,10 @@ import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
 import { WatchSpot } from "./watchspot";
 import { AgentDrawer } from "./drawer";
 import { AskReply } from "./askreply";
+import { TabAsk } from "./tabask";
 import { watchRows } from "./onetap";
 import { pauseAnimationsWhileAway, whileShown } from "./visibility";
 import { reportHidden } from "./backendhidden";
-import { setText } from "./settext";
 import { SinceLooked } from "./since";
 import { showRecord } from "./record";
 /** How often the sidebar's "new since you looked" counts are read while the window is shown (#373). */
@@ -1238,28 +1237,11 @@ async function main() {
   drawer.top.append(drawerAsk.element);
   // The drawer fills the area under the team bar: a line appearing there moves its buttons too.
   watchRows(drawer.top, [drawer.element]);
-  // The tab in front has no such card: while its question is hidden from Waiting for you as it was read, one line under
-  // its terminal says it still waits, and brings back its row, where it is answered.
-  const tabAsk = Object.assign(document.createElement("div"), { className: "tab-ask", hidden: true });
-  const tabAskText = document.createElement("span");
-  dockArea.after(tabAsk);
-  const renderTabAsk = () => {
-    const agent = drawer.showing ? undefined : findAgent(workspace.activeAgent() ?? "");
-    const ask = shownAsk(agent);
-    const listed = (hide?: boolean) => getWaitingList(hide).some((w) => w.agent.name === agent?.name);
-    tabAsk.hidden = !agent || !ask || listed() || !listed(false);
-    if (tabAsk.hidden || !agent || !ask) return;
-    setText(tabAskText, tabAskText.title = ask.question);
-    if (tabAsk.dataset.ask === ask.id) return;
-    // A button of its own for each question: a press that began on another one's ends in nothing.
-    tabAsk.dataset.ask = ask.id;
-    const show = Object.assign(document.createElement("button"), { type: "button", className: "btn", textContent: tr("放回「在等你」", "Show in Waiting for you") });
-    show.addEventListener("click", () => {
-      showView("waiting");
-      markUnread(agent.name);
-    });
-    tabAsk.replaceChildren(tabAskText, show);
-  };
+  // Under the terminal of the tab in front: the question its conversation asks, with its buttons too, while no drawer lies
+  // over it.
+  const tabAsk = new TabAsk({ front: () => drawer.showing ? null : workspace.activeAgent(), find: findAgent, changed: () => reportSleepProtection() });
+  addDraftSource(() => tabAsk.drafts);
+  dockArea.after(tabAsk.element);
   const renderDrawerAsk = () => drawerAsk.update(drawer.showing ? findAgent(drawer.showing) : null);
   /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */
   function focusSoon(name: string): void {
@@ -1277,6 +1259,8 @@ async function main() {
     sidebar.element.querySelectorAll<HTMLElement>(".wait-reply-form[data-agent], .ask-other[data-agent]").forEach((form) => {
       if (form.dataset.agent) names.add(form.dataset.agent);
     });
+    // Under a tab that is not in front any more.
+    for (const { of } of tabAsk.drafts) names.add(of);
     return [...names];
   }
   function reportSleepProtection(): void {
@@ -1307,7 +1291,7 @@ async function main() {
   subscribe(() => teamBar.render());
   subscribe(() => drawer.render());
   subscribe(renderDrawerAsk);
-  subscribe(renderTabAsk);
+  subscribe(() => tabAsk.render());
   subscribe(() => watch.render());
   void watch.start().catch(reportError);
   workspace.watchOnScreen(() => {
@@ -1338,8 +1322,8 @@ async function main() {
   };
   const sidebarHidden = () => document.body.classList.contains("side-hidden");
   const toggleSidebar = () => setSidebarHidden(!sidebarHidden());
-  // Which view the sidebar shows changes with the person's press alone: these two buttons, and "Show in Waiting for
-  // you" under a terminal. The first stands for the projects, and puts the sidebar away when they are what it shows.
+  // Which view the sidebar shows changes with the person's press alone, on these two buttons. The first stands for the
+  // projects, and puts the sidebar away when they are what it shows.
   const showView = (view: SidebarView) => {
     setSidebarHidden(false);
     sidebar.show(view);
