@@ -209,7 +209,7 @@ export class AskReply {
    *  put it anywhere since. */
   private get keyboardNowhere(): boolean {
     const at = document.activeElement;
-    return !at || at.contains(this.element) || (this.element.contains(at) && (at as HTMLInputElement).disabled);
+    return !at || at === document.body || (this.element.contains(at) && (at as HTMLInputElement).disabled);
   }
 
   /** The person drops the text not sent (the drawer's ×): it goes without a word, unless it was out of sight. */

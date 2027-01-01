@@ -2,6 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const live = vi.hoisted(() => ({ agents: [] as import("./format").AgentView[] }));
 vi.mock("./store", async (original) => ({ ...await original<typeof import("./store")>(), getAgents: () => live.agents }));
+/** What is noted as moved though it is not on the page: it would be kept in the list of them for good. */
+const stray = vi.hoisted(() => [] as unknown[]);
+vi.mock("./onetap", async (original) => {
+  const real = await original<typeof import("./onetap")>();
+  return { ...real, noteMoved: (list: Element, at?: number) => { if (!list.isConnected) stray.push(list); real.noteMoved(list, at); } };
+});
 import { invoke } from "@tauri-apps/api/core";
 import { AskReply, askIdentity } from "./askreply";
 import { type AgentView, menuUp, shownAsk } from "./format";
@@ -21,6 +27,7 @@ const roomOf = (card: FakeElement): number => card.hidden ? 0 : 10 + card.childr
 /** Just enough of the DOM for the cards. Nothing here can take the keyboard: there is no `focus`. */
 class FakeElement {
   className = ""; title = ""; type = ""; placeholder = ""; value = ""; disabled = false;
+  scrollTop = 0;
   dataset: Record<string, string> = {};
   parent: FakeElement | null = null;
   readonly children: FakeElement[] = [];
@@ -156,11 +163,11 @@ function open(agents: AgentView[], splits = [agents.map((a) => a.name)]) {
 }
 
 beforeEach(() => {
-  vi.stubGlobal("document", { createElement: (tag: string) => new FakeElement(tag.toUpperCase()), addEventListener() {}, get activeElement() { return keyboard.activeElement; } });
+  vi.stubGlobal("document", { createElement: (tag: string) => new FakeElement(tag.toUpperCase()), addEventListener() {}, body: page, get activeElement() { return keyboard.activeElement; } });
   vi.stubGlobal("performance", { now: () => clock });
   resetPresses();
   for (const child of [...page.children]) child.remove();
-  told.length = notices.length = 0;
+  told.length = notices.length = stray.length = 0;
   inCards = () => [];
   keyboard.activeElement = terminal;
   clock += 10_000;
@@ -169,6 +176,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.mocked(invoke).mockReset();
+  expect(stray).toEqual([]);
 });
 const answers = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "answer_ask").map(([, args]) => args as { name: string; askId: string; text: string });
 
@@ -291,6 +299,8 @@ describe("the question of a conversation on screen, under its terminal", () => {
       ({ terminals }) => terminals.b,
       () => search,
       ({ type, card }) => { type("Another", "b"); return field(card("b")!); },
+      // The words of the question are being selected.
+      ({ place }) => place("a")!,
       ({ at, tab }) => { at.front = "b"; tab.render(); return null; },
       ({ at, tab }) => { at.drawer = true; tab.render(); return null; },
     ];
@@ -305,6 +315,48 @@ describe("the question of a conversation on screen, under its terminal", () => {
     const { tab, input, fail } = typedAnswer();
     await fail();
     expect([tab.drafts.map((d) => d.text), input.value, input.disabled, keyboard.activeElement]).toEqual([["After lunch"], "After lunch", false, input]);
+  });
+
+  it("an answer that did not go in while its card was out of sight is told where errors are", async () => {
+    const hides: ((window: ReturnType<typeof open>) => void)[] = [
+      ({ at, tab }) => { at.front = "b"; tab.render(); },
+      ({ at, tab }) => { at.drawer = true; tab.render(); },
+      () => {},
+    ];
+    for (const hide of hides) {
+      let fail = (_: unknown) => {};
+      vi.mocked(invoke).mockImplementation(((cmd: string) => new Promise((_, no) => { if (cmd === "answer_ask") fail = no; })) as never);
+      const window = open([conversation("a", "claude", { ask: question(1) }), conversation("b", "codex")]), card = window.card()!;
+      told.length = 0;
+      clock += 1000;
+      window.press(optionOf(card, "Yes"));
+      hide(window);
+      fail("no luck");
+      await flush();
+      const said = part(card, "ask-status").textContent;
+      expect([told.length, told[0] ?? said]).toEqual([hide === hides[2] ? 0 : 1, expect.stringContaining("no luck")]);
+    }
+  });
+
+  it("another question is read from its first line; the same one stays where it was scrolled to", () => {
+    const { set, place } = open([conversation("a", "claude", { ask: question(1) })]);
+    place("a")!.scrollTop = 40;
+    set("a", { ask: question(1), wait_id: "a-2" });
+    expect(place("a")!.scrollTop).toBe(40);
+    set("a", { ask: question(2) });
+    expect(place("a")!.scrollTop).toBe(0);
+  });
+
+  it("a conversation that is gone, or whose tab is closed, leaves nothing behind in the list of what moved", () => {
+    const { tab, at, set, place } = open([conversation("a", "claude", { ask: question(1) }), conversation("b", "codex", { ask: question(2) })]);
+    at.splits[0] = ["b"];
+    at.front = "b";
+    tab.render();
+    set("a", { ask: question(3) });
+    live.agents = [];
+    tab.render();
+    // `stray` is looked at after each test.
+    expect([place("a"), place("b")]).toEqual([undefined, undefined]);
   });
 
   it("what is left of a question that went goes as its text is emptied, not as the keyboard leaves", async () => {

@@ -352,14 +352,16 @@ export class TerminalPanel implements IContentRenderer {
       this.contextMenu(e);
     }, true);
     // A file dropped here goes in as its path, as in Terminal.app; Claude and Codex attach an image path as the image.
+    // The question under the terminal (tabask.ts) is not part of it: its field takes what is dropped there.
+    const onQuestion = (e: DragEvent) => !!this.element.querySelector(".tab-ask")?.contains(e.target as Node);
     this.element.addEventListener("dragover", (e) => {
-      if (!e.dataTransfer?.types.includes("Files")) return;
+      if (!e.dataTransfer?.types.includes("Files") || onQuestion(e)) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = "copy";
     });
     this.element.addEventListener("drop", (e) => {
       const data = e.dataTransfer;
-      if (!data?.types.includes("Files")) return;
+      if (!data?.types.includes("Files") || onQuestion(e)) return;
       e.preventDefault();
       e.stopPropagation();
       // The DataTransfer is emptied once this handler returns; take what is needed now.

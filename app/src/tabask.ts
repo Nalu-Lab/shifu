@@ -101,12 +101,13 @@ export class TabAsk {
       if (follows && element.style.height) element.style.height = "";
       const visibility = pane?.shown && !drawerOpen ? "" : "hidden";
       if (element.style.visibility !== visibility) element.style.visibility = visibility;
-      if (place.open !== open) noteMoved(element);
-      place.open = open;
       // Another question in the same place, perhaps with the same buttons: a press that was on its way to the one before is
-      // not taken for it.
-      const asked = place.card.identity;
-      if (asked !== null && asked !== place.asked) noteMoved(element);
+      // not taken for it, and it is read from its first line.
+      const asked = place.card.identity, another = asked !== null && asked !== place.asked;
+      if (another) element.scrollTop = 0;
+      // Out of its pane it is in no list of rows, and is not to be in one again.
+      if (pane && (another || place.open !== open)) noteMoved(element);
+      place.open = open;
       place.asked = asked;
     }
     this.front = front;

@@ -76,7 +76,8 @@ export function validReply(text: string): boolean {
 }
 
 /** Whether what a panel says can be read there: its row is on the list, and not only its empty place (sidebar.ts). */
-export const inSight = (panel: Element): boolean => panel.isConnected && !panel.closest(".gone");
+export const inSight = (panel: Element): boolean => panel.isConnected && !panel.closest(".gone")
+  && panel.closest<HTMLElement>(".tab-ask")?.style.visibility !== "hidden";
 
 type Phase = "queued" | "delivering" | "written" | "received" | "unknown" | "cancelled";
 const pending = (phase: string) => ["queued", "delivering", "written"].includes(phase);

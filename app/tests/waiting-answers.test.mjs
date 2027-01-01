@@ -405,6 +405,18 @@ scene("in two splits, a question resizes its own terminal as it comes and as it 
   await drag(box.x + 20, box.y + 50, 140);
   await expect.poll(() => pane("codex-r").locator(".xterm-selection > *").count()).toBeGreaterThan(0);
   expect(await resized()).toEqual([]);
+  // A file dropped on the question is not for the terminal, as it is when dropped over that.
+  const drop = async (on) => {
+    await page.evaluate((selector) => {
+      const files = new DataTransfer();
+      files.items.add(new File(["x"], "notes.txt"));
+      const at = [...document.querySelectorAll(selector)].find((e) => e.checkVisibility({ visibilityProperty: true }));
+      for (const type of ["dragover", "drop"]) at.dispatchEvent(new DragEvent(type, { dataTransfer: files, bubbles: true, cancelable: true }));
+    }, on);
+    await page.waitForTimeout(100);
+    return page.evaluate("(window.__calls.drop_save ?? []).length");
+  };
+  expect([await drop(".tab-ask .ask-other input"), await drop(".tab-ask .ask-question"), await drop(".term-host")]).toEqual([0, 0, 1]);
   // And over the words of the question.
   await click("claude-r");
   const words = await card(page).locator(".ask-question").boundingBox();
@@ -460,13 +472,20 @@ scene("once a typed answer was taken the keyboard is in the terminal of its conv
     await held();
     await box().click();
     await page.keyboard.type(text);
-    await page.keyboard.press("Enter");
+    await page.keyboard.down("Enter");
     await expect.poll(() => page.evaluate("window.__parked('answer_ask')")).toBe(1);
   };
+  const keys = () => page.evaluate("(window.__calls.pty_write ?? []).length");
   await asks("codex-r", "wait-A");
   await answer("The beta");
+  const before = await keys();
   await returns();
   await expect.poll(() => inTerminal(page)).toBe(true);
+  // Enter is held down still: what it repeats is not for the terminal, where it would send a line or take a menu's choice.
+  for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+  await page.waitForTimeout(100);
+  expect(await keys()).toBe(before);
+  await page.keyboard.up("Enter");
   await page.keyboard.type("k");
   await expect.poll(() => lastKeyTo(page)).toBe(2);
   // Another question, while the pane beside is in front: the first answer to it is refused.
@@ -475,6 +494,7 @@ scene("once a typed answer was taken the keyboard is in the terminal of its conv
   await expect.poll(() => card(page).locator(".ask-question").allTextContents()).toEqual(["Which notes should I build?"]);
   await resized();
   await answer("The long ones");
+  await page.keyboard.up("Enter");
   // What is said of it is longer than its line.
   await page.evaluate("window.__state.answerError = 'there is no way to the terminal of this conversation now'");
   await returns();
@@ -484,6 +504,7 @@ scene("once a typed answer was taken the keyboard is in the terminal of its conv
   // Sent again, and the person goes on in the pane beside while it is on its way.
   await page.evaluate("window.__state.answerError = null");
   await answer("");
+  await page.keyboard.up("Enter");
   await click("claude-r");
   await returns();
   await expect.poll(() => card(page).locator(".ask-status").textContent()).toBe("Answer queued");

@@ -1248,7 +1248,15 @@ async function main() {
     find: findAgent,
     changed: () => reportSleepProtection(),
     toTerminal: (name) => {
-      if (!drawer.showing && !coveredNow() && workspace.activeAgent() === name) workspace.focusActive();
+      if (drawer.showing || coveredNow() || workspace.activeAgent() !== name) return;
+      workspace.focusActive();
+      // The Enter that sent the answer may be held down still: what it repeats would send a line there, or take a menu's choice.
+      const repeats = (e: KeyboardEvent) => {
+        if (!e.repeat) return window.removeEventListener("keydown", repeats, true);
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      };
+      window.addEventListener("keydown", repeats, true);
     },
   });
   addDraftSource(() => tabAsk.drafts);
