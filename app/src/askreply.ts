@@ -1,5 +1,5 @@
 /** Buttons for a `shifu ask --you` question (decision queue step 4, Eddie 2026-12-16): on a Waiting row, above the
- *  Answer drawer and under the terminal of the tab in front (tabask.ts), the question, one button per option (at most
+ *  Answer drawer and under the terminal of its open tab (tabask.ts), the question, one button per option (at most
  *  four), a free-text "Other" answer, and "Open". A tap answers through `shifu reply`'s own path (`answer_ask`,
  *  src/ask_you.rs `answer_shown`); only a typed one is written down, until it is taken or refused (keptdrafts.ts).
  *  Each press is bound to the question the row showed when it began: if that changed, or was answered meanwhile,
@@ -102,8 +102,11 @@ export class AskReply {
 
   /** `withQuestion`: show the question's text (a Waiting row already shows it as its line). `onOpen`: open the
    *  conversation's terminal. `onDraft`: a typed answer was taken, or its text is a draft again, or `leftover` may have
-   *  changed without an update from outside. */
-  constructor(private readonly onOpen: () => void, withQuestion = true, private readonly onDraft: () => void = () => {}) {
+   *  changed without an update from outside. `toTerminal`, for the card under a terminal alone: a typed answer to this
+   *  conversation was taken and the keyboard is nowhere. That card does not go because the keyboard leaves it: a click
+   *  elsewhere would change the size of its terminal. */
+  constructor(private readonly onOpen: () => void, withQuestion = true, private readonly onDraft: () => void = () => {},
+    private readonly toTerminal: ((name: string) => void) | null = null) {
     this.element.className = "ask-reply";
     this.element.hidden = true;
     this.question.className = "ask-question";
@@ -136,6 +139,10 @@ export class AskReply {
         || this.outstanding.has(this.identity);
       this.feedback.textContent = this.elsewhere || !this.input.value.trim() || validReply(this.input.value) ? this.said()
         : tr("请输入一行，不超过 200 字", "Enter one line of up to 200 characters.");
+      if (this.toTerminal && this.keptFor !== null && !this.input.value.trim()) {
+        this.update(this.agent);
+        this.onDraft();
+      }
     });
     // A field kept for a draft (see `update`) goes once it is left empty.
     this.input.addEventListener("blur", () => {
@@ -199,6 +206,13 @@ export class AskReply {
     return this.sending !== null;
   }
 
+  /** The keyboard is nowhere, as it is once a typed answer was sent (its field takes nothing meanwhile) and the person has not
+   *  put it anywhere since. */
+  private get keyboardNowhere(): boolean {
+    const at = document.activeElement;
+    return !at || at.contains(this.element) || (this.element.contains(at) && (at as HTMLInputElement).disabled);
+  }
+
   /** The person drops the text not sent (the drawer's ×): it goes without a word, unless it was out of sight. */
   dropDraft(): void {
     if (this.draftOf !== null && !this.draftHidden) this.clearField();
@@ -252,7 +266,7 @@ export class AskReply {
     // conversation, or none, does not carry it there.
     const draftOf = this.identity ? JSON.parse(this.identity)[0] as string : this.keptFor;
     const keep = identity === null && !!agent && agent.name === draftOf
-      && (document.activeElement === this.input || !!this.input.value.trim());
+      && ((!this.toTerminal && document.activeElement === this.input) || !!this.input.value.trim());
     // The very question it was typed for is back (a pane that could not be read for a moment, a Codex question
     // answered): the draft is its answer again.
     const back = identity !== null && identity === this.draftFor;
@@ -390,6 +404,7 @@ export class AskReply {
     }).then(({ phase, input }) => {
       heard();
       this.outstanding.delete(identity);
+      const toTerminal = typed && this.toTerminal !== null && this.keyboardNowhere;
       if (typed && this.sending === identity) {
         // Taken: no draft any more, whether the list or this came first, and never one again.
         this.sending = null;
@@ -398,6 +413,12 @@ export class AskReply {
       }
       this.update(this.agent);
       this.settle(agent.name, attempt === this.attempt ? wait : null, phase, words);
+      if (toTerminal) {
+        // Still on the field that is out of use: the browser takes it from there only in its next frame.
+        const at = document.activeElement as HTMLElement | null;
+        if (at && this.element.contains(at)) at.blur();
+        this.toTerminal!(agent.name);
+      }
       if (pending(phase)) void this.poll(agent.name, input, attempt, wait, words);
     }).catch((error: unknown) => {
       const reason = String(error);

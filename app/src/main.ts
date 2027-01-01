@@ -969,7 +969,8 @@ async function main() {
   }
 
   // Progress, a remote Mac and a guide lie over the conversation in front.
-  const covers = new MutationObserver(() => setCovered(!progress.element.hidden || body.inert || !!document.querySelector("body > .guide:not([hidden]), .storage-dialog[open]")));
+  const coveredNow = () => !progress.element.hidden || body.inert || !!document.querySelector("body > .guide:not([hidden]), .storage-dialog[open]");
+  const covers = new MutationObserver(() => setCovered(coveredNow()));
   covers.observe(progress.element, { attributeFilter: ["hidden"] });
   covers.observe(body, { attributeFilter: ["inert"] });
   covers.observe(document.body, { childList: true });
@@ -1214,6 +1215,7 @@ async function main() {
     endedOutside: (name) => (!findAgent(name) || !taskOfAgent(getTasks(), name)) && !workspace.endingHere.has(name),
     changed: () => {
       renderDrawerAsk();
+      tabAsk.render();
       inDrawerNow = drawer.showing;
       looking(drawer.showing ?? workspace.activeAgent());
       reportSleepProtection();
@@ -1237,11 +1239,19 @@ async function main() {
   drawer.top.append(drawerAsk.element);
   // The drawer fills the area under the team bar: a line appearing there moves its buttons too.
   watchRows(drawer.top, [drawer.element]);
-  // Under the terminal of the tab in front: the question its conversation asks, with its buttons too, while no drawer lies
+  // Under the terminal of each tab on screen: the question its conversation asks, with its buttons too, while no drawer lies
   // over it.
-  const tabAsk = new TabAsk({ front: () => drawer.showing ? null : workspace.activeAgent(), find: findAgent, changed: () => reportSleepProtection() });
+  const tabAsk = new TabAsk({
+    panes: () => workspace.panes(),
+    front: () => workspace.activeAgent(),
+    drawerOpen: () => drawer.showing !== null,
+    find: findAgent,
+    changed: () => reportSleepProtection(),
+    toTerminal: (name) => {
+      if (!drawer.showing && !coveredNow() && workspace.activeAgent() === name) workspace.focusActive();
+    },
+  });
   addDraftSource(() => tabAsk.drafts);
-  dockArea.after(tabAsk.element);
   const renderDrawerAsk = () => drawerAsk.update(drawer.showing ? findAgent(drawer.showing) : null);
   /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */
   function focusSoon(name: string): void {
@@ -1295,6 +1305,7 @@ async function main() {
   subscribe(() => watch.render());
   void watch.start().catch(reportError);
   workspace.watchOnScreen(() => {
+    tabAsk.render();
     reportSleepProtection();
     // The task on screen may be another one now: its chip says who of it acts.
     watch.render();
