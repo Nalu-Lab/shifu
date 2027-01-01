@@ -24,7 +24,7 @@ type Ask = NonNullable<AgentView["ask"]>;
 type Phase = "queued" | "delivering" | "written" | "received" | "unknown" | "cancelled";
 const pending = (phase: string) => ["queued", "delivering", "written"].includes(phase);
 /** How often, and how many times, a typed answer under a terminal is asked after until it has gone in: the keyboard waits for
- *  that (`toTerminal`), and it mostly takes a second. */
+ *  that (`toTerminal`), and the queue it is in is served twice a second. */
 const SOON_MS = 500, SOON = 20;
 
 /** The Enter that sends an answer may be held down until after the keyboard is in the terminal, where what it repeats would send
