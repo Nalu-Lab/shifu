@@ -55,7 +55,7 @@ fn pump(home: &Path) -> Result<(), String> {
         for a in &mut agents {
             a.status = a.effective_status(&table.panes);
         }
-        if let Err(e) = pump.tick(home, &agents, &tmux, |_, send| send()) {
+        if let Err(e) = pump.tick(home, &agents, &tmux, |_| Some(())) {
             eprintln!("smoke pump: {e}");
         }
         std::thread::sleep(POLL);

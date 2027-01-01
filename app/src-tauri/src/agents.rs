@@ -737,10 +737,10 @@ pub fn spawn_watcher(app: AppHandle) {
             {
                 eprintln!("shifu-app: emit agents failed: {e}");
             }
-            let result = inbox.tick(&agent::shifu_home(), &records, &tmux, |pane, send| {
+            let result = inbox.tick(&agent::shifu_home(), &records, &tmux, |pane| {
                 // A pane whose gate is held (a keystroke still being written) keeps its message queued for a later
                 // tick; the other conversations are served meanwhile.
-                app.state::<crate::pty::Ptys>().try_serialize_input(pane, send).unwrap_or(Ok(()))
+                app.state::<crate::pty::Ptys>().try_hold(pane)
             });
             // This consumes the inbox pump's existing observation: no extra directory scan or timer.
             // Unlike the minute-old held-message hint, a newly pending or unknown input restores Past Tasks now: the
@@ -954,7 +954,7 @@ mod tests {
         while started.elapsed() < length {
             let tmux = Tmux::from_env();
             let (records, _) = clock.read_changed(|| watch.read(&branches, &pending, &held, &tmux));
-            inbox.tick(&agent::shifu_home(), &records, &tmux, |_, send| send()).unwrap();
+            inbox.tick(&agent::shifu_home(), &records, &tmux, |_| Some(())).unwrap();
             polls += 1;
             std::thread::sleep(POLL);
         }
@@ -1065,7 +1065,7 @@ mod tests {
         let poll = |watch: &mut Watch, inbox: &mut shifu::inbox::InboxPump| {
             let tmux = Tmux::from_env();
             let (records, _) = clock.read_changed(|| watch.read(&branches, &pending, &held, &tmux));
-            inbox.tick(&home, &records, &tmux, |_, send| send()).unwrap();
+            inbox.tick(&home, &records, &tmux, |_| Some(())).unwrap();
             held.replace(inbox.held());
             std::thread::sleep(POLL);
         };
@@ -1305,7 +1305,7 @@ mod tests {
         let poll = |watch: &mut Watch, inbox: &mut shifu::inbox::InboxPump| {
             let tmux = Tmux::from_env();
             let (records, views) = watch.read(&branches, &pending, &held, &tmux);
-            inbox.tick(&home, &records, &tmux, |pane, _| { offered.borrow_mut().push(pane.to_string()); Ok(()) }).unwrap();
+            inbox.tick(&home, &records, &tmux, |pane| { offered.borrow_mut().push(pane.to_string()); None::<()> }).unwrap();
             held.replace(inbox.held());
             let shown: HashMap<String, Status> = views.into_iter().map(|v| (v.name, v.status)).collect();
             (shown, watch.records.parsed(), inbox.scans())

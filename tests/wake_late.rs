@@ -63,7 +63,7 @@ fn stand_in() {
         lock: plan["lock"].as_str().map(str::to_owned), hint: plan["hint"].as_str().unwrap_or("Ask Codex to do anything").into(),
         below: plan["below"].as_str().unwrap_or("").into(), codex_home: plan["codex_home"].as_str().unwrap_or("user/.codex").into(),
         phase: plan["mode"].as_str().unwrap().into(), draft: plan["draft"].as_str().unwrap_or("").into(), unread: Vec::new(), told: false, told_new: false,
-        ready: false, astray: false, done: 0, prompts: 0, marks: 0, turn: None,
+        ready: false, astray: false, done: 0, prompts: 0, marks: 0, turn: None, late: plan["late"].as_u64(), behind: false,
     };
     it.live();
 }
@@ -129,6 +129,11 @@ struct StandIn {
     /// drawing, as the agents do: a message may be pasted as soon as Shifu has read a hook, before the hook's own process
     /// has ended, and one that is not drawn in time counts as interrupted.
     turn: Option<std::thread::JoinHandle<()>>,
+    /// How long it stands still after a paste before it draws it, in milliseconds, and then again before it reads what came
+    /// behind it: an agent on a busy Mac. 0: it never draws one.
+    late: Option<u64>,
+    /// A paste has not been drawn.
+    behind: bool,
 }
 
 impl StandIn {
@@ -283,10 +288,21 @@ impl StandIn {
                 let text = String::from_utf8_lossy(&self.unread[open.len()..end]).replace('\r', "\n");
                 self.unread.drain(..end + close.len());
                 if self.phase == "box" { self.draft.push_str(&text) } else { self.astray = true }
+                match self.late {
+                    Some(0) => self.behind = true,
+                    Some(still) => {
+                        self.write_truth();
+                        std::thread::sleep(Duration::from_millis(still));
+                        self.draw();
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    None => {}
+                }
             } else {
                 self.unread.remove(0);
                 match key {
                     b'\r' if self.phase == "box" => self.submit(),
+                    b'\n' if self.phase == "box" => self.draft.push('\n'),
                     0x15 => self.draft.clear(),
                     MARK => self.marks += 1,
                     _ if self.phase == "box" => self.draft.push(key as char),
@@ -315,7 +331,8 @@ impl StandIn {
         // Bracketed pastes, as both agents ask for them, so that a paste is told from typing.
         let mut screen = String::from("\x1b[?2004h\x1b[2J\x1b[H");
         let rule = "─".repeat(60);
-        let draft = self.draft.replace('\n', "\r\n  ");
+        // The cursor stays at the end of the draft.
+        let draft = if self.behind || self.draft.is_empty() { String::new() } else { self.draft.replace('\n', "\r\n  ") + "\x1b7" };
         match (self.phase.as_str(), self.kind) {
             ("load with a box", _) => screen.push_str("Resuming session\r\n\r\n› \x1b[2mAsk Codex to do anything\x1b[0m\r\n\r\n  gpt-5\r\n"),
             ("load", _) => screen.push_str("Resuming session\r\n"),
@@ -325,6 +342,7 @@ impl StandIn {
             (_, "codex") => screen.push_str(&format!("\r\n› {draft}\x1b[2m\x1b[0m\r\n\r\n  gpt-5\r\n")),
             _ => screen.push_str(&format!("{rule}\r\n❯ {draft}\r\n{rule}\r\n  ⏵⏵ \x1b[2mbypass\x1b[0m")),
         }
+        if screen.contains("\x1b7") { screen.push_str("\x1b8") }
         let mut out = std::io::stdout().lock();
         out.write_all(screen.as_bytes()).unwrap();
         out.flush().unwrap();
@@ -347,9 +365,14 @@ impl StandIn {
     }
 }
 
-fn send_hook(kind: &str, session: &str, event: &str, mut input: Value) {
+fn send_hook(kind: &str, session: &str, event: &str, input: Value) {
+    send_hook_from(&std::env::var("SHIFU_ID").unwrap(), kind, session, event, input);
+}
+
+/// As the program of the conversation `name` says it.
+fn send_hook_from(name: &str, kind: &str, session: &str, event: &str, mut input: Value) {
     input["session_id"] = session.into();
-    let mut child = Command::new(SHIFU).args(["hook", kind, event])
+    let mut child = Command::new(SHIFU).args(["hook", kind, event]).env("SHIFU_ID", name)
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
     child.wait().unwrap();
@@ -493,7 +516,7 @@ impl World {
         let _keys = self.keys.lock().unwrap();
         let shown = self.shown();
         let mut pump = self.pump.lock().unwrap();
-        if let Err(e) = pump.tick(&self.home, &[shown], &self.tmux, |_, send| send()) {
+        if let Err(e) = pump.tick(&self.home, &[shown], &self.tmux, |_| Some(())) {
             println!("the queue: {e}");
         }
     }
@@ -645,6 +668,61 @@ fn a_codex_that_loads_for_long_gets_its_message_with_nobody_doing_anything() {
     wait_for("the message did not go in", || { world.tick(); world.phase("while it starts") == Some(Phase::Received) });
     assert_eq!(world.got(), [(FIRST.into(), "while it starts".into())]);
     assert_eq!((world.runs(), world.events(Event::Woke), world.events(Event::WakeFailed)), (1, 1, 0));
+}
+
+/// An agent on a busy Mac draws what was pasted a second later. The message gets its Enter then, once; the pane is the
+/// queue's alone until it has, and nothing else waits.
+#[test]
+fn a_message_drawn_a_second_late_goes_in_once() {
+    if elsewhere("a_message_drawn_a_second_late_goes_in_once") { return }
+    for name in ["claude-late", "codex-late"] {
+        let world = World::new(name);
+        world.plan_with("box", "now", json!({"late": 1000}));
+        let told = world.tell("read the blue file");
+        assert!(told.status.success(), "{}", said(&told));
+        wait_for("the message was not typed", || { world.tick(); world.truth().is_some_and(|truth| truth["draft"] == "read the blue file") });
+        assert_eq!(world.got(), vec![]);
+        // Its own hooks go on meanwhile.
+        let begun = Instant::now();
+        inbox::turn_ended(&world.home, &world.record()).unwrap();
+        assert!(begun.elapsed() < Duration::from_millis(500), "{name}: a hook waited {:?}", begun.elapsed());
+        wait_for("the message did not go in", || { std::thread::sleep(Duration::from_millis(100)); world.tick(); world.phase("read the blue file") == Some(Phase::Received) });
+        assert_eq!((world.got(), world.runs()), (vec![(FIRST.into(), "read the blue file".into())], 1), "{name}");
+    }
+}
+
+/// The same, and the box never holds the message alone, or the conversation is another by then: no Enter, and the message
+/// is not typed again.
+#[test]
+fn a_message_that_is_not_drawn_or_not_alone_in_the_box_is_left_there() {
+    if elsewhere("a_message_that_is_not_drawn_or_not_alone_in_the_box_is_left_there") { return }
+    for kind in ["claude", "codex"] {
+        for what in ["undrawn", "typed", "footer", "moved"] {
+            let world = World::new(&format!("{kind}-{what}"));
+            world.plan_with("box", "now", json!({"late": if what == "undrawn" { 0 } else { 1000 }}));
+            let told = world.tell("read the blue file");
+            assert!(told.status.success(), "{}", said(&told));
+            let phase = || world.phase("read the blue file");
+            wait_for("the message was not typed", || { world.tick(); phase() == Some(Phase::Delivering) });
+            let (begun, record) = (Instant::now(), world.record());
+            let keys = |keys: &[&str]| world.tmux.run([&["send-keys", "-t", record.pane_id.as_deref().unwrap()], keys].concat()).unwrap();
+            let (typed, limit) = match what {
+                // By someone in a terminal of their own (`tmux attach`), before the agent has read on.
+                "typed" => { keys(&["-l", " and more"]); ("read the blue file and more", 2400) }
+                // Ctrl-J starts a new line in both agents; the line reads as the one Codex draws under its box.
+                "footer" => { keys(&["C-j"]); keys(&["-l", "gpt-5 too"]); ("read the blue file\ngpt-5 too", 2400) }
+                "moved" => { send_hook_from(&world.name, kind, SECOND, "SessionStart", json!({"source": "clear"})); ("read the blue file", 0) }
+                _ => ("read the blue file", 2400),
+            };
+            let settled = || { world.tick(); phase() != Some(Phase::Delivering) };
+            if what == "moved" { assert!(settled(), "{kind}: it still waits for a conversation that is gone") }
+            wait_for("the message was not given up", || { std::thread::sleep(Duration::from_millis(100)); settled() });
+            assert!(begun.elapsed() >= Duration::from_millis(limit), "{kind} {what}: given up after {:?}", begun.elapsed());
+            for _ in 0..3 { world.tick() }
+            assert_eq!((phase(), world.got()), (Some(Phase::Unknown), vec![]), "{kind} {what}");
+            wait_for("the box does not hold what was typed", || world.truth().unwrap()["draft"] == typed);
+        }
+    }
 }
 
 /// npm's Codex runs as the child of its launcher, and any agent can run behind a wrapper script: the writer lock is held
@@ -1052,7 +1130,7 @@ fn the_queue_asks_tmux_nothing_about_a_conversation_without_an_unfinished_wake()
     let calls = || fs::read_to_string(world.home.join("tmux-calls")).unwrap().lines().count();
     let look = |shown: &Agent| {
         let before = calls();
-        world.pump.lock().unwrap().tick(&world.home, std::slice::from_ref(shown), &world.tmux, |_, send| send()).unwrap();
+        world.pump.lock().unwrap().tick(&world.home, std::slice::from_ref(shown), &world.tmux, |_| Some(())).unwrap();
         calls() - before
     };
     assert_eq!(look(&world.shown()), 0, "asleep");
