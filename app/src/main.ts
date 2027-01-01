@@ -24,6 +24,7 @@ import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, s
 import {
   agentKill,
   agentsList,
+  agentsListNow,
   botList,
   botJoin,
   botLeave,
@@ -1247,17 +1248,8 @@ async function main() {
     drawerOpen: () => drawer.showing !== null,
     find: findAgent,
     changed: () => reportSleepProtection(),
-    toTerminal: (name) => {
-      if (drawer.showing || coveredNow() || workspace.activeAgent() !== name) return;
-      workspace.focusActive();
-      // The Enter that sent the answer may be held down still: what it repeats would send a line there, or take a menu's choice.
-      const repeats = (e: KeyboardEvent) => {
-        if (!e.repeat) return window.removeEventListener("keydown", repeats, true);
-        e.preventDefault();
-        e.stopImmediatePropagation();
-      };
-      window.addEventListener("keydown", repeats, true);
-    },
+    look: () => agentsListNow().then((list) => { receiveAgents(list); return true; }, () => false),
+    toTerminal: () => { if (!coveredNow()) workspace.focusActive(); },
   });
   addDraftSource(() => tabAsk.drafts);
   const renderDrawerAsk = () => drawerAsk.update(drawer.showing ? findAgent(drawer.showing) : null);

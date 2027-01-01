@@ -65,7 +65,8 @@ async function start(browser, server, state, again) {
     window.__parked = (cmd) => held[cmd]?.length ?? 0;
     window.__unhold = (cmd) => { const waiting = held[cmd] ?? []; delete held[cmd]; waiting.forEach((go) => go()); };
     let seq = 0;
-    const listed = () => ({ seq: ++seq, agents: copy(state.agents) });
+    // state.listedAt numbers them past the lists a scene sent by itself (emitAgents).
+    const listed = () => ({ seq: seq = Math.max(seq + 1, state.listedAt ?? 0), agents: copy(state.agents) });
     const work = (cmd, args) => {
       switch (cmd) {
         case "agents_list": return listed();

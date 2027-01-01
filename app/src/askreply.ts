@@ -23,6 +23,23 @@ export const MAX_OPTIONS = 4;
 type Ask = NonNullable<AgentView["ask"]>;
 type Phase = "queued" | "delivering" | "written" | "received" | "unknown" | "cancelled";
 const pending = (phase: string) => ["queued", "delivering", "written"].includes(phase);
+/** How often, and how many times, a typed answer under a terminal is asked after until it has gone in: the keyboard waits for
+ *  that (`toTerminal`), and it mostly takes a second. */
+const SOON_MS = 500, SOON = 20;
+
+/** The Enter that sends an answer may be held down until after the keyboard is in the terminal, where what it repeats would send
+ *  a line or take a menu's choice: that reaches nothing until this key is let go, whatever other key is pressed meanwhile. */
+function dropRepeats(code: string): void {
+  const held = new AbortController(), early = { capture: true, signal: held.signal };
+  document.addEventListener("keydown", (e) => {
+    if (e.code !== code) return;
+    // Pressed anew: it was let go where this page does not hear of it.
+    if (!e.repeat) return held.abort();
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, early);
+  document.addEventListener("keyup", (e) => { if (e.code === code) held.abort(); }, early);
+}
 
 /** The exact question a button answers: its conversation, session and id. Null when it cannot be answered by button: not
  *  a Claude or Codex conversation, one that sleeps, or no question shown. */
@@ -103,10 +120,10 @@ export class AskReply {
   /** `withQuestion`: show the question's text (a Waiting row already shows it as its line). `onOpen`: open the
    *  conversation's terminal. `onDraft`: a typed answer was taken, or its text is a draft again, or `leftover` may have
    *  changed without an update from outside. `toTerminal`, for the card under a terminal alone: a typed answer to this
-   *  conversation was taken and the keyboard is nowhere. That card does not go because the keyboard leaves it: a click
-   *  elsewhere would change the size of its terminal. */
+   *  conversation, as it was then, has gone in (tabask.ts says whether the keyboard follows). That card does not go because
+   *  the keyboard leaves it: a click elsewhere would change the size of its terminal. */
   constructor(private readonly onOpen: () => void, withQuestion = true, private readonly onDraft: () => void = () => {},
-    private readonly toTerminal: ((name: string) => void) | null = null) {
+    private readonly toTerminal: ((agent: AgentView) => void) | null = null) {
     this.element.className = "ask-reply";
     this.element.hidden = true;
     this.question.className = "ask-question";
@@ -163,6 +180,8 @@ export class AskReply {
       if (e.key === "Enter" && e.isComposing) e.preventDefault();
       else if (e.key === "Enter") this.pressed = this.identity;
     });
+    // From the field or from Send.
+    this.form.addEventListener("keydown", (e) => { if (this.toTerminal && e.key === "Enter") dropRepeats(e.code); });
     this.form.addEventListener("submit", (e) => {
       e.preventDefault();
       const pressed = this.pressed ?? this.draftFor;
@@ -207,7 +226,7 @@ export class AskReply {
 
   /** The keyboard is nowhere, as it is once a typed answer was sent (its field takes nothing meanwhile) and the person has not
    *  put it anywhere since. */
-  private get keyboardNowhere(): boolean {
+  get keyboardNowhere(): boolean {
     const at = document.activeElement;
     return !at || at === document.body || (this.element.contains(at) && (at as HTMLInputElement).disabled);
   }
@@ -403,7 +422,6 @@ export class AskReply {
     }).then(({ phase, input }) => {
       heard();
       this.outstanding.delete(identity);
-      const toTerminal = typed && this.toTerminal !== null && this.keyboardNowhere;
       if (typed && this.sending === identity) {
         // Taken: no draft any more, whether the list or this came first, and never one again.
         this.sending = null;
@@ -412,13 +430,8 @@ export class AskReply {
       }
       this.update(this.agent);
       this.settle(agent.name, attempt === this.attempt ? wait : null, phase, words);
-      if (toTerminal) {
-        // Still on the field that is out of use: the browser takes it from there only in its next frame.
-        const at = document.activeElement as HTMLElement | null;
-        if (at && this.element.contains(at)) at.blur();
-        this.toTerminal!(agent.name);
-      }
-      if (pending(phase)) void this.poll(agent.name, input, attempt, wait, words);
+      if (pending(phase)) void this.poll(agent, input, attempt, wait, words);
+      else if (typed && phase === "received") this.toTerminal?.(agent);
     }).catch((error: unknown) => {
       const reason = String(error);
       const lost = reason.includes("already_answered");
@@ -436,18 +449,19 @@ export class AskReply {
       const why = lost ? taken() : reason.includes("stale_wait") ? changed()
         : reason.includes("invalid_reply") ? tr("答复未提交，请输入一行，不超过 200 字", "Answer not submitted. Enter one line of up to 200 characters.")
         : tr(`答复没有送出：${reason}`, `The answer was not sent: ${reason}`);
+      const notSent = tr(`给「${agent.name}」的答复${quoted(words)}没有送出（${reason}），请打开原对话查看。`,
+        `Your answer${quoted(words)} to “${agent.name}” was not sent (${reason}). Open the conversation to check.`);
       if (identity === this.identity && (lost || reason.includes("stale_wait"))) this.stale = why;
       if (typed && this.sending === identity) {
         // The field was its own all along: its text is a draft again, and says why.
         this.sending = null;
         this.why = why;
         this.feedback.textContent = this.said();
+        // Under a terminal that is out of sight, or under an approval, nobody reads that now. The field keeps the text.
+        if (this.toTerminal && (this.element.hidden || !inSight(this.element))) reportError(notSent);
       } else if (!typed && identity === this.identity && inSight(this.element)) this.feedback.textContent = why;
-      else {
-        // The panel shows another question now, or its row has left the list: what happened to this one is told instead.
-        (typed ? reportKept : reportError)(tr(`给「${agent.name}」的答复${quoted(words)}没有送出（${reason}），请打开原对话查看。`,
-          `Your answer${quoted(words)} to “${agent.name}” was not sent (${reason}). Open the conversation to check.`));
-      }
+      // The panel shows another question now, or its row has left the list: what happened to this one is told instead.
+      else (typed ? reportKept : reportError)(notSent);
       this.update(this.agent);
       this.onDraft();
       heard();
@@ -491,7 +505,10 @@ export class AskReply {
     else delete this.form.dataset.agent;
   }
 
-  private async poll(name: string, input: string, attempt: number, wait: string | null, words?: string): Promise<void> {
+  private async poll(agent: AgentView, input: string, attempt: number, wait: string | null, words?: string): Promise<void> {
+    const { name } = agent;
+    /** The looks left while the keyboard waits for the answer to go in; null once it has, or when none does. */
+    let soon = words !== undefined && this.toTerminal ? SOON : null;
     for (;;) {
       let phase: Phase;
       try {
@@ -504,8 +521,13 @@ export class AskReply {
       if (attempt === this.attempt) this.settle(name, wait, phase, words);
       else if (words === undefined) return;
       else if (phase === "cancelled") this.settle(name, null, phase, words);
+      if (soon !== null && (phase === "written" || phase === "received")) {
+        soon = null;
+        this.toTerminal!(agent);
+      }
       if (!pending(phase)) return;
-      await new Promise((resolve) => setTimeout(resolve, phase === "queued" ? 10000 : 2000));
+      await new Promise((resolve) => setTimeout(resolve, soon ? SOON_MS : phase === "queued" ? 10000 : 2000));
+      if (soon) soon--;
     }
   }
 }
