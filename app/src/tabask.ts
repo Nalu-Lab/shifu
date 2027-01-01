@@ -30,10 +30,6 @@ export interface TabAskHooks {
   find(name: string): AgentView | undefined;
   /** Text typed in a card was taken, or is a draft again: `drafts` may have changed. */
   changed(): void;
-  /** Brings the list up to this moment; false when that failed. */
-  look(): Promise<boolean>;
-  /** The keyboard goes to the terminal in front. */
-  toTerminal(): void;
 }
 
 /** The room of a card under its terminal. Its height is that of the card, or, while it has one of its own, held at that. */
@@ -67,7 +63,7 @@ export class TabAsk {
       if (!(e.target as Element).closest("input, .ask-question")) e.preventDefault();
     });
     // Its "Open" is left out by style.css: the conversation is open.
-    const card: AskReply = new AskReply(() => {}, true, () => this.hooks.changed(), (agent) => void this.toTerminal(card, agent));
+    const card = new AskReply(() => {}, true, () => this.hooks.changed(), true);
     // What it says has one line (style.css), so that it does not change its height: the whole of it is a hover away.
     card.feedback.addEventListener("mouseenter", () => { card.feedback.title = card.feedback.textContent ?? ""; });
     element.append(card.element);
@@ -114,21 +110,6 @@ export class TabAsk {
       place.asked = asked;
     }
     this.front = front;
-  }
-
-  /** A typed answer to this conversation has gone in: the keyboard goes to its terminal, so that the person types on there, if
-   *  at this moment they have not put it anywhere else, the same conversation is still in front, and no approval or menu is up
-   *  there, which would take the next key for its answer. Otherwise it stays nowhere, and a click puts it there. Not before the
-   *  answer has gone in either: what is typed in the agent's box would hold it back (src/inbox.rs `QueueWait::Composer`). */
-  private async toTerminal(card: AskReply, { name, session_id }: AgentView): Promise<void> {
-    const waits = () => card.keyboardNowhere && !this.hooks.drawerOpen() && this.hooks.front() === name;
-    // An approval or a menu may be up that the list has not heard of yet.
-    if (!waits() || !await this.hooks.look()) return;
-    const agent = this.hooks.find(name);
-    if (!agent || agent.session_id !== session_id || menuUp(agent) || !waits()) return;
-    // Still on the field that is out of use: the browser takes it from there only in its next frame.
-    (document.activeElement as HTMLElement | null)?.blur();
-    this.hooks.toTerminal();
   }
 
   /** The answers typed and not sent, those of tabs that are not in front too. */

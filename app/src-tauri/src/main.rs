@@ -111,15 +111,10 @@ async fn pty_kill(ptys: State<'_, Ptys>, id: u32) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || ptys.kill(id)).await.map_err(|e| e.to_string())?
 }
 
-/// `questions`: read the Codex transcripts now too, for the questions only they tell of; the list has those of the last
-/// look, up to two seconds ago (`PendingQuestions::poll`).
 #[tauri::command]
-async fn agents_list(app: AppHandle, questions: Option<bool>) -> Result<agents::Stamped, String> {
+async fn agents_list(app: AppHandle) -> Result<agents::Stamped, String> {
     // Off the main thread: the read runs tmux, and waits its turn behind the watcher's read (`SnapshotClock`).
     off_main(move || {
-        if questions == Some(true) {
-            app.state::<PendingQuestions>().poll(&mut shifu::agent::Records::default(), &app.state::<search::SearchCache>());
-        }
         agents::snapshot(&app.state::<agents::SnapshotClock>(), &app.state::<Branches>(), &app.state::<PendingQuestions>(), &app.state::<HeldMessages>())
     }).await
 }
@@ -1470,7 +1465,7 @@ mod tests {
     /// thread, where it would wait on the watcher's read (the snapshot clock's lock) and run tmux itself (#317).
     #[test]
     fn the_agent_list_command_is_async_so_the_main_thread_never_waits_for_a_read() {
-        fn is_async<F: Fn(tauri::AppHandle, Option<bool>) -> R, R: std::future::Future<Output = Result<crate::agents::Stamped, String>>>(_: F) {}
+        fn is_async<F: Fn(tauri::AppHandle) -> R, R: std::future::Future<Output = Result<crate::agents::Stamped, String>>>(_: F) {}
         is_async(super::agents_list);
     }
 

@@ -24,9 +24,6 @@ export const dismissQuestion = (name: string, id: string) => invoke<boolean>("di
 /** Tasks awaiting the master's sign-off, listed read-only in Waiting for you. */
 export const signoffsAwaiting = () => invoke<AwaitingSignoff[]>("signoffs_awaiting");
 export const agentsList = async () => asAgentsSnapshot(await invoke<AgentsSnapshot | AgentView[]>("agents_list"));
-/** The same, with what only a Codex transcript tells of read now too: a question of Codex's own is up to two seconds late in
- *  the other one. */
-export const agentsListNow = async () => asAgentsSnapshot(await invoke<AgentsSnapshot | AgentView[]>("agents_list", { questions: true }));
 /** Runs before every command that starts an agent's process: on a fresh install it asks the permission question
  *  first (permissions.ts). `kind` is left out where only the agent's name is known. */
 let beforeAgentStart: (kind?: string) => Promise<void> = () => Promise.resolve();

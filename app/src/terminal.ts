@@ -352,16 +352,14 @@ export class TerminalPanel implements IContentRenderer {
       this.contextMenu(e);
     }, true);
     // A file dropped here goes in as its path, as in Terminal.app; Claude and Codex attach an image path as the image.
-    // The question under the terminal (tabask.ts) is not part of it: its field takes what is dropped there.
-    const onQuestion = (e: DragEvent) => !!this.element.querySelector(".tab-ask")?.contains(e.target as Node);
     this.element.addEventListener("dragover", (e) => {
-      if (!e.dataTransfer?.types.includes("Files") || onQuestion(e)) return;
+      if (!e.dataTransfer?.types.includes("Files") || !this.holds(e.target as Node)) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = "copy";
     });
     this.element.addEventListener("drop", (e) => {
       const data = e.dataTransfer;
-      if (!data?.types.includes("Files") || onQuestion(e)) return;
+      if (!data?.types.includes("Files") || !this.holds(e.target as Node)) return;
       e.preventDefault();
       e.stopPropagation();
       // The DataTransfer is emptied once this handler returns; take what is needed now.
@@ -374,6 +372,12 @@ export class TerminalPanel implements IContentRenderer {
     // ends (refits.ts).
     this.resizeObserver = new ResizeObserver(() => refitAfterDrag(this.refit));
     this.resizeObserver.observe(this.host);
+  }
+
+  /** Whether `node` is in this terminal. The question that stands under it in the same panel (tabask.ts) is not: a press, the
+   *  keyboard or a file there is elsewhere. */
+  private holds(node: Node): boolean {
+    return this.element.contains(node) && !this.element.querySelector(".tab-ask")?.contains(node);
   }
 
   private onKey(e: KeyboardEvent): boolean {
@@ -592,7 +596,7 @@ export class TerminalPanel implements IContentRenderer {
     // over one they opened there. (A panel around the terminal taking the keyboard is not moving on.)
     const elsewhere = (e: Event) => {
       const target = e.target instanceof Node ? e.target : null;
-      const inside = !!target && (this.element.contains(target) || (e.type === "focusin" && target.contains(this.element)));
+      const inside = !!target && (this.holds(target) || (e.type === "focusin" && target.contains(this.element)));
       if (e.type === "contextmenu" || !inside) held.end();
     };
     const timer = window.setTimeout(() => {
@@ -801,7 +805,7 @@ export class TerminalPanel implements IContentRenderer {
     // Nor once the keyboard has gone elsewhere in the window (a click on the sidebar's search, #410): xterm takes
     // the keyboard on a press, and the person has moved on. A window in the background keeps its focused element.
     const keyboard = document.activeElement;
-    if (!keyboard || !this.element.contains(keyboard)) return;
+    if (!keyboard || !this.holds(keyboard)) return;
     // Nor when the text pressed is no longer there, or no longer under the place pressed (the terminal moved), or
     // another conversation has the pane: the press would land on something else.
     const cell = this.cellAt(held.events[0], held.screen);

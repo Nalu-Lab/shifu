@@ -314,8 +314,6 @@ pub struct Branches {
 #[derive(Default)]
 pub struct PendingQuestions {
     sessions: Mutex<HashMap<String, (String, Vec<crate::search::PendingQuestion>)>>,
-    /// Held while `poll` reads and publishes, so that what an earlier read found never replaces what a later one did.
-    polling: Mutex<()>,
 }
 
 impl PendingQuestions {
@@ -326,7 +324,6 @@ impl PendingQuestions {
     /// Read the live Codex questions even when an agent's record is unchanged. A tool or its
     /// answer can appear in the transcript without a hook writing that record.
     pub fn poll(&self, records: &mut agent::Records, cache: &crate::search::SearchCache) -> Vec<Agent> {
-        let _polling = self.polling.lock().unwrap_or_else(|e| e.into_inner());
         let agents = records.list().0;
         cache.keep_only(&crate::search_sessions(&agents));
         let live: Vec<_> = agents.iter().filter(|a| Self::watches(a)).filter_map(|a| {
@@ -1433,16 +1430,6 @@ mod tests {
         pending.poll(&mut records, &cache);
         assert!(!waiting("ended"));
         assert_eq!(cache.indexed_files(), 1);
-        // Two looks at once (`agents_list`): the later one reads once the earlier has published, so what it found stays.
-        writeln!(std::fs::OpenOptions::new().append(true).open(&live).unwrap(), "{}", question.replace(r#""q""#, r#""r""#)).unwrap();
-        std::thread::scope(|threads| {
-            let earlier = pending.polling.lock().unwrap();
-            let later = threads.spawn(|| { pending.poll(&mut agent::Records::default(), &cache); });
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(!later.is_finished() && !waiting("live"));
-            drop(earlier);
-        });
-        assert!(waiting("live"));
     }
 
     fn agent(name: &str, status: Status, pane: Option<&str>) -> Agent {

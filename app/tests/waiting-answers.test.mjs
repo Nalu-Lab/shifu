@@ -462,123 +462,109 @@ scene("in two splits, a question resizes its own terminal as it comes and as it 
   expect(await resized()).toEqual([1]);
 });
 
-/** The two splits of `splitChats`, and answers typed in Other… there. */
-const typedChats = async (open) => {
-  const on = await splitChats(open), { page } = on;
+scene("after a typed answer the keyboard is nowhere, whatever becomes of the answer and whatever comes up there, until a click; one that was refused keeps its text, its field and the terminal's size", async (open) => {
+  const { page, click, becomes, asks, works, resized } = await splitChats(open);
   const box = () => card(page).getByRole("textbox", { name: "Other answer" });
-  /** Typed in the card and sent, with Enter still down: the backend has it, or not even that, and its call has not returned. */
-  const answer = async (text, held = "answer_ask:return") => {
-    await page.evaluate(`window.__state.answerStatus = null; window.__hold("${held}")`);
+  const keys = () => page.evaluate("(window.__calls.pty_write ?? []).length");
+  const said = () => card(page).locator(".ask-status").textContent();
+  const returns = () => page.evaluate("window.__unhold('answer_ask')");
+  /** Typed in the card and sent: its call has not returned. */
+  const answer = async (text) => {
+    await page.evaluate("window.__hold('answer_ask')");
     await box().click();
     await page.keyboard.type(text);
-    await page.keyboard.down("Enter");
-    await expect.poll(() => page.evaluate(`window.__parked("${held}")`)).toBe(1);
+    await page.keyboard.press("Enter");
+    await expect.poll(() => page.evaluate("window.__parked('answer_ask')")).toBe(1);
   };
-  const returns = (held = "answer_ask:return") => page.evaluate(`window.__unhold("${held}")`);
-  /** What is said of the answers on their way from now on. */
-  const says = (phase) => page.evaluate(`window.__state.answerStatus = "${phase}"`);
-  const askedAfter = () => page.evaluate("(window.__calls.ask_answer_status ?? []).length");
-  /** How often the list was looked at again, Codex transcripts and all, before the keyboard was to go to a terminal. */
-  const looks = () => page.evaluate("(window.__calls.agents_list ?? []).filter((args) => args?.questions).length");
-  const keys = () => page.evaluate("(window.__calls.pty_write ?? []).length");
-  return { ...on, box, answer, returns, says, askedAfter, looks, keys };
-};
-
-scene("once a typed answer has gone in the keyboard is in the terminal of its conversation, unless the person has put it elsewhere; one that was refused keeps its text, its field and the terminal's size", async (open) => {
-  const { page, click, asks, resized, box, answer, returns, says, askedAfter, keys } = await typedChats(open);
   await asks("codex-r", "wait-A");
   await answer("The beta");
   const before = await keys();
+  const nowhere = async (when) => {
+    await page.waitForTimeout(100);
+    for (const key of ["Enter", "1", "y", "n"]) await page.keyboard.press(key);
+    await page.waitForTimeout(100);
+    expect([await keys(), await inTerminal(page)], when).toEqual([before, false]);
+  };
+  await nowhere("on its way");
+  await page.evaluate("window.__state.answerStatus = 'written'");
   await returns();
-  // Queued: what is typed now would hold it back in the agent's box, and goes nowhere.
-  await expect.poll(askedAfter).toBeGreaterThan(1);
-  await page.keyboard.type("x");
-  expect([await inTerminal(page), await keys()]).toEqual([false, before]);
-  await page.keyboard.down("Enter");
-  await says("written");
-  await expect.poll(() => inTerminal(page)).toBe(true);
-  // Enter is held down still: what it repeats is not for the terminal, where it would send a line or take a menu's choice,
-  // whatever other key is pressed meanwhile.
-  for (let i = 0; i < 3; i++) { await page.keyboard.down("Enter"); await page.keyboard.press("Shift"); }
-  await page.waitForTimeout(100);
-  expect(await keys()).toBe(before);
-  await page.keyboard.up("Enter");
+  await expect.poll(said).toBe("Submitted. Waiting for confirmation.");
+  await nowhere("gone in");
+  await becomes("codex-r", { status: "needs_approval", wait_kind: "approval", wait_id: "wait-P", waiting_for: "Bash：git push", ask: null });
+  await expect.poll(() => card(page).count()).toBe(0);
+  await nowhere("under an approval");
+  await works("codex-r");
+  await nowhere("at work");
+  await click("codex-r");
   await page.keyboard.type("k");
   await expect.poll(async () => [await lastKeyTo(page), await keys()]).toEqual([2, before + 1]);
-  await page.keyboard.press("Enter");
-  await expect.poll(keys).toBe(before + 2);
   // Another question, while the pane beside is in front: the first answer to it is refused.
   await click("claude-r");
   await asks("codex-r", "wait-B", { ...asked, id: "ask-you-8", question: "Which notes should I build?" });
   await expect.poll(() => card(page).locator(".ask-question").allTextContents()).toEqual(["Which notes should I build?"]);
   await resized();
-  await answer("The long ones", "answer_ask");
-  await page.keyboard.up("Enter");
+  await answer("The long ones");
   // What is said of it is longer than its line.
   await page.evaluate("window.__state.answerError = 'there is no way to the terminal of this conversation now'");
-  await returns("answer_ask");
-  await expect.poll(() => card(page).locator(".ask-status").textContent()).toContain("no way to the terminal");
+  await returns();
+  await expect.poll(said).toContain("no way to the terminal");
   expect([await box().inputValue(), await box().isEnabled(), await resized(), await notices(page)]).toEqual(["The long ones", true, [], []]);
   await shot(page, "ask-in-splits-refused");
-  // Sent again, and refused again with its tab behind another one: told where errors are, and its text is there still.
-  await answer("", "answer_ask");
-  await page.keyboard.up("Enter");
+  // Sent again, and refused again with its tab behind another one: its text and the reason are there when the tab is.
+  await answer("");
   await tab(page, "Changelog").click();
   await frontIs(page, "Changelog");
-  await returns("answer_ask");
-  await expect.poll(() => notices(page)).toEqual([expect.stringMatching(/^Your answer “The long ones” to “codex-r” was not sent \(there is no way/)]);
+  await returns();
+  await page.waitForTimeout(100);
   await tab(page, "Review release PR").click();
   await frontIs(page, "Review release PR");
-  expect([await box().inputValue(), await resized()]).toEqual(["The long ones", []]);
+  expect([await box().inputValue(), await said(), await resized(), await notices(page)]).toEqual(["The long ones", expect.stringContaining("no way to the terminal"), [], []]);
   // Once more, and the person goes on in the pane beside while it is on its way.
   await page.evaluate("window.__state.answerError = null");
   await answer("");
-  await page.keyboard.up("Enter");
   await click("claude-r");
-  await says("written");
   await returns();
-  await expect.poll(() => card(page).locator(".ask-status").textContent()).toBe("Submitted. Waiting for confirmation.");
+  await expect.poll(said).toBe("Submitted. Waiting for confirmation.");
   await page.keyboard.type("k");
   await expect.poll(() => lastKeyTo(page)).toBe(1);
   expect((await answerCalls(page)).map(({ name, askId, text }) => [name, askId, text])).toEqual([["codex-r", "ask-you-7", "The beta"], ...Array(3).fill(["codex-r", "ask-you-8", "The long ones"])]);
   expect(await resized()).toEqual([]);
 });
 
-/** What takes the next key for its answer, and another conversation that took the name. */
-const inTheWay = {
-  "an approval": { status: "needs_approval", wait_kind: "approval", wait_id: "wait-P", waiting_for: "Bash：git push" },
-  "a menu": { status: "needs_reply", wait_kind: "question_tool", wait_id: "wait-M" },
-  "a menu only its transcript tells of": { status: "running", wait_id: null, wait_kind: "question_tool", pending_questions: ["Which one?"], pending_question_ids: ["call-1:0"] },
-  "another conversation": { status: "running", wait_id: null, wait_kind: "none", session_id: "session-new", ask: null },
-};
-for (const [what, over] of Object.entries(inTheWay)) scene(`after a typed answer no key goes by itself to ${what} that is there by the time the answer has gone in, whether the list has heard of it or not`, async (open) => {
-  const { page, click, becomes, asks, works, answer, returns, says, askedAfter, looks, keys } = await typedChats(open);
-  let n = 20;
-  for (const when of ["before the call returns", "while the answer is queued", "unheard of"]) {
-    await becomes("codex-r", { session_id: "session-A", pending_questions: [], pending_question_ids: [] });
-    await asks("codex-r", `wait-${++n}`, { ...asked, id: `ask-you-${n}` });
-    await answer("The beta");
-    await page.keyboard.up("Enter");
-    const [before, looked] = [await keys(), await looks()];
-    if (when.startsWith("before")) await becomes("codex-r", over);
-    const told = await askedAfter();
-    await returns();
-    await expect.poll(askedAfter, when).toBeGreaterThan(told);
-    if (when.startsWith("while")) await becomes("codex-r", over);
-    // The next list that is asked for has it, numbered past the ones that came by themselves.
-    if (when.startsWith("unheard")) await page.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "codex-r" ? { ...a, ...${JSON.stringify(over)} } : a); window.__state.listedAt = Date.now() + 1`);
-    await says("written");
-    await expect.poll(looks, when).toBe(looked + 1);
-    await page.waitForTimeout(100);
-    for (const key of ["Enter", "1", "y", "n"]) await page.keyboard.press(key);
-    await page.waitForTimeout(100);
-    expect([await keys(), await inTerminal(page)], when).toEqual([before, false]);
-    await works("codex-r");
-  }
-  // A click puts it there.
-  await click("codex-r");
-  await page.keyboard.type("k");
-  await expect.poll(() => lastKeyTo(page)).toBe(2);
+// #410: a click on underlined text in a Codex terminal waits up to 300 ms to learn whether it is a file link, and goes to the
+// program after that, which takes the keyboard to the terminal. Going elsewhere meanwhile drops it: to the question too.
+scene("a click on a title in the terminal that still waits for its link is dropped once the person goes to the question under it: the answer keeps the keyboard, and the program gets no click", async (open) => {
+  const { page, asks } = await chatInFront(open);
+  await page.evaluate(`window.__hold("codex_file_link_labels"); window.__out(2, "\\x1b[2J\\x1b[H\\x1b[?1000h\\x1b[?1006h\\x1b[4mThe plan for the notes\\x1b[24m")`);
+  await asks();
+  await expect.poll(() => card(page).count()).toBe(1);
+  await settle(page);
+  const screen = await page.locator(".dock-area .xterm-screen").filter({ visible: true }).boundingBox();
+  /** The presses and releases the program got since it was last asked. */
+  let told = 0;
+  const clicks = async () => {
+    await page.waitForTimeout(600);
+    const all = await page.evaluate(`(window.__calls.pty_write ?? []).filter((w) => /^\\x1b\\[<0;/.test(w.data)).length`);
+    return [all - told, told = all][0];
+  };
+  const title = () => page.mouse.click(screen.x + 30, screen.y + 8);
+  await title();
+  expect([await clicks(), await inTerminal(page)]).toEqual([2, true]);
+  const box = card(page).getByRole("textbox", { name: "Other answer" });
+  const at = async (part) => centre(await part.boundingBox());
+  const [field, words, stable] = [await at(box), await at(card(page).locator(".ask-question")), await at(cardButton(page, "Stable"))];
+  await title();
+  await page.mouse.click(...field);
+  await page.keyboard.type("The ");
+  const sent = await clicks();
+  await page.keyboard.type("beta");
+  expect([sent, await box.inputValue(), await page.evaluate("!!document.activeElement?.closest('.ask-other')")]).toEqual([0, "The beta", true]);
+  await title();
+  await page.mouse.click(...words);
+  expect([await clicks(), await inTerminal(page)]).toEqual([0, false]);
+  await title();
+  await page.mouse.click(...stable);
+  expect([await clicks(), (await answerCalls(page)).map(({ askId, text }) => [askId, text])]).toEqual([0, [["ask-you-7", "Stable"]]]);
 });
 
 scene("the drawer over a question in the tab under it hides its card, and resizes no terminal as it opens or closes", async (open) => {

@@ -24,7 +24,6 @@ import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, s
 import {
   agentKill,
   agentsList,
-  agentsListNow,
   botList,
   botJoin,
   botLeave,
@@ -970,8 +969,7 @@ async function main() {
   }
 
   // Progress, a remote Mac and a guide lie over the conversation in front.
-  const coveredNow = () => !progress.element.hidden || body.inert || !!document.querySelector("body > .guide:not([hidden]), .storage-dialog[open]");
-  const covers = new MutationObserver(() => setCovered(coveredNow()));
+  const covers = new MutationObserver(() => setCovered(!progress.element.hidden || body.inert || !!document.querySelector("body > .guide:not([hidden]), .storage-dialog[open]")));
   covers.observe(progress.element, { attributeFilter: ["hidden"] });
   covers.observe(body, { attributeFilter: ["inert"] });
   covers.observe(document.body, { childList: true });
@@ -1248,8 +1246,6 @@ async function main() {
     drawerOpen: () => drawer.showing !== null,
     find: findAgent,
     changed: () => reportSleepProtection(),
-    look: () => agentsListNow().then((list) => { receiveAgents(list); return true; }, () => false),
-    toTerminal: () => { if (!coveredNow()) workspace.focusActive(); },
   });
   addDraftSource(() => tabAsk.drafts);
   const renderDrawerAsk = () => drawerAsk.update(drawer.showing ? findAgent(drawer.showing) : null);
