@@ -1,2 +1,0 @@
-- Mac 很忙时，Agent 有时要过一会儿才把送进来的消息画到输入框里。以前 Shifu 在 0.3 秒后只看一眼，没看到就放弃，消息留在框里没发出去。现在它会接着看大约三秒，等框里完整显示这条消息、而且没有别的字，才按回车；等的时候不耽误这个对话的其他事，也不耽误发给别的对话的消息。
-- On a busy Mac an agent can take a moment to show a delivered message in its input box. Shifu looked once, after 0.3 seconds, and gave up when it was not there yet, so the message stayed typed and never sent. It now keeps looking for about three seconds and presses Enter once the box shows the whole message and nothing else. Meanwhile nothing else that conversation does has to wait, and neither do messages to other conversations.

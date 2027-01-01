@@ -1,2 +1,0 @@
-- 分屏时，`shifu ask --you` 的问题和按钮现在显示在提问的那个对话自己那一格的终端下面，几个对话同时问也各在各的。点到另一格、弹出批准、打开抽屉都不再让终端改变大小，所以点过去马上就能拖着选字；只有问题出现、离开或换成另一个时，那一个终端才变。
-- With split terminals, a `shifu ask --you` question and its buttons now stand under the terminal of the conversation that asked, in its own pane, so several can ask at once. Clicking into another pane, an approval or the drawer no longer changes the size of a terminal, so text can be selected right after the click; only a question that comes, goes or is replaced changes that one terminal.
