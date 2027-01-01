@@ -472,7 +472,8 @@ impl Repo {
     fn with_changelog(self) -> Self {
         fs::write(
             self.root.join("CHANGELOG.md"),
-            "# 改动记录\n\n说明。\n\n## 01-01\n\n- 旧条目\n",
+            // Not a day of any year: the older heading is never today's, on January 1 either.
+            "# 改动记录\n\n说明。\n\n## 00-00\n\n- 旧条目\n",
         )
         .unwrap();
         commit_all(&self.root, "changelog");
@@ -555,7 +556,7 @@ fn merge_lands_every_ready_branch_and_folds_their_changelog_notes_without_touchi
     let log = fs::read_to_string(repo.root.join("CHANGELOG.md")).unwrap();
     let head = format!("## {}\n", today());
     let at = log.find(&head).expect("today's heading");
-    assert!(at < log.find("## 01-01").unwrap());
+    assert!(at < log.find("## 00-00").unwrap());
     assert!(log[at..].contains("- 新增 A") && log[at..].contains("- 新增 B"), "{log}");
     assert!(!repo.root.join("changelog.d").join("shifu-feat-a.md").exists());
     // Running again finds nothing new to merge.
