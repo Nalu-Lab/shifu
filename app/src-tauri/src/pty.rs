@@ -328,11 +328,10 @@ impl Ptys {
         Ok(action())
     }
 
-    /// `serialize_input` without waiting: `None` when the pane is busy, so a caller with other panes to serve
-    /// (the agents watcher's queued input) comes back to this one later.
-    pub fn try_serialize_input<T>(&self, pane: &str, action: impl FnOnce() -> T) -> Option<T> {
-        let _held = self.input_lock(pane).acquire(Duration::ZERO)?;
-        Some(action())
+    /// The pane's gate without waiting: `None` when the pane is busy, so a caller with other panes to serve
+    /// (the agents watcher's queued input) comes back to this one later. Keys wait until it is dropped.
+    pub(crate) fn try_hold(&self, pane: &str) -> Option<GateHeld> {
+        self.input_lock(pane).acquire(Duration::ZERO)
     }
 
     pub fn session_input<T>(&self, id: u32, action: impl FnOnce(&str) -> Result<T, String>) -> Result<T, String> {
@@ -624,13 +623,13 @@ mod tests {
         // An outstanding write can be the last user of a pane after its client disconnects.
         let write = ptys.input_lock("%1").acquire(Duration::ZERO).unwrap();
         for n in 2..10_002 {
-            assert_eq!(ptys.try_serialize_input(&format!("%{n}"), || n), Some(n));
+            assert!(ptys.try_hold(&format!("%{n}")).is_some());
         }
         assert_eq!(ptys.inputs.lock().unwrap().len(), 3, "only a session, a write and the last pane should remain");
         assert!(Arc::ptr_eq(&session, &ptys.input_lock("%0")));
-        assert!(ptys.try_serialize_input("%1", || ()).is_none());
+        assert!(ptys.try_hold("%1").is_none());
         drop((session, write));
-        assert_eq!(ptys.try_serialize_input("%1", || 1), Some(1));
+        assert!(ptys.try_hold("%1").is_some());
         let _last = ptys.input_lock("%10002");
         assert_eq!(ptys.inputs.lock().unwrap().len(), 1, "only the last pane should remain");
     }
@@ -1079,8 +1078,12 @@ mod backpressure {
         // The keystroke's caller gives up; its bytes are still on their way and keep the pane.
         assert!(ptys.write_within(1, "typed", Duration::from_millis(50)).is_err());
         // The agents watcher defers this pane and still serves another.
-        assert_eq!(ptys.try_serialize_input("%9", || ()), None);
-        assert_eq!(ptys.try_serialize_input("%8", || "served"), Some("served"));
+        assert!(ptys.try_hold("%9").is_none());
+        // Held for as long as the watcher keeps it, which can be over several polls.
+        let kept = ptys.try_hold("%8");
+        assert!(kept.is_some() && ptys.try_hold("%8").is_none());
+        drop(kept);
+        assert!(ptys.try_hold("%8").is_some());
         let written = Mutex::new(written);
         let landed = || written.lock().unwrap().try_iter().count();
         std::thread::scope(|threads| {

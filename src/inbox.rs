@@ -916,18 +916,32 @@ fn rendered_prefix<'a>(mut expected: &'a str, mut line: &str) -> Option<&'a str>
 }
 
 pub fn composer_contains(kind: Kind, screen: &str, expected: &str) -> bool {
+    message_ends(kind, screen, expected).is_some()
+}
+
+/// The last row of the screen that shows `expected`, when that is what the input box holds. A draft's line that looks
+/// like the agent's footer (`footer_starts`) ends the box here, so it and what follows it go unread.
+fn message_ends(kind: Kind, screen: &str, expected: &str) -> Option<usize> {
     let lines: Vec<_> = screen.lines().collect();
-    let Some((at, marker)) = composer_line(kind, &lines) else {
-        return false;
-    };
+    let (at, marker) = composer_line(kind, &lines)?;
     let mut rest = expected.trim();
+    let mut last = at;
     for (n, line) in lines[at..].iter().take_while(|line| !footer_starts(line)).enumerate() {
         let text = if n == 0 { line.trim_start().strip_prefix(marker).unwrap() } else { line };
         // TUI layouts can insert a line break and a left margin even inside a word.
-        let Some(next) = rendered_prefix(rest, text.trim()) else { return false };
+        let next = rendered_prefix(rest, text.trim())?;
+        if !text.trim().is_empty() { last = at + n; }
         rest = next.trim_start();
     }
-    rest.is_empty()
+    rest.is_empty().then_some(last)
+}
+
+/// `composer_contains`, for a box someone had seconds to type in: the cursor is at the end of the message too, and not
+/// in a line below it that reads as the agent's footer. A message that fills its last row leaves the cursor on the
+/// empty one below (Codex). `screen` is captured without `-J`, so that its rows are the cursor's.
+fn holds_only(kind: Kind, screen: &str, cursor: Option<(usize, usize)>, expected: &str) -> bool {
+    let (Some(last), Some((_, row))) = (message_ends(kind, screen, expected), cursor) else { return false };
+    row == last || (row == last + 1 && screen.lines().nth(row).is_some_and(|line| line.trim().is_empty()))
 }
 fn reply_changed(home: &Path, input: &Input) -> bool {
     input.wait_id.as_deref().is_some_and(|id| {
@@ -1080,18 +1094,14 @@ fn bind_startup_inputs(history: &mut [(PathBuf, Input)], agent: &Agent, tmux: &T
 
 /// Called with desktop keyboard writes serialized by the PTY owner. At most one message per tick.
 pub fn pump_one(home: &Path, agents: &[Agent], tmux: &Tmux) -> Res<()> {
-    pump_one_with_input_lock(home, agents, tmux, |_, send| send())
-}
-
-/// Keep history and receipt scanning outside the desktop input lock. The lock covers
-/// the final composer check through submission, so a draft cannot race a paste.
-pub fn pump_one_with_input_lock(
-    home: &Path,
-    agents: &[Agent],
-    tmux: &Tmux,
-    serialize: impl FnMut(&str, &mut dyn FnMut() -> Res<()>) -> Res<()>,
-) -> Res<()> {
-    InboxPump::default().tick(home, agents, tmux, serialize)
+    let mut pump = InboxPump::default();
+    let mut result = pump.tick(home, agents, tmux, |_| Some(()));
+    // Only this pump knows of a message it typed that its box does not show yet: it stays until that one is settled.
+    while !pump.typed.is_empty() {
+        std::thread::sleep(Duration::from_millis(100));
+        result = result.and(pump.look_at_typed(home, tmux).1);
+    }
+    result
 }
 
 // Shifu replaces receipt files atomically, changing the directory. A periodic scan also picks up in-place edits.
@@ -1113,6 +1123,106 @@ pub struct InboxPump {
     pending_state: HashMap<String, Option<u64>>,
     /// Per conversation, the wake its record was last looked at for (`recheck_wake`).
     wakes: HashMap<String, WakeLook>,
+    /// Per conversation, the message typed into its box that the box does not show yet.
+    typed: HashMap<String, Typed>,
+}
+
+/// How long after a paste its box is looked at.
+const FIRST_LOOK: Duration = Duration::from_millis(300);
+/// How much longer a box that does not show the message by then is looked at. Claude and Codex draw a paste within 30 ms,
+/// 140 ms on a contended processor, and one that stood still draws it as soon as it goes on (December 2026). Keys for the
+/// pane wait all this time and are refused after five seconds (the app's `INPUT_WAIT`), so with the first look and two
+/// ticks this stays below that.
+const DRAWN_WITHIN: Duration = Duration::from_millis(2500);
+
+/// A message typed into a conversation's box that did not show it at the first look. Each tick takes another look, and
+/// between two of them only its pane is held: hooks of that conversation, which wait for the inbox lock (Codex gives
+/// `Interrupt` one second), and messages to other conversations go on. Its record says `Delivering` all along, so it is
+/// never typed again, by this pump or the next one.
+struct Typed {
+    dest: PathBuf,
+    kind: Kind,
+    since: Instant,
+    /// Since when every look has found the message in the box and nothing else.
+    shown: Option<Instant>,
+    /// What `tick` was given for the pane: nobody types there through Shifu until this is dropped.
+    _pane: Box<dyn Send>,
+}
+
+impl Typed {
+    /// Another look; `true` once the message is submitted or given up.
+    fn look(&mut self, home: &Path, tmux: &Tmux) -> Res<bool> {
+        let _lock = lock(self.dest.parent().unwrap())?;
+        let mut input = read(&self.dest)?;
+        // Settled by someone else meanwhile (`reply_status`).
+        if input.phase != Phase::Delivering { return Ok(true) }
+        match submit(home, self.kind, &mut input, tmux, Some(self)) {
+            Ok(false) => return Ok(false),
+            Ok(true) => input.phase = Phase::Written,
+            Err(reason) => {
+                input.phase = Phase::Unknown;
+                input.reason = Some(reason);
+            }
+        }
+        save(&self.dest, &input)?;
+        Ok(true)
+    }
+}
+
+/// What follows the paste: Enter, once the box shows the whole message. `false` while it does not and nothing has ended
+/// the delivery. `late`: a look after the first.
+fn submit(home: &Path, kind: Kind, input: &mut Input, tmux: &Tmux, late: Option<&mut Typed>) -> Res<bool> {
+    let changed = || Err("composer changed after paste; input not submitted, inspect original pane".into());
+    let screen = match late {
+        None => tmux.run(["capture-pane", "-J", "-p", "-t", &input.pane])?,
+        Some(_) => tmux.run(["capture-pane", "-p", "-t", &input.pane])?,
+    };
+    if input.expires_at.is_some_and(|end| now_secs() >= end)
+        || input.stop_file.as_ref().is_some_and(|p| p.exists())
+        || !current_target(input, tmux)?
+        // Another tmux client can enter copy mode during the pause; Enter would go to that mode.
+        || scrolled_back(tmux, &input.pane)
+    {
+        return changed();
+    }
+    match late {
+        None => if !composer_contains(kind, &screen, &input.text) { return Ok(false) },
+        Some(typed) => {
+            // A reply whose wait is over goes nowhere.
+            drop(reply_guard(home, input, tmux)?);
+            let shown = holds_only(kind, &screen, cursor(tmux, &input.pane), &input.text);
+            if !shown {
+                typed.shown = None;
+                return if typed.since.elapsed() < DRAWN_WITHIN { Ok(false) } else { changed() };
+            }
+            // An agent this late may have read the message and not yet the keys another tmux client sent after it, which
+            // Enter would submit with it: the message has to stay alone in the box for as long as the first look waits.
+            if typed.shown.get_or_insert_with(Instant::now).elapsed() < FIRST_LOOK { return Ok(false) }
+        }
+    }
+    // An identical prompt may have arrived while this one was queued.
+    // Only native events after this submission can acknowledge it.
+    if let Some(path) = &input.transcript {
+        if let Ok(metadata) = path.metadata() {
+            input.transcript_offset = metadata.len();
+            input.transcript_scanned = metadata.len();
+        } else {
+            // Without a trustworthy cursor, wait for the submit hook.
+            input.transcript = None;
+        }
+    }
+    // Still under the inbox lock that `turn_ended` takes: no turn can end between this and Enter.
+    input.turns_ended = turns_ended(home, &input.agent, input.session_id.as_deref());
+    // Hooks write under the record lock and release it before taking the inbox lock.
+    // Hold it only for the last check and key, never for the wait after paste.
+    let _guard = reply_guard(home, input, tmux)?;
+    if input.wait_id.is_some() && (scrolled_back(tmux, &input.pane)
+        || !composer_contains(kind, &tmux.run(["capture-pane", "-J", "-p", "-t", &input.pane])?, &input.text))
+    {
+        return Err("composer changed before Enter; inspect original pane".into());
+    }
+    tmux.run(["send-keys", "-t", &input.pane, "Enter"])?;
+    Ok(true)
 }
 
 /// What a conversation's record of revision `rev` said about a wake: nobody has confirmed one yet, since when this pump
@@ -1166,24 +1276,28 @@ fn held_from(history: &[(PathBuf, Input)], first: usize, agent: &Agent, startup_
 }
 
 impl InboxPump {
-    pub fn tick(
+    /// `hold` takes a pane for this pump alone, or not when it is busy; dropping what it returns lets the pane go. It is
+    /// held from the last look at the box before the paste until the message is submitted or given up, which can be some
+    /// ticks later (`Typed`), so a draft cannot race a paste. History and receipts are scanned without it.
+    pub fn tick<G: Send + 'static>(
         &mut self,
         home: &Path,
         agents: &[Agent],
         tmux: &Tmux,
-        mut serialize: impl FnMut(&str, &mut dyn FnMut() -> Res<()>) -> Res<()>,
+        mut hold: impl FnMut(&str) -> Option<G>,
     ) -> Res<()> {
         self.quiet.retain(|_, (_, checked)| checked.elapsed() < QUIET_RECHECK);
         self.held.retain(|name, _| agents.iter().any(|a| &a.name == name));
         self.pending_state.retain(|name, _| agents.iter().any(|a| &a.name == name));
         self.parked.retain(|name, _| agents.iter().any(|a| &a.name == name));
         self.wakes.retain(|name, _| agents.iter().any(|a| &a.name == name));
+        let (looked_at, looks) = self.look_at_typed(home, tmux);
         let start = self.last_served.as_ref()
             .and_then(|name| agents.iter().position(|a| &a.name == name))
             .map_or(0, |index| index + 1);
-        let mut first_error = None;
-        for agent in agents[start..].iter().chain(&agents[..start]) {
-            match self.visit(home, agent, tmux, &mut serialize) {
+        let mut first_error = looks.err();
+        for agent in agents[start..].iter().chain(&agents[..start]).filter(|agent| !looked_at.contains(&agent.name)) {
+            match self.visit(home, agent, tmux, &mut hold) {
                 Ok(true) => {
                     self.last_served = Some(agent.name.clone());
                     break;
@@ -1195,6 +1309,19 @@ impl InboxPump {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// One look at every message typed on an earlier tick that its box did not show yet. Returns whose they are: nothing
+    /// else is done for those conversations on this tick.
+    fn look_at_typed(&mut self, home: &Path, tmux: &Tmux) -> (Vec<String>, Res<()>) {
+        let (names, mut result) = (self.typed.keys().cloned().collect::<Vec<_>>(), Ok(()));
+        for name in &names {
+            let look = self.typed.get_mut(name).map_or(Ok(true), |typed| typed.look(home, tmux));
+            // After a look that failed the record still says `Delivering`: the next scan calls it interrupted.
+            if !matches!(look, Ok(false)) { self.typed.remove(name); }
+            if let Err(error) = look { result = result.and(Err(format!("{name}: {error}"))); }
+        }
+        (names, result)
     }
 
     /// What the last scan of each conversation's inbox left waiting, by conversation name. A conversation is
@@ -1227,12 +1354,12 @@ impl InboxPump {
         self.scans
     }
 
-    fn visit(
+    fn visit<G: Send + 'static>(
         &mut self,
         home: &Path,
         agent: &Agent,
         tmux: &Tmux,
-        serialize: &mut impl FnMut(&str, &mut dyn FnMut() -> Res<()>) -> Res<()>,
+        hold: &mut impl FnMut(&str) -> Option<G>,
     ) -> Res<bool> {
         if self.recheck_wake(home, agent, tmux) {
             // Settled just now, which `agent` does not show yet: the next tick has the record as it is.
@@ -1244,7 +1371,7 @@ impl InboxPump {
         }
         self.parked.remove(&agent.name);
         let (mut held, mut park) = (None, None);
-        let result = self.scan(home, agent, tmux, serialize, &mut held, &mut park);
+        let result = self.scan(home, agent, tmux, hold, &mut held, &mut park);
         if result.is_err() { self.pending_state.insert(agent.name.clone(), None); }
         match held {
             Some(held) => { self.held.insert(agent.name.clone(), held); }
@@ -1282,12 +1409,12 @@ impl InboxPump {
 
     /// One conversation's inbox. `held` is set when its first queued message stays queued, and `park` when nothing
     /// but the changes `Parked` looks at can end that.
-    fn scan(
+    fn scan<G: Send + 'static>(
         &mut self,
         home: &Path,
         agent: &Agent,
         tmux: &Tmux,
-        serialize: &mut impl FnMut(&str, &mut dyn FnMut() -> Res<()>) -> Res<()>,
+        hold: &mut impl FnMut(&str) -> Option<G>,
         held: &mut Option<Queued>,
         park: &mut Option<Parked>,
     ) -> Res<bool> {
@@ -1439,11 +1566,9 @@ impl InboxPump {
                 }
                 break;
             }
-            let pane = input.pane.clone();
-            let mut entered = false;
+            let pane = hold(&input.pane);
             let mut ran_out = false;
-            let result = serialize(&pane, &mut || {
-                entered = true;
+            let result = pane.as_ref().map_or(Ok(()), |_| {
                 // Left as the user has it: they are reading, and showing the latest output ends the mode.
                 if scrolled_back(tmux, &input.pane) {
                     return note_wait(&dest, &mut input, QueueWait::Scrolled);
@@ -1481,43 +1606,8 @@ impl InboxPump {
                     };
                     tmux.run(["paste-buffer", "-p", "-d", "-b", &buffer, "-t", &input.pane])?;
                     drop(guard);
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    let screen = tmux.run(["capture-pane", "-J", "-p", "-t", &input.pane])?;
-                    if input.expires_at.is_some_and(|end| now_secs() >= end)
-                        || input.stop_file.as_ref().is_some_and(|p| p.exists())
-                        || !current_target(&input, tmux)?
-                        // Another tmux client can enter copy mode during the pause; Enter would go to that mode.
-                        || scrolled_back(tmux, &input.pane)
-                        || !composer_contains(agent.kind, &screen, &input.text)
-                    {
-                        return Err(
-                            "composer changed after paste; input not submitted, inspect original pane"
-                                .into(),
-                        );
-                    }
-                    // An identical prompt may have arrived while this one was queued.
-                    // Only native events after this submission can acknowledge it.
-                    if let Some(path) = &input.transcript {
-                        if let Ok(metadata) = path.metadata() {
-                            input.transcript_offset = metadata.len();
-                            input.transcript_scanned = metadata.len();
-                        } else {
-                            // Without a trustworthy cursor, wait for the submit hook.
-                            input.transcript = None;
-                        }
-                    }
-                    // Still under the inbox lock that `turn_ended` takes: no turn can end between this and Enter.
-                    input.turns_ended = turns_ended(home, &input.agent, input.session_id.as_deref());
-                    // Hooks write under the record lock and release it before taking the inbox lock.
-                    // Hold it only for the last check and key, never for the wait after paste.
-                    let _guard = reply_guard(home, &input, tmux)?;
-                    if input.wait_id.is_some() && (scrolled_back(tmux, &input.pane)
-                        || !composer_contains(agent.kind, &tmux.run(["capture-pane", "-J", "-p", "-t", &input.pane])?, &input.text))
-                    {
-                        return Err("composer changed before Enter; inspect original pane".into());
-                    }
-                    tmux.run(["send-keys", "-t", &input.pane, "Enter"])?;
-                    Ok::<_, String>(Phase::Written)
+                    std::thread::sleep(FIRST_LOOK);
+                    Ok::<_, String>(if submit(home, agent.kind, &mut input, tmux, None)? { Phase::Written } else { Phase::Delivering })
                 })();
                 match result {
                     Ok(Phase::Cancelled) => return cancel_stale(&dest, &mut input),
@@ -1541,7 +1631,7 @@ impl InboxPump {
                 return Err(error);
             }
             if input.phase == Phase::Queued {
-                if !entered {
+                if pane.is_none() {
                     note_wait(&dest, &mut input, QueueWait::InputBusy)?;
                 }
                 // A message that ran out between the checks is not held, whatever an earlier scan noted on it:
@@ -1550,6 +1640,9 @@ impl InboxPump {
                 // This pane has a draft or is no longer ready. Leave its messages in order
                 // and let another conversation receive a message on this tick.
                 break;
+            }
+            if input.phase == Phase::Delivering && let Some(pane) = pane {
+                self.typed.insert(agent.name.clone(), Typed { dest, kind: agent.kind, since: Instant::now(), shown: None, _pane: Box::new(pane) });
             }
             return Ok(true);
         }
@@ -1954,7 +2047,7 @@ mod tests {
         save(&dir.join("one.json"), &row).unwrap();
         let mut pump = InboxPump::default();
         let tmux = Tmux::from_env();
-        pump.tick(&home, std::slice::from_ref(&agent), &tmux, |_, _| panic!("expired input reached a pane")).unwrap();
+        pump.tick(&home, std::slice::from_ref(&agent), &tmux, |_| -> Option<()> { panic!("expired input reached a pane") }).unwrap();
         row.id = "two".into();
         row.phase = Phase::Queued;
         row.expires_at = Some(1);
@@ -1963,7 +2056,7 @@ mod tests {
         if let Some((stamp, _)) = pump.quiet.get_mut(&dir) {
             *stamp = FileStamp::read(&dir).unwrap();
         }
-        pump.tick(&home, std::slice::from_ref(&agent), &tmux, |_, _| panic!("expired input reached a pane")).unwrap();
+        pump.tick(&home, std::slice::from_ref(&agent), &tmux, |_| -> Option<()> { panic!("expired input reached a pane") }).unwrap();
         assert_eq!(receipt(&home, "demo", "two").unwrap().phase, Phase::Cancelled);
         fs::remove_dir_all(home).unwrap();
     }
@@ -1990,7 +2083,7 @@ mod tests {
         settle(&dir);
         let mut pump = InboxPump::default();
         let tmux = Tmux::from_env();
-        let tick = |pump: &mut InboxPump, agents: &[Agent]| pump.tick(&home, agents, &tmux, |_, _| panic!("expired input reached a pane"));
+        let tick = |pump: &mut InboxPump, agents: &[Agent]| pump.tick(&home, agents, &tmux, |_| -> Option<()> { panic!("expired input reached a pane") });
         tick(&mut pump, std::slice::from_ref(&agent)).unwrap();
         let checked = pump.quiet[&dir].1;
         tick(&mut pump, std::slice::from_ref(&agent)).unwrap();
@@ -2082,7 +2175,7 @@ mod tests {
         save(&dir.join("done.json"), &row).unwrap();
         let mut pump = InboxPump::default();
         let tmux = Tmux::from_env();
-        let tick = |pump: &mut InboxPump, agents: &[Agent]| pump.tick(&home, agents, &tmux, |_, _| panic!("a held message reached a pane"));
+        let tick = |pump: &mut InboxPump, agents: &[Agent]| pump.tick(&home, agents, &tmux, |_| -> Option<()> { panic!("a held message reached a pane") });
         assert!(pump.held().is_empty());
         tick(&mut pump, std::slice::from_ref(&agent)).unwrap();
         assert_eq!(pump.held().get("demo"), Some(&Queued { count: 2, oldest: 150, reason: QueueWait::Approval }));
@@ -2149,7 +2242,7 @@ mod tests {
         let tmux = Tmux::from_env();
         let offered = std::cell::Cell::new(0);
         let tick = |pump: &mut InboxPump, agent: &Agent| {
-            pump.tick(&home, std::slice::from_ref(agent), &tmux, |_, _| { offered.set(offered.get() + 1); Ok(()) }).unwrap()
+            pump.tick(&home, std::slice::from_ref(agent), &tmux, |_| { offered.set(offered.get() + 1); None::<()> }).unwrap()
         };
         let held = |pump: &InboxPump| pump.held().get("demo").map(|q| (q.count, q.reason));
         let touched = || fs::metadata(&dir).map(|m| (m.ctime(), m.ctime_nsec())).unwrap();
@@ -2217,7 +2310,7 @@ mod tests {
         let mut pump = InboxPump::default();
         let tmux = Tmux::from_env();
         let tick = |pump: &mut InboxPump| {
-            pump.tick(&home, std::slice::from_ref(&ended), &tmux, |_, _| panic!("a held message reached a pane")).unwrap()
+            pump.tick(&home, std::slice::from_ref(&ended), &tmux, |_| -> Option<()> { panic!("a held message reached a pane") }).unwrap()
         };
         // Held and noted, then parked once that note is a clock tick old.
         let park = |pump: &mut InboxPump| {
@@ -2701,6 +2794,26 @@ mod tests {
         assert!(same("first    second", "first\tsecond"));
         assert!(!same("firstsecond", "first\tsecond"));
         assert!(!same("first    secondword", "first\tsecond word"));
+    }
+
+    #[test]
+    fn a_box_looked_at_late_holds_the_message_and_nothing_else() {
+        // As Codex 0.180.0 and Claude Code 2.1.358 draw them: the cursor is in the message's last row, or, when that is
+        // full, in an empty one below it (Codex).
+        let codex = |inside: &str, row: usize| holds_only(Kind::Codex, &format!("› an older message\n\n────\n› {inside}\n────\n  GPT-6"), Some((9, 3 + row)), "read the blue file");
+        let claude = |inside: &str, row: usize| holds_only(Kind::Claude, &format!("────\n❯ {inside}\n────\n  ⏵⏵ auto mode on"), Some((9, 1 + row)), "read the blue file");
+        for holds in [&codex as &dyn Fn(&str, usize) -> bool, &claude] {
+            assert!(holds("read the blue file", 0) && holds("read the blue\n  file", 1) && holds("read the blue file\n", 1));
+            for other in ["", "read the", "read the blue file, and", "so read the blue file"] { assert!(!holds(other, 0), "{other:?}"); }
+            assert!(!holds("read the blue file\n  and the red one", 1));
+            // What `composer_contains` takes for the agent's footer, as someone typed it, here or after an empty line.
+            for footer in ["gpt-5 is the one", "GPT-5", "say ? for shortcuts", "enter/esc", "⏵⏵", "────"] {
+                assert!(!holds(&format!("read the blue file\n  {footer}"), 1), "{footer}");
+                assert!(!holds(&format!("read the blue file\n\n  {footer}"), 2), "{footer}");
+            }
+        }
+        assert!(composer_contains(Kind::Codex, "› read the blue file\n  gpt-5 is the one\n\n  GPT-6", "read the blue file"));
+        assert!(!holds_only(Kind::Codex, "› read the blue file\n  GPT-6", None, "read the blue file"));
     }
 }
 

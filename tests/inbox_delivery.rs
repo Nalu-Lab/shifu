@@ -10,6 +10,8 @@ use shifu::{
 use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// One test at a time: each points the process environment at its own fixture.
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -53,6 +55,7 @@ if a[0]=='list-panes':
  if (p/'welcome').exists(): print(row('%3','@3','Fresh Codex'))
 elif a[0]=='display-message' and a[-1]=='#{pane_pid}': print((p/'welcome-pid').read_text())
 elif a[0]=='display-message' and a[-1]=='#{pane_in_mode}': print('1' if (p/'copy-mode').exists() else '0')
+elif a[0]=='display-message' and a[-1]=='#{cursor_x} #{cursor_y}' and (p/'cursor').exists(): print((p/'cursor').read_text())
 elif a[0]=='capture-pane':
  if (p/'stop-on-capture').exists(): (p/'STOP').touch()
  print('› keep my draft' if pane=='%2' and not (p/'both-ready').exists() else screen.read_text())
@@ -61,7 +64,7 @@ elif a[0]=='paste-buffer':
  with (p/'pastes').open('a') as f: f.write((p/'buffer').read_text()+'\n')
  text=(p/'buffer').read_text()
  if (p/'edit-after-paste').exists(): text=text.replace('blue file','bluefile')
- screen.write_text('Working\n'+('»' if pane=='%3' else '›')+' '+text+'\nGPT-6')
+ if pane!='%1' or not (p/'late').exists(): screen.write_text('Working\n'+('»' if pane=='%3' else '›')+' '+text+'\nGPT-6')
  if (p/'stop-on-paste').exists(): (p/'STOP').touch()
  if (p/'scroll-after-paste').exists(): (p/'copy-mode').touch()
 elif a[0]=='send-keys':
@@ -168,20 +171,20 @@ fn queued_native_input_preserves_drafts_and_never_retries_an_ambiguous_send() {
     );
     // A draft in the input box: the pump the desktop keeps remembers the whole queue as held, and why.
     let mut pump = inbox::InboxPump::default();
-    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_, send| send()).unwrap();
+    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_| Some(())).unwrap();
     let held = &pump.held()["codex-demo"];
     assert_eq!((held.count, held.reason), (2, inbox::QueueWait::Composer));
     assert!(!root.join("pastes").exists());
     // Scrolled back with an empty box: a paste would arrive but its Enter would go to copy mode, so it waits.
     fs::write(root.join("screen"), "Working\n› \nGPT-6").unwrap();
     fs::write(root.join("copy-mode"), "").unwrap();
-    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_, send| send()).unwrap();
+    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_| Some(())).unwrap();
     assert_eq!(pump.held()["codex-demo"].reason, inbox::QueueWait::Scrolled);
     assert_eq!(inbox::receipt(&home, &agent.name, "z-first").unwrap().phase, Phase::Queued);
     assert!(!root.join("pastes").exists());
     fs::remove_file(root.join("copy-mode")).unwrap();
     fs::write(root.join("screen"), "Working\n› keep my draft\nGPT-6").unwrap();
-    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_, send| send()).unwrap();
+    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_| Some(())).unwrap();
     assert_eq!(pump.held()["codex-demo"].reason, inbox::QueueWait::Composer);
     // Status reads only receipts for this conversation and never exposes their message bodies.
     let path = home.join("inbox/codex-demo/z-first.json");
@@ -226,7 +229,7 @@ fn queued_native_input_preserves_drafts_and_never_retries_an_ambiguous_send() {
     )
     .unwrap();
     // The desktop input gate can defer the send even after the draft has been cleared.
-    inbox::InboxPump::default().tick(&home, &[agent.clone()], &Tmux::from_env(), |_, _| Ok(())).unwrap();
+    inbox::InboxPump::default().tick(&home, &[agent.clone()], &Tmux::from_env(), |_| None::<()>).unwrap();
     let report = cli(&["status", "--json"]);
     let rows: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
     assert_eq!(rows[0]["queued"]["reason"], "input_busy");
@@ -337,17 +340,17 @@ fn queued_native_input_preserves_drafts_and_never_retries_an_ambiguous_send() {
     fs::write(root.join("screen"), "Working\n› keep my draft\nGPT-6").unwrap();
     inbox::enqueue(&home, &agent, "ran-out", "never sent", None, Some(&stop)).unwrap();
     let pastes = fs::read_to_string(root.join("pastes")).unwrap();
-    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_, send| send()).unwrap();
+    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_| Some(())).unwrap();
     assert_eq!(pump.held()["codex-demo"].reason, inbox::QueueWait::Composer);
     fs::write(root.join("screen"), "Working\n› Ask Codex to do anything\nGPT-6").unwrap();
     fs::write(root.join("stop-on-capture"), "").unwrap();
-    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_, send| send()).unwrap();
+    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_| Some(())).unwrap();
     assert!(pump.held().is_empty());
     let ran_out = inbox::receipt(&home, &agent.name, "ran-out").unwrap();
     assert_eq!((ran_out.phase, ran_out.queue_wait), (Phase::Queued, Some(inbox::QueueWait::Composer)));
     assert_eq!(fs::read_to_string(root.join("pastes")).unwrap(), pastes);
     fs::remove_file(root.join("stop-on-capture")).unwrap();
-    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_, send| send()).unwrap();
+    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_| Some(())).unwrap();
     assert_eq!(inbox::receipt(&home, &agent.name, "ran-out").unwrap().phase, Phase::Cancelled);
     fs::remove_file(&stop).unwrap();
     fs::write(
@@ -460,7 +463,7 @@ fn queued_native_input_preserves_drafts_and_never_retries_an_ambiguous_send() {
     enqueue("next-turn", "first conversation still has more work");
     let agents = [agent, busy];
     let mut pump = inbox::InboxPump::default();
-    let mut tick = || pump.tick(&home, &agents, &Tmux::from_env(), |_, send| send()).unwrap();
+    let mut tick = || pump.tick(&home, &agents, &Tmux::from_env(), |_| Some(())).unwrap();
     tick();
     assert_eq!(inbox::receipt(&home, "codex-demo", "first-turn").unwrap().phase, Phase::Written);
     tick();
@@ -472,6 +475,9 @@ fn queued_native_input_preserves_drafts_and_never_retries_an_ambiguous_send() {
     fs::write(root.join("edit-after-paste"), "").unwrap();
     inbox::enqueue(&home, &agents[0], "spacing", "Review the blue file.", None, None).unwrap();
     tick();
+    // The box may still change: it is looked at again, and the message is given up only when it never fits.
+    assert_eq!(inbox::receipt(&home, "codex-demo", "spacing").unwrap().phase, Phase::Delivering);
+    settled("the message that never fits", || { tick(); inbox::receipt(&home, "codex-demo", "spacing").unwrap().phase != Phase::Delivering });
     assert_eq!(inbox::receipt(&home, "codex-demo", "spacing").unwrap().phase, Phase::Unknown);
     assert_eq!(fs::read(root.join("enters")).unwrap(), submitted);
 
@@ -573,4 +579,196 @@ fn a_pane_scrolled_back_between_the_paste_and_the_enter_is_not_submitted_or_retr
     assert!(!root.join("enters").exists());
     assert_eq!(inbox::receipt(&home, &agent.name, "scrolled").unwrap().phase, Phase::Unknown);
     fs::remove_dir_all(root).unwrap();
+}
+
+/// Calls `done` until it says yes, for as long as a box is given to show a message, and some more.
+fn settled(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} was not settled");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const CHANGED: &str = "composer changed after paste; input not submitted, inspect original pane";
+
+/// `codex-demo`, whose agent does not draw what is pasted: the test does (`draw`). Its pane is held through `Gate`.
+struct Late {
+    fixture: Fixture,
+    pump: inbox::InboxPump,
+    /// Panes held right now. A pane that is held already is not given out again.
+    gates: Arc<Mutex<Vec<String>>>,
+}
+
+struct Gate(String, Arc<Mutex<Vec<String>>>);
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.1.lock().unwrap().retain(|pane| *pane != self.0);
+    }
+}
+
+impl Late {
+    fn new(name: &str) -> Late {
+        let late = Late { fixture: fixture(name), pump: Default::default(), gates: Arc::default() };
+        fs::write(late.file("late"), "").unwrap();
+        late.draw("Ask Codex to do anything", 0);
+        late
+    }
+
+    fn file(&self, name: &str) -> std::path::PathBuf {
+        self.fixture.root.join(name)
+    }
+
+    /// The box as the agent shows it, with the cursor `row` rows below the box's first.
+    fn draw(&self, text: &str, row: usize) {
+        fs::write(self.file("screen"), format!("Working\n› {text}\n\nGPT-6")).unwrap();
+        fs::write(self.file("cursor"), format!("9 {}", 1 + row)).unwrap();
+    }
+
+    fn tick_all(&mut self, agents: &[Agent]) {
+        let gates = &self.gates;
+        self.pump.tick(&self.fixture.home, agents, &Tmux::from_env(), |pane| {
+            let mut held = gates.lock().unwrap();
+            if held.iter().any(|other| other == pane) { return None }
+            held.push(pane.into());
+            Some(Gate(pane.into(), gates.clone()))
+        }).unwrap();
+    }
+
+    fn tick(&mut self) {
+        let agent = self.fixture.agent.clone();
+        self.tick_all(&[agent]);
+    }
+
+    fn receipt(&self, id: &str) -> inbox::Input {
+        inbox::receipt(&self.fixture.home, &self.fixture.agent.name, id).unwrap()
+    }
+
+    /// Queues `id` and types it into the box, which goes on showing what it did.
+    fn typed(&mut self, id: &str, expires_at: Option<u64>, stop: Option<&std::path::Path>) {
+        inbox::enqueue(&self.fixture.home, &self.fixture.agent, id, "read the blue file", expires_at, stop).unwrap();
+        self.tick();
+        assert_eq!((self.receipt(id).phase, self.held()), (Phase::Delivering, vec!["%1".to_string()]), "{id}");
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.gates.lock().unwrap().clone()
+    }
+
+    fn lines(&self, file: &str) -> usize {
+        fs::read_to_string(self.file(file)).unwrap_or_default().lines().count()
+    }
+}
+
+/// On a busy Mac an agent can take longer to draw a paste than the first look waits. It is looked at again, with nothing
+/// held in between but its pane: its hooks and the messages to other conversations do not wait for it.
+#[test]
+fn a_message_the_box_shows_late_gets_enter_once_and_holds_up_nobody() {
+    let mut late = Late::new("late");
+    let (home, agent) = (late.fixture.home.clone(), late.fixture.agent.clone());
+    late.typed("first", None, None);
+    inbox::enqueue(&home, &agent, "behind", "and then the red one", None, None).unwrap();
+    // A hook of the conversation takes the inbox lock: `Interrupt` has one second for all it does.
+    let inbox_lock = fs::File::open(home.join("inbox/codex-demo/.lock")).unwrap();
+    assert!(inbox_lock.try_lock().is_ok(), "the inbox is locked between two looks");
+    inbox_lock.unlock().unwrap();
+    inbox::turn_ended(&home, &agent).unwrap();
+    // Another conversation gets its message on the next tick, and this one's next message waits its turn.
+    let other = Agent { name: "codex-other".into(), pane_id: Some("%2".into()), ..agent.clone() };
+    shifu::agent::save(&other).unwrap();
+    fs::write(late.file("both-ready"), "").unwrap();
+    inbox::enqueue(&home, &other, "elsewhere", "a message for another one", None, None).unwrap();
+    late.tick_all(&[agent.clone(), other.clone()]);
+    // (The stand-in has one screen for both panes: this is what the other one shows.)
+    assert_eq!(inbox::receipt(&home, "codex-other", "elsewhere").unwrap().phase, Phase::Written);
+    assert_eq!((late.receipt("first").phase, late.receipt("behind").phase, late.held()), (Phase::Delivering, Phase::Queued, vec!["%1".to_string()]));
+    assert_eq!((late.lines("pastes"), late.lines("enters")), (2, 1));
+    // Drawn at last, and alone in the box for as long as the first look waits.
+    late.draw("read the blue file", 0);
+    let drawn = Instant::now();
+    late.tick();
+    assert_eq!((late.receipt("first").phase, late.lines("enters")), (Phase::Delivering, 1));
+    settled("the message drawn late", || { late.tick(); late.receipt("first").phase != Phase::Delivering });
+    assert!(drawn.elapsed() >= Duration::from_millis(300));
+    let first = late.receipt("first");
+    assert_eq!((first.phase, first.reason, first.turns_ended), (Phase::Written, None, Some(1)));
+    assert_eq!((late.lines("pastes"), late.lines("enters"), late.held()), (2, 2, vec![]));
+    assert_eq!(late.receipt("behind").phase, Phase::Queued, "one message at a time");
+    fs::remove_dir_all(&late.fixture.root).unwrap();
+}
+
+/// What ends a delivery at the first look ends it at the next one too, and not when the time is up.
+#[test]
+fn what_ends_a_delivery_ends_the_wait_for_a_late_box_at_once() {
+    let mut late = Late::new("late-ends");
+    let (home, agent, stop) = (late.fixture.home.clone(), late.fixture.agent.clone(), late.file("STOP"));
+    let save = |agent: &Agent| shifu::agent::save(agent).unwrap();
+    for (n, what) in ["stopped", "expired", "scrolled back", "another conversation", "an approval", "gone"].into_iter().enumerate() {
+        let (id, now) = (format!("message-{n}"), shifu::agent::now_secs());
+        late.draw("Ask Codex to do anything", 0);
+        late.typed(&id, (what == "expired").then_some(now + 2), Some(&stop));
+        match what {
+            "stopped" => fs::write(&stop, "").unwrap(),
+            "expired" => while shifu::agent::now_secs() < now + 2 { std::thread::sleep(Duration::from_millis(20)) },
+            "scrolled back" => fs::write(late.file("copy-mode"), "").unwrap(),
+            "another conversation" => save(&Agent { session_id: Some("another".into()), ..agent.clone() }),
+            "an approval" => save(&Agent { status: Status::NeedsApproval, ..agent.clone() }),
+            _ => fs::remove_file(home.join("agents/codex-demo.json")).unwrap(),
+        }
+        // Even with the message in the box by now.
+        late.draw("read the blue file", 0);
+        late.tick();
+        let row = late.receipt(&id);
+        assert_eq!((row.phase, row.reason.as_deref(), late.held()), (Phase::Unknown, Some(CHANGED), vec![]), "{what}");
+        assert_eq!((late.lines("pastes"), late.lines("enters")), (n + 1, 0), "{what}");
+        for made in [&stop, &late.file("copy-mode")] { let _ = fs::remove_file(made); }
+        save(&agent);
+    }
+    fs::remove_dir_all(&late.fixture.root).unwrap();
+}
+
+/// Enter goes only to a box that holds the message and nothing else, also when what was typed there looks like the line
+/// the agent draws under its box. When the time is up the result is what it was: unknown, and never typed again.
+#[test]
+fn a_late_box_with_anything_else_in_it_never_gets_enter() {
+    let mut late = Late::new("late-mixed");
+    // Never drawn; more typed after it; and more that reads as the model line under the box.
+    let drawn = [("Ask Codex to do anything", 0), ("read the blue file, and", 0), ("read the blue file\n  gpt-5 is the one", 1)];
+    for (n, (text, row)) in drawn.into_iter().enumerate() {
+        let id = format!("message-{n}");
+        late.draw("Ask Codex to do anything", 0);
+        late.typed(&id, None, None);
+        let typed = Instant::now();
+        late.draw(text, row);
+        settled(text, || { late.tick(); late.receipt(&id).phase != Phase::Delivering });
+        let (row, took) = (late.receipt(&id), typed.elapsed());
+        assert_eq!((row.phase, row.reason.as_deref(), late.held()), (Phase::Unknown, Some(CHANGED), vec![]), "{text:?}");
+        // Keys for the pane wait all this time, and the app refuses them after five seconds.
+        assert!(took >= Duration::from_millis(2400) && took < Duration::from_millis(4200), "{text:?}: {took:?}");
+        assert_eq!((late.lines("pastes"), late.lines("enters")), (n + 1, 0), "{text:?}");
+    }
+    // The message alone for a moment, and then what was typed after it.
+    late.draw("Ask Codex to do anything", 0);
+    late.typed("raced", None, None);
+    late.draw("read the blue file", 0);
+    late.tick();
+    late.draw("read the blue file, and", 0);
+    settled("a box that got more", || { late.tick(); late.receipt("raced").phase != Phase::Delivering });
+    assert_eq!((late.receipt("raced").phase, late.lines("enters")), (Phase::Unknown, 0));
+    // A message that fills its row leaves the cursor below it (Codex).
+    late.draw("Ask Codex to do anything", 0);
+    late.typed("full-row", None, None);
+    late.draw("read the blue file", 1);
+    settled("a full row", || { late.tick(); late.receipt("full-row").phase != Phase::Delivering });
+    assert_eq!((late.receipt("full-row").phase, late.lines("enters")), (Phase::Written, 1));
+    // Another pump, as after a restart of the app, neither types nor submits what this one typed.
+    late.draw("Ask Codex to do anything", 0);
+    late.typed("restarted", None, None);
+    late.pump = Default::default();
+    late.draw("read the blue file", 0);
+    let pastes = late.lines("pastes");
+    for _ in 0..2 { late.tick(); }
+    assert_eq!((late.receipt("restarted").phase, late.lines("pastes"), late.lines("enters")), (Phase::Unknown, pastes, 1));
+    fs::remove_dir_all(&late.fixture.root).unwrap();
 }

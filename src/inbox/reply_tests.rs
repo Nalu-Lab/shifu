@@ -188,6 +188,55 @@ esac
     fs::remove_dir_all(home).unwrap();
 }
 
+/// The box shows the reply late, and by then its wait is over: the next look ends it, whatever the box holds.
+#[test]
+fn a_reply_waiting_for_a_late_box_ends_with_its_wait() {
+    if let Some(dir) = std::env::var_os("SHIFU_REPLY_TEST_CHILD") {
+        let home = PathBuf::from(dir);
+        let a = current_conversation(&home, "demo").unwrap();
+        let (tmux, mut pump) = (Tmux::from_env(), InboxPump::default());
+        let mut tick = || pump.tick(&home, std::slice::from_ref(&a), &tmux, |_| Some(())).unwrap();
+        for (id, over) in [("drawn", false), ("stale", true)] {
+            fs::write(home.join("box"), "").unwrap();
+            reply(&home, &a, id, "A").unwrap();
+            tick();
+            assert_eq!(receipt(&home, "demo", id).unwrap().phase, Phase::Delivering);
+            if over { fs::copy(home.join("next"), home.join("agents/demo.json")).unwrap(); }
+            fs::write(home.join("box"), "Yes").unwrap();
+            tick();
+            if over { break }
+            std::thread::sleep(FIRST_LOOK);
+            tick();
+            assert_eq!(receipt(&home, "demo", id).unwrap().phase, Phase::Written);
+            fs::remove_file(path(&home, "demo", id).unwrap()).unwrap();
+        }
+        let old = receipt(&home, "demo", "stale").unwrap();
+        assert_eq!((old.phase, old.reason.as_deref()), (Phase::Unknown, Some("stale_wait")));
+        assert_eq!(fs::read_to_string(home.join("entered")).unwrap(), "Enter\n", "only the one whose wait went on");
+        return;
+    }
+    let (home, mut b) = fixture("late");
+    b.wait.current.as_mut().unwrap().id = "B".into();
+    fs::write(home.join("next"), serde_json::to_vec(&b).unwrap()).unwrap();
+    let bin = home.join("tmux");
+    fs::write(&bin, r##"#!/bin/sh
+cd "$SHIFU_HOME" || exit 1
+case "$5" in
+    list-panes) echo '%1 0 @1 0';;
+    capture-pane) printf '› %s\n' "$(cat box)";;
+    display-message) case "$9" in '#{pane_pid}') echo "$PPID";; '#{cursor_x} #{cursor_y}') echo '5 0';; esac;;
+    send-keys) echo Enter >> entered;;
+esac
+"##).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("SHIFU_REPLY_TEST_CHILD", &home).env("SHIFU_ID", "demo").env("SHIFU_HOME", &home).env("SHIFU_TMUX", bin)
+        .args(["--exact", "inbox::reply_tests::a_reply_waiting_for_a_late_box_ends_with_its_wait"])
+        .status().unwrap();
+    assert!(status.success() && home.join("entered").exists());
+    fs::remove_dir_all(home).unwrap();
+}
+
 /// A fake tmux for one Codex conversation in pane `%1`, whose text box shows what was pasted. The record in `next` takes
 /// the conversation's place at the moment `at` names: `looked` (the box was seen empty), `set` (just before the paste)
 /// or `pasted`. Its hook has then saved it, and still waits for the queue's lock to count the turn.
