@@ -145,6 +145,23 @@ scene("a question says when it was cut, and when an approval or a menu comes fir
     .toEqual([expect.stringContaining("完整的请在 Mac 上看")]);
 });
 
+scene("a question starts at its top when it is another one, also one that came while the list was open, and when an approval comes first", async ({ page, shows, open, helper }) => {
+  const top = () => page.evaluate(() => document.querySelector("#ask > div").scrollTop);
+  const down = async () => { await page.evaluate(() => { const box = document.querySelector("#ask > div"); box.scrollTop = box.scrollHeight; }); expect(await top()).toBeGreaterThan(100); };
+  helper.ask = LONG;
+  await shows({ marked: ["claude-helper"], ask: [LONG.question, LONG.options] });
+  await down();
+  helper.status = "needs_approval";
+  await expect.poll(async () => { await shows({ marked: ["claude-helper"], ask: [LONG.question, LONG.options] }); return page.locator(".ask-note").count(); }).toBe(1);
+  expect(await top()).toBe(0);
+  await down();
+  await page.locator("#back").click();
+  helper.ask = ask(`Another. ${LONG.question}`, LONG.options);
+  await shows({ marked: ["claude-helper"], ask: [helper.ask.question, LONG.options] });
+  await open("Helper");
+  expect(await top()).toBe(0);
+});
+
 scene("at a phone's sizes a long question can be read to its end and moves nothing that is typed in", async ({ page, mac, shows, resize, helper }) => {
   const places = () => page.evaluate(() => Object.fromEntries(["reply", "send", "keys"].map((id) => {
     const { x, y, width, height } = document.getElementById(id).getBoundingClientRect();
@@ -154,6 +171,8 @@ scene("at a phone's sizes a long question can be read to its end and moves nothi
     const field = document.getElementById("reply");
     return [document.activeElement === field, field.value, field.selectionStart, field.selectionEnd];
   });
+  /** How often the terminal was given a size, once that is over. */
+  const settled = async () => { for (;;) { const before = mac.resizes; await page.waitForTimeout(100); if (mac.resizes === before) return before; } };
   await page.locator("#reply").click();
   await page.keyboard.type("half a reply");
   for (let i = 0; i < 5; i++) await page.keyboard.press("ArrowLeft");
@@ -166,28 +185,27 @@ scene("at a phone's sizes a long question can be read to its end and moves nothi
     helper.ask = LONG;
     await shows({ marked: ["claude-helper"], ask: [LONG.question, LONG.options] });
     expect([await places(), await typing()], size).toEqual([before, [true, text, at, at]]);
-    const box = await page.evaluate(() => {
-      const box = document.getElementById("ask"), terminal = document.getElementById("terminal-viewport");
+    const measure = () => page.evaluate(() => {
+      const box = document.querySelector("#ask > div"), terminal = document.getElementById("terminal-viewport");
       box.scrollTop = box.scrollHeight;
-      const [outer, last, below] = [box, box.querySelector("li:last-child"), terminal].map((element) => element.getBoundingClientRect());
+      const [outer, last, below, line] = [box, box.querySelector("li:last-child"), terminal, terminal.querySelector(".xterm-screen")].map((element) => element.getBoundingClientRect());
       return { height: outer.height, end: last.bottom <= outer.bottom && last.top >= outer.top - last.height, over: outer.bottom <= below.top + 1,
-        terminal: below.height, wide: box.scrollWidth - box.clientWidth, page: document.scrollingElement.scrollWidth - innerWidth };
+        terminal: below.height, prompt: line.bottom <= below.bottom + 1, wide: box.scrollWidth - box.clientWidth, page: document.scrollingElement.scrollWidth - innerWidth };
     });
-    expect({ ...box, height: box.height >= 48, terminal: box.terminal >= 52 }, `${size} ${JSON.stringify(box)}`)
-      .toEqual({ height: true, end: true, over: true, terminal: true, wide: 0, page: 0 });
+    // The terminal takes its new size with one of the next frames.
+    await expect.poll(async () => { const box = await measure(); return { ...box, height: box.height >= 48, terminal: box.terminal >= 52 }; }, { message: size })
+      .toEqual({ height: true, end: true, over: true, terminal: true, prompt: true, wide: 0, page: 0 });
     // The same question in the next lists: not drawn again, so what is selected in it and where it is scrolled to stay,
     // and the terminal keeps its size.
-    await page.waitForTimeout(50);
-    const resizes = mac.resizes;
-    const scrolled = await page.evaluate(() => { document.querySelector(".ask-question").dataset.same = "yes"; return document.getElementById("ask").scrollTop; });
+    const resizes = await settled();
+    const scrolled = await page.evaluate(() => { document.querySelector(".ask-question").dataset.same = "yes"; return document.querySelector("#ask > div").scrollTop; });
     for (let i = 0; i < 3; i++) await shows({ marked: ["claude-helper"], ask: [LONG.question, LONG.options] });
-    await page.waitForTimeout(50);
-    expect(await page.evaluate(() => [document.querySelector(".ask-question").dataset.same, document.getElementById("ask").scrollTop]), size).toEqual(["yes", scrolled]);
-    expect(mac.resizes, size).toBe(resizes);
+    expect(await page.evaluate(() => [document.querySelector(".ask-question").dataset.same, document.querySelector("#ask > div").scrollTop]), size).toEqual(["yes", scrolled]);
+    expect(await settled(), size).toBe(resizes);
     // Another one starts at its first line.
     helper.ask = ask(`Another. ${LONG.question}`, LONG.options);
     await shows({ marked: ["claude-helper"], ask: [helper.ask.question, LONG.options] });
-    expect(await page.evaluate(() => document.getElementById("ask").scrollTop), size).toBe(0);
+    expect(await page.evaluate(() => document.querySelector("#ask > div").scrollTop), size).toBe(0);
     await page.keyboard.type("x"); text = `${text.slice(0, at)}x${text.slice(at)}`; at += 1;
     delete helper.ask;
     await shows({ marked: [], ask: null });

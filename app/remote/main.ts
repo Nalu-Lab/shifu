@@ -44,6 +44,8 @@ function fitRows() {
   term.resize(term.cols, count);
   const screen = host.querySelector<HTMLElement>(".xterm-screen");
   if (screen) host.style.width = `${screen.offsetWidth + 18}px`;
+  // A question leaves it less height than the fewest rows may need: its last ones are where the agent asks and types.
+  if (!askBox.hidden) viewport.scrollTop = viewport.scrollHeight;
   if (ready && socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "resize", cols: term.cols, rows: count }));
 }
 
@@ -55,9 +57,10 @@ function openAsk(agent: Agent | undefined) {
   const options = (Array.isArray(ask.options) ? ask.options : []).filter((option): option is string => typeof option === "string");
   return { id: ask.id, question: ask.question, options, cut: ask.cut === true };
 }
-let askDrawn = "", askRead = "";
+let askDrawn = "";
 /** The open conversation's question above its terminal, whole and as text. Nothing in it can be pressed or takes the
- *  keyboard, and the same question is not drawn again, so it stays where it was scrolled to. */
+ *  keyboard. The same question is not drawn again, so it stays where it was scrolled to; another one, or one that an
+ *  approval now comes before, starts at its top. */
 function showAsk(agent: Agent | undefined) {
   const ask = openAsk(agent);
   // Sending presses Enter, which in an approval or a menu can choose what is marked there.
@@ -69,19 +72,17 @@ function showAsk(agent: Agent | undefined) {
     const element = document.createElement(tag); element.className = name; element.textContent = text; element.dir = "auto";
     return element;
   };
-  askBox.replaceChildren();
-  if (!ask) {askRead = ""; return;}
-  askBox.append(line("h3", "ask-head", "在问你"));
-  if (menu) askBox.append(line("p", "ask-note", "终端里有批准或菜单在等你：先处理它，再回答这个问题。现在发送会按回车，可能直接选中那里的选项。"));
-  askBox.append(line("p", "ask-question", ask.question));
+  if (!ask) {askBox.replaceChildren(); return;}
+  const page = document.createElement("div");
+  page.append(line("h3", "ask-head", "在问你"));
+  if (menu) page.append(line("p", "ask-note", "终端里有批准或菜单在等你：先处理它，再回答这个问题。现在发送会按回车，可能直接选中那里的选项。"));
+  page.append(line("p", "ask-question", ask.question));
   if (ask.options.length) {
     const list = document.createElement("ul"); list.setAttribute("aria-label", "选项");
-    list.append(...ask.options.map(option => line("li", "", option))); askBox.append(list);
+    list.append(...ask.options.map(option => line("li", "", option))); page.append(list);
   }
-  if (ask.cut) askBox.append(line("p", "ask-note", "问题太长，这里只有前面一部分，完整的请在 Mac 上看。"));
-  const read = JSON.stringify([agent!.name, ask.id, ask.question]);
-  if (read !== askRead) askBox.scrollTop = 0;
-  askRead = read;
+  if (ask.cut) page.append(line("p", "ask-note", "问题太长，这里只有前面一部分，完整的请在 Mac 上看。"));
+  askBox.replaceChildren(page);
 }
 
 function connectTerminal() {

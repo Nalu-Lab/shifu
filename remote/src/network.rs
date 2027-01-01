@@ -319,7 +319,8 @@ fn brief_row(row: &Value) -> Value {
     let mut brief = json!({"name": short("name"), "kind": short("kind"), "title": short("title"), "status": row["status"].clone(),
         "since": row["since"].clone(), "cwd": short("cwd"), "task": Value::Null, "task_id": Value::Null, "task_title": Value::Null,
         "last_message": Value::Null, "progress": Value::Null, "progress_error": Value::Null});
-    if let Some(ask) = row.get("ask") { brief["ask"] = ask.clone(); }
+    // The page says with the question whether a menu comes before it, which `wait_kind` tells.
+    if let Some(ask) = row.get("ask") { brief["ask"] = ask.clone(); brief["wait_kind"] = row["wait_kind"].clone(); }
     brief
 }
 
@@ -657,10 +658,12 @@ mod tests {
         let long = |n: usize| "\u{1}".repeat(n);
         let mut rows = asking(2, &long(FRAME_PLAINTEXT), &vec![long(FRAME_PLAINTEXT); 30]);
         rows[1].waiting_for = Some("x".repeat(FRAME_PLAINTEXT));
+        rows[1].wait_kind = shifu::status::WaitKind::QuestionTool;
         let parts = agent_parts(7, &listed(rows, true).unwrap());
         assert!(parts.iter().all(|part| part.to_string().len() <= FRAME_PLAINTEXT));
         let rows: Vec<&Value> = parts.iter().flat_map(|part| part["agents"].as_array().unwrap()).collect();
         assert_eq!(rows.len(), 2);
+        assert_eq!((rows[1].get("waiting_for"), rows[1]["wait_kind"].as_str()), (None, Some("question_tool")));
         for row in rows {
             assert_eq!(row["ask"]["cut"], json!(true));
             assert_eq!(row["ask"]["question"].as_str().unwrap().chars().count(), 2000);
