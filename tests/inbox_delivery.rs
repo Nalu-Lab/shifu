@@ -612,7 +612,7 @@ impl Late {
     fn new(name: &str) -> Late {
         let late = Late { fixture: fixture(name), pump: Default::default(), gates: Arc::default() };
         fs::write(late.file("late"), "").unwrap();
-        late.draw("Ask Codex to do anything", 0);
+        late.draw("Ask Codex to do anything");
         late
     }
 
@@ -620,10 +620,11 @@ impl Late {
         self.fixture.root.join(name)
     }
 
-    /// The box as the agent shows it, with the cursor `row` rows below the box's first.
-    fn draw(&self, text: &str, row: usize) {
-        fs::write(self.file("screen"), format!("Working\n› {text}\n\nGPT-6")).unwrap();
-        fs::write(self.file("cursor"), format!("9 {}", 1 + row)).unwrap();
+    /// The box as the agent shows it, with the cursor behind the last of its text.
+    fn draw(&self, text: &str) {
+        let screen = format!("Working\n› {text}");
+        fs::write(self.file("cursor"), format!("{} {}", screen.lines().last().unwrap().chars().count(), screen.lines().count() - 1)).unwrap();
+        fs::write(self.file("screen"), screen + "\n\nGPT-6").unwrap();
     }
 
     fn tick_all(&mut self, agents: &[Agent]) {
@@ -685,7 +686,7 @@ fn a_message_the_box_shows_late_gets_enter_once_and_holds_up_nobody() {
     assert_eq!((late.receipt("first").phase, late.receipt("behind").phase, late.held()), (Phase::Delivering, Phase::Queued, vec!["%1".to_string()]));
     assert_eq!((late.lines("pastes"), late.lines("enters")), (2, 1));
     // Drawn at last, and alone in the box for as long as the first look waits.
-    late.draw("read the blue file", 0);
+    late.draw("read the blue file");
     let drawn = Instant::now();
     late.tick();
     assert_eq!((late.receipt("first").phase, late.lines("enters")), (Phase::Delivering, 1));
@@ -706,7 +707,7 @@ fn what_ends_a_delivery_ends_the_wait_for_a_late_box_at_once() {
     let save = |agent: &Agent| shifu::agent::save(agent).unwrap();
     for (n, what) in ["stopped", "expired", "scrolled back", "another conversation", "an approval", "gone"].into_iter().enumerate() {
         let (id, now) = (format!("message-{n}"), shifu::agent::now_secs());
-        late.draw("Ask Codex to do anything", 0);
+        late.draw("Ask Codex to do anything");
         late.typed(&id, (what == "expired").then_some(now + 2), Some(&stop));
         match what {
             "stopped" => fs::write(&stop, "").unwrap(),
@@ -717,7 +718,7 @@ fn what_ends_a_delivery_ends_the_wait_for_a_late_box_at_once() {
             _ => fs::remove_file(home.join("agents/codex-demo.json")).unwrap(),
         }
         // Even with the message in the box by now.
-        late.draw("read the blue file", 0);
+        late.draw("read the blue file");
         late.tick();
         let row = late.receipt(&id);
         assert_eq!((row.phase, row.reason.as_deref(), late.held()), (Phase::Unknown, Some(CHANGED), vec![]), "{what}");
@@ -734,13 +735,13 @@ fn what_ends_a_delivery_ends_the_wait_for_a_late_box_at_once() {
 fn a_late_box_with_anything_else_in_it_never_gets_enter() {
     let mut late = Late::new("late-mixed");
     // Never drawn; more typed after it; and more that reads as the model line under the box.
-    let drawn = [("Ask Codex to do anything", 0), ("read the blue file, and", 0), ("read the blue file\n  gpt-5 is the one", 1)];
-    for (n, (text, row)) in drawn.into_iter().enumerate() {
+    let drawn = ["Ask Codex to do anything", "read the blue file, and", "read the blue file\n  gpt-5 is the one"];
+    for (n, text) in drawn.into_iter().enumerate() {
         let id = format!("message-{n}");
-        late.draw("Ask Codex to do anything", 0);
+        late.draw("Ask Codex to do anything");
         late.typed(&id, None, None);
         let typed = Instant::now();
-        late.draw(text, row);
+        late.draw(text);
         settled(text, || { late.tick(); late.receipt(&id).phase != Phase::Delivering });
         let (row, took) = (late.receipt(&id), typed.elapsed());
         assert_eq!((row.phase, row.reason.as_deref(), late.held()), (Phase::Unknown, Some(CHANGED), vec![]), "{text:?}");
@@ -749,26 +750,27 @@ fn a_late_box_with_anything_else_in_it_never_gets_enter() {
         assert_eq!((late.lines("pastes"), late.lines("enters")), (n + 1, 0), "{text:?}");
     }
     // The message alone for a moment, and then what was typed after it.
-    late.draw("Ask Codex to do anything", 0);
+    late.draw("Ask Codex to do anything");
     late.typed("raced", None, None);
-    late.draw("read the blue file", 0);
+    late.draw("read the blue file");
     late.tick();
-    late.draw("read the blue file, and", 0);
+    late.draw("read the blue file, and");
     settled("a box that got more", || { late.tick(); late.receipt("raced").phase != Phase::Delivering });
     assert_eq!((late.receipt("raced").phase, late.lines("enters")), (Phase::Unknown, 0));
-    // A message that fills its row leaves the cursor below it (Codex).
-    late.draw("Ask Codex to do anything", 0);
-    late.typed("full-row", None, None);
-    late.draw("read the blue file", 1);
-    settled("a full row", || { late.tick(); late.receipt("full-row").phase != Phase::Delivering });
-    assert_eq!((late.receipt("full-row").phase, late.lines("enters")), (Phase::Written, 1));
+    // Drawn when the time is up, with no look in between: a queue that stood still itself does not submit it either.
+    late.draw("Ask Codex to do anything");
+    late.typed("too-late", None, None);
+    std::thread::sleep(Duration::from_millis(2500));
+    late.draw("read the blue file");
+    late.tick();
+    assert_eq!((late.receipt("too-late").phase, late.lines("enters"), late.held()), (Phase::Unknown, 0, vec![]));
     // Another pump, as after a restart of the app, neither types nor submits what this one typed.
-    late.draw("Ask Codex to do anything", 0);
+    late.draw("Ask Codex to do anything");
     late.typed("restarted", None, None);
     late.pump = Default::default();
-    late.draw("read the blue file", 0);
+    late.draw("read the blue file");
     let pastes = late.lines("pastes");
     for _ in 0..2 { late.tick(); }
-    assert_eq!((late.receipt("restarted").phase, late.lines("pastes"), late.lines("enters")), (Phase::Unknown, pastes, 1));
+    assert_eq!((late.receipt("restarted").phase, late.lines("pastes"), late.lines("enters")), (Phase::Unknown, pastes, 0));
     fs::remove_dir_all(&late.fixture.root).unwrap();
 }

@@ -936,12 +936,15 @@ fn message_ends(kind: Kind, screen: &str, expected: &str) -> Option<usize> {
     rest.is_empty().then_some(last)
 }
 
-/// `composer_contains`, for a box someone had seconds to type in: the cursor is at the end of the message too, and not
-/// in a line below it that reads as the agent's footer. A message that fills its last row leaves the cursor on the
-/// empty one below (Codex). `screen` is captured without `-J`, so that its rows are the cursor's.
+/// `composer_contains`, for a box someone had seconds to type in: the cursor is right behind the message too, where a
+/// paste leaves it, and not in a line below that reads as the agent's footer. (Codex puts it on the next row when the
+/// message fills its last one, which a new line someone began looks the same as: not taken.) `screen` is captured without
+/// `-J`, so that its rows are the cursor's.
 fn holds_only(kind: Kind, screen: &str, cursor: Option<(usize, usize)>, expected: &str) -> bool {
-    let (Some(last), Some((_, row))) = (message_ends(kind, screen, expected), cursor) else { return false };
-    row == last || (row == last + 1 && screen.lines().nth(row).is_some_and(|line| line.trim().is_empty()))
+    message_ends(kind, screen, expected).is_some_and(|last| {
+        let row = screen.lines().nth(last).unwrap_or_default().trim_end();
+        cursor == Some((ratatui::text::Line::raw(row).width(), last))
+    })
 }
 fn reply_changed(home: &Path, input: &Input) -> bool {
     input.wait_id.as_deref().is_some_and(|id| {
@@ -1191,9 +1194,10 @@ fn submit(home: &Path, kind: Kind, input: &mut Input, tmux: &Tmux, late: Option<
             // A reply whose wait is over goes nowhere.
             drop(reply_guard(home, input, tmux)?);
             let shown = holds_only(kind, &screen, cursor(tmux, &input.pane), &input.text);
-            if !shown {
+            let over = typed.since.elapsed() >= DRAWN_WITHIN;
+            if !shown || (over && typed.shown.is_none()) {
                 typed.shown = None;
-                return if typed.since.elapsed() < DRAWN_WITHIN { Ok(false) } else { changed() };
+                return if over { changed() } else { Ok(false) };
             }
             // Keys another tmux client sent meanwhile are drawn after the message (Codex shows it alone for some 10 ms first),
             // and Enter would submit them with it: it has to stay alone in the box for as long as the first look waits.
@@ -2798,19 +2802,20 @@ mod tests {
 
     #[test]
     fn a_box_looked_at_late_holds_the_message_and_nothing_else() {
-        // As Codex 0.180.0 and Claude Code 2.1.358 draw them: the cursor is in the message's last row, or, when that is
-        // full, in an empty one below it (Codex).
-        let codex = |inside: &str, row: usize| holds_only(Kind::Codex, &format!("› an older message\n\n────\n› {inside}\n────\n  GPT-6"), Some((9, 3 + row)), "read the blue file");
-        let claude = |inside: &str, row: usize| holds_only(Kind::Claude, &format!("────\n❯ {inside}\n────\n  ⏵⏵ auto mode on"), Some((9, 1 + row)), "read the blue file");
-        for holds in [&codex as &dyn Fn(&str, usize) -> bool, &claude] {
-            assert!(holds("read the blue file", 0) && holds("read the blue\n  file", 1) && holds("read the blue file\n", 1));
-            for other in ["", "read the", "read the blue file, and", "so read the blue file"] { assert!(!holds(other, 0), "{other:?}"); }
-            assert!(!holds("read the blue file\n  and the red one", 1));
-            // What `composer_contains` takes for the agent's footer, as someone typed it, here or after an empty line.
-            for footer in ["gpt-5 is the one", "GPT-5", "say ? for shortcuts", "enter/esc", "⏵⏵", "────"] {
-                assert!(!holds(&format!("read the blue file\n  {footer}"), 1), "{footer}");
-                assert!(!holds(&format!("read the blue file\n\n  {footer}"), 2), "{footer}");
+        // As Codex 0.180.0 and Claude Code 2.1.358 draw them; the cursor `column` columns into row `row` of the box.
+        let codex = |inside: &str, column: usize, row: usize| holds_only(Kind::Codex, &format!("› an older message\n\n────\n› {inside}\n────\n  GPT-6"), Some((column, 3 + row)), "读 the blue file");
+        let claude = |inside: &str, column: usize, row: usize| holds_only(Kind::Claude, &format!("────\n❯\u{a0}{inside}\n────\n  ⏵⏵ auto mode on"), Some((column, 1 + row)), "读 the blue file");
+        for holds in [&codex as &dyn Fn(&str, usize, usize) -> bool, &claude] {
+            assert!(holds("读 the blue file", 18, 0) && holds("读 the blue\n  file", 6, 1));
+            for (other, end) in [("", 2), ("读 the", 8), ("读 the blue file, and", 23), ("so 读 the blue file", 21)] { assert!(!holds(other, end, 0), "{other:?}"); }
+            assert!(!holds("读 the blue file\n  and the red one", 17, 1) && !holds("读 the blue file\n", 2, 1));
+            // What `composer_contains` takes for the agent's footer, as someone typed it, here or after an empty line; and
+            // with the cursor moved up from there.
+            for (footer, end) in [("gpt-5 is the one", 18), ("GPT-5", 7), ("say ? for shortcuts", 21), ("enter/esc", 11), ("⏵⏵", 4), ("────", 6)] {
+                assert!(!holds(&format!("读 the blue file\n  {footer}"), end, 1), "{footer}");
+                assert!(!holds(&format!("读 the blue file\n\n  {footer}"), end, 2), "{footer}");
             }
+            assert!(!holds("读 the blue file\n  gpt-5", 7, 0));
         }
         assert!(composer_contains(Kind::Codex, "› read the blue file\n  gpt-5 is the one\n\n  GPT-6", "read the blue file"));
         assert!(!holds_only(Kind::Codex, "› read the blue file\n  GPT-6", None, "read the blue file"));
