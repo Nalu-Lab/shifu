@@ -244,8 +244,8 @@ scene("with read questions hidden, the keyboard in a row keeps it, on a button o
   await expect.poll(() => listed(page)).toEqual(["Login bug"]);
 });
 
-/** The question of the tab in front, under its terminal (tabask.ts). */
-const card = (page) => page.locator(".tab-ask .ask-reply");
+/** The question of a conversation on screen, under its terminal (tabask.ts). */
+const card = (page) => page.locator(".tab-ask .ask-reply").filter({ visible: true });
 const cardButton = (page, name) => card(page).getByRole("button", { name, exact: true });
 const inTerminal = (page) => page.evaluate("!!document.activeElement?.closest('.dock-area .xterm')");
 /** codex-r at work in the tab in front, with claude-r's tab behind it, and the keyboard in codex-r's terminal. */
@@ -261,7 +261,7 @@ const chatInFront = async (open) => {
 
 scene("a question asked in the chat in front has its buttons under the terminal, which keeps the keyboard and, until it is answered, its size; pressed twice, one answer goes", async (open) => {
   const { page, becomes, asks } = await chatInFront(open);
-  const height = async () => (await page.locator(".dock-area").boundingBox()).height;
+  const height = async () => (await page.locator(".dock-area .term-host").filter({ visible: true }).boundingBox()).height;
   const resizes = () => page.evaluate("(window.__calls.pty_resize ?? []).length");
   const before = await height();
   expect(await card(page).count()).toBe(0);
@@ -346,6 +346,243 @@ scene("a press begun under the terminal on one question sends nothing once anoth
   await page.mouse.up();
   await page.waitForTimeout(300);
   expect(await answerCalls(page)).toHaveLength(1);
+});
+
+/** Two splits: codex-r in front on the left, with kimi-r's tab behind it, and claude-r on the right; the keyboard in codex-r's
+ *  terminal. Each has been on screen. Their terminals are 2, 3 and 1. */
+const splitChats = async (open) => {
+  const sample = guardedState({ status: "running", wait_kind: "none", wait_id: null, last_message: null });
+  sample.agents.push(agentView("kimi-r", "Changelog", "running", "kimi"));
+  sample.agents[0] = { ...sample.agents[0], wait_id: "wait-C", session_id: "session-C", pane_id: "%1" };
+  sample.file.tasks = [{ ...release, mode: "simple", agents: ["claude-r", "codex-r", "kimi-r"] }];
+  const leaf = (id, views) => ({ type: "leaf", size: 450, data: { id, views, activeView: views[0] } });
+  const page = await open({ ...sample, hideRead: true, layouts: { "t-release": JSON.stringify({
+    grid: { root: { type: "branch", data: [leaf("1", ["codex-r", "kimi-r"]), leaf("2", ["claude-r"])], size: 670 }, width: 900, height: 670, orientation: "HORIZONTAL" },
+    panels: Object.fromEntries(["codex-r", "kimi-r", "claude-r"].map((id) => [id, { id, contentComponent: "terminal", tabComponent: "agent", params: { agent: id }, title: id, renderer: "always" }])),
+    activeGroup: "1" }) } });
+  await frontIs(page, "Review release PR");
+  const pane = (name) => page.locator(".dock-area .term-panel").filter({ visible: true }).nth(name === "codex-r" ? 0 : 1);
+  const click = async (name) => {
+    const box = await pane(name).boundingBox();
+    await page.mouse.click(box.x + box.width / 2, box.y + 200);
+    await frontIs(page, name === "codex-r" ? "Review release PR" : "Release plan");
+    // Of clicks a few milliseconds apart, as no hand makes them, dockview misses some.
+    await page.waitForTimeout(100);
+  };
+  await click("codex-r");
+  const becomes = (name, over) => emitAgents(page, `(a) => a.name === "${name}" ? { ...a, ...${JSON.stringify(over)} } : a`);
+  const asks = (name, wait, ask = asked) => becomes(name, { status: "needs_reply", wait_kind: "turn_done", turn_done: true, wait_id: wait, waiting_for: null, ask });
+  const works = (name) => becomes(name, { status: "running", wait_id: null, wait_kind: "none", ask: null });
+  /** The terminals resized since it was last asked, by what tmux was told, once that has settled. */
+  let told = 0;
+  const resized = async () => {
+    await page.waitForTimeout(400);
+    const ids = await page.evaluate("(window.__calls.pty_resize ?? []).map((r) => r.id)");
+    return ids.slice(told, told = ids.length);
+  };
+  await resized();
+  return { page, pane, click, becomes, asks, works, resized };
+};
+
+scene("in two splits, a question resizes its own terminal as it comes and as it goes, and no click between them, approval, answer or tab behind does; text can be selected right after a click", async (open) => {
+  const { page, pane, click, becomes, asks, works, resized } = await splitChats(open);
+  await page.evaluate(`window.__out(2, Array.from({ length: 20 }, (_, i) => "line " + i + " of some text").join("\\r\\n"))`);
+  await asks("codex-r", "wait-A");
+  await expect.poll(() => card(page).count()).toBe(1);
+  expect(await resized()).toEqual([2]);
+  for (let i = 0; i < 3; i++) { await click("claude-r"); await click("codex-r"); }
+  await click("claude-r");
+  expect([await resized(), await card(page).count()]).toEqual([[], 1]);
+  // A drag over the text on the left, with the right one in front.
+  const box = await pane("codex-r").boundingBox();
+  const drag = async (x, y, width) => {
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.waitForTimeout(100);
+    await page.mouse.move(x + width, y, { steps: 8 });
+    await page.mouse.up();
+  };
+  await drag(box.x + 20, box.y + 50, 140);
+  await expect.poll(() => pane("codex-r").locator(".xterm-selection > *").count()).toBeGreaterThan(0);
+  expect(await resized()).toEqual([]);
+  // A file dropped on the question is not for the terminal, as it is when dropped over that.
+  const drop = async (on) => {
+    await page.evaluate((selector) => {
+      const files = new DataTransfer();
+      files.items.add(new File(["x"], "notes.txt"));
+      const at = [...document.querySelectorAll(selector)].find((e) => e.checkVisibility({ visibilityProperty: true }));
+      for (const type of ["dragover", "drop"]) at.dispatchEvent(new DragEvent(type, { dataTransfer: files, bubbles: true, cancelable: true }));
+    }, on);
+    await page.waitForTimeout(100);
+    return page.evaluate("(window.__calls.drop_save ?? []).length");
+  };
+  expect([await drop(".tab-ask .ask-other input"), await drop(".tab-ask .ask-question"), await drop(".term-host")]).toEqual([0, 0, 1]);
+  // And over the words of the question.
+  await click("claude-r");
+  const words = await card(page).locator(".ask-question").boundingBox();
+  await drag(words.x + 1, words.y + words.height / 2, 100);
+  await page.waitForTimeout(100);
+  expect(asked.question).toContain(await page.evaluate("String(getSelection()).trim() || 'nothing'"));
+  await click("codex-r");
+  // The other one asks too, each in its own pane.
+  await asks("claude-r", "wait-C", { ...asked, id: "ask-you-8", question: "And the notes?" });
+  await expect.poll(() => card(page).locator(".ask-question").allTextContents()).toEqual([asked.question, "And the notes?"]);
+  expect(await resized()).toEqual([1]);
+  await shot(page, "ask-in-splits");
+  for (let i = 1; i <= 5; i++) {
+    await becomes("codex-r", { status: "needs_approval", wait_kind: "approval", wait_id: `wait-P${i}`, waiting_for: "Bash：git push" });
+    await expect.poll(() => card(page).locator(".ask-question").allTextContents()).toEqual(["And the notes?"]);
+    // A press on the place the card left is none on the approval, and does not take the keyboard from it.
+    await page.mouse.click(box.x + 40, box.y + box.height - 20);
+    expect(await inTerminal(page)).toBe(true);
+    await asks("codex-r", `wait-A${i}`);
+    await expect.poll(() => card(page).count()).toBe(2);
+  }
+  expect(await resized()).toEqual([]);
+  // Behind another tab it is answered and asked again: its terminal has the room it needs once it is shown.
+  await tab(page, "Changelog").click();
+  await frontIs(page, "Changelog");
+  await works("codex-r");
+  await asks("codex-r", "wait-B", { ...asked, id: "ask-you-9", options: [] });
+  await works("codex-r");
+  expect([await resized(), await card(page).locator(".ask-question").allTextContents()]).toEqual([[], ["And the notes?"]]);
+  await tab(page, "Review release PR").click();
+  await frontIs(page, "Review release PR");
+  expect(await resized()).toEqual([2]);
+  // Pressed in the pane beside: the answer is that one's, whatever is said of it, and the keyboard stays where it is.
+  await settle(page);
+  await card(page).getByRole("button", { name: "Stable", exact: true }).click();
+  await expect.poll(() => card(page).locator(".ask-status").textContent()).toBe("Answer queued");
+  expect((await answerCalls(page)).map(({ name, askId }) => [name, askId])).toEqual([["claude-r", "ask-you-8"]]);
+  await page.keyboard.type("k");
+  await expect.poll(() => lastKeyTo(page)).toBe(2);
+  expect(await resized()).toEqual([]);
+  await works("claude-r");
+  await expect.poll(() => card(page).count()).toBe(0);
+  expect(await resized()).toEqual([1]);
+});
+
+scene("after a typed answer the keyboard is nowhere, whatever becomes of the answer and whatever comes up there, until a click; one that was refused keeps its text, its field and the terminal's size", async (open) => {
+  const { page, click, becomes, asks, works, resized } = await splitChats(open);
+  const box = () => card(page).getByRole("textbox", { name: "Other answer" });
+  const keys = () => page.evaluate("(window.__calls.pty_write ?? []).length");
+  const said = () => card(page).locator(".ask-status").textContent();
+  const returns = () => page.evaluate("window.__unhold('answer_ask')");
+  /** Typed in the card and sent: its call has not returned. */
+  const answer = async (text) => {
+    await page.evaluate("window.__hold('answer_ask')");
+    await box().click();
+    await page.keyboard.type(text);
+    await page.keyboard.press("Enter");
+    await expect.poll(() => page.evaluate("window.__parked('answer_ask')")).toBe(1);
+  };
+  await asks("codex-r", "wait-A");
+  await answer("The beta");
+  const before = await keys();
+  const nowhere = async (when) => {
+    await page.waitForTimeout(100);
+    for (const key of ["Enter", "1", "y", "n"]) await page.keyboard.press(key);
+    await page.waitForTimeout(100);
+    expect([await keys(), await inTerminal(page)], when).toEqual([before, false]);
+  };
+  await nowhere("on its way");
+  await page.evaluate("window.__state.answerStatus = 'written'");
+  await returns();
+  await expect.poll(said).toBe("Submitted. Waiting for confirmation.");
+  await nowhere("gone in");
+  await becomes("codex-r", { status: "needs_approval", wait_kind: "approval", wait_id: "wait-P", waiting_for: "Bash：git push", ask: null });
+  await expect.poll(() => card(page).count()).toBe(0);
+  await nowhere("under an approval");
+  await works("codex-r");
+  await nowhere("at work");
+  await click("codex-r");
+  await page.keyboard.type("k");
+  await expect.poll(async () => [await lastKeyTo(page), await keys()]).toEqual([2, before + 1]);
+  // Another question, while the pane beside is in front: the first answer to it is refused.
+  await click("claude-r");
+  await asks("codex-r", "wait-B", { ...asked, id: "ask-you-8", question: "Which notes should I build?" });
+  await expect.poll(() => card(page).locator(".ask-question").allTextContents()).toEqual(["Which notes should I build?"]);
+  await resized();
+  await answer("The long ones");
+  // What is said of it is longer than its line.
+  await page.evaluate("window.__state.answerError = 'there is no way to the terminal of this conversation now'");
+  await returns();
+  await expect.poll(said).toContain("no way to the terminal");
+  expect([await box().inputValue(), await box().isEnabled(), await resized(), await notices(page)]).toEqual(["The long ones", true, [], []]);
+  await shot(page, "ask-in-splits-refused");
+  // Sent again, and refused again with its tab behind another one: its text and the reason are there when the tab is.
+  await answer("");
+  await tab(page, "Changelog").click();
+  await frontIs(page, "Changelog");
+  await returns();
+  await page.waitForTimeout(100);
+  await tab(page, "Review release PR").click();
+  await frontIs(page, "Review release PR");
+  expect([await box().inputValue(), await said(), await resized(), await notices(page)]).toEqual(["The long ones", expect.stringContaining("no way to the terminal"), [], []]);
+  // Once more, and the person goes on in the pane beside while it is on its way.
+  await page.evaluate("window.__state.answerError = null");
+  await answer("");
+  await click("claude-r");
+  await returns();
+  await expect.poll(said).toBe("Submitted. Waiting for confirmation.");
+  await page.keyboard.type("k");
+  await expect.poll(() => lastKeyTo(page)).toBe(1);
+  expect((await answerCalls(page)).map(({ name, askId, text }) => [name, askId, text])).toEqual([["codex-r", "ask-you-7", "The beta"], ...Array(3).fill(["codex-r", "ask-you-8", "The long ones"])]);
+  expect(await resized()).toEqual([]);
+});
+
+// #410: a click on underlined text in a Codex terminal waits up to 300 ms to learn whether it is a file link, and goes to the
+// program after that, which takes the keyboard to the terminal. Going elsewhere meanwhile drops it: to the question too.
+scene("a click on a title in the terminal that still waits for its link is dropped once the person goes to the question under it: the answer keeps the keyboard, and the program gets no click", async (open) => {
+  const { page, asks } = await chatInFront(open);
+  await page.evaluate(`window.__hold("codex_file_link_labels"); window.__out(2, "\\x1b[2J\\x1b[H\\x1b[?1000h\\x1b[?1006h\\x1b[4mThe plan for the notes\\x1b[24m")`);
+  await asks();
+  await expect.poll(() => card(page).count()).toBe(1);
+  await settle(page);
+  const screen = await page.locator(".dock-area .xterm-screen").filter({ visible: true }).boundingBox();
+  /** The presses and releases the program got since it was last asked. */
+  let told = 0;
+  const clicks = async () => {
+    await page.waitForTimeout(600);
+    const all = await page.evaluate(`(window.__calls.pty_write ?? []).filter((w) => /^\\x1b\\[<0;/.test(w.data)).length`);
+    return [all - told, told = all][0];
+  };
+  const title = () => page.mouse.click(screen.x + 30, screen.y + 8);
+  await title();
+  expect([await clicks(), await inTerminal(page)]).toEqual([2, true]);
+  const box = card(page).getByRole("textbox", { name: "Other answer" });
+  const at = async (part) => centre(await part.boundingBox());
+  const [field, words, stable] = [await at(box), await at(card(page).locator(".ask-question")), await at(cardButton(page, "Stable"))];
+  await title();
+  await page.mouse.click(...field);
+  await page.keyboard.type("The ");
+  const sent = await clicks();
+  await page.keyboard.type("beta");
+  expect([sent, await box.inputValue(), await page.evaluate("!!document.activeElement?.closest('.ask-other')")]).toEqual([0, "The beta", true]);
+  await title();
+  await page.mouse.click(...words);
+  expect([await clicks(), await inTerminal(page)]).toEqual([0, false]);
+  await title();
+  await page.mouse.click(...stable);
+  expect([await clicks(), (await answerCalls(page)).map(({ askId, text }) => [askId, text])]).toEqual([0, [["ask-you-7", "Stable"]]]);
+});
+
+scene("the drawer over a question in the tab under it hides its card, and resizes no terminal as it opens or closes", async (open) => {
+  const sample = guardedState({ status: "running", wait_kind: "none", wait_id: null, last_message: null });
+  const page = await open({ ...sample, hideRead: true });
+  await frontIs(page, "Release plan");
+  await emitAgents(page, `(a) => a.name === "claude-r" ? { ...a, status: "needs_reply", wait_kind: "turn_done", turn_done: true, wait_id: "wait-C", session_id: "session-C", pane_id: "%1", ask: ${JSON.stringify(asked)} } : a`);
+  await expect.poll(() => card(page).count()).toBe(1);
+  await page.waitForTimeout(400);
+  const resizes = () => page.evaluate("(window.__calls.pty_resize ?? []).filter((r) => r.id === 1).length");
+  const before = await resizes();
+  await chip(page, "Review release PR").click();
+  await inDrawer(page, "Review release PR");
+  await expect.poll(() => card(page).count()).toBe(0);
+  await page.locator(".agent-drawer-close").click();
+  await expect.poll(() => card(page).count()).toBe(1);
+  await page.waitForTimeout(400);
+  expect(await resizes()).toBe(before);
 });
 
 // With read questions hidden, a question leaves the list once the person opens its conversation while it waits, or another

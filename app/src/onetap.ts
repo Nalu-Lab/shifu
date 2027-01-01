@@ -174,30 +174,40 @@ export function lookIn(row: Element): number {
 /** Watches `list`, whose children are rows with one-tap buttons: a row added, removed or reordered, or one that
  *  changes height (which moves the rows under it), counts as the rows moving. So does any of `around` changing size
  *  (what sits over the list, and the box it scrolls in, which shrinks when something over it grows), and a scroll of
- *  one of them that puts another row or button under the pointer (`scrolled`). */
-export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []): void {
+ *  one of them that puts another row or button under the pointer (`scrolled`). Returns what ends it, for a list that goes
+ *  before the window does. */
+export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []): () => void {
   listen();
   lists.set(list, now());
-  if (typeof MutationObserver === "undefined" || typeof ResizeObserver === "undefined") return;
+  const forget = () => { for (const kept of [lists, aimed, aimedWait, scrollers, spared]) kept.delete(list); };
+  if (typeof MutationObserver === "undefined" || typeof ResizeObserver === "undefined") return forget;
   const sizes = new ResizeObserver(() => {
     noteMoved(list);
     scrollers.set(list, { boxes: around, seen: offsets(around) });
   });
   scrollers.set(list, { boxes: around, seen: offsets(around) });
+  const ended = new AbortController();
   for (const other of around) {
     sizes.observe(other);
-    other.addEventListener("scroll", () => scrolled(list), { passive: true });
+    other.addEventListener("scroll", () => scrolled(list), { passive: true, signal: ended.signal });
   }
   const watched = new Set<Element>();
   const look = () => {
     for (const row of watched) if (row.parentElement !== list) { sizes.unobserve(row); watched.delete(row); }
     for (const row of Array.from(list.children)) if (!watched.has(row)) { watched.add(row); sizes.observe(row); }
   };
-  new MutationObserver(() => {
+  const rows = new MutationObserver(() => {
     noteMoved(list);
     look();
-  }).observe(list, { childList: true });
+  });
+  rows.observe(list, { childList: true });
   look();
+  return () => {
+    ended.abort();
+    sizes.disconnect();
+    rows.disconnect();
+    forget();
+  };
 }
 
 /** When the rows of `list` last moved for a press on `button`: a scroll spared for its control, while it shows the

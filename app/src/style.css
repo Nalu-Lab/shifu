@@ -5309,13 +5309,15 @@ body.fullscreen.side-hidden .team-bar {
 .ask-status { flex: 1 1 100%; color: var(--text-2); overflow-wrap: anywhere; }
 .ask-status:empty { display: none; }
 .agent-drawer-top > .ask-reply { padding: 6px 8px; border-bottom: 1px solid var(--line); }
-/* The question of the tab in front, under its terminal (tabask.ts), whole: the agent does not say it again in its reply. What
-   a press says stands beside the field where there is room, so the terminal keeps its height. */
-.tab-ask { flex: none; }
+/* The question of a conversation on screen, under its terminal (tabask.ts), whole: the agent does not say it again in its
+   reply. In a low pane it leaves the terminal half, and scrolls. What a press says has a line of its own, or a place beside the
+   field where there is room, also while it is empty: whatever is said there, the terminal keeps its height. */
+.tab-ask { flex: none; max-height: 50%; overflow-y: auto; outline: none; }
 .tab-ask > .ask-reply { padding: 6px 8px; border-top: 1px solid var(--line); }
 .tab-ask .ask-question { display: block; max-height: 9em; overflow-y: auto; white-space: pre-wrap; }
 .tab-ask .ask-option { max-width: 100%; }
-.tab-ask .ask-status { flex: 0 1 auto; }
+.tab-ask .ask-status { flex: 1 1 14em; height: 1.5em; line-height: 1.5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tab-ask .ask-reply:not(.ask-reply-readonly) .ask-status:empty { display: block; }
 .tab-ask .ask-open { display: none; }
 .tab-ask :disabled { pointer-events: none; }
 

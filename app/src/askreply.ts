@@ -1,5 +1,5 @@
 /** Buttons for a `shifu ask --you` question (decision queue step 4, Eddie 2026-12-16): on a Waiting row, above the
- *  Answer drawer and under the terminal of the tab in front (tabask.ts), the question, one button per option (at most
+ *  Answer drawer and under the terminal of its open tab (tabask.ts), the question, one button per option (at most
  *  four), a free-text "Other" answer, and "Open". A tap answers through `shifu reply`'s own path (`answer_ask`,
  *  src/ask_you.rs `answer_shown`); only a typed one is written down, until it is taken or refused (keptdrafts.ts).
  *  Each press is bound to the question the row showed when it began: if that changed, or was answered meanwhile,
@@ -102,8 +102,10 @@ export class AskReply {
 
   /** `withQuestion`: show the question's text (a Waiting row already shows it as its line). `onOpen`: open the
    *  conversation's terminal. `onDraft`: a typed answer was taken, or its text is a draft again, or `leftover` may have
-   *  changed without an update from outside. */
-  constructor(private readonly onOpen: () => void, withQuestion = true, private readonly onDraft: () => void = () => {}) {
+   *  changed without an update from outside. `underTerminal`: the card in a conversation's pane (tabask.ts). It does not go
+   *  because the keyboard leaves it: a click elsewhere would change the size of its terminal. */
+  constructor(private readonly onOpen: () => void, withQuestion = true, private readonly onDraft: () => void = () => {},
+    private readonly underTerminal = false) {
     this.element.className = "ask-reply";
     this.element.hidden = true;
     this.question.className = "ask-question";
@@ -136,14 +138,17 @@ export class AskReply {
         || this.outstanding.has(this.identity);
       this.feedback.textContent = this.elsewhere || !this.input.value.trim() || validReply(this.input.value) ? this.said()
         : tr("请输入一行，不超过 200 字", "Enter one line of up to 200 characters.");
+      if (this.underTerminal && this.keptFor !== null) goesEmpty();
     });
-    // A field kept for a draft (see `update`) goes once it is left empty.
-    this.input.addEventListener("blur", () => {
+    // A field kept for a draft (see `update`) goes once it is left empty, and under a terminal as soon as it is emptied. An
+    // input method takes away what it composed just before it puts the text in: looked at after both.
+    const goesEmpty = () => {
       if (!this.input.value.trim()) setTimeout(() => {
         this.update(this.agent);
         this.onDraft();
       });
-    });
+    };
+    this.input.addEventListener("blur", goesEmpty);
     this.bindPress(this.send);
     this.send.addEventListener("click", (e) => {
       const pressed = takePress(this.send, e);
@@ -252,7 +257,7 @@ export class AskReply {
     // conversation, or none, does not carry it there.
     const draftOf = this.identity ? JSON.parse(this.identity)[0] as string : this.keptFor;
     const keep = identity === null && !!agent && agent.name === draftOf
-      && (document.activeElement === this.input || !!this.input.value.trim());
+      && ((!this.underTerminal && document.activeElement === this.input) || !!this.input.value.trim());
     // The very question it was typed for is back (a pane that could not be read for a moment, a Codex question
     // answered): the draft is its answer again.
     const back = identity !== null && identity === this.draftFor;

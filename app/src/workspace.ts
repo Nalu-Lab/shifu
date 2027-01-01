@@ -366,6 +366,14 @@ export class Workspace {
     });
   }
 
+  /** The open tabs of conversations, those behind another one too, with the panel their terminal is in. */
+  panes(): { name: string; element: HTMLElement; shown: boolean }[] {
+    return this.api.panels.flatMap((panel) => {
+      const { content } = panel.view;
+      return content instanceof TerminalPanel ? [{ name: panel.id, element: content.element, shown: panel.group.activePanel === panel }] : [];
+    });
+  }
+
   /** The keyboard to the terminal in front, unless a text field has it. */
   focusActive(): void {
     const field = document.activeElement;
