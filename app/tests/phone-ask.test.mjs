@@ -175,12 +175,15 @@ scene("at a phone's sizes a long question can be read to its end and moves nothi
     });
     expect({ ...box, height: box.height >= 48, terminal: box.terminal >= 52 }, `${size} ${JSON.stringify(box)}`)
       .toEqual({ height: true, end: true, over: true, terminal: true, wide: 0, page: 0 });
-    // The same question in the next lists: not drawn again, so it stays scrolled, and the terminal keeps its size.
+    // The same question in the next lists: not drawn again, so what is selected in it and where it is scrolled to stay,
+    // and the terminal keeps its size.
     await page.waitForTimeout(50);
-    const [scrolled, resizes] = [await page.evaluate(() => document.getElementById("ask").scrollTop), mac.resizes];
+    const resizes = mac.resizes;
+    const scrolled = await page.evaluate(() => { document.querySelector(".ask-question").dataset.same = "yes"; return document.getElementById("ask").scrollTop; });
     for (let i = 0; i < 3; i++) await shows({ marked: ["claude-helper"], ask: [LONG.question, LONG.options] });
     await page.waitForTimeout(50);
-    expect([await page.evaluate(() => document.getElementById("ask").scrollTop), mac.resizes], size).toEqual([scrolled, resizes]);
+    expect(await page.evaluate(() => [document.querySelector(".ask-question").dataset.same, document.getElementById("ask").scrollTop]), size).toEqual(["yes", scrolled]);
+    expect(mac.resizes, size).toBe(resizes);
     // Another one starts at its first line.
     helper.ask = ask(`Another. ${LONG.question}`, LONG.options);
     await shows({ marked: ["claude-helper"], ask: [helper.ask.question, LONG.options] });
