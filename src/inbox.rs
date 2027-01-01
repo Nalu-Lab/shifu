@@ -1132,7 +1132,7 @@ pub struct InboxPump {
 
 /// How long after a paste its box is looked at.
 const FIRST_LOOK: Duration = Duration::from_millis(300);
-/// How much longer a box that does not show the message by then is looked at. Claude and Codex draw a paste within 30 ms,
+/// How much longer a box that does not show the message by then is looked at. Claude and Codex draw a paste within 40 ms,
 /// 140 ms on a contended processor, and one that stood still draws it as soon as it goes on (December 2026). Keys for the
 /// pane wait all this time and are refused after five seconds (the app's `INPUT_WAIT`), so with the first look and two
 /// ticks this stays below that.
