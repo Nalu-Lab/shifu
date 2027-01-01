@@ -1195,8 +1195,8 @@ fn submit(home: &Path, kind: Kind, input: &mut Input, tmux: &Tmux, late: Option<
                 typed.shown = None;
                 return if typed.since.elapsed() < DRAWN_WITHIN { Ok(false) } else { changed() };
             }
-            // An agent this late may have read the message and not yet the keys another tmux client sent after it, which
-            // Enter would submit with it: the message has to stay alone in the box for as long as the first look waits.
+            // Keys another tmux client sent meanwhile are drawn after the message (Codex shows it alone for some 10 ms first),
+            // and Enter would submit them with it: it has to stay alone in the box for as long as the first look waits.
             if typed.shown.get_or_insert_with(Instant::now).elapsed() < FIRST_LOOK { return Ok(false) }
         }
     }
