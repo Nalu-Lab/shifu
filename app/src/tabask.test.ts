@@ -15,6 +15,9 @@ setChinese(false);
 
 /** What was changed on the page: a card that is up to date is not touched. */
 let touched = 0;
+/** What a card needs of its pane, by what shows in it; what a press said has room of its own (style.css). */
+const roomOf = (card: FakeElement): number => card.hidden ? 0 : 10 + card.children.reduce((sum, part) =>
+  sum + (part.hidden || part.className === "ask-status" || part.className === "ask-open" ? 0 : 20 + part.textContent.length), 0);
 /** Just enough of the DOM for the cards. Nothing here can take the keyboard: there is no `focus`. */
 class FakeElement {
   className = ""; title = ""; type = ""; placeholder = ""; value = ""; disabled = false;
@@ -25,17 +28,30 @@ class FakeElement {
   private gone = false;
   private readonly listeners = new Map<string, ((e: unknown) => void)[]>();
   readonly classList = { toggle() {}, contains: () => false };
+  private readonly styles = { height: "", visibility: "" };
+  readonly style = new Proxy(this.styles, { set: (styles, key, value) => { touched++; styles[key as "height"] = value; return true; } });
   constructor(readonly tagName: string) {}
   get hidden(): boolean { return this.gone; }
   set hidden(on: boolean) { if (on !== this.gone) touched++; this.gone = on; }
   get textContent(): string { return this.text + this.children.map((child) => child.textContent).join(""); }
   set textContent(text: string) { if (text !== this.textContent) this.replaceChildren(text); }
   get isConnected(): boolean { return this === page || !!this.parent?.isConnected; }
+  get parentElement(): FakeElement | null { return this.parent; }
+  /** Of a card's place: what it is held at, or what its card needs. */
+  getBoundingClientRect() { return { height: this.style.height ? parseFloat(this.style.height) : this.children.reduce((sum, card) => sum + roomOf(card), 0) }; }
+  /** Shown, as far as the cards have a say. */
+  get seen(): boolean { return this.isConnected && !this.hidden && this.style.visibility !== "hidden" && (this.parent?.seen ?? true); }
   contains(node: FakeElement | null): boolean { return node === this || (!!node?.parent && this.contains(node.parent)); }
   closest(selector: string): FakeElement | null {
     return selector.split(", ").some((s) => s === this.tagName.toLowerCase() || s === `.${this.className}`) ? this : this.parent?.closest(selector) ?? null;
   }
-  append(...nodes: FakeElement[]): void { for (const node of nodes) { node.parent = this; this.children.push(node); } }
+  append(...nodes: FakeElement[]): void { for (const node of nodes) { node.remove(); node.parent = this; this.children.push(node); } }
+  remove(): void {
+    if (!this.parent) return;
+    touched++;
+    this.parent.children.splice(this.parent.children.indexOf(this), 1);
+    this.parent = null;
+  }
   replaceChildren(...nodes: (FakeElement | string)[]): void {
     touched++;
     for (const node of this.children) node.parent = null;
@@ -51,12 +67,17 @@ class FakeElement {
   querySelectorAll(selector: string): FakeElement[] {
     return this.children.flatMap((c) => [...(c.tagName === selector.toUpperCase() ? [c] : []), ...c.querySelectorAll(selector)]);
   }
-  blur(): void { keyboard.activeElement = null; this.fire("blur"); }
+  blur(): void { if (keyboard.activeElement === this) { keyboard.activeElement = null; this.fire("blur"); } }
 }
 const page = new FakeElement("BODY");
-/** Where the keyboard is: the terminal, a card's field, or nowhere. */
+/** Where the keyboard is: a terminal, a card's field, or nowhere. */
 const terminal = new FakeElement("TEXTAREA");
 const keyboard = { activeElement: terminal as FakeElement | null };
+/** The browser draws its next frame: a field that is out of use or out of sight does not have the keyboard any more. */
+const frame = () => {
+  const at = keyboard.activeElement;
+  if (at?.tagName === "INPUT" && (at.disabled || !at.seen)) at.blur();
+};
 let clock = 0;
 /** What the calls that have returned set off is done, and what a field left empty puts off (`timers`). */
 const flush = async (timers = false) => {
@@ -83,31 +104,63 @@ const labels = (card: FakeElement) => part(card, "ask-options").children.filter(
 const optionOf = (card: FakeElement, label: string) => part(card, "ask-options").children.find((c) => c.textContent === label)!;
 const field = (card: FakeElement) => part(card, "ask-other").children[0];
 
-/** The window: which tab is in front, whether the drawer lies over it, and the cards. */
-function open(agents: AgentView[]) {
+/** The window: the tabs of each split, the one each shows, whether the drawer lies over them, and the cards. */
+function open(agents: AgentView[], splits = [agents.map((a) => a.name)]) {
   live.agents = agents;
-  const at = { front: agents[0].name as string | null, drawer: false };
+  const at = {
+    splits, shown: splits.map((tabs) => tabs[0] as string | null), active: 0, drawer: false,
+    /** The tab in front: that of the split the person is in. */
+    get front() { return this.shown[this.active]; },
+    set front(name: string | null) {
+      if (name !== null) this.active = this.splits.findIndex((tabs) => tabs.includes(name));
+      this.shown[this.active] = name;
+    },
+  };
   const find = (name: string) => live.agents.find((a) => a.name === name);
   const changed = vi.fn();
-  const tab = new TabAsk({ front: () => at.drawer ? null : at.front, find, changed });
-  const host = tab.element as unknown as FakeElement;
-  page.append(host);
+  /** What a tab's terminal and card are in, kept while the tab is closed (terminal.ts `parked`). */
+  const panels = Object.fromEntries(agents.map(({ name }) => [name, new FakeElement("DIV")]));
+  const terminals = Object.fromEntries(agents.map(({ name }, i) => [name, i ? new FakeElement("TEXTAREA") : terminal]));
+  for (const panel of Object.values(panels)) page.append(panel);
+  const tab = new TabAsk({
+    panes: () => at.splits.flatMap((tabs, i) => tabs.filter(find).map((name) => ({ name, element: panels[name] as unknown as HTMLElement, shown: at.shown[i] === name }))),
+    front: () => at.front, drawerOpen: () => at.drawer, find, changed,
+    // As in main.ts.
+    toTerminal: (name) => { if (!at.drawer && at.front === name && keyboard.activeElement?.tagName !== "INPUT") keyboard.activeElement = terminals[name]; },
+  });
+  const place = (name: string) => panels[name].children.find((c) => c.className === "tab-ask");
+  /** How much of its pane the card of `name` takes from the terminal. */
+  const taken = (name: string) => place(name)?.getBoundingClientRect().height ?? 0;
+  /** The card of `name`, when it can be seen. */
+  const card = (name = at.front) => {
+    const shown = name !== null && at.shown.includes(name) ? place(name)?.children[0] : undefined;
+    return shown?.seen ? shown : undefined;
+  };
   const set = (name: string, over: Partial<AgentView>) => { live.agents = live.agents.map((a) => a.name === name ? { ...a, ...over } : a); tab.render(); };
   const press = (button: FakeElement, between: () => void = () => {}) => {
     if (!button.disabled) button.fire("pointerdown");
     between();
-    if (!button.disabled && host.contains(button)) button.fire("click", { detail: 1 });
+    if (!button.disabled && button.seen) button.fire("click", { detail: 1 });
   };
-  const type = (text: string) => { const input = field(host.children[0]); keyboard.activeElement = input; input.value = text; input.fire("input"); };
+  const type = (text: string, name = at.front!) => {
+    const input = field(card(name)!);
+    keyboard.activeElement = input;
+    // Its split is the one the person is in from then on.
+    at.front = name;
+    tab.render();
+    input.value = text;
+    input.fire("input");
+  };
   tab.render();
-  return { tab, host, at, find, changed, set, press, type, card: () => host.children[0] as FakeElement | undefined };
+  return { tab, at, find, changed, set, press, type, card, place, taken, panels, terminals };
 }
 
 beforeEach(() => {
   vi.stubGlobal("document", { createElement: (tag: string) => new FakeElement(tag.toUpperCase()), addEventListener() {}, get activeElement() { return keyboard.activeElement; } });
   vi.stubGlobal("performance", { now: () => clock });
   resetPresses();
-  page.children.length = told.length = notices.length = 0;
+  for (const child of [...page.children]) child.remove();
+  told.length = notices.length = 0;
   inCards = () => [];
   keyboard.activeElement = terminal;
   clock += 10_000;
@@ -119,10 +172,10 @@ afterEach(() => {
 });
 const answers = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "answer_ask").map(([, args]) => args as { name: string; askId: string; text: string });
 
-describe("the question of the tab in front, under its terminal", () => {
+describe("the question of a conversation on screen, under its terminal", () => {
   it("shows its buttons as soon as the list has it, read or not, keeps the keyboard where it is, and answers once however often it is pressed", () => {
-    const { set, press, card, host } = open([conversation("a", "claude")]);
-    expect(host.children).toEqual([]);
+    const { set, press, card, place } = open([conversation("a", "claude")]);
+    expect(place("a")).toBeUndefined();
     set("a", { ask: question(1) });
     expect([card()!.hidden, part(card()!, "ask-question").textContent, labels(card()!)]).toEqual([false, "Question 1?", ["Yes", "Not yet"]]);
     set("a", { mark: "parked" });
@@ -136,8 +189,8 @@ describe("the question of the tab in front, under its terminal", () => {
   });
 
   it("a press on a button, or beside one, leaves the keyboard in the terminal; one in the field takes it there", () => {
-    const { card, host } = open([conversation("a", "claude", { ask: question(1) })]);
-    const kept = (target: FakeElement) => { const preventDefault = vi.fn(); host.fire("mousedown", { target, preventDefault }); return preventDefault.mock.calls.length; };
+    const { card, place } = open([conversation("a", "claude", { ask: question(1) })]);
+    const kept = (target: FakeElement) => { const preventDefault = vi.fn(); place("a")!.fire("mousedown", { target, preventDefault }); return preventDefault.mock.calls.length; };
     expect([kept(optionOf(card()!, "Yes")), kept(card()!), kept(field(card()!)), kept(part(card()!, "ask-question"))]).toEqual([1, 1, 0, 0]);
   });
 
@@ -152,12 +205,129 @@ describe("the question of the tab in front, under its terminal", () => {
   });
 
   it("not for a file or an empty area in front, nor under the drawer, which has its own", () => {
-    const { tab, at, host } = open([conversation("a", "claude", { ask: question(1) })]);
-    for (const [front, drawer, shown] of [[null, false, 0], ["a", true, 0], ["a", false, 1]] as const) {
+    const { tab, at, card } = open([conversation("a", "claude", { ask: question(1) })]);
+    for (const [front, drawer, shown] of [[null, false, false], ["a", true, false], ["a", false, true]] as const) {
       Object.assign(at, { front, drawer });
       tab.render();
-      expect(host.children.length, `${front}, ${drawer}`).toBe(shown);
+      expect(!!card("a"), `${front}, ${drawer}`).toBe(shown);
     }
+  });
+
+  it("stands in the pane of its own conversation: a click into another one, the drawer and approvals leave every terminal its size", () => {
+    const { tab, at, set, card, taken } = open([conversation("a", "claude", { ask: question(1) }), conversation("b", "codex"), conversation("c", "claude", { ask: question(2) })], [["a", "b"], ["c"]]);
+    const sizes = () => ["a", "b", "c"].map(taken);
+    const first = sizes();
+    expect(first.map((height) => height > 0)).toEqual([true, false, true]);
+    touched = 0;
+    for (const name of ["c", "a", "c"]) {
+      at.front = name;
+      tab.render();
+      expect([!!card("a"), !!card("c")]).toEqual([true, true]);
+    }
+    expect(touched).toBe(0);
+    for (let i = 0; i < 5; i++) {
+      set("a", { status: "needs_approval", wait_kind: "approval" });
+      expect([card("a"), sizes()]).toEqual([undefined, first]);
+      set("a", { status: "needs_reply", wait_kind: "turn_done" });
+      expect([!!card("a"), sizes()]).toEqual([true, first]);
+    }
+    for (const drawer of [true, false]) {
+      at.drawer = drawer;
+      tab.render();
+      expect(sizes()).toEqual(first);
+    }
+    // A question that comes or goes behind another tab has its place once its tab is shown.
+    at.front = "b";
+    tab.render();
+    set("a", { ask: question(1000) });
+    set("a", { ask: null });
+    expect(sizes()).toEqual(first);
+    at.front = "a";
+    tab.render();
+    expect(sizes()).toEqual([0, 0, first[2]]);
+  });
+
+  it("is not in the panel of a tab that was closed, which the drawer may show; the text typed there is a draft, and back with the tab", () => {
+    const { tab, at, type, card, place } = open([conversation("a", "claude", { ask: question(1) }), conversation("b", "codex")]);
+    type("After lunch");
+    at.splits = [["b"]];
+    at.front = "b";
+    tab.render();
+    expect([place("a"), tab.drafts.map((d) => d.text)]).toEqual([undefined, ["After lunch"]]);
+    at.splits = [["b", "a"]];
+    at.front = "a";
+    tab.render();
+    expect(field(card()!).value).toBe("After lunch");
+  });
+
+  /** A typed answer on its way, and what its call returns. */
+  const typedAnswer = () => {
+    const window = open([conversation("a", "claude", { ask: question(1) }), conversation("b", "codex", { ask: question(2) })], [["a"], ["b"]]);
+    let take!: (v: unknown) => void, fail!: (e: unknown) => void;
+    vi.mocked(invoke).mockImplementation(((cmd: string) => new Promise((...of) => { if (cmd === "answer_ask") [take, fail] = of; })) as never);
+    vi.mocked(invoke).mockClear();
+    window.type("After lunch");
+    const input = field(window.card()!);
+    input.fire("keydown", { key: "Enter" });
+    part(window.card()!, "ask-other").fire("submit");
+    expect(answers().map((a) => a.text)).toEqual(["After lunch"]);
+    return { ...window, input, take: async () => { take({ phase: "received", input: "" }); await flush(true); }, fail: async () => { fail("no route"); await flush(true); } };
+  };
+
+  it("once a typed answer was taken, the keyboard goes to the terminal of its conversation, whatever the list and the browser did first", async () => {
+    for (const before of [() => {}, frame]) for (const listFirst of [false, true]) {
+      const { set, terminals, take, at } = typedAnswer();
+      at.front = "a";
+      before();
+      if (listFirst) set("a", { ask: null });
+      await take();
+      expect(keyboard.activeElement).toBe(terminals.a);
+    }
+  });
+
+  it("not when the person has put it elsewhere, or has another conversation in front; an answer that failed keeps its text and its field", async () => {
+    const search = new FakeElement("INPUT");
+    const elsewhere: ((window: ReturnType<typeof typedAnswer>) => FakeElement | null)[] = [
+      ({ terminals }) => terminals.b,
+      () => search,
+      ({ type, card }) => { type("Another", "b"); return field(card("b")!); },
+      ({ at, tab }) => { at.front = "b"; tab.render(); return null; },
+      ({ at, tab }) => { at.drawer = true; tab.render(); return null; },
+    ];
+    for (const goes of elsewhere) {
+      const window = typedAnswer();
+      page.append(search);
+      frame();
+      const to = keyboard.activeElement = goes(window);
+      await window.take();
+      expect(keyboard.activeElement).toBe(to);
+    }
+    const { tab, input, fail } = typedAnswer();
+    await fail();
+    expect([tab.drafts.map((d) => d.text), input.value, input.disabled, keyboard.activeElement]).toEqual([["After lunch"], "After lunch", false, input]);
+  });
+
+  it("what is left of a question that went goes as its text is emptied, not as the keyboard leaves", async () => {
+    const { tab, set, type, card, taken } = open([conversation("a", "claude", { ask: question(1) })]);
+    type("After lunch");
+    set("a", { ask: null });
+    const left = taken("a");
+    expect(left).toBeGreaterThan(0);
+    keyboard.activeElement!.blur();
+    await flush(true);
+    expect(taken("a")).toBe(left);
+    // An input method puts in what it composed by taking it away first.
+    for (const value of ["", "午饭后"]) { Object.assign(field(card()!), { value }); field(card()!).fire("input"); }
+    await flush(true);
+    expect([taken("a"), tab.drafts.map((d) => d.text)]).toEqual([left, ["午饭后"]]);
+    type("");
+    await flush(true);
+    expect([taken("a"), card(), told]).toEqual([0, undefined, []]);
+    // With nothing typed there is nothing to keep, wherever the keyboard is.
+    set("a", { ask: question(2) });
+    type("");
+    set("a", { ask: null });
+    expect([taken("a"), keyboard.activeElement]).toEqual([0, null]);
   });
 
   it("a press aimed at the question before is not taken for the next one, with the same buttons in the same place", () => {
@@ -200,9 +370,12 @@ const seeded = (seed: number) => () => {
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 };
 
-// While the conversation in front waits on a question, its buttons stand under its terminal until the question is answered,
+// While a conversation on screen waits on a question, its buttons stand under its terminal until the question is answered,
 // withdrawn or gone; showing them never takes the keyboard, never covers an approval or a menu of the agent's own, and no
 // typed answer is lost or sent to another question or conversation.
+// A terminal changes size only when a question of a conversation on screen comes, goes or is replaced, and never by a click
+// into another pane. Once a typed answer was taken, the keyboard goes to the terminal of the conversation that was answered,
+// unless the person has moved it.
 describe("whatever the person and the agents do", () => {
   const reached: Record<string, number> = {};
   const saw = (state: string, when = true) => { reached[state] = (reached[state] ?? 0) + (when ? 1 : 0); };
@@ -211,12 +384,13 @@ describe("whatever the person and the agents do", () => {
     const next = seeded(seed);
     const pick = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)];
     resetPresses();
-    page.children.length = told.length = notices.length = 0;
+    for (const child of [...page.children]) child.remove();
+    told.length = notices.length = 0;
     keyboard.activeElement = terminal;
     let asks = 0, words = 0, waits = 0;
-    const kinds: Record<string, string> = { a: "claude", b: "codex", c: "kimi" };
+    const kinds: Record<string, string> = { a: "claude", b: "codex", c: "kimi", d: "claude" };
     const names = Object.keys(kinds);
-    const { tab, at, find, set, press, type, card } = open(names.map((name) => conversation(name, kinds[name])));
+    const { tab, at, find, set, press, type, card, place, taken: room, terminals } = open(names.map((name) => conversation(name, kinds[name])), [["a", "b"], ["d", "c"]]);
     inCards = () => tab.drafts;
     /** The rows of Waiting for you, whose buttons answer the same questions. */
     const list = new FakeElement("DIV");
@@ -239,7 +413,10 @@ describe("whatever the person and the agents do", () => {
     })) as never);
     const walked: string[] = [];
     const why = () => `seed ${seed}, step ${walked.length}: ${walked.slice(-8).join("; ")}`;
-    const shown = () => { const c = card(); return c && !c.hidden ? c : undefined; };
+    /** The conversations on screen whose panes can be reached: not with the drawer over them. */
+    const onScreen = () => at.drawer ? [] : at.shown.filter((name) => name !== null && !!find(name)) as string[];
+    /** The card the person uses: one of those on screen. */
+    const used = () => { const name = pick(onScreen().filter((name) => card(name))); return [name, name && card(name)] as [string, FakeElement | undefined]; };
     const draw = () => { tab.render(); for (const name of names) rows[name].update(find(name)); };
     const becomes = (name: string, over: Partial<AgentView>) => { if (find(name)) set(name, over); draw(); };
     const newQuestion = () => question(++asks, pick([["Yes", "Not yet"], ["Yes", "Not yet"], ["A", "B", "C"], []]));
@@ -283,48 +460,99 @@ describe("whatever the person and the agents do", () => {
     const happens = () => { const what = pick([...Object.keys(agentDoes), ...often]), name = someone(); walked.push(`${name} ${what}`); agentDoes[what](name); };
 
     const personDoes: Record<string, () => void> = {
-      "goes to a tab": () => { at.front = pick([...names, ...names, ...names, null]); keyboard.activeElement = terminal; draw(); },
-      "opens the drawer, or closes it": () => { at.drawer = !at.drawer && next() < 0.3; keyboard.activeElement = terminal; draw(); },
-      "clicks in the terminal": () => { const was = keyboard.activeElement; if (was !== terminal) { was?.blur(); keyboard.activeElement = terminal; } },
+      "goes to a tab": () => {
+        const name = pick([...names, ...names, ...names, null]);
+        if (name !== null && !at.splits.some((tabs) => tabs.includes(name))) at.splits[at.active].push(name);
+        keyboard.activeElement?.blur();
+        at.front = name;
+        draw();
+        keyboard.activeElement = name && find(name) ? terminals[name] : null;
+      },
+      // ⌘J or a notification: the keyboard stays where it was until the tab is there.
+      "jumps to a conversation": () => {
+        const name = pick(at.splits.flat().filter(find)), from = at.front;
+        if (!name) return;
+        const typing = keyboard.activeElement?.tagName === "INPUT" && from !== name && at.shown.includes(name);
+        at.front = name;
+        draw();
+        saw("a jump out of a field, to a pane beside it", typing);
+        if (keyboard.activeElement?.tagName !== "INPUT") keyboard.activeElement = terminals[name];
+        if (from !== name) expect(keyboard.activeElement, why()).toBe(terminals[name]);
+      },
+      "closes a tab": () => {
+        const name = pick(at.splits[at.active].filter((name) => name !== at.front));
+        if (name && next() < 0.3) at.splits[at.active].splice(at.splits[at.active].indexOf(name), 1);
+        draw();
+      },
+      "drags a tab to the other split": () => {
+        const from = at.active, name = at.front;
+        if (name === null || at.splits[from].length < 2) return;
+        at.splits[from] = at.splits[from].filter((tab) => tab !== name);
+        at.shown[from] = at.splits[from][0];
+        at.splits[1 - from] = [...at.splits[1 - from], name];
+        at.front = name;
+        draw();
+        keyboard.activeElement = find(name) ? terminals[name] : null;
+      },
+      "opens the drawer, or closes it": () => { at.drawer = !at.drawer && next() < 0.3; keyboard.activeElement?.blur(); draw(); keyboard.activeElement = terminals[at.front!] ?? null; },
+      // Into the pane beside, as often as not.
+      "clicks in a terminal": () => {
+        const name = pick(onScreen());
+        if (!name) return;
+        if (keyboard.activeElement !== terminals[name]) { keyboard.activeElement?.blur(); keyboard.activeElement = terminals[name]; }
+        saw("a click into the pane beside, with a question open", at.front !== name && onScreen().some((name) => card(name)));
+        at.front = name;
+        draw();
+      },
       "types in the terminal": () => {
         if (!at.front || at.drawer || !find(at.front) || menuUp(find(at.front)!)) return;
+        keyboard.activeElement?.blur();
+        keyboard.activeElement = terminals[at.front];
         saw("answered in the terminal", !!shownAsk(find(at.front)));
         becomes(at.front, { ask: null, status: "running", wait_id: undefined, wait_kind: undefined, pane_id: undefined });
       },
       "types in Other…": () => {
-        const c = shown();
+        const [name, c] = used();
         if (!c || part(c, "ask-other").hidden || field(c).disabled) return;
         const text = `words ${++words}.`, before = field(c).value;
         if (texts.has(before)) texts.get(before)!.dropped = true;
-        texts.set(text, { name: at.front!, ask: last[at.front!], dropped: false });
-        type(text);
+        texts.set(text, { name, ask: last[name], dropped: false });
+        saw("text typed in the pane beside", name !== at.front);
+        if (keyboard.activeElement !== field(c)) keyboard.activeElement?.blur();
+        type(text, name);
       },
       "clears Other…": () => {
-        const c = shown();
+        const [name, c] = used();
         if (!c || part(c, "ask-other").hidden || field(c).disabled) return;
         const before = field(c).value;
         if (texts.has(before)) texts.get(before)!.dropped = true;
-        type("");
-        field(c).blur();
+        type("", name);
+        // The keyboard stays in the field for now: what comes next may be a click into another pane.
+        saw("an empty field with the keyboard in it", c.seen);
       },
       "sends Other…": () => {
-        const c = shown();
+        const [name, c] = used();
         if (!c || part(c, "ask-other").hidden) return;
-        const asking = shownAsk(find(at.front!))?.id, text = field(c).value;
+        const asking = shownAsk(find(name))?.id, text = field(c).value;
+        // Sent from the field, which has the keyboard.
+        if (text && !field(c).disabled) { keyboard.activeElement = field(c); at.front = name; draw(); }
         const sent = sends(() => { for (let i = 0; i < 2; i++) { field(c).fire("keydown", { key: "Enter" }); part(c, "ask-other").fire("submit"); } });
         saw("a typed answer was sent", sent.length > 0);
         saw("text kept for a question that left was not sent", !!text && !sent.length && asking === undefined);
-        expect(sent.map(({ name, askId, text }) => [name, askId, text]), why()).toEqual(sent.length ? [[at.front, asking, text]] : []);
+        expect(sent.map(({ name, askId, text }) => [name, askId, text]), why()).toEqual(sent.length ? [[name, asking, text]] : []);
+        // And goes on at once.
+        if (sent.length && next() < 0.5) personDoes["clicks in a terminal"]();
       },
       "presses a button": () => {
-        const c = shown(), button = c && pick(part(c, "ask-options").children.filter((b) => b.tagName === "BUTTON"));
+        const [name, c] = used(), button = c && pick(part(c, "ask-options").children.filter((b) => b.tagName === "BUTTON"));
         if (!button || part(c, "ask-options").hidden) return;
-        const asking = askIdentity(find(at.front!)), ready = !button.disabled, change = next() < 0.4;
+        saw("a button pressed in the pane beside", name !== at.front);
+        const asking = askIdentity(find(name)), ready = !button.disabled, change = next() < 0.4;
         const sent = sends(() => {
           press(button, change ? happens : undefined);
           press(button);
         });
-        const still = asking === askIdentity(find(at.front!));
+        const still = asking === askIdentity(find(name));
         saw("a double press sent once", ready && !change && sent.length === 1);
         saw("a press on a question that changed under it sent nothing", ready && !still && sent.length === 0);
         if (ready && !change) expect(sent, why()).toHaveLength(1);
@@ -337,6 +565,8 @@ describe("whatever the person and the agents do", () => {
         saw("answered in Waiting for you", sends(() => button.fire("click", { detail: 0 })).length === 1);
       },
     };
+    /** The answer whose call returned in this step, taken. */
+    let heard: Call | null = null;
     /** The backend hears an answer: the first one a question gets counts, and one for a question that is gone is refused. */
     const settles = () => {
       const [call] = calls.splice(Math.floor(next() * calls.length), 1), agent = find(call.name);
@@ -345,6 +575,7 @@ describe("whatever the person and the agents do", () => {
         return call.fail(agent?.ask?.id === call.askId ? "no route" : claimed.has(call.askId) ? "already_answered" : "stale_wait");
       }
       const input = `answer-${call.askId}-${++waits}`;
+      heard = call;
       taken.set(input, call);
       claimed.set(call.askId, agent.ask);
       saw("answered in Waiting for you with a draft under the tab", !texts.has(call.text) && tab.drafts.some((d) => d.of === call.name));
@@ -363,29 +594,77 @@ describe("whatever the person and the agents do", () => {
       } else take("received");
     };
 
+    /** What asks for room under the terminal of `name`: its question, with buttons or, asleep, with the text typed for it alone,
+     *  and once that went the answer just given, until its turn ends, or that text. */
+    const needs = (name: string) => {
+      const ask = shownAsk(find(name)), c = place(name)?.children[0];
+      return ask ? `${ask.id} ${askIdentity(find(name)) !== null || c && !part(c, "ask-other").hidden && "text"}` : !c || c.hidden ? "" : part(c, "ask-options").hidden ? "text" : "answer";
+    };
+    /** For each open tab, as the step before left it: whether it was shown, the room its card took, and what for when it was last
+     *  seen with no approval or menu. */
+    const was = new Map<string, { shown: boolean; room: number; needs: string }>();
     for (let step = 0; step < steps; step++) {
       clock += 1000;
-      const before = keyboard.activeElement;
+      heard = null;
+      const before = keyboard.activeElement, front = at.front;
       if (calls.length && next() < 0.3) { walked.push("an answer is heard"); const then = settles(); await flush(); then?.(); }
       else if (polls.length && next() < 0.3) { walked.push("an answer is delivered"); delivers(); }
       else if (next() < 0.5) {
-        const what = pick([...Object.keys(personDoes), "types in Other…", "types in Other…", "sends Other…", "presses a button", ...(at.front && !at.drawer ? [] : ["opens the drawer, or closes it", "goes to a tab"])]);
+        const what = pick([...Object.keys(personDoes), "types in Other…", "types in Other…", "sends Other…", "presses a button", "clicks in a terminal", ...(at.front && !at.drawer ? [] : ["opens the drawer, or closes it", "goes to a tab"])]);
         walked.push(`the person ${what}`);
         personDoes[what]();
-        await flush(/clears|clicks/.test(what));
+        await flush(/clears/.test(what));
       } else happens();
       // Nothing the agents do, nor a card that comes or goes, puts the keyboard anywhere: at most a field that goes loses it.
-      if (!walked.at(-1)!.startsWith("the person")) expect([before, null], why()).toContain(keyboard.activeElement);
-      if (before === terminal && !/Other…/.test(walked.at(-1)!)) expect(keyboard.activeElement, why()).toBe(terminal);
+      // But for the one thing: once a typed answer was taken, it goes to the terminal of its conversation, if it is nowhere.
+      const typed = heard !== null && texts.has((heard as Call).text), to = typed ? terminals[(heard as unknown as Call).name] : null;
+      if (typed && before === null && !at.drawer && at.front === (heard as unknown as Call).name) {
+        saw("the keyboard back in the terminal");
+        expect(keyboard.activeElement, why()).toBe(to);
+      } else if (!walked.at(-1)!.startsWith("the person")) expect([before, null], why()).toContain(keyboard.activeElement);
+      saw("a typed answer taken after the person moved the keyboard", typed && before !== null && before !== to);
+      if (Object.values(terminals).includes(before!) && !walked.at(-1)!.startsWith("the person")) expect(keyboard.activeElement, why()).toBe(before);
       await flush();
       draw();
+      frame();
 
-      const agent = at.drawer || !at.front ? undefined : find(at.front), ask = shownAsk(agent), c = shown();
+      // The sizes of the terminals: what a card takes, its terminal gives.
+      const moves = /^the person (goes|jumps|opens|clicks|closes|presses)/.test(walked.at(-1)!);
+      for (const name of names) {
+        const open = !!find(name) && at.splits.some((tabs) => tabs.includes(name)), shown = open && at.shown.includes(name), old = was.get(name);
+        if (!open) {
+          expect(place(name), why()).toBeUndefined();
+          // The terminal of a closed tab keeps its size (terminal.ts `parked`); one that ended has none.
+          if (!find(name)) was.delete(name);
+          continue;
+        }
+        const covered = menuUp(find(name)!), now = { shown, room: room(name), needs: shown && !covered ? needs(name) : old?.needs ?? "" };
+        if (old && old.room !== now.room) {
+          expect(shown && !covered, `${name} behind a tab or under an approval, ${why()}`).toBe(true);
+          expect(now.needs === old.needs, `${name} for nothing, ${why()}`).toBe(false);
+          if (old.shown) expect(moves, `${name} by a click, ${why()}`).toBe(false);
+          saw("a terminal that came on screen and made room", !old.shown);
+          saw("a terminal that changed size on screen", old.shown);
+        }
+        // On screen it takes what its card needs, no more and no less.
+        if (shown && !covered && place(name)) expect(now.room, why()).toBe(roomOf(place(name)!.children[0]));
+        saw("a question that came or went behind a tab", !shown && !!old && (place(name)?.children[0].hidden === false) !== !!shownAsk(find(name)) && !covered);
+        saw("an approval over a card that keeps its room", shown && covered && now.room > 0);
+        was.set(name, now);
+      }
+
       const drafts = tab.drafts;
       saveDrafts();
       const written = [...disk.values()];
-      saw("under the drawer, or with no conversation in front", !agent);
-      if (!agent || menuUp(agent)) expect(c, why()).toBeUndefined();
+      saw("under the drawer, or with no conversation in front", at.drawer || front === null);
+      for (const name of names) if (!onScreen().includes(name)) {
+        // Out of sight: in no use, and without the keyboard.
+        expect(card(name) && !at.drawer, why()).toBeFalsy();
+        if (at.drawer) expect(place(name)?.children[0].seen ?? false, why()).toBe(false);
+        expect(place(name)?.contains(keyboard.activeElement) && !at.shown.includes(name), why()).toBeFalsy();
+      }
+      for (const agent of onScreen().map((name) => find(name)!)) { const ask = shownAsk(agent), c = card(agent.name);
+      if (menuUp(agent)) expect(c, why()).toBeUndefined();
       else if (ask) {
         last[agent.name] = ask.id;
         expect([part(c!, "ask-question").textContent, labels(c!)], why()).toEqual([ask.question, ask.options]);
@@ -404,7 +683,9 @@ describe("whatever the person and the agents do", () => {
         // Only what is left of a question: the answer just given here, or text typed for it.
         saw("text kept for a question that left", drafts.some((d) => d.of === agent.name));
       }
-      saw("an approval or a menu over a draft", !!agent && menuUp(agent) && drafts.some((d) => d.of === agent.name));
+      saw("an approval or a menu over a draft", menuUp(agent) && drafts.some((d) => d.of === agent.name));
+      saw("two questions side by side", onScreen().length === 2 && onScreen().every((name) => card(name)));
+      }
       saw("a draft behind another tab", drafts.some((d) => d.of !== at.front));
       for (const [text, { name, ask: of, dropped }] of texts) {
         const sent = [...calls, ...taken.values()].filter((call) => call.text === text);
@@ -427,13 +708,13 @@ describe("whatever the person and the agents do", () => {
     await flush();
   };
 
-  it("the buttons of the question in front stand under its terminal, and no typed answer is lost or goes elsewhere", async () => {
+  it("the buttons of a question on screen stand under its terminal, which changes size for nothing else, and no typed answer is lost or goes elsewhere", async () => {
     vi.stubGlobal("window", { setInterval() {} });
     keepDrafts({ get length() { return disk.size; }, key: (i) => [...disk.keys()][i] ?? null, getItem: (key) => disk.get(key) ?? null,
       setItem: (key, value) => void disk.set(key, value), removeItem: (key) => void disk.delete(key) });
     for (let seed = 1; seed <= 20; seed++) await walk(seed, 1000);
     // Each state was reached, and more than by chance.
     expect(Object.entries(reached).filter(([, times]) => times < 10)).toEqual([]);
-    expect(Object.keys(reached)).toHaveLength(20);
+    expect(Object.keys(reached)).toHaveLength(32);
   }, 60_000);
 });

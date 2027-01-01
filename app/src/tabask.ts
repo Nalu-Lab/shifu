@@ -33,14 +33,12 @@ export interface TabAskHooks {
   toTerminal(name: string): void;
 }
 
-/** The room of a card under its terminal. */
+/** The room of a card under its terminal. Its height is that of the card, or, while it has one of its own, held at that. */
 interface Place {
   readonly element: HTMLElement;
   readonly card: AskReply;
   /** The question whose buttons show now. */
   asked: string | null;
-  /** Its height follows the card; otherwise it is held. */
-  follows: boolean;
   /** Its card can be seen and used. */
   open: boolean;
   unwatch: () => void;
@@ -56,9 +54,12 @@ export class TabAsk {
   private make(): Place {
     const element = document.createElement("div");
     element.className = "tab-ask";
-    // WebKit takes the keyboard out of the terminal when a button is pressed (#552): whoever answers here types on there. The
-    // words can still be selected. A press on a button out of use reaches what is behind it (style.css): of its own it has no
-    // event, and would take the keyboard all the same.
+    // A press on the question, whose words can be selected, puts the keyboard here, and the terminal leaves it
+    // (terminal.ts `focusWhenShown`): taking it would end the selection.
+    element.tabIndex = -1;
+    // WebKit takes the keyboard out of the terminal when a button is pressed (#552): whoever answers here types on there. A
+    // press on a button out of use reaches what is behind it (style.css): of its own it has no event, and would take the
+    // keyboard all the same. So would one on the empty place under an approval.
     element.addEventListener("mousedown", (e) => {
       if (!(e.target as Element).closest("input, .ask-question")) e.preventDefault();
     });
@@ -67,7 +68,7 @@ export class TabAsk {
     // What it says has one line (style.css), so that it does not change its height: the whole of it is a hover away.
     card.feedback.addEventListener("mouseenter", () => { card.feedback.title = card.feedback.textContent ?? ""; });
     element.append(card.element);
-    return { element, card, asked: null, follows: false, open: false, unwatch: () => {} };
+    return { element, card, asked: null, open: false, unwatch: () => {} };
   }
 
   /** Cheap, and called on every change: a card that is up to date is not touched, so the terminal over it keeps its size. */
@@ -78,37 +79,34 @@ export class TabAsk {
     }
     const front = this.hooks.front(), drawerOpen = this.hooks.drawerOpen();
     for (const [name, place] of this.places) {
-      const agent = this.hooks.find(name), pane = agent && panes.get(name);
-      const follows = !!pane?.shown && !menuUp(agent!);
-      if (place.follows && !follows && pane) place.element.style.height = `${place.element.getBoundingClientRect().height}px`;
-      place.card.update(agent);
-      if (!agent) this.places.delete(name);
-      // The panel of a tab that is closed may come up in the drawer (terminal.ts `parked`).
-      if (place.element.parentElement !== (pane?.element ?? null)) {
-        place.unwatch();
-        place.element.remove();
-        pane?.element.append(place.element);
-        // The pane too: when one beside it closes, the card is at another place.
-        place.unwatch = pane ? watchRows(place.element, [place.element, pane.element]) : () => {};
-      }
-      if (!place.follows && follows) place.element.style.height = "";
-      place.follows = follows;
-      const open = follows && !drawerOpen;
-      if (place.open !== open) {
-        place.open = open;
-        place.element.style.visibility = open ? "" : "hidden";
-        noteMoved(place.element);
-      }
+      const agent = this.hooks.find(name), pane = agent && panes.get(name), { element } = place;
+      const follows = !!pane?.shown && !menuUp(agent!), open = follows && !drawerOpen;
       // The keyboard does not stay in a card out of sight, nor in one whose pane the person has left (⌘J, a notification):
       // there it goes to the terminal in front, as long as no field has it.
       if (!open || (this.front === name && front !== name)) {
         const at = document.activeElement as HTMLElement | null;
-        if (at && place.element.contains(at)) at.blur();
+        if (at && element.contains(at)) at.blur();
       }
+      // The panel of a tab that is closed may come up in the drawer (terminal.ts `parked`).
+      if (element.parentElement !== (pane?.element ?? null)) {
+        place.unwatch();
+        element.remove();
+        pane?.element.append(element);
+        // The pane too: when one beside it closes, the card is at another place.
+        place.unwatch = pane ? watchRows(element, [element, pane.element]) : () => {};
+      }
+      if (!follows && pane && !element.style.height) element.style.height = `${element.getBoundingClientRect().height}px`;
+      place.card.update(agent);
+      if (!agent) this.places.delete(name);
+      if (follows && element.style.height) element.style.height = "";
+      const visibility = pane?.shown && !drawerOpen ? "" : "hidden";
+      if (element.style.visibility !== visibility) element.style.visibility = visibility;
+      if (place.open !== open) noteMoved(element);
+      place.open = open;
       // Another question in the same place, perhaps with the same buttons: a press that was on its way to the one before is
       // not taken for it.
       const asked = place.card.identity;
-      if (asked !== null && asked !== place.asked) noteMoved(place.element);
+      if (asked !== null && asked !== place.asked) noteMoved(element);
       place.asked = asked;
     }
     this.front = front;

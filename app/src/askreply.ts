@@ -139,18 +139,17 @@ export class AskReply {
         || this.outstanding.has(this.identity);
       this.feedback.textContent = this.elsewhere || !this.input.value.trim() || validReply(this.input.value) ? this.said()
         : tr("请输入一行，不超过 200 字", "Enter one line of up to 200 characters.");
-      if (this.toTerminal && this.keptFor !== null && !this.input.value.trim()) {
-        this.update(this.agent);
-        this.onDraft();
-      }
+      if (this.toTerminal && this.keptFor !== null) goesEmpty();
     });
-    // A field kept for a draft (see `update`) goes once it is left empty.
-    this.input.addEventListener("blur", () => {
+    // A field kept for a draft (see `update`) goes once it is left empty, and under a terminal as soon as it is emptied. An
+    // input method takes away what it composed just before it puts the text in: looked at after both.
+    const goesEmpty = () => {
       if (!this.input.value.trim()) setTimeout(() => {
         this.update(this.agent);
         this.onDraft();
       });
-    });
+    };
+    this.input.addEventListener("blur", goesEmpty);
     this.bindPress(this.send);
     this.send.addEventListener("click", (e) => {
       const pressed = takePress(this.send, e);

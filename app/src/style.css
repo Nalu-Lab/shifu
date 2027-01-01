@@ -5312,7 +5312,7 @@ body.fullscreen.side-hidden .team-bar {
 /* The question of a conversation on screen, under its terminal (tabask.ts), whole: the agent does not say it again in its
    reply. In a low pane it leaves the terminal half, and scrolls. What a press says has a line of its own, or a place beside the
    field where there is room, also while it is empty: whatever is said there, the terminal keeps its height. */
-.tab-ask { flex: none; max-height: 50%; overflow-y: auto; }
+.tab-ask { flex: none; max-height: 50%; overflow-y: auto; outline: none; }
 .tab-ask > .ask-reply { padding: 6px 8px; border-top: 1px solid var(--line); }
 .tab-ask .ask-question { display: block; max-height: 9em; overflow-y: auto; white-space: pre-wrap; }
 .tab-ask .ask-option { max-width: 100%; }

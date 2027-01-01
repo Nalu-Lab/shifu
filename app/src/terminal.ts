@@ -281,10 +281,11 @@ export class TerminalPanel implements IContentRenderer {
   }
 
   /** Dockview schedules its overlay visibility after activation; queue behind that layout frame, otherwise focusing
-   *  a still-hidden xterm does nothing. A newer selection, or a text field being typed in, keeps its focus. */
+   *  a still-hidden xterm does nothing. A newer selection, a text field being typed in, or a question whose words are being
+   *  selected (tabask.ts), keeps its focus. */
   private focusWhenShown(api: GroupPanelPartInitParameters["api"]): void {
     queueMicrotask(() => requestAnimationFrame(() => {
-      if (api.isActive && this.element.isConnected && !(document.activeElement instanceof HTMLInputElement))
+      if (api.isActive && this.element.isConnected && !(document.activeElement instanceof HTMLInputElement) && !document.activeElement?.matches(".tab-ask"))
         this.term.focus();
     }));
   }
