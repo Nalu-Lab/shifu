@@ -680,7 +680,7 @@ fn a_message_drawn_a_second_late_goes_in_once() {
         world.plan_with("box", "now", json!({"late": 1000}));
         let told = world.tell("read the blue file");
         assert!(told.status.success(), "{}", said(&told));
-        wait_for("the message was not typed", || { world.tick(); world.phase("read the blue file") == Some(Phase::Delivering) });
+        wait_for("the message was not typed", || { world.tick(); world.truth().is_some_and(|truth| truth["draft"] == "read the blue file") });
         assert_eq!(world.got(), vec![]);
         // Its own hooks go on meanwhile.
         let begun = Instant::now();
