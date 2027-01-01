@@ -2,23 +2,10 @@
 // whichever conversation is open. What is typed in it goes only when it is sent, erased by hand, or the person says yes
 // to clearing it (#602). The real page in the browser, with its list and its terminal's connection answered here.
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { createServer } from "vite";
+import { phoneServer } from "./phone-page.mjs";
 
 const connector = process.env.SHIFU_TEST_CONNECTOR;
-
-/** The page as vite.remote.config.ts has it. Without the generated crypto module (not built in the browser job; only a
- *  page opened through a relay uses it), and without the dependency cache, which is the app's own page's. */
-const phoneServer = () => createServer({
-  configFile: false, root: fileURLToPath(new URL("../remote/", import.meta.url)),
-  server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error", optimizeDeps: { noDiscovery: true, include: [] },
-  plugins: [{
-    name: "phone-reply-unused-crypto",
-    resolveId: (id) => (id.endsWith("/crypto/pkg/shifu_channel.js") ? "\0phone-reply-unused-crypto" : undefined),
-    load: (id) => (id === "\0phone-reply-unused-crypto" ? "export default function init() {} export class Channel {}" : undefined),
-  }],
-});
 
 /** `body` gets the page with Helper open and "half a reply" typed for it, and `mac`: what the Mac answers. */
 function scene(name, body, timeout = 30000) {

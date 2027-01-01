@@ -39,6 +39,7 @@ export const parts = [
     "tests/sidebar-resize.test.mjs": 141,
     "tests/team-bar.test.mjs": 98,
     "tests/idle-animations.test.mjs": 18,
+    "tests/phone-ask.test.mjs": 25,
   },
   {
     "tests/end-command.test.mjs": 60,

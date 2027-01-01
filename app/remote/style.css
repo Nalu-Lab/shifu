@@ -38,6 +38,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .session-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-meta { display: flex; align-items: center; gap: 12px; font-size: 12px; color: #727a74; margin-top: 6px; }
 .session-state.waiting { color: var(--accent); font-weight: 600; }
+.session-ask { color: #fff; background: var(--accent); border-radius: 4px; padding: 1px 6px; white-space: nowrap; }
 #list-error { font-size: 12px; color: #8e3c2e; padding: 0 8px 12px; line-height: 1.6; }
 #empty-selection { margin: auto; color: #858c86; }
 #terminal-pane { min-width: 0; flex: 1; display: flex; flex-direction: column; background: #fff; }
@@ -47,6 +48,18 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 #connection { font-size: 12px; color: #727a74; white-space: nowrap; }
 #connection[data-state="ready"] { color: var(--accent); }
 #notice { font-size: 12px; line-height: 1.6; color: #80552f; background: #f7f0e3; padding: 8px 20px; }
+/* A long question scrolls in here, with a shadow at the edge that has more. */
+#ask { flex: 0 1 auto; min-height: 48px; max-height: 30%; display: flex; flex-direction: column; }
+#ask > div { --paper: #eef2ec; --shade: rgb(37 43 42 / .22); flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 10px 20px; font-size: 14px; line-height: 1.5;
+  background: linear-gradient(var(--paper) 40%, transparent) top / 100% 24px no-repeat local, linear-gradient(transparent, var(--paper) 60%) bottom / 100% 24px no-repeat local, linear-gradient(var(--shade), transparent) top / 100% 8px no-repeat scroll, linear-gradient(transparent, var(--shade)) bottom / 100% 8px no-repeat scroll, var(--paper); }
+.ask-head { margin: 0 0 2px; font-size: 12px; font-weight: 600; color: var(--accent); }
+.ask-question, #ask li { white-space: pre-wrap; overflow-wrap: anywhere; }
+#ask ul { margin: 6px 0 0; padding-inline-start: 20px; }
+#ask li { margin-top: 2px; }
+.ask-note { font-size: 12px; color: #80552f; margin: 2px 0 4px; }
+/* The question takes its room from the terminal alone: together they need no more than the terminal does without one, so
+   the keys and the reply field stay where they are. */
+#ask:not([hidden]) ~ #terminal-viewport { min-height: 52px; }
 #terminal-viewport { flex: 1; min-height: 100px; overflow: auto; background: #171d20; padding: 12px 8px; overscroll-behavior-x: contain; }
 #terminal { width: max-content; min-height: 100%; }
 .xterm { padding: 0; }
@@ -75,7 +88,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   #back { display: inline-grid; }
   .terminal-header { padding: 4px 12px 4px 4px; min-height: 52px; }
   .terminal-header h2 { font-size: 15px; }
-  #notice { padding: 8px 12px; }
+  #notice, #ask > div { padding: 8px 12px; }
   #reply-form { padding-left: 10px; padding-right: 10px; gap: 6px; }
   .keys { padding-left: 10px; padding-right: 10px; gap: 6px; justify-content: space-between; }
   #reply { font-size: 16px; }

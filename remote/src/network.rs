@@ -249,6 +249,30 @@ const FRAME_PLAINTEXT: usize = 65519;
 /// Room left in each part for the envelope (`type`, `id`, `part`, `more`) and the brackets.
 const PART_BUDGET: usize = FRAME_PLAINTEXT - 256;
 
+/// Most bytes the question on a row may take, as JSON. What `shifu ask --you` accepts (2000 characters and nine options
+/// of 200) stays under it in any language, so only a record written some other way is cut.
+const ASK_BYTES: usize = 16 * 1024;
+
+/// The rows of a `list` reply. The question a conversation has open to the person goes only to a controller that joins
+/// `parts`: one that does not shows none and takes the whole list in one frame, which questions could push it out of.
+fn listed(rows: Vec<shifu::bridge::Row>, parts: bool) -> serde_json::Result<Vec<Value>> {
+    rows.into_iter().map(|mut row| {
+        row.last_message = None;
+        if !parts { row.ask = None; }
+        let mut row = serde_json::to_value(row)?;
+        if let Some(ask) = row.get_mut("ask").filter(|ask| ask.to_string().len() > ASK_BYTES) { *ask = cut_ask(ask); }
+        Ok(row)
+    }).collect()
+}
+
+/// The start of a question that is too long for a row, in as many characters as `shifu ask --you` would have taken.
+/// `cut` has the page say that it is not all there.
+fn cut_ask(ask: &Value) -> Value {
+    let start = |text: &Value, most: usize| text.as_str().unwrap_or_default().chars().take(most).collect::<String>();
+    let options: Vec<String> = ask["options"].as_array().into_iter().flatten().take(9).map(|option| start(option, 200)).collect();
+    json!({"id": start(&ask["id"], 200), "question": start(&ask["question"], 2000), "options": options, "at": ask["at"].clone(), "cut": true})
+}
+
 /// What answers a `list` request. A controller that asked for `parts` gets `agent_parts`. One that did not
 /// (older Shifu) reads exactly one `agents` reply as the whole list and would take a further part for the answer
 /// to its next request, so it gets the list in one reply as before, or, when that does not fit one frame, a
@@ -268,7 +292,7 @@ fn list_replies(request: u32, parts: bool, rows: &[Value]) -> Vec<Value> {
 
 /// The session list as one or more `agents` replies to request `request`, each small enough for one frame: every
 /// part but the last says `"more": true`, and the controller joins them (only for a controller that asked, see
-/// `list_replies`). A row that cannot fit even alone is cut down to what identifies it.
+/// `list_replies`). A row that cannot fit even alone is cut down to what identifies it, and its question.
 fn agent_parts(request: u32, rows: &[Value]) -> Vec<Value> {
     let mut parts: Vec<Vec<Value>> = vec![Vec::new()];
     let mut used = 0;
@@ -292,9 +316,12 @@ fn agent_parts(request: u32, rows: &[Value]) -> Vec<Value> {
 
 fn brief_row(row: &Value) -> Value {
     let short = |key: &str| Value::String(row[key].as_str().unwrap_or_default().chars().take(512).collect());
-    json!({"name": short("name"), "kind": short("kind"), "title": short("title"), "status": row["status"].clone(),
+    let mut brief = json!({"name": short("name"), "kind": short("kind"), "title": short("title"), "status": row["status"].clone(),
         "since": row["since"].clone(), "cwd": short("cwd"), "task": Value::Null, "task_id": Value::Null, "task_title": Value::Null,
-        "last_message": Value::Null, "progress": Value::Null, "progress_error": Value::Null})
+        "last_message": Value::Null, "progress": Value::Null, "progress_error": Value::Null});
+    // The page says with the question whether a menu comes before it, which `wait_kind` tells.
+    if let Some(ask) = row.get("ask") { brief["ask"] = ask.clone(); brief["wait_kind"] = row["wait_kind"].clone(); }
+    brief
 }
 
 async fn encrypted(
@@ -444,10 +471,8 @@ async fn client(
             let command:Operation=serde_json::from_slice(&clear).map_err(|e|e.to_string())?;
             match command {
                 Operation::List{id:request,parts}=>{
-                    let rows=tokio::task::spawn_blocking(||shifu::bridge::rows().into_iter().map(|mut row|{row.last_message=None;row}).collect::<Vec<_>>()).await.map_err(|e|e.to_string())?;
-                    let rows=serde_json::to_value(rows).map_err(|e|e.to_string())?;
-                    let rows=rows.as_array().map(Vec::as_slice).unwrap_or_default();
-                    for reply in list_replies(request,parts,rows){encrypted(&output,id,&mut cipher,reply).await?;}
+                    let rows=tokio::task::spawn_blocking(move||listed(shifu::bridge::rows_with_asks(),parts)).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+                    for reply in list_replies(request,parts,&rows){encrypted(&output,id,&mut cipher,reply).await?;}
                 },
                 Operation::Catalog{id:request}=>{
                     let result=tokio::task::spawn_blocking(super::session_creation::catalog).await.map_err(|e|e.to_string())?;
@@ -585,6 +610,65 @@ mod tests {
         assert!(parts.iter().all(|p| p.to_string().len() <= FRAME_PLAINTEXT));
         let names: Vec<_> = parts.iter().flat_map(|p| p["agents"].as_array().unwrap().iter().map(|a| a["name"].clone())).collect();
         assert_eq!(names, [json!("claude-Workspace-0"), json!("claude-Workspace-1")]);
+    }
+
+    /// Rows as the Mac has them, each with an open question of `question` and `options`.
+    fn asking(count: usize, question: &str, options: &[String]) -> Vec<shifu::bridge::Row> {
+        history(count).into_iter().enumerate().map(|(i, mut row)| {
+            row["ask"] = json!({"id": format!("ask-you-{i}-1795949839000000000"), "question": question, "options": options, "at": 1795949839u64});
+            row["last_message"] = json!("The reply, which stays on the Mac.");
+            serde_json::from_value(row).unwrap()
+        }).collect()
+    }
+
+    /// The longest question `shifu ask --you` takes, in characters of four bytes: 2000, and nine options of 200.
+    fn longest() -> (String, Vec<String>) {
+        ("\u{1F436}".repeat(2000), (0..9).map(|n| format!("{n}{}", "\u{1F436}".repeat(199))).collect())
+    }
+
+    #[test]
+    fn a_row_carries_its_open_question_whole_and_the_frames_still_fit() {
+        let (question, options) = longest();
+        let rows = listed(asking(40, &question, &options), true).unwrap();
+        let parts = agent_parts(5, &rows);
+        assert!(parts.len() > 1 && parts.iter().all(|part| part.to_string().len() <= FRAME_PLAINTEXT));
+        let joined: Vec<&Value> = parts.iter().flat_map(|part| part["agents"].as_array().unwrap()).collect();
+        assert_eq!(joined.len(), 40);
+        for (i, row) in joined.into_iter().enumerate() {
+            assert_eq!((row["name"].as_str(), row["last_message"].is_null()), (Some(format!("claude-Workspace-{i}").as_str()), true));
+            assert_eq!(row["ask"], json!({"id": format!("ask-you-{i}-1795949839000000000"), "question": question, "options": options, "at": 1795949839u64}));
+        }
+        // One that asks nothing has no such field, as before.
+        let quiet = listed(history(1).into_iter().map(|row| serde_json::from_value(row).unwrap()).collect(), true).unwrap();
+        assert_eq!(quiet[0].get("ask"), None);
+    }
+
+    #[test]
+    fn a_controller_that_takes_the_list_in_one_frame_gets_it_without_the_questions() {
+        let (question, options) = longest();
+        let rows = listed(asking(40, &question, &options), false).unwrap();
+        assert!(rows.iter().all(|row| row.get("ask").is_none()));
+        let replies = list_replies(6, false, &rows);
+        assert_eq!((replies.len(), replies[0]["type"].as_str()), (1, Some("agents")), "40 conversations fit one frame, as they did before");
+    }
+
+    #[test]
+    fn a_question_longer_than_shifu_takes_is_cut_and_says_so_and_outlives_a_row_that_is_cut_down() {
+        // Written by hand: control characters take six bytes each in JSON.
+        let long = |n: usize| "\u{1}".repeat(n);
+        let mut rows = asking(2, &long(FRAME_PLAINTEXT), &vec![long(FRAME_PLAINTEXT); 30]);
+        rows[1].waiting_for = Some("x".repeat(FRAME_PLAINTEXT));
+        rows[1].wait_kind = shifu::status::WaitKind::QuestionTool;
+        let parts = agent_parts(7, &listed(rows, true).unwrap());
+        assert!(parts.iter().all(|part| part.to_string().len() <= FRAME_PLAINTEXT));
+        let rows: Vec<&Value> = parts.iter().flat_map(|part| part["agents"].as_array().unwrap()).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[1].get("waiting_for"), rows[1]["wait_kind"].as_str()), (None, Some("question_tool")));
+        for row in rows {
+            assert_eq!(row["ask"]["cut"], json!(true));
+            assert_eq!(row["ask"]["question"].as_str().unwrap().chars().count(), 2000);
+            assert_eq!(row["ask"]["options"].as_array().unwrap().iter().map(|o| o.as_str().unwrap().chars().count()).collect::<Vec<_>>(), [200; 9]);
+        }
     }
 
     /// A stand-in relay on a local port, and the Mac's end of the connection to it.

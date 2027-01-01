@@ -163,7 +163,7 @@ async fn agents(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     if g.session(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match tokio::task::spawn_blocking(bridge::rows).await {
+    match tokio::task::spawn_blocking(bridge::rows_with_asks).await {
         Ok(rows) => Json(rows).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
