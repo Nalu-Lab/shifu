@@ -1,0 +1,2 @@
+- 只改测试：合并说明的那个测试把 1 月 1 日当作旧日期的例子，所以每年 1 月 1 日都会失败，挡住所有合并请求；现在用一个不存在的日期。
+- Tests only: the test of how a merge gathers its notes used January 1 as its example of an older date, so it failed every January 1 and blocked all pull requests; it now uses a date that does not exist.
