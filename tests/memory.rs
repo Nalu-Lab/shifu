@@ -532,7 +532,7 @@ exec /bin/sleep 30
         let stale = Agent { status: Status::Starting, asleep: false, ..failed.clone() };
         shifu::inbox::pump_one(&home, &[stale], &Tmux::from_env()).unwrap();
         let mut pump = shifu::inbox::InboxPump::default();
-        pump.tick(&home, std::slice::from_ref(&failed), &Tmux::from_env(), |_, send| send()).unwrap();
+        pump.tick(&home, std::slice::from_ref(&failed), &Tmux::from_env(), |_| Some(())).unwrap();
         assert_eq!(pump.held().get(name).unwrap().count, 2);
         assert_eq!(receipt("first").phase, shifu::inbox::Phase::Queued);
         assert_eq!(receipt("second").phase, shifu::inbox::Phase::Queued);

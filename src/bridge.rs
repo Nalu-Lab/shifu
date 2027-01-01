@@ -52,7 +52,8 @@ pub struct Row {
     /// is `idle`, with no wait.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rested: bool,
-    /// The question it asked the person and waits on (`shifu ask --you`), filled by `shifu status` only.
+    /// The question it asked the person and waits on (`shifu ask --you`), filled by `shifu status` and for the phone
+    /// page (`rows_with_asks`) only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<crate::ask_you::Pending>,
     /// Its task's latest sign-off (`shifu sign`), filled by `shifu status --json` only; absent when the task has none.
@@ -262,11 +263,17 @@ fn apply_tasks(rows: &mut [Row], file: &Value) {
 }
 
 pub fn rows() -> Vec<Row> {
-    rows_of(agent::list().0, false)
+    rows_of(agent::list().0, false, false)
+}
+
+/// `rows` with the question each conversation has open to the person (`Row::ask`): the list the phone page gets
+/// (remote/).
+pub fn rows_with_asks() -> Vec<Row> {
+    rows_of(agent::list().0, true, false)
 }
 
 fn status_rows(agents: Vec<agent::Agent>) -> Vec<Row> {
-    let mut rows = rows_of(agents, true);
+    let mut rows = rows_of(agents, true, true);
     add_memory(&mut rows);
     add_kept_awake(&mut rows, &shifu_home());
     rows
@@ -288,8 +295,8 @@ fn add_kept_awake(rows: &mut [Row], home: &Path) {
     }
 }
 
-/// `rows` for records already read.
-fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
+/// `rows` for records already read, with each one's open question and queue when they are asked for.
+fn rows_of(agents: Vec<agent::Agent>, include_ask: bool, include_queue: bool) -> Vec<Row> {
     if agents.is_empty() {
         return Vec::new();
     }
@@ -321,13 +328,13 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
             // Let rest, it is shown as waiting on nobody. Its record still says it finished a turn, and that is what
             // sleep, closing and messages go by.
             let marked = crate::rest::marked(&home, &a, status);
-            let ask = (include_queue || marked).then(|| rests.ask(&a, status)).flatten();
+            let ask = (include_ask || marked).then(|| rests.ask(&a, status)).flatten();
             let rested = marked && ask.is_none();
             let shown = if rested { Status::Idle } else { status };
             let (wait_kind, wait_id) = a.wait_shown(shown);
             let snoozed_until = snoozes.of(&a, shown, now);
             let queue = if include_queue { crate::inbox::queued(&home, &a, pane_pid) } else { Ok(None) };
-            let ask = ask.filter(|_| include_queue);
+            let ask = ask.filter(|_| include_ask);
             Row {
                 queue_unreadable: queue.is_err(),
                 queued: queue.unwrap_or_default(),
